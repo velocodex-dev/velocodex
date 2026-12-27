@@ -1,4 +1,4 @@
-# Velocodex 0.2.0 - Alpha Preview
+# Velocodex 0.2.0 - Alpha Preview (internal source until stable)
 
 > **Velocity Coding Experience**
 
