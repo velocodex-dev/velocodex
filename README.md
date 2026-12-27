@@ -1,56 +1,99 @@
-# Velocodex 0.2.0 - Alpha Preview (internal source until stable)
+<div align="center">
 
-> **Velocity Coding Experience**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <img src="assets/hero-light.svg" width="100%" alt="Velocodex - a native systems language with the feel of a script">
+</picture>
 
-**The goal is not just light syntax, but velocity across the whole write-compile-run-edit-compile-run loop — fast to write, fast to compile, fast to run.**
+<p>
+  <a href="#why-velocodex">Why Velocodex</a> |
+  <a href="#try-it-now">Try it</a> |
+  <a href="#language-tour">Language</a> |
+  <a href="#package-ecosystem">Packages</a> |
+  <a href="#tooling">Tooling</a> |
+  <a href="#documentation">Docs</a>
+</p>
 
-Velocodex is a modern native systems language with the feel of a script and the output of a compiled language. Write clean, readable code, build a tiny standalone executable, and keep moving without waiting on a heavy toolchain.
+<p>
+  <a href="https://velocodex-dev.github.io/"><img src="https://img.shields.io/badge/Try_in_browser-4f5dff?style=for-the-badge" alt="Try in browser"></a>
+  <a href="https://github.com/velocodex-dev/velocodex/releases"><img src="https://img.shields.io/badge/Release-0.2.0_Alpha-d97706?style=for-the-badge" alt="Latest release: 0.2.0 Alpha Preview"></a>
+  <a href="https://github.com/velocodex-dev/velocodex"><img src="https://img.shields.io/badge/Repository-0ea98f?style=for-the-badge&logo=github&logoColor=white" alt="Velocodex repository"></a>
+</p>
+
+</div>
+
+**Velocodex** is a modern native systems language with the feel of a script and the output of a compiled language. Write clean, readable code, build a tiny standalone executable, and keep moving without waiting on a heavy toolchain.
+
+> **Velocity Coding Experience** - the goal is not just light syntax, but velocity across the whole write-compile-run-edit-compile-run loop: fast to write, fast to compile, fast to run.
+
+Currently in **Alpha Preview** (`0.2.0`) - internal source until stable.
 
 ## Why Velocodex
 
-- **Fast to write** — indentation-based syntax, no braces, no semicolons, and expressive modern language features.
-- **Fast to compile** — edits turn into native executables in milliseconds.
-- **Fast to run** — small native binaries with no runtime install and no framework overhead.
-- **Memory handled for you** — automatic reclamation by default with predictable performance, plus explicit low-level control when you mean it.
-- **Native everywhere** — build for Windows x64, Linux x64, and Linux ARM64.
-- **Batteries included** — formatter, documentation generator, language server, package manager, and a complete standard library in one executable.
+- **Fast to write** - indentation-based syntax, no braces, no semicolons, and expressive modern language features.
+- **Fast to compile** - edits turn into native executables in milliseconds.
+- **Fast to run** - small native binaries with no runtime install and no framework overhead.
+- **Memory handled for you** - automatic reclamation by default with predictable performance, plus explicit low-level control when you mean it.
+- **Native everywhere** - build for Windows x64, Linux x64, and Linux ARM64.
+- **Batteries included** - formatter, documentation generator, language server, package manager, and a complete standard library in one executable.
 
-## Install with one command
+<img src="assets/terminal.svg" width="100%" alt="Running and building a Velocodex program in a terminal">
 
-Linux x64 / ARM64:
+<img src="assets/divider.svg" width="100%" alt="">
+
+## Try it now
+
+Run code in the [browser playground](https://velocodex-dev.github.io/), or install it on your machine.
+
+<details>
+<summary><b>Linux x64 / ARM64</b></summary>
+<br>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/velocodex-dev/velocodex/main/install.sh | sh
 ```
 
-Windows x64 (PowerShell):
+</details>
+
+<details>
+<summary><b>Windows x64 (PowerShell)</b></summary>
+<br>
 
 ```powershell
 irm https://raw.githubusercontent.com/velocodex-dev/velocodex/main/install.ps1 | iex
 ```
 
+</details>
+
 The installer detects the platform, downloads the correct standalone binary, places `velocodex` on your user PATH, and verifies `velocodex --version`.
 
-## Download
-
-Standalone compiler binaries:
+<details>
+<summary><b>Direct download</b></summary>
+<br>
 
 | Platform | Asset |
 |---|---|
-| Windows x64 | [`velocodex-windows-x64.exe`](assets/velocodex-windows-x64.exe) |
-| Linux x64 | [`velocodex-linux-x64`](assets/velocodex-linux-x64) |
-| Linux ARM64 | [`velocodex-linux-arm64`](assets/velocodex-linux-arm64) |
+| Windows x64 | [`velocodex-windows-x64.exe`](https://github.com/velocodex-dev/velocodex/releases/latest/download/velocodex-windows-x64.exe) |
+| Linux x64 | [`velocodex-linux-x64`](https://github.com/velocodex-dev/velocodex/releases/latest/download/velocodex-linux-x64) |
+| Linux ARM64 | [`velocodex-linux-arm64`](https://github.com/velocodex-dev/velocodex/releases/latest/download/velocodex-linux-arm64) |
 
 No runtime, linker, or external package manager is required.
 
-## Quick start
+</details>
+
+### Quick start
 
 ```sh
 velocodex --version
+velocodex new app
 velocodex run examples/hello.velo
 velocodex build examples/hello.velo -o hello
 ./hello
 ```
+
+<img src="assets/divider.svg" width="100%" alt="">
+
+## Language tour
 
 A Velocodex program can be a single file:
 
@@ -64,7 +107,7 @@ for user in users:
     println(f"{user.name} is {user.age}")
 ```
 
-## Language highlights
+Language highlights:
 
 - Clean indentation-based syntax with **Int**, **Float**, **Bool**, **Str**, **Unit**, **Ptr**, arrays, tuples, structs, enums, and function types.
 - First-class functions and closures, including top-level function values.
@@ -75,15 +118,113 @@ for user in users:
 - Cooperative tasks, channels, OS threads, and synchronization tools.
 - Cross-compilation to Windows x64, Linux x64, and Linux ARM64.
 
-## VS Code extension
+Explore the examples: [Hello world](examples/hello.velo), [Closures and collections](examples/closures.velo), [Safe cooperative tasks](examples/tasks.velo), [Files and JSON](examples/files.velo).
 
-Install the bundled Velocodex extension for syntax highlighting, smart indentation, snippets, diagnostics, hover, completion, semantic tokens, references, rename, and formatting:
+<img src="assets/divider.svg" width="100%" alt="">
+
+## Package ecosystem
+
+Click a category to see its packages. Add one with `velocodex add <name>`, add from GitHub or a local folder (`velocodex add github:owner/repo`, `velocodex add local:../shared shared`), then run `velocodex install`; every package is plain Velocodex, and the standard library ships with the compiler.
+
+<details>
+<summary><b>Web, networking and security</b></summary>
+<br>
+
+| Package | What it does |
+|---|---|
+| [`velo-web`](https://github.com/velocodex-dev/velo-web) | Routes, templates, JSON, cookies and a concurrent server |
+| [`velo-http`](https://github.com/velocodex-dev/velo-http) | HTTP/1.1 subset |
+| [`velo-crypto`](https://github.com/velocodex-dev/velo-crypto) | Cryptographic primitives and TLS 1.3 |
+| [`velo-auth`](https://github.com/velocodex-dev/velo-auth) | JWT HS256 and auth helpers |
+
+</details>
+<details>
+<summary><b>UI and terminal</b></summary>
+<br>
+
+| Package | What it does |
+|---|---|
+| [`velo-gui`](https://github.com/velocodex-dev/velo-gui) | Native Windows UI toolkit |
+| [`velo-tui`](https://github.com/velocodex-dev/velo-tui) | Full-screen TUI toolkit |
+| [`velo-terminal`](https://github.com/velocodex-dev/velo-terminal) | Rich-style terminal rendering |
+| [`velo-cli`](https://github.com/velocodex-dev/velo-cli) | Command-line option parser |
+
+</details>
+<details>
+<summary><b>Data and storage</b></summary>
+<br>
+
+| Package | What it does |
+|---|---|
+| [`velo-sqlite`](https://github.com/velocodex-dev/velo-sqlite) | SQLite bridge |
+| [`velo-kv`](https://github.com/velocodex-dev/velo-kv) | Embedded key-value store |
+| [`velo-csv`](https://github.com/velocodex-dev/velo-csv) | CSV parser and writer |
+| [`velo-config`](https://github.com/velocodex-dev/velo-config) | Configuration loader |
+
+</details>
+<details>
+<summary><b>Files, media and text</b></summary>
+<br>
+
+| Package | What it does |
+|---|---|
+| [`velo-image`](https://github.com/velocodex-dev/velo-image) | PNG decoding and encoding |
+| [`velo-svg`](https://github.com/velocodex-dev/velo-svg) | SVG package |
+| [`velo-markdown`](https://github.com/velocodex-dev/velo-markdown) | Markdown package |
+| [`velo-archive`](https://github.com/velocodex-dev/velo-archive) | ZIP and TAR reading and writing |
+| [`velo-compress`](https://github.com/velocodex-dev/velo-compress) | Deflate/gzip compression |
+
+</details>
+<details>
+<summary><b>Utilities</b></summary>
+<br>
+
+| Package | What it does |
+|---|---|
+| [`velo-regex-adv`](https://github.com/velocodex-dev/velo-regex-adv) | Advanced regular expressions |
+| [`velo-log`](https://github.com/velocodex-dev/velo-log) | Structured logging |
+| [`velo-id`](https://github.com/velocodex-dev/velo-id) | UUID, ULID and random IDs |
+| [`velo-watcher`](https://github.com/velocodex-dev/velo-watcher) | File watcher and hot reload |
+| [`velo-simd`](https://github.com/velocodex-dev/velo-simd) | SIMD-style vector helpers |
+
+</details>
+<details>
+<summary><b>Developer tools</b></summary>
+<br>
+
+| Package | What it does |
+|---|---|
+| [`velo-shell`](https://github.com/velocodex-dev/velo-shell) | Interactive REPL |
+| [`velo-registry`](https://github.com/velocodex-dev/velo-registry) | Official package registry |
+| [`velocodex-mcp`](https://github.com/velocodex-dev/velocodex-mcp) | MCP documentation server for AI |
+
+</details>
+
+<img src="assets/divider.svg" width="100%" alt="">
+
+## Tooling
+
+`velocodex` is a single executable containing the compiler, formatter, documentation generator, language server, and package manager.
+
+| Command | What it does |
+|---|---|
+| `velocodex check` | Type checking and diagnostics |
+| `velocodex run` | Build and run in one step |
+| `velocodex build` | Standalone native executable (including cross-compilation targets) |
+| `velocodex fmt` | Deterministic formatter |
+| `velocodex doc` | Documentation generator |
+| `velocodex lsp` | Language server for editors |
+| `velocodex bridge` | Native library manifests, generated wrappers, and export checks |
+| `velocodex add` / `install` / `lock` / `remove` | Package management |
+
+A bundled **VS Code extension** adds syntax highlighting, smart indentation, snippets, diagnostics, hover, completion, semantic tokens, references, rename, and formatting. Install the bundled `.vsix` from the [assets folder](assets/velocodex-vscode-0.3.0.vsix) or from the Extensions panel:
 
 ```sh
 code --install-extension assets/velocodex-vscode-0.3.0.vsix
 ```
 
-Or install from the Extensions panel using the downloaded `.vsix` file.
+<img src="assets/divider.svg" width="100%" alt="">
+
 ## Documentation
 
 - [Language Guide](docs/language-guide.md)
@@ -93,41 +234,7 @@ Or install from the Extensions panel using the downloaded `.vsix` file.
 - [Packages & Standard Library](docs/packages.md)
 - [Tooling Guide](docs/tooling.md)
 
-## Packages and tooling
-
-Add dependencies from the official registry, GitHub, or a local folder:
-
-```sh
-velocodex add http
-velocodex add local:../shared shared
-velocodex install
-```
-
-Every package is plain Velocodex. The standard library ships with the compiler.
-
-Tooling includes:
-
-- `velocodex check` — type checking and diagnostics
-- `velocodex run` — build and run in one step
-- `velocodex build` — standalone native executable
-- `velocodex fmt` — deterministic formatter
-- `velocodex doc` — documentation generator
-- `velocodex lsp` — language server for editors
-- `velocodex bridge` — native library manifests, generated wrappers, and export checks
-- `velocodex lock` / `add` / `install` / `remove` — package management
-
-## Documentation for AI
-
-Use the native Velocodex MCP documentation server for full language, syntax, style, package API, and tooling docs:
-
-**https://github.com/velocodex-dev/velocodex-mcp**
-
-## Examples
-
-- [Hello world](examples/hello.velo)
-- [Closures and collections](examples/closures.velo)
-- [Safe cooperative tasks](examples/tasks.velo)
-- [Files and JSON](examples/files.velo)
+**Documentation for AI:** use the native [Velocodex MCP server](https://github.com/velocodex-dev/velocodex-mcp) for full language, syntax, style, package API, and tooling docs.
 
 ## License
 
