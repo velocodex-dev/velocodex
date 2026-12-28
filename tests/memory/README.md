@@ -26,7 +26,7 @@ depending on ASLR. Sidecar metadata:
 | `<name>.tiers` | required substrings of the `--explain-memory` output |
 | `<name>.xfail` | known bug: mismatch is reported as known-bug, a pass is XPASS (failure) |
 
-Current result: **43 checks passed, 0 known bugs** (dijalankan dengan `tools/run-memory-smoke.ps1`).
+Current result: **43 checks passed, 0 known bugs** (run with `tools/run-memory-smoke.ps1`).
 
 ## What the fixtures prove
 
@@ -64,7 +64,7 @@ Current result: **43 checks passed, 0 known bugs** (dijalankan dengan `tools/run
 | `manual_double_free` | double free panics (`invalid or double free`, exit 70) |
 | `manual_null` | null dereference panics (exit 70) |
 | `manual_uaf_read` | use-after-free READ is not detected (only null is checked) |
-| `manual_free_noop` | `@free` mengembalikan blok <=127 B ke bin exact-size dan `@alloc` berikutnya memakai ulang blok itu (`reuse yes`) di x64 dan ARM64 |
+| `manual_free_noop` | `@free` returns a <=127 B block to the exact-size bin and the next `@alloc` reuses it (`reuse yes`) on x64 and ARM64 |
 | `manual_alloc_only` | alloc/free need neither `[unlock-memory-partial]` nor the unlock directive |
 | `enum_return_alias` | fat-enum return stays valid across later calls (was F1) |
 
@@ -330,41 +330,40 @@ promoted returns) on both x64 and ARM64.
 - `--stats=alloc`: `alloc-sites: total=N` equals the number of `site` lines.
 - `--explain-memory=json`: every emitted line parses as one JSON object.
 - there is no RC flag (reference counting was removed together with its argument; it is not a CLI option);
-  `--check-mem` adalah flag build yang diterima compiler selfhost dan berlaku di x64 + ARM64.
+  `--check-mem` is accepted by the self-hosting compiler and applies on x64 and ARM64.
 
-## Desain yang sudah dinilai
+## Design notes
 
-- **F8 - buffer elemen array (FIXED).** Implementasi: header 48 B (task list,
-  buffer list, owner|promoted, sequence) + free-list ARM64; checkpoint menyimpan
-  sequence di slot kedua dan rollback membebaskan blok yang lebih baru kecuali
-  owner promoted.
-- **F2 return komposit.** Salinan ke watermark bisa menimpa sumber field yang belum dibaca. Perlu ruang tujuan terpisah (semispace) atau forwarding table; bukan perubahan kecil. x64 dan ARM64 sama-sama memakai up-copy untuk komposit ini.
-- **Statement scratch ARM64 (FIXED).** Sekarang aktif di kedua backend; checkpoint
-  statement memakai dua slot (cursor + sequence) dan `cpDepth` menandai site
-  yang terbukti.
-- **F9 - memori manual (parsial by design).** Bin <=127 B dipakai ulang di x64
-  (CAS) dan ARM64 (LL/SC, 128 slot); pembacaan use-after-free tetap tidak
-  terdeteksi (hanya null/double-free magic yang dicek) dan butuh provenance
-  tracking.
-- **Parity memori ARM64 (selesai).** Frame/loop/region/statement reclaim,
-  `--check-mem` poison `0xA5`, bin `@free`/`@alloc`, dan arena per-task (64 MiB
-  PROT_NONE, arg disalin ke arena task, slot heap/buffer ditukar saat switch,
-  arena di-munmap saat reap) sudah sama dengan x64; program `@thread_spawn`
-  tetap retensi sampai exit.
+- **F8, array element buffers (fixed).** A 48-byte header (task list, buffer
+  list, owner/promoted bit, sequence) plus an ARM64 free list; checkpoints save
+  the sequence in their second slot and roll back newer blocks except promoted
+  owners.
+- **F2, composite returns.** Copying to the watermark can overwrite field
+  sources that have not been read yet. This needs a separate destination space
+  (semispace) or a forwarding table; it is not a small change. Both x64 and
+  ARM64 use up-copy for composites.
+- **ARM64 statement scratch (fixed).** Active on both backends; statement
+  checkpoints use two slots (cursor plus sequence) and `cpDepth` marks proven
+  sites.
+- **F9, manual memory (partial by design).** Bins of at most 127 B are reused
+  on x64 (CAS) and ARM64 (LL/SC, 128 slots); use-after-free reads are still not
+  detected (only null and double-free magic are checked) and would need
+  provenance tracking.
+- **ARM64 memory parity (done).** Frame/loop/region/statement reclaim,
+  `--check-mem` poisoning with `0xA5`, `@free`/`@alloc` bins, and per-task
+  arenas match x64; `@thread_spawn` programs keep the retention fallback until
+  exit.
 
-## Investigasi crash probe std-linked (ringkasan)
+## Std-linked probe crash investigation (summary)
 
-Gejala: probe PE yang meng-import stdlib crash di `.str_cat` (`r9` berisi potongan
-8-byte string path, `r12/r14/r15` juga). Diuji dan **ditolak** sebagai penyebab:
-AutoTier (semua reclaim dimatikan sekaligus), promosi register, ringkasan escape,
-down-copy `Str`, frame reclaim di `parse_int`/`trim`, dan `std:sort`/`std:str`
-sendiri (semua fungsi dasar benar pada input nyata). Args buffer dan slot
-saved-register tidak ditimpa (watchpoint hardware dengan kontrol positif).
-Pemicu: dua pembacaan `args()` (`av[2]` ke `src`, `av[3]` ke `parse_int`);
-literal pada salah satunya membuat normal. Akar masalah akhirnya ditemukan: `emitEnv` (dan `emitCwd`/`emitExePath`)
-memakai frame 4224 byte sehingga buffer output 4 KiB tepat menempati 32 byte
-shadow space yang wajib disediakan pemanggil Win64. Callee boleh menumpahkan
-register nonvolatile ke shadow space, dan API menulis nilai environment ke buffer
-yang sama - jadi `r14` kembali berisi potongan string `TEMP`. Diperbaiki dengan
-frame 4256 byte (32 byte pemisah) di ketiga helper; probe std-linked kini selesai
-normal. Embedded std sendiri selesai dan teruji (suite `embed-std`).
+A PE probe importing the standard library crashed in `.str_cat` with path
+string fragments in registers. AutoTier, register promotion, escape summaries,
+`Str` down-copy, frame reclaim, and the std modules themselves were each
+tested and ruled out. The root cause was `emitEnv` (and `emitCwd` /
+`emitExePath`) using a 4,224-byte frame, so the 4 KiB output buffer exactly
+occupied the 32-byte Win64 shadow space the caller must provide. A callee may
+spill nonvolatile registers into that shadow space while the API writes the
+environment value into the same buffer, so a register came back holding a
+fragment of the `TEMP` string. Fixed with a 4,256-byte frame (32-byte guard)
+in all three helpers; the std-linked probe now completes normally, and the
+embedded standard library is covered by the `embed-std` suite.
