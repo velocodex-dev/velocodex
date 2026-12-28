@@ -1,0 +1,1161 @@
+// Velocodex self-host: conservative static manual-memory checker.
+//
+// Runs after the normal checker and only when the AST contains manual-memory
+// constructs. It is deliberately local and linear: no SMT, no general pointer
+// analysis, no runtime or codegen changes. The checker tracks @alloc/@realloc
+// blocks, pointer variables, basic alias identities, and known constant sizes;
+// code outside [unlock-memory-partial]/@alloc/@free pays only the quick scan.
+
+import "../../core/diag.velo"
+import "../../core/intr.velo"
+import "../../core/str.velo"
+import "../ast/arena.velo"
+import "../ast/tags.velo"
+import "../tokens.velo"
+import "state.velo"
+
+struct ManPtr:
+    kind: Int
+    aid: Int
+    off: Int
+
+// Interprocedural summaries (strict mode only). The function tables live here
+// and are shared by every Man branch; the cur* fields accumulate the summary
+// being computed for one function (flow-insensitive may-summary, so a branch
+// that returns early still contributes).
+struct ManSum:
+    names: [Str]
+    retOwned: [Int]
+    retParam: [Int]
+    freeMay: [Int]
+    escMask: [Int]
+    paramCount: [Int]
+    curFree: Int
+    curEsc: Int
+    curRetOwned: Int
+    curRetParam: Int
+    curParamAids: [Int]
+
+struct Man:
+    ast: Ast
+    diag: Diag
+    mode: Int
+    inFn: Int
+    names: [Str]
+    aids: [Int]
+    offs: [Int]
+    pkinds: [Int]
+    vline: [Int]
+    astate: [Int]
+    asize: [Int]
+    aline: [Int]
+    cleans: [Int]
+    loopmarks: [Int]
+    sum: ManSum
+    summary: Int
+
+// Pointer kinds: 0 unknown/non-pointer, 1 @alloc block, 2 @addr(managed),
+// 3 borrowed/foreign, 4 null (@pfrombits(0)).
+dfn manPtr(kind: Int, aid: Int, off: Int) -> ManPtr:
+    return ManPtr(kind, aid, off)
+
+dfn manNone() -> ManPtr:
+    return ManPtr(0, 0, 0)
+
+dfn manUnknownOff() -> Int:
+    return 0 - 2147483648
+
+dfn manNoConst() -> Int:
+    return 0 - 9223372036854775807
+
+dfn manNewSum() -> ManSum:
+    return ManSum(make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0))
+
+dfn manNew(k: Chk, mode: Int, inFn: Int) -> Man:
+    return Man(k.ast, k.diag, mode, inFn, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(1, 0), make_array(1, 0 - 1), make_array(1, 0), make_array(0, 0), make_array(0, 0), manNewSum(), 0)
+
+dfn manCopy(m: Man) -> Man:
+    return Man(m.ast, m.diag, m.mode, m.inFn, slice(m.names, 0, len(m.names)), slice(m.aids, 0, len(m.aids)), slice(m.offs, 0, len(m.offs)), slice(m.pkinds, 0, len(m.pkinds)), slice(m.vline, 0, len(m.vline)), slice(m.astate, 0, len(m.astate)), slice(m.asize, 0, len(m.asize)), slice(m.aline, 0, len(m.aline)), slice(m.cleans, 0, len(m.cleans)), slice(m.loopmarks, 0, len(m.loopmarks)), m.sum, m.summary)
+
+dfn manLoad(dst: Man, src: Man) -> Unit:
+    dst.names = slice(src.names, 0, len(src.names))
+    dst.aids = slice(src.aids, 0, len(src.aids))
+    dst.offs = slice(src.offs, 0, len(src.offs))
+    dst.pkinds = slice(src.pkinds, 0, len(src.pkinds))
+    dst.vline = slice(src.vline, 0, len(src.vline))
+    dst.astate = slice(src.astate, 0, len(src.astate))
+    dst.asize = slice(src.asize, 0, len(src.asize))
+    dst.aline = slice(src.aline, 0, len(src.aline))
+    dst.cleans = slice(src.cleans, 0, len(src.cleans))
+    dst.loopmarks = slice(src.loopmarks, 0, len(src.loopmarks))
+    dst.sum = src.sum
+    dst.summary = src.summary
+
+dfn manReport(m: Man, code: Str, msg: Str, line: Int) -> Unit:
+    if m.summary != 0:
+        return
+    if m.mode >= 2:
+        if m.diag.failed == 0:
+            m.diag.failed = 1
+            m.diag.code = code
+            m.diag.msg = msg
+            m.diag.line = line
+        return
+    var fi = diagFileIdx(m.diag, line)
+    var fp = m.diag.path
+    if fi >= 0 and fi < len(m.diag.paths):
+        fp = m.diag.paths[fi]
+    eprintln(fp + ":" + str(diagLineAt(m.diag, line)) + ": warning[" + code + "]: " + msg)
+
+dfn manArgv(ast: Ast, head: Int) -> [Int]:
+    var out = make_array(0, 0)
+    var a = head
+    while a != 0:
+        push(out, a)
+        a = ast.nn[a - 1]
+    return out
+
+dfn manConst(ast: Ast, e: Int) -> Int:
+    var no = manNoConst()
+    if e == 0:
+        return no
+    var depth = 0
+    var probe = e
+    while probe != 0 and ast.ntag[probe - 1] == N_BIN and depth <= 64:
+        depth = depth + 1
+        probe = ast.nb[probe - 1]
+    if depth > 64:
+        var spine: [Int] = make_array(0, 0)
+        var cur = e
+        while cur != 0 and ast.ntag[cur - 1] == N_BIN:
+            push(spine, cur)
+            cur = ast.nb[cur - 1]
+        var acc = manConst(ast, cur)
+        var i = len(spine) - 1
+        while i >= 0:
+            var b0 = manConst(ast, ast.nc[spine[i] - 1])
+            if acc == no or b0 == no:
+                return no
+            var op = ast.nd[spine[i] - 1]
+            if op == T_PLUS:
+                acc = acc + b0
+            else:
+                if op == T_MINUS:
+                    acc = acc - b0
+                else:
+                    if op == T_STAR:
+                        acc = acc * b0
+                    else:
+                        if op == T_SLASH and b0 != 0:
+                            acc = acc / b0
+                        else:
+                            if op == T_PCT and b0 != 0:
+                                acc = acc % b0
+                            else:
+                                return no
+            i = i - 1
+        return acc
+    var t = ast.ntag[e - 1]
+    if t == N_INT:
+        return ast.nb[e - 1]
+    if t == N_UNARY and ast.nd[e - 1] == T_MINUS:
+        var v0 = manConst(ast, ast.na[e - 1])
+        if v0 == no:
+            return no
+        return 0 - v0
+    if t == N_BIN:
+        var op = ast.nd[e - 1]
+        var a0 = manConst(ast, ast.nb[e - 1])
+        var b0 = manConst(ast, ast.nc[e - 1])
+        if a0 == no or b0 == no:
+            return no
+        if op == T_PLUS:
+            return a0 + b0
+        if op == T_MINUS:
+            return a0 - b0
+        if op == T_STAR:
+            return a0 * b0
+        if op == T_SLASH and b0 != 0:
+            return a0 / b0
+        if op == T_PCT and b0 != 0:
+            return a0 % b0
+    return no
+
+dfn manFindVar(m: Man, name: Str) -> Int:
+    var i = len(m.names) - 1
+    while i >= 0:
+        if m.names[i] == name:
+            return i
+        i = i - 1
+    return 0 - 1
+
+dfn manVarPtr(m: Man, i: Int) -> ManPtr:
+    return ManPtr(m.pkinds[i], m.aids[i], m.offs[i])
+
+dfn manDeclare(m: Man, name: Str, pv: ManPtr, line: Int) -> Unit:
+    push(m.names, name)
+    push(m.aids, pv.aid)
+    push(m.offs, pv.off)
+    push(m.pkinds, pv.kind)
+    push(m.vline, line)
+
+dfn manRestoreVars(m: Man, n: Int) -> Unit:
+    m.names = slice(m.names, 0, n)
+    m.aids = slice(m.aids, 0, n)
+    m.offs = slice(m.offs, 0, n)
+    m.pkinds = slice(m.pkinds, 0, n)
+    m.vline = slice(m.vline, 0, n)
+
+dfn manNewAlloc(m: Man, size: Int, line: Int) -> Int:
+    var id = len(m.astate)
+    push(m.astate, 1)
+    push(m.asize, size)
+    push(m.aline, line)
+    return id
+
+dfn manParamBit(m: Man, aid: Int) -> Int:
+    if aid <= 0:
+        return 0
+    var pa = m.sum.curParamAids
+    var i = 0
+    while i < len(pa):
+        if pa[i] == aid:
+            if i < 62:
+                return 1 << i
+            return 0
+        i = i + 1
+    return 0
+
+dfn manMergeState(sa: Int, sb: Int) -> Int:
+    if sa == 0:
+        return sb
+    if sb == 0:
+        return sa
+    if sa == sb:
+        return sa
+    if sa == 4 or sb == 4:
+        return 4
+    if sa == 5 or sb == 5:
+        return 5
+    if sa == 3 or sb == 3:
+        return 3
+    if (sa == 1 and sb == 2) or (sa == 2 and sb == 1):
+        return 4
+    return 3
+
+dfn manMerge(a: Man, b: Man) -> Man:
+    var out = manCopy(a)
+    var n = len(a.names)
+    if len(b.names) > n:
+        n = len(b.names)
+    var names2 = make_array(0, "")
+    var aids2 = make_array(0, 0)
+    var offs2 = make_array(0, 0)
+    var pk2 = make_array(0, 0)
+    var vl2 = make_array(0, 0)
+    var i = 0
+    while i < n:
+        var an = ""
+        var aa = 0
+        var ao = 0
+        var ak = 0
+        var al = 0
+        var bn = ""
+        var ba = 0
+        var bo = 0
+        var bk = 0
+        var bl = 0
+        if i < len(a.names):
+            an = a.names[i]
+            aa = a.aids[i]
+            ao = a.offs[i]
+            ak = a.pkinds[i]
+            al = a.vline[i]
+        if i < len(b.names):
+            bn = b.names[i]
+            ba = b.aids[i]
+            bo = b.offs[i]
+            bk = b.pkinds[i]
+            bl = b.vline[i]
+        if an == bn and ak == bk and aa == ba and ao == bo:
+            push(names2, an)
+            push(aids2, aa)
+            push(offs2, ao)
+            push(pk2, ak)
+            push(vl2, al)
+        else:
+            if an != "":
+                push(names2, an)
+            else:
+                push(names2, bn)
+            push(aids2, 0)
+            push(offs2, 0)
+            push(pk2, 3)
+            push(vl2, al)
+        i = i + 1
+    out.names = names2
+    out.aids = aids2
+    out.offs = offs2
+    out.pkinds = pk2
+    out.vline = vl2
+    var na = len(a.astate)
+    var nb = len(b.astate)
+    var nn = na
+    if nb > nn:
+        nn = nb
+    var st2 = make_array(1, 0)
+    var sz2 = make_array(1, 0 - 1)
+    var ln2 = make_array(1, 0)
+    var j = 1
+    while j < nn:
+        var sa = 0
+        var sb = 0
+        var za = 0 - 1
+        var zb = 0 - 1
+        var la = 0
+        var lb = 0
+        if j < na:
+            sa = a.astate[j]
+            za = a.asize[j]
+            la = a.aline[j]
+        if j < nb:
+            sb = b.astate[j]
+            zb = b.asize[j]
+            lb = b.aline[j]
+        push(st2, manMergeState(sa, sb))
+        if za >= 0:
+            push(sz2, za)
+        else:
+            push(sz2, zb)
+        if la != 0:
+            push(ln2, la)
+        else:
+            push(ln2, lb)
+        j = j + 1
+    out.astate = st2
+    out.asize = sz2
+    out.aline = ln2
+    return out
+
+dfn manCheckLeaks(m: Man) -> Unit:
+    var i = 1
+    while i < len(m.astate):
+        var st = m.astate[i]
+        if (st == 1 or st == 4) and manParamBit(m, i) == 0:
+            var ln = m.aline[i]
+            var msg = "manual leak: @alloc block is not freed on every normal path"
+            if st == 4:
+                msg = "manual leak: @alloc block may not be freed on every normal path"
+            manReport(m, "VLE5001", msg + " (allocated around line " + str(diagLineAt(m.diag, ln)) + ")", ln)
+        i = i + 1
+
+dfn manRunClean(m: Man, start: Int) -> Unit:
+    var i = len(m.cleans) - 1
+    while i >= start:
+        var cexpr = m.cleans[i]
+        var r = manExpr(m, cexpr)
+        i = i - 1
+    m.cleans = slice(m.cleans, 0, start)
+
+dfn manPtrUse(m: Man, pv: ManPtr, width: Int, line: Int) -> Unit:
+    if pv.kind == 4:
+        manReport(m, "VLE5010", "null pointer dereference", line)
+        return
+    if pv.kind == 1 and pv.aid > 0 and pv.aid < len(m.astate):
+        var st = m.astate[pv.aid]
+        if st == 2:
+            manReport(m, "VLE5011", "use after free of @alloc block", line)
+        else:
+            if st == 4 or st == 5:
+                manReport(m, "VLE5011", "possible use after free of @alloc block", line)
+        if st == 1 or st == 4:
+            var sz = m.asize[pv.aid]
+            if sz >= 0 and pv.off != manUnknownOff():
+                if pv.off < 0 or pv.off + width > sz:
+                    manReport(m, "VLE5005", "manual memory access out of bounds (" + str(width) + " byte(s) at offset " + str(pv.off) + ", block is " + str(sz) + " B)", line)
+
+dfn manCheckRange(m: Man, pv: ManPtr, n: Int, line: Int) -> Unit:
+    if pv.kind == 4:
+        manReport(m, "VLE5010", "null pointer passed to memory operation", line)
+        return
+    if pv.kind == 1 and pv.aid > 0 and pv.aid < len(m.astate):
+        var st = m.astate[pv.aid]
+        if st == 2:
+            manReport(m, "VLE5011", "use after free of @alloc block", line)
+        else:
+            if st == 4 or st == 5:
+                manReport(m, "VLE5011", "possible use after free of @alloc block", line)
+        if st == 1 or st == 4:
+            var sz = m.asize[pv.aid]
+            if n >= 0 and sz >= 0 and pv.off != manUnknownOff():
+                if pv.off < 0 or pv.off + n > sz:
+                    manReport(m, "VLE5005", "manual memory range out of bounds (" + str(n) + " byte(s) at offset " + str(pv.off) + ", block is " + str(sz) + " B)", line)
+
+dfn manMarkParamFree(m: Man, pv: ManPtr) -> Unit:
+    if m.summary != 0 and pv.kind == 1 and pv.aid > 0:
+        var bit = manParamBit(m, pv.aid)
+        if bit != 0:
+            m.sum.curFree = m.sum.curFree | bit
+
+dfn manFree(m: Man, pv: ManPtr, line: Int) -> Unit:
+    if pv.kind == 4:
+        manReport(m, "VLE5010", "free of null pointer", line)
+        return
+    if pv.kind == 2:
+        manReport(m, "VLE5003", "free of managed memory pointer (@addr/@str_ptr), not an @alloc block", line)
+        return
+    if pv.kind != 1 or pv.aid <= 0:
+        return
+    if pv.off != 0 and pv.off != manUnknownOff():
+        manReport(m, "VLE5004", "free of interior pointer; only the base pointer from @alloc/@realloc is valid", line)
+        return
+    manMarkParamFree(m, pv)
+    var st = m.astate[pv.aid]
+    if st == 2:
+        manReport(m, "VLE5002", "double free of @alloc block", line)
+        return
+    if st == 4 or st == 5:
+        manReport(m, "VLE5002", "possible double free of @alloc block", line)
+        m.astate[pv.aid] = 2
+        return
+    m.astate[pv.aid] = 2
+
+dfn manEscapeValue(m: Man, pv: ManPtr) -> Unit:
+    if pv.kind == 1 and pv.aid > 0:
+        if m.summary != 0:
+            var bit = manParamBit(m, pv.aid)
+            if bit != 0:
+                m.sum.curEsc = m.sum.curEsc | bit
+        if pv.aid < len(m.astate):
+            if m.astate[pv.aid] == 1 or m.astate[pv.aid] == 4:
+                m.astate[pv.aid] = 3
+
+dfn manFindFn(s: ManSum, name: Str) -> Int:
+    var i = 0
+    while i < len(s.names):
+        if s.names[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn manApplyCalleeFree(m: Man, pv: ManPtr, line: Int) -> Unit:
+    if pv.kind == 4:
+        manReport(m, "VLE5010", "free of null pointer", line)
+        return
+    if pv.kind == 2:
+        manReport(m, "VLE5003", "free of managed memory pointer (@addr/@str_ptr), not an @alloc block", line)
+        return
+    if pv.kind != 1 or pv.aid <= 0:
+        return
+    if pv.off != 0 and pv.off != manUnknownOff():
+        manReport(m, "VLE5004", "free of interior pointer; only the base pointer from @alloc/@realloc is valid", line)
+        return
+    manMarkParamFree(m, pv)
+    if pv.aid < len(m.astate):
+        var st = m.astate[pv.aid]
+        if st == 2:
+            manReport(m, "VLE5002", "double free of @alloc block", line)
+        elif st == 4 or st == 5:
+            manReport(m, "VLE5002", "possible double free of @alloc block", line)
+            m.astate[pv.aid] = 5
+        else:
+            m.astate[pv.aid] = 5
+
+dfn manSingleParamIndex(mask: Int) -> Int:
+    if mask <= 0:
+        return 0 - 1
+    var found = 0 - 1
+    var i = 0
+    while i < 62:
+        if ((mask >> i) & 1) != 0:
+            if found >= 0:
+                return 0 - 1
+            found = i
+        i = i + 1
+    return found
+
+dfn manCall(m: Man, e: Int, line: Int) -> ManPtr:
+    var ast = m.ast
+    var callee = ast.na[e - 1]
+    var cidx = 0 - 1
+    if ast.ntag[callee - 1] == N_ID:
+        cidx = manFindFn(m.sum, ast.nx[callee - 1])
+    else:
+        manExpr(m, callee)
+    var args = manArgv(ast, ast.nc[e - 1])
+    var ak = make_array(0, 0)
+    var aa = make_array(0, 0)
+    var ao = make_array(0, 0)
+    var i = 0
+    while i < len(args):
+        var pv = manExpr(m, args[i])
+        push(ak, pv.kind)
+        push(aa, pv.aid)
+        push(ao, pv.off)
+        i = i + 1
+    if cidx < 0:
+        var iu = 0
+        while iu < len(args):
+            manEscapeValue(m, ManPtr(ak[iu], aa[iu], ao[iu]))
+            iu = iu + 1
+        return manNone()
+    var pc = m.sum.paramCount[cidx]
+    var fm = m.sum.freeMay[cidx]
+    var em = m.sum.escMask[cidx]
+    var ro = m.sum.retOwned[cidx]
+    var rp = m.sum.retParam[cidx]
+    i = 0
+    while i < len(args):
+        var av = ManPtr(ak[i], aa[i], ao[i])
+        if i < pc:
+            if i < 62 and ((fm >> i) & 1) != 0:
+                manApplyCalleeFree(m, av, line)
+            if i < 62 and ((em >> i) & 1) != 0:
+                manEscapeValue(m, av)
+        else:
+            manEscapeValue(m, av)
+        i = i + 1
+    if ro != 0:
+        var nid = manNewAlloc(m, 0 - 1, line)
+        return manPtr(1, nid, 0)
+    if rp != 0:
+        var pi = manSingleParamIndex(rp)
+        if pi >= 0 and pi < len(args):
+            return ManPtr(ak[pi], aa[pi], ao[pi])
+        return manPtr(3, 0, 0)
+    return manNone()
+
+dfn manExpr(m: Man, e: Int) -> ManPtr:
+    if e == 0:
+        return manNone()
+    var ast = m.ast
+    var depth = 0
+    var probe = e
+    while probe != 0 and ast.ntag[probe - 1] == N_BIN and depth <= 64:
+        depth = depth + 1
+        probe = ast.nb[probe - 1]
+    if depth > 64:
+        var spine: [Int] = make_array(0, 0)
+        var cur = e
+        while cur != 0 and ast.ntag[cur - 1] == N_BIN:
+            push(spine, cur)
+            cur = ast.nb[cur - 1]
+        var acc = manExpr(m, cur)
+        var i = len(spine) - 1
+        while i >= 0:
+            var node = spine[i]
+            var r = manExpr(m, ast.nc[node - 1])
+            var op = ast.nd[node - 1]
+            var nxt = manNone()
+            if acc.kind != 0 and (op == T_PLUS or op == T_MINUS):
+                var k = manConst(ast, ast.nc[node - 1])
+                if k != manNoConst() and acc.off != manUnknownOff():
+                    if op == T_PLUS:
+                        nxt = manPtr(acc.kind, acc.aid, acc.off + k)
+                    else:
+                        nxt = manPtr(acc.kind, acc.aid, acc.off - k)
+                else:
+                    nxt = manPtr(acc.kind, acc.aid, manUnknownOff())
+            else:
+                if r.kind != 0 and op == T_PLUS:
+                    var k2 = manConst(ast, ast.nb[node - 1])
+                    if k2 != manNoConst() and r.off != manUnknownOff():
+                        nxt = manPtr(r.kind, r.aid, r.off + k2)
+                    else:
+                        nxt = manPtr(r.kind, r.aid, manUnknownOff())
+            acc = nxt
+            i = i - 1
+        return acc
+    var pdepth = 0
+    var pprobe = e
+    while pprobe != 0 and (ast.ntag[pprobe - 1] == N_FIELD or ast.ntag[pprobe - 1] == N_INDEX or ast.ntag[pprobe - 1] == N_UNARY) and pdepth <= 64:
+        pdepth = pdepth + 1
+        pprobe = ast.na[pprobe - 1]
+    if pdepth > 64:
+        var spine2: [Int] = make_array(0, 0)
+        var cur2 = e
+        while cur2 != 0 and (ast.ntag[cur2 - 1] == N_FIELD or ast.ntag[cur2 - 1] == N_INDEX or ast.ntag[cur2 - 1] == N_UNARY):
+            push(spine2, cur2)
+            cur2 = ast.na[cur2 - 1]
+        var acc2 = manExpr(m, cur2)
+        var i2 = len(spine2) - 1
+        while i2 >= 0:
+            if ast.ntag[spine2[i2] - 1] == N_INDEX:
+                manExpr(m, ast.nb[spine2[i2] - 1])
+                acc2 = manNone()
+            else:
+                if ast.ntag[spine2[i2] - 1] == N_FIELD:
+                    acc2 = manNone()
+            i2 = i2 - 1
+        return acc2
+    var t = ast.ntag[e - 1]
+    var line = ast.nl[e - 1]
+    if t == N_ID:
+        var vi = manFindVar(m, ast.nx[e - 1])
+        if vi >= 0:
+            return manVarPtr(m, vi)
+        return manNone()
+    if t == N_BIN:
+        var l = manExpr(m, ast.nb[e - 1])
+        var r = manExpr(m, ast.nc[e - 1])
+        var op = ast.nd[e - 1]
+        if l.kind != 0 and (op == T_PLUS or op == T_MINUS):
+            var k = manConst(ast, ast.nc[e - 1])
+            if k != manNoConst() and l.off != manUnknownOff():
+                if op == T_PLUS:
+                    return manPtr(l.kind, l.aid, l.off + k)
+                return manPtr(l.kind, l.aid, l.off - k)
+            return manPtr(l.kind, l.aid, manUnknownOff())
+        if r.kind != 0 and op == T_PLUS:
+            var k2 = manConst(ast, ast.nb[e - 1])
+            if k2 != manNoConst() and r.off != manUnknownOff():
+                return manPtr(r.kind, r.aid, r.off + k2)
+            return manPtr(r.kind, r.aid, manUnknownOff())
+        return manNone()
+    if t == N_UNARY:
+        return manExpr(m, ast.na[e - 1])
+    if t == N_FIELD:
+        manExpr(m, ast.na[e - 1])
+        return manNone()
+    if t == N_INDEX:
+        manExpr(m, ast.na[e - 1])
+        manExpr(m, ast.nb[e - 1])
+        return manNone()
+    if t == N_ARRAY or t == N_TUPLE:
+        var els = manArgv(ast, ast.na[e - 1])
+        var i = 0
+        while i < len(els):
+            var ev = manExpr(m, els[i])
+            manEscapeValue(m, ev)
+            i = i + 1
+        return manNone()
+    if t == N_FN:
+        // Nested manual blocks in lambdas are outside this local pass.
+        return manNone()
+    if t == N_CALL:
+        if m.mode >= 3:
+            return manCall(m, e, line)
+        var args = manArgv(ast, ast.nc[e - 1])
+        var i2 = 0
+        while i2 < len(args):
+            var av = manExpr(m, args[i2])
+            manEscapeValue(m, av)
+            i2 = i2 + 1
+        return manNone()
+    if t == N_INTRINSIC:
+        return manIntrinsic(m, e)
+    return manNone()
+
+dfn manIntrinsic(m: Man, e: Int) -> ManPtr:
+    var ast = m.ast
+    var name = ast.nx[e - 1]
+    var line = ast.nl[e - 1]
+    var args = manArgv(ast, ast.na[e - 1])
+    if name == "alloc":
+        if len(args) < 1:
+            return manNone()
+        manExpr(m, args[0])
+        var sz = manConst(ast, args[0])
+        if sz != manNoConst():
+            if sz < 0:
+                manReport(m, "VLE5006", "@alloc size must not be negative", line)
+            else:
+                if sz == 0:
+                    manReport(m, "VLE5006", "@alloc size is zero", line)
+        var size = 0 - 1
+        if sz != manNoConst():
+            size = sz
+        var id = manNewAlloc(m, size, line)
+        return manPtr(1, id, 0)
+    if name == "free":
+        if len(args) >= 1:
+            var pv = manExpr(m, args[0])
+            manFree(m, pv, line)
+        return manNone()
+    if name == "realloc":
+        if len(args) < 2:
+            return manNone()
+        var old = manExpr(m, args[0])
+        manExpr(m, args[1])
+        var sz2 = manConst(ast, args[1])
+        if sz2 != manNoConst():
+            if sz2 < 0:
+                manReport(m, "VLE5006", "@realloc size must not be negative", line)
+            else:
+                if sz2 == 0:
+                    manReport(m, "VLE5006", "@realloc size is zero", line)
+        var size2 = 0 - 1
+        if sz2 != manNoConst():
+            size2 = sz2
+        if old.kind == 1 and old.aid > 0 and old.aid < len(m.astate):
+            if old.off != 0 and old.off != manUnknownOff():
+                manReport(m, "VLE5004", "@realloc of interior pointer", line)
+            manMarkParamFree(m, old)
+            var ost = m.astate[old.aid]
+            if ost == 2 or ost == 4 or ost == 5:
+                manReport(m, "VLE5011", "use after free in @realloc", line)
+            if ost != 2:
+                m.astate[old.aid] = 2
+        else:
+            if old.kind == 2:
+                manReport(m, "VLE5003", "@realloc of managed memory pointer", line)
+        var nid = manNewAlloc(m, size2, line)
+        return manPtr(1, nid, 0)
+    if name == "load_u8" or name == "load_u16" or name == "load_u32" or name == "load_u64" or name == "load_f64":
+        if len(args) >= 1:
+            var pv = manExpr(m, args[0])
+            var w = 1
+            if name == "load_u16":
+                w = 2
+            if name == "load_u32":
+                w = 4
+            if name == "load_u64" or name == "load_f64":
+                w = 8
+            manPtrUse(m, pv, w, line)
+        return manNone()
+    if name == "store_u8" or name == "store_u16" or name == "store_u32" or name == "store_u64" or name == "store_f64":
+        if len(args) >= 1:
+            var pv = manExpr(m, args[0])
+            if len(args) >= 2:
+                manExpr(m, args[1])
+            var w = 1
+            if name == "store_u16":
+                w = 2
+            if name == "store_u32":
+                w = 4
+            if name == "store_u64" or name == "store_f64":
+                w = 8
+            manPtrUse(m, pv, w, line)
+        return manNone()
+    if name == "memcpy":
+        if len(args) >= 3:
+            var dst = manExpr(m, args[0])
+            var src = manExpr(m, args[1])
+            manExpr(m, args[2])
+            var n = manConst(ast, args[2])
+            if n != manNoConst() and n < 0:
+                manReport(m, "VLE5006", "@memcpy length must not be negative", line)
+            var lenv = 0 - 1
+            if n != manNoConst():
+                lenv = n
+            manCheckRange(m, dst, lenv, line)
+            manCheckRange(m, src, lenv, line)
+            if dst.kind == 1 and src.kind == 1 and dst.aid == src.aid and dst.aid > 0 and n != manNoConst():
+                if dst.off != manUnknownOff() and src.off != manUnknownOff():
+                    if dst.off < src.off + n and src.off < dst.off + n:
+                        manReport(m, "VLE5007", "@memcpy source and destination overlap", line)
+        return manNone()
+    if name == "memset":
+        if len(args) >= 3:
+            var dst2 = manExpr(m, args[0])
+            manExpr(m, args[1])
+            manExpr(m, args[2])
+            var n2 = manConst(ast, args[2])
+            if n2 != manNoConst() and n2 < 0:
+                manReport(m, "VLE5006", "@memset length must not be negative", line)
+            var lenv2 = 0 - 1
+            if n2 != manNoConst():
+                lenv2 = n2
+            manCheckRange(m, dst2, lenv2, line)
+        return manNone()
+    if name == "addr":
+        if len(args) >= 1:
+            manExpr(m, args[0])
+        return manPtr(2, 0, 0)
+    if name == "pfrombits":
+        if len(args) >= 1:
+            manExpr(m, args[0])
+            var c = manConst(ast, args[0])
+            if c != manNoConst() and c == 0:
+                return manPtr(4, 0, 0)
+        return manPtr(3, 0, 0)
+    if name == "pbits":
+        if len(args) >= 1:
+            var pb = manExpr(m, args[0])
+            // Converting a pointer to Int loses typed ownership; treat it as
+            // escaped rather than reporting a bogus leak on @pbits(@alloc).
+            manEscapeValue(m, pb)
+        return manNone()
+    if name == "str_ptr":
+        if len(args) >= 1:
+            manExpr(m, args[0])
+        return manPtr(3, 0, 0)
+    if name == "call_ptr":
+        var i3 = 0
+        while i3 < len(args):
+            var pv3 = manExpr(m, args[i3])
+            if i3 > 0:
+                manEscapeValue(m, pv3)
+            i3 = i3 + 1
+        return manNone()
+    if name == "dlopen" or name == "dlsym":
+        var i4 = 0
+        while i4 < len(args):
+            manExpr(m, args[i4])
+            i4 = i4 + 1
+        return manPtr(3, 0, 0)
+    if name == "atomic_add" or name == "cas":
+        if len(args) >= 1:
+            var ap = manExpr(m, args[0])
+            manPtrUse(m, ap, 8, line)
+            var ai2 = 1
+            while ai2 < len(args):
+                manExpr(m, args[ai2])
+                ai2 = ai2 + 1
+        return manNone()
+    // Everything else: evaluate arguments in order, do not invent ownership.
+    var i5 = 0
+    while i5 < len(args):
+        var xv = manExpr(m, args[i5])
+        if name == "thread_spawn" or name == "task_spawn":
+            manEscapeValue(m, xv)
+        i5 = i5 + 1
+    return manNone()
+
+dfn manCollectBlockClean(m: Man, bid: Int) -> Unit:
+    if bid == 0:
+        return
+    var ast = m.ast
+    if ast.ntag[bid - 1] != N_BLOCK:
+        if ast.ntag[bid - 1] == N_CLEANUP:
+            push(m.cleans, ast.na[bid - 1])
+        return
+    var s = ast.na[bid - 1]
+    var n = ast.nc[bid - 1]
+    var i = 0
+    while i < n and s != 0:
+        if ast.ntag[s - 1] == N_CLEANUP:
+            push(m.cleans, ast.na[s - 1])
+        s = ast.nn[s - 1]
+        i = i + 1
+
+dfn manBlock(m: Man, bid: Int) -> Int:
+    if bid == 0:
+        return 0
+    var ast = m.ast
+    if ast.ntag[bid - 1] != N_BLOCK:
+        var r1 = manStmt(m, bid)
+        return r1
+    var vlen = len(m.names)
+    var clstart = len(m.cleans)
+    manCollectBlockClean(m, bid)
+    var s = ast.na[bid - 1]
+    var n = ast.nc[bid - 1]
+    var i = 0
+    while i < n and s != 0:
+        if ast.ntag[s - 1] != N_CLEANUP:
+            var c = manStmt(m, s)
+            if c != 0:
+                manRestoreVars(m, vlen)
+                return c
+        s = ast.nn[s - 1]
+        i = i + 1
+    manRunClean(m, clstart)
+    manRestoreVars(m, vlen)
+    return 0
+
+dfn manStmt(m: Man, id: Int) -> Int:
+    var ast = m.ast
+    var t = ast.ntag[id - 1]
+    var line = ast.nl[id - 1]
+    if t == N_BLOCK:
+        return manBlock(m, id)
+    if t == N_REGION:
+        return manBlock(m, ast.na[id - 1])
+    if t == N_MANUAL:
+        return manBlock(m, ast.na[id - 1])
+    if t == N_LET or t == N_VAR:
+        if ast.na[id - 1] == 1:
+            manExpr(m, ast.nb[id - 1])
+            var names = splitComma(ast.nx[id - 1])
+            var i = 0
+            while i < len(names):
+                manDeclare(m, names[i], manNone(), line)
+                i = i + 1
+            return 0
+        var name = ast.nx[id - 1]
+        var pv = manExpr(m, ast.nb[id - 1])
+        if ast.nt[id - 1] == "Ptr" and ast.ntag[ast.nb[id - 1] - 1] == N_INT:
+            if manConst(ast, ast.nb[id - 1]) == 0:
+                pv = manPtr(4, 0, 0)
+        manDeclare(m, name, pv, line)
+        return 0
+    if t == N_ASSIGN:
+        var rhs = ast.nb[id - 1]
+        var pv2 = manExpr(m, rhs)
+        var lhs = ast.na[id - 1]
+        var lt = ast.ntag[lhs - 1]
+        if lt == N_ID:
+            var vi = manFindVar(m, ast.nx[lhs - 1])
+            if vi >= 0:
+                m.aids[vi] = pv2.aid
+                m.offs[vi] = pv2.off
+                m.pkinds[vi] = pv2.kind
+            else:
+                manEscapeValue(m, pv2)
+            return 0
+        manExpr(m, lhs)
+        manEscapeValue(m, pv2)
+        return 0
+    if t == N_EXPR or t == N_DISCARD:
+        var ex = ast.na[id - 1]
+        var pv3 = manExpr(m, ex)
+        if ex != 0 and ast.ntag[ex - 1] == N_INTRINSIC:
+            var inm = ast.nx[ex - 1]
+            if (inm == "alloc" or inm == "realloc") and pv3.kind == 1:
+                manReport(m, "VLE5009", "result of @" + inm + " is discarded", line)
+                manEscapeValue(m, pv3)
+        return 0
+    if t == N_RETURN:
+        var rex = ast.na[id - 1]
+        if rex != 0:
+            var rp = manExpr(m, rex)
+            if m.summary != 0 and rp.kind == 1 and rp.aid > 0:
+                var rbit = manParamBit(m, rp.aid)
+                if rbit != 0:
+                    m.sum.curRetParam = m.sum.curRetParam | rbit
+                else:
+                    m.sum.curRetOwned = 1
+                    manEscapeValue(m, rp)
+            else:
+                manEscapeValue(m, rp)
+        manRunClean(m, 0)
+        if m.inFn != 0 and m.summary == 0:
+            manCheckLeaks(m)
+        return 1
+    if t == N_BREAK:
+        var lm = 0
+        if len(m.loopmarks) > 0:
+            lm = m.loopmarks[len(m.loopmarks) - 1]
+        manRunClean(m, lm)
+        return 2
+    if t == N_CONTINUE:
+        var lm2 = 0
+        if len(m.loopmarks) > 0:
+            lm2 = m.loopmarks[len(m.loopmarks) - 1]
+        manRunClean(m, lm2)
+        return 3
+    if t == N_IF:
+        manExpr(m, ast.na[id - 1])
+        var thenb = manCopy(m)
+        var c1 = manBlock(thenb, ast.nb[id - 1])
+        var elseNode = ast.nc[id - 1]
+        var elseb = manCopy(m)
+        var c2 = 0
+        if elseNode != 0:
+            if ast.ntag[elseNode - 1] == N_BLOCK:
+                c2 = manBlock(elseb, elseNode)
+            else:
+                c2 = manStmt(elseb, elseNode)
+        if c1 == 0 and c2 == 0:
+            manLoad(m, manMerge(thenb, elseb))
+            return 0
+        if c1 == 0:
+            manLoad(m, thenb)
+            return 0
+        if c2 == 0:
+            manLoad(m, elseb)
+            return 0
+        if c1 == 1 and c2 == 1:
+            return 1
+        return c1
+    if t == N_WHILE:
+        manExpr(m, ast.na[id - 1])
+        var pre = manCopy(m)
+        var body = manCopy(m)
+        push(body.loopmarks, len(body.cleans))
+        var cb = manBlock(body, ast.nb[id - 1])
+        if cb == 1:
+            return 1
+        manLoad(m, manMerge(pre, body))
+        return 0
+    if t == N_FOR:
+        manExpr(m, ast.nb[id - 1])
+        var vlen2 = len(m.names)
+        manDeclare(m, ast.nx[id - 1], manNone(), line)
+        var pre2 = manCopy(m)
+        var body2 = manCopy(m)
+        push(body2.loopmarks, len(body2.cleans))
+        var cf = manBlock(body2, ast.nc[id - 1])
+        if cf == 1:
+            return 1
+        manLoad(m, manMerge(pre2, body2))
+        manRestoreVars(m, vlen2)
+        return 0
+    if t == N_MATCH:
+        manExpr(m, ast.na[id - 1])
+        var vlen3 = len(m.names)
+        var acc = manCopy(m)
+        var has = 0
+        var cnode = ast.nb[id - 1]
+        while cnode != 0:
+            var branch = manCopy(m)
+            var bind = ast.nd[cnode - 1]
+            if bind != 0:
+                manDeclare(branch, ast.nx[bind - 1], manNone(), ast.nl[cnode - 1])
+            var cm = manBlock(branch, ast.nb[cnode - 1])
+            manRestoreVars(branch, vlen3)
+            if cm != 1:
+                if has == 0:
+                    acc = manCopy(branch)
+                    has = 1
+                else:
+                    acc = manMerge(acc, branch)
+            cnode = ast.nn[cnode - 1]
+        if has != 0:
+            manLoad(m, acc)
+        manRestoreVars(m, vlen3)
+        return 0
+    if t == N_CLEANUP:
+        return 0
+    // Unknown statement shapes are handled by the normal checker.
+    return 0
+
+dfn manCheckHasManual(k: Chk) -> Bool:
+    var ast = k.ast
+    var i = 1
+    while i <= ast.nnode:
+        var t = ast.ntag[i - 1]
+        if t == N_MANUAL:
+            return true
+        if t == N_INTRINSIC:
+            if intrTouchesManual(ast.nx[i - 1]):
+                return true
+        i = i + 1
+    return false
+
+dfn manBuildSummaries(k: Chk, sums: ManSum) -> Unit:
+    var ast = k.ast
+    var it = ast.ihead
+    while it != 0:
+        if ast.ntag[it - 1] == N_FN:
+            push(sums.names, ast.nx[it - 1])
+            push(sums.retOwned, 0)
+            push(sums.retParam, 0)
+            push(sums.freeMay, 0)
+            push(sums.escMask, 0)
+            var pc = 0
+            var p = ast.na[it - 1]
+            while p != 0:
+                pc = pc + 1
+                p = ast.nn[p - 1]
+            push(sums.paramCount, pc)
+        it = ast.nn[it - 1]
+    var nf = len(sums.names)
+    if nf == 0:
+        return
+    var maxIter = nf * 2 + 8
+    if maxIter > 512:
+        maxIter = 512
+    var changed = 1
+    var iter = 0
+    while changed != 0 and iter < maxIter:
+        changed = 0
+        iter = iter + 1
+        var fi = 0
+        var n2 = ast.ihead
+        while n2 != 0:
+            if ast.ntag[n2 - 1] == N_FN:
+                var mf = manNew(k, k.manualMode, 1)
+                mf.summary = 1
+                mf.sum = sums
+                sums.curFree = 0
+                sums.curEsc = 0
+                sums.curRetOwned = 0
+                sums.curRetParam = 0
+                var pc2 = sums.paramCount[fi]
+                sums.curParamAids = make_array(pc2, 0)
+                var p2 = ast.na[n2 - 1]
+                var pi = 0
+                while p2 != 0:
+                    var pl = ast.nl[p2 - 1]
+                    if ast.nt[p2 - 1] == "Ptr":
+                        var id = manNewAlloc(mf, 0 - 1, pl)
+                        mf.astate[id] = 1
+                        sums.curParamAids[pi] = id
+                        manDeclare(mf, ast.nx[p2 - 1], manPtr(1, id, 0), pl)
+                    else:
+                        manDeclare(mf, ast.nx[p2 - 1], manNone(), pl)
+                    pi = pi + 1
+                    p2 = ast.nn[p2 - 1]
+                var csum = manBlock(mf, ast.nc[n2 - 1])
+                var nfFree = sums.freeMay[fi] | sums.curFree
+                var nfEsc = sums.escMask[fi] | sums.curEsc
+                var nfRO = sums.retOwned[fi] | sums.curRetOwned
+                var nfRP = sums.retParam[fi] | sums.curRetParam
+                if nfFree != sums.freeMay[fi] or nfEsc != sums.escMask[fi] or nfRO != sums.retOwned[fi] or nfRP != sums.retParam[fi]:
+                    changed = 1
+                sums.freeMay[fi] = nfFree
+                sums.escMask[fi] = nfEsc
+                sums.retOwned[fi] = nfRO
+                sums.retParam[fi] = nfRP
+                fi = fi + 1
+            n2 = ast.nn[n2 - 1]
+    sums.curParamAids = make_array(0, 0)
+
+dfn manualCheck(k: Chk) -> Unit:
+    if k.manualMode == 0:
+        return
+    if k.diag.failed != 0:
+        return
+    if not manCheckHasManual(k):
+        return
+    var ast = k.ast
+    var sums = manNewSum()
+    if k.manualMode >= 3:
+        manBuildSummaries(k, sums)
+    var it = ast.ihead
+    while it != 0:
+        if ast.ntag[it - 1] == N_FN:
+            var mf = manNew(k, k.manualMode, 1)
+            mf.sum = sums
+            if k.manualMode >= 3:
+                var pc0 = 0
+                var pp0 = ast.na[it - 1]
+                while pp0 != 0:
+                    pc0 = pc0 + 1
+                    pp0 = ast.nn[pp0 - 1]
+                sums.curParamAids = make_array(pc0, 0)
+            var p = ast.na[it - 1]
+            var pidx = 0
+            while p != 0:
+                var pty = ast.nt[p - 1]
+                if pty == "Ptr":
+                    if k.manualMode >= 3:
+                        var pid = manNewAlloc(mf, 0 - 1, ast.nl[p - 1])
+                        mf.astate[pid] = 1
+                        sums.curParamAids[pidx] = pid
+                        manDeclare(mf, ast.nx[p - 1], manPtr(1, pid, 0), ast.nl[p - 1])
+                    else:
+                        manDeclare(mf, ast.nx[p - 1], manPtr(3, 0, 0), ast.nl[p - 1])
+                else:
+                    manDeclare(mf, ast.nx[p - 1], manNone(), ast.nl[p - 1])
+                pidx = pidx + 1
+                p = ast.nn[p - 1]
+            var c = manBlock(mf, ast.nc[it - 1])
+            if c == 0:
+                manCheckLeaks(mf)
+            if k.diag.failed != 0:
+                return
+        it = ast.nn[it - 1]
+    var mt = manNew(k, k.manualMode, 0)
+    mt.sum = sums
+    if k.manualMode >= 3:
+        sums.curParamAids = make_array(0, 0)
+    var ti = ast.ihead
+    while ti != 0:
+        if ast.ntag[ti - 1] == N_CLEANUP:
+            push(mt.cleans, ast.na[ti - 1])
+        ti = ast.nn[ti - 1]
+    ti = ast.ihead
+    while ti != 0:
+        var tt = ast.ntag[ti - 1]
+        if tt != N_FN and tt != N_STRUCT and tt != N_CONST and tt != N_ENUM and tt != N_EXTERN and tt != N_CLEANUP:
+            var ct = manStmt(mt, ti)
+            if ct == 1:
+                return
+            if k.diag.failed != 0:
+                return
+        ti = ast.nn[ti - 1]
+    manRunClean(mt, 0)
+    manCheckLeaks(mt)

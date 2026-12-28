@@ -1,0 +1,59 @@
+// Velocodex standard library: binary min-heap of Int (spec section 10.3,
+// std:heap) - a priority queue. The array holds a complete tree: the
+// children of i are 2*i+1 / 2*i+2, and both operations restore the heap
+// property by walking that tree.
+
+struct MinHeap:
+    xs: [Int]
+
+dfn heap_new() -> MinHeap:
+    return MinHeap(make_array(0, 0))
+
+dfn heap_size(h: MinHeap) -> Int:
+    return len(h.xs)
+
+dfn _heapUp(h: MinHeap, i: Int) -> Unit:
+    while i > 0:
+        var p = (i - 1) / 2
+        if h.xs[p] <= h.xs[i]:
+            return
+        var t = h.xs[p]
+        h.xs[p] = h.xs[i]
+        h.xs[i] = t
+        i = p
+
+dfn _heapDown(h: MinHeap, i: Int) -> Unit:
+    var n = len(h.xs)
+    while true:
+        var l = 2 * i + 1
+        var r = l + 1
+        var m = i
+        if l < n and h.xs[l] < h.xs[m]:
+            m = l
+        if r < n and h.xs[r] < h.xs[m]:
+            m = r
+        if m == i:
+            return
+        var t = h.xs[m]
+        h.xs[m] = h.xs[i]
+        h.xs[i] = t
+        i = m
+
+dfn heap_push(h: MinHeap, v: Int) -> Unit:
+    push(h.xs, v)
+    _heapUp(h, len(h.xs) - 1)
+
+dfn heap_peek(h: MinHeap) -> Int:
+    if len(h.xs) == 0:
+        panic("peek from empty heap")
+    return h.xs[0]
+
+dfn heap_pop(h: MinHeap) -> Int:
+    if len(h.xs) == 0:
+        panic("pop from empty heap")
+    var top = h.xs[0]
+    var last = pop(h.xs)
+    if len(h.xs) > 0:
+        h.xs[0] = last
+        _heapDown(h, 0)
+    return top

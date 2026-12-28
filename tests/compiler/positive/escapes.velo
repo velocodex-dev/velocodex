@@ -1,0 +1,4 @@
+println("line\nnext")
+println("tab\there")
+println("quote: \"ok\"")
+println("unicode: \u{03BB}")

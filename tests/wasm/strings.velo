@@ -1,0 +1,16 @@
+var name = "velo"
+var n = 42
+var msg = name + ":" + str(n)
+println(msg)
+println(len(msg))
+println(str(true))
+println(str(0 - 7))
+println("abc" == "abc")
+println("abc" == "abd")
+println("abc" != "abd")
+println(int("  -123xyz"))
+println(int("+45"))
+println("x=" + str("y"))
+println("" + str(len("hello")))
+var z = str(0)
+println(z)

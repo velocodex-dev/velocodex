@@ -1,0 +1,182 @@
+// Velocodex self-host: args() runtime. It reads the ANSI command line, skips
+// argv[0], splits on spaces/tabs, and copies each token into a managed Str.
+// The tokenizer is emitted once per image and is shared by every args() call.
+
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/args.velo"
+import "../isa/arr.velo"
+import "../isa/slot.velo"
+import "../isa/str.velo"
+import "../cg/state.velo"
+import "arena.velo"
+import "../../pe/layout.velo"
+
+// emitArgsRt patches every kind-17 call site to one .args helper.
+dfn emitArgsRt(g: Cg) -> Unit:
+    if len(g.fxAt) == 0:
+        return
+    var need = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 17:
+            need = 1
+        i = i + 1
+    if need == 0:
+        return
+    var start = len(g.pAt)
+    var off = bcur(g.code)
+    emitArgs(g)
+    i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 17:
+            patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
+        i = i + 1
+    cgResolve(g, start)
+
+// .args frame: command line -8, cursor -16, count -24, handle -32, fill index
+// -40, token start -48, token length -56, copied payload -64, saved cursor -72.
+dfn emitArgs(g: Cg) -> Unit:
+    var countLoop = cgLab(g)
+    var countDone = cgLab(g)
+    var fillLoop = cgLab(g)
+    var fillDone = cgLab(g)
+    var calls = make_array(0, 0)
+    cgEnterFrame(g, 160)
+    cgCallIat(g, IAT_CMDLINE)
+    iStoreRbpRax(g.code, 0 - 8)
+    iMovRdiRax(g.code)
+    push(calls, iCallRel(g.code))
+    iStoreRbpRdi(g.code, 0 - 16)
+    iXorEaxEax(g.code)
+    iStoreRbpRax(g.code, 0 - 24)
+    cgSet(g, countLoop)
+    iLoadRbpRdi(g.code, 0 - 16)
+    push(calls, iCallRel(g.code))
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), countDone)
+    iIncQwordRbp(g.code, 0 - 24)
+    iStoreRbpRdi(g.code, 0 - 16)
+    cgJmp(g, countLoop)
+    cgSet(g, countDone)
+    iLoadRbpRcx(g.code, 0 - 24)
+    iMovRdxRcx(g.code)
+    cgFix(g, 4)
+    iStoreRbpRax(g.code, 0 - 32)
+    iLoadRbpRdi(g.code, 0 - 8)
+    push(calls, iCallRel(g.code))
+    iStoreRbpRdi(g.code, 0 - 16)
+    iXorEaxEax(g.code)
+    iStoreRbpRax(g.code, 0 - 40)
+    cgSet(g, fillLoop)
+    iLoadRbpRdi(g.code, 0 - 16)
+    push(calls, iCallRel(g.code))
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), fillDone)
+    iStoreRbpRdx(g.code, 0 - 48)
+    iStoreRbpRcx(g.code, 0 - 56)
+    iStoreRbpRdi(g.code, 0 - 72)
+    iLoadRbpRcx(g.code, 0 - 56)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 64)
+    iLoadRbpRsi(g.code, 0 - 48)
+    iMovRdiRax(g.code)
+    iLoadRbpRcx(g.code, 0 - 56)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 64)
+    cgArenaMeta(g)
+    iLoadRbpRdx(g.code, 0 - 56)
+    iStoreRdxRaxNeg16(g.code)
+    iMovRcxRdx(g.code)
+    iIncRcx(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iLoadRbpRcx(g.code, 0 - 32)
+    iMovRaxRcx(g.code)
+    iLoadRaxRax0(g.code)
+    iMovRdxRax(g.code)
+    iLoadRbpRcx(g.code, 0 - 40)
+    iLoadRbpRax(g.code, 0 - 64)
+    iArrStoreRdxRcxRax(g.code)
+    iIncQwordRbp(g.code, 0 - 40)
+    iLoadRbpRdi(g.code, 0 - 72)
+    iStoreRbpRdi(g.code, 0 - 16)
+    cgJmp(g, fillLoop)
+    cgSet(g, fillDone)
+    iLoadRbpRax(g.code, 0 - 32)
+    cgLeaveFrame(g)
+
+    // .args_parse: rdi in; rdx=start, rcx=len, rdi=next. End/whitespace =>
+    // len 0. Double quotes are stripped, and an empty quoted token is skipped.
+    var parseAt = bcur(g.code)
+    var skip = cgLab(g)
+    var ws = cgLab(g)
+    var start = cgLab(g)
+    var normal = cgLab(g)
+    var scan = cgLab(g)
+    var normEnd = cgLab(g)
+    var quoted = cgLab(g)
+    var qscan = cgLab(g)
+    var qclose = cgLab(g)
+    var qend = cgLab(g)
+    var empty = cgLabSet(g, skip)
+    iLoadAlRdi(g.code)
+    iTestAl(g.code)
+    cgPatch(g, iJz(g.code), empty)
+    iCmpAlImm(g.code, 32)
+    cgPatch(g, iJz(g.code), ws)
+    iCmpAlImm(g.code, 9)
+    cgPatch(g, iJz(g.code), ws)
+    cgJmp(g, start)
+    cgSet(g, ws)
+    iIncRdi(g.code)
+    cgJmp(g, skip)
+    cgSet(g, empty)
+    iXorEcxEcx(g.code)
+    iXorEdx(g.code)
+    iRet(g.code)
+    cgSet(g, start)
+    iCmpAlImm(g.code, 34)
+    cgPatch(g, iJz(g.code), quoted)
+    cgSet(g, normal)
+    iMovRdxRdi(g.code)
+    cgSet(g, scan)
+    iLoadAlRdi(g.code)
+    iTestAl(g.code)
+    cgPatch(g, iJz(g.code), normEnd)
+    iCmpAlImm(g.code, 32)
+    cgPatch(g, iJz(g.code), normEnd)
+    iCmpAlImm(g.code, 9)
+    cgPatch(g, iJz(g.code), normEnd)
+    iIncRdi(g.code)
+    cgJmp(g, scan)
+    cgSet(g, normEnd)
+    iMovRcxRdi(g.code)
+    iSubRcxRdx(g.code)
+    iRet(g.code)
+    cgSet(g, quoted)
+    iIncRdi(g.code)
+    iMovRdxRdi(g.code)
+    cgSet(g, qscan)
+    iLoadAlRdi(g.code)
+    iTestAl(g.code)
+    cgPatch(g, iJz(g.code), qend)
+    iCmpAlImm(g.code, 34)
+    cgPatch(g, iJz(g.code), qclose)
+    iIncRdi(g.code)
+    cgJmp(g, qscan)
+    cgSet(g, qclose)
+    iMovRcxRdi(g.code)
+    iSubRcxRdx(g.code)
+    iIncRdi(g.code)
+    iRet(g.code)
+    cgSet(g, qend)
+    iMovRcxRdi(g.code)
+    iSubRcxRdx(g.code)
+    iRet(g.code)
+
+    var i = 0
+    while i < len(calls):
+        patch(g.code, calls[i], parseAt - (calls[i] + 4))
+        i = i + 1

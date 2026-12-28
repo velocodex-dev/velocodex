@@ -1,0 +1,10 @@
+dfn f(x: Int) -> Int:
+    var r = 0
+    if x == 1:
+        r = 10
+    elif x == 2:
+        r = 20
+    else:
+        r = 99
+    return r
+println(str(f(1)) + " " + str(f(2)) + " " + str(f(3)))

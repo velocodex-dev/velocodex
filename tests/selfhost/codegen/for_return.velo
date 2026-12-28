@@ -1,0 +1,11 @@
+dfn find(a: [Int], target: Int) -> Int:
+    var i = 0
+    for v in a:
+        if v == target:
+            return i
+        i = i + 1
+    return -1
+
+let a = [5, 6, 7]
+println(find(a, 7))
+println(find(a, 9))

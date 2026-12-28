@@ -1,0 +1,7 @@
+import "lib/dup_a.velo" as a
+import "lib/dup_b.velo" as b
+
+println(a.f(10))
+println(b.f(10))
+println(a.box(10).value)
+println(b.box(10).value)

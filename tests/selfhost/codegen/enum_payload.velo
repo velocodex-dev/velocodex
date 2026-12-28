@@ -1,0 +1,44 @@
+// Fat enums carry a payload per variant: construction, printing, equality, and
+// a match that binds the payload. A thin enum stays one ordinal word.
+enum Value:
+    Int(Int)
+    Text(Str)
+    Empty
+
+enum Level:
+    Low
+    Mid
+    High
+
+dfn show(v: Value) -> Unit:
+    match v:
+        case Value.Int(n):
+            println(n)
+        case Value.Text(s):
+            println(s)
+        case Value.Empty:
+            println("empty")
+
+dfn level(n: Int) -> Level:
+    if n < 10:
+        return Level.Low
+    if n < 100:
+        return Level.Mid
+    return Level.High
+
+dfn label(l: Level) -> Str:
+    match l:
+        case Level.Low:
+            return "low"
+        case Level.Mid:
+            return "mid"
+        case Level.High:
+            return "high"
+    return "?"
+
+show(Value.Int(42))
+show(Value.Text("hi"))
+show(Value.Empty)
+println(label(level(5)))
+println(label(level(50)))
+println(label(level(500)))

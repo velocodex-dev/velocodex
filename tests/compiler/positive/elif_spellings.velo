@@ -1,0 +1,12 @@
+dfn cls(x: Int) -> Int:
+    var r = 0
+    if x == 1:
+        r = 10
+    elif x == 2:
+        r = 20
+    else if x == 3:
+        r = 30
+    else:
+        r = 99
+    return r
+println(str(cls(1)) + " " + str(cls(2)) + " " + str(cls(3)) + " " + str(cls(4)))

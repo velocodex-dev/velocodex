@@ -1,0 +1,6 @@
+let (a, b) = (1, 2)
+println(a + b)
+let t = (10, 20, 30)
+println(t.0)
+println(t.1)
+println(t.2)

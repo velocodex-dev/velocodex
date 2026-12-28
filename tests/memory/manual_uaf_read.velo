@@ -1,0 +1,9 @@
+// unlock-memory
+// Documents a limit: free stamps DEAD in the header, but a plain load only
+// checks for null. After reuse the stale payload is the bin link (0 here), so
+// a use-after-free read returns garbage instead of the old value.
+var p = @alloc(8)
+[unlock-memory-partial]:
+    @store_u64(p, 42)
+    @free(p)
+    println("after " + str(@load_u64(p)))

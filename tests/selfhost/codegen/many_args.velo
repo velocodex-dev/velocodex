@@ -1,0 +1,19 @@
+// Arguments past the register set (x64: six registers, ARM64: eight) ride on
+// the stack; mixed Int/Str and 10-arg recursion exercise both paths.
+dfn aStr(n: Int) -> Str:
+    return str(n)
+
+dfn sum7(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int:
+    return a + b + c + d + e + f + g
+
+dfn mix(a: Int, b: Str, c: Int, d: Str, e: Int, f: Str, g: Int, h: Str, i: Int) -> Str:
+    return aStr(a) + b + aStr(c) + d + aStr(e) + f + aStr(g) + h + aStr(i)
+
+dfn rec10(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int:
+    if a == 0:
+        return b + c + d + e + f + g + h + i + j
+    return rec10(a - 1, b + 1, c + 2, d + 3, e + 4, f + 5, g + 6, h + 7, i + 8, j + 9)
+
+println(sum7(1, 2, 3, 4, 5, 6, 7))
+println(mix(1, "a", 2, "b", 3, "c", 4, "d", 5))
+println(rec10(3, 10, 20, 30, 40, 50, 60, 70, 80, 90))

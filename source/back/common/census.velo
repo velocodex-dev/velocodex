@@ -1,0 +1,67 @@
+// Velocodex self-host: one allocation-site census shared by both backends.
+//
+// --stats=alloc and --mem=region read the same seven parallel arrays from
+// either backend, so the kind table and the record shape live here instead of
+// being copied per target.
+
+struct AllocSite:
+    kind: Int
+    line: Int
+    file: Str
+    func: Str
+    inLoop: Int
+    inRegion: Int
+    proof: Int
+
+dfn allocKind(k: Int) -> Bool:
+    return k == 4 or k == 5 or k == 6 or k == 7 or k == 8 or k == 10 or k == 11 or k == 13 or k == 14 or k == 16 or k == 20 or k == 24 or k == 25 or k == 77 or k == 79 or k == 80 or k == 86
+
+dfn allocKindName(k: Int) -> Str:
+    if k == 4:
+        return "array_new"
+    if k == 5:
+        return "arena_alloc"
+    if k == 6:
+        return "str_concat"
+    if k == 7:
+        return "str_slice"
+    if k == 8:
+        return "array_slice"
+    if k == 10:
+        return "struct_new"
+    if k == 11:
+        return "array_push"
+    if k == 86:
+        return "array_extend"
+    if k == 13:
+        return "int_to_str"
+    if k == 14:
+        return "bytes_to_str"
+    if k == 16:
+        return "read_file"
+    if k == 20:
+        return "args"
+    if k == 24:
+        return "float_to_str"
+    if k == 25:
+        return "ptr_to_str"
+    if k == 77:
+        return "str_append"
+    if k == 79:
+        return "str_join"
+    if k == 80:
+        return "str_case"
+    if k == 81:
+        return "str_split"
+    if k == 82 or k == 83 or k == 84:
+        return "str_buf"
+    return "kind" + str(k)
+
+dfn siteAppend(kinds: [Int], lines: [Int], files: [Str], funcs: [Str], loops: [Int], regs: [Int], proofs: [Int], s: AllocSite) -> Unit:
+    push(kinds, s.kind)
+    push(lines, s.line)
+    push(files, s.file)
+    push(funcs, s.func)
+    push(loops, s.inLoop)
+    push(regs, s.inRegion)
+    push(proofs, s.proof)

@@ -1,0 +1,72 @@
+// std:task — cooperative fiber tasks on the main thread (ADR-017
+// Fase B v1, x64 PE/ELF). User code stays sequential: inside a task,
+// @sleep_ms registers a timer deadline and yields the worker instead
+// of blocking the OS thread, and task_join/task_yield suspend the
+// current task the same way. No async/await anywhere.
+//
+// Safe spawning: `spawn(fn, arg)` takes a top-level dfn(Ptr) -> Unit and a
+// flat struct/scalar value; the compiler passes @addr/size and unlock
+// internally. Raw `task_spawn(entry, arg, bytes)` remains below for
+// power users and existing code.
+//
+// Raw spawning follows the std:thread shape (no closures in v1.0):
+//   * entry is a TOP-LEVEL function passed as @addr(dfn);
+//   * arg is @addr(job) for ONE flat struct (Int/Float/Bool/Ptr fields
+//     only — the checker enforces this and validates the byte count
+//     below against the struct size when it is a literal);
+//   * bytes is the struct size in bytes (8 per field): the struct is
+//     copied into the task's own arena at spawn, so the worker reads
+//     its private copy and the caller's original may be reused or
+//     reclaimed freely afterwards;
+//   * results travel back through Ptr fields pointing at shared
+//     @alloc cells (see std:thread atomic_new) — the worker stores
+//     into them; Ptr is a flat field, so this is the v1 channel.
+//
+// Honest v1 limits (ADR-017 Fase B): one worker (the main thread —
+// tasks never run in parallel with each other); do not mix with
+// std:thread OS threads in the same program yet; the main flow
+// returning abandons pending tasks, so join what you spawn; a task
+// that never blocks or yields starves the others (cooperative, no
+// preemption); a panic inside a task does not abort the program:
+// the task is converted to the panicked state with its message
+// copied to the system heap, and task_join re-raises the same panic
+// in the joining task (exit 70 from main, or chaining upward when
+// the joiner is itself a task). Joining a panicked task is terminal
+// (like done/cancelled) for cancel purposes.
+
+// Safe spawn: fn is a top-level dfn(Ptr) -> Unit and arg is a flat struct
+// (Int/Float/Bool/Ptr fields) or scalar value. The compiler copies the
+// value into the task arena; no @addr or [unlock-memory-partial] block is
+// needed at the call site.
+dfn spawn(entry: Ptr, arg: Ptr) -> Ptr:
+    var h: Ptr
+    [unlock-memory-partial]:
+        h = @task_spawn(entry, arg, 8)
+    return h
+
+dfn task_spawn(entry: Ptr, arg: Ptr, bytes: Int) -> Ptr:
+    var h: Ptr
+    [unlock-memory-partial]:
+        h = @task_spawn(entry, arg, bytes)
+    return h
+
+dfn task_join(handle: Ptr) -> Unit:
+    [unlock-memory-partial]:
+        @task_join(handle)
+    return
+
+dfn task_yield() -> Unit:
+    @task_yield()
+    return
+
+// Cooperative cancel: the target task never resumes past its next
+// scheduling point (a sleeping task is woken immediately to be
+// converted). Returns true when the cancel flag was set, false for
+// a finished/cancelled handle. A cancelled task looks finished to
+// task_join, so joining it returns at once. Cancelling a task from
+// inside itself takes effect at its next yield/sleep/join.
+dfn task_cancel(handle: Ptr) -> Bool:
+    var ok = false
+    [unlock-memory-partial]:
+        ok = @task_cancel(handle)
+    return ok

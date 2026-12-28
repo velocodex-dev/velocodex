@@ -1,0 +1,443 @@
+// Velocodex package manager: fetching github: dependencies.
+//
+// A github: dependency is declared as "github:<owner>/<repo>[@<ref>]"
+// in velo.toml. Installing resolves the ref to a full commit SHA via
+// the GitHub API, downloads https://codeload.github.com/<owner>/<repo>
+// /tar.gz/<sha>, and extracts it into <project>/.velo/cache/<sha>/.
+// The lockfile pins the SHA so installs are reproducible; the cache
+// directory is the environment (delete .velo/ to reset, like removing
+// a venv). Specs are validated here once and reused by the manifest
+// parser in project.velo.
+
+import "tar.velo"
+
+// ---------------------------------------------------------------------------
+// spec parsing and URL helpers
+
+dfn ghIsNameChar(c: Int) -> Bool:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 46 or c == 95 or c == 45
+
+dfn ghIsRefChar(c: Int) -> Bool:
+    if ghIsNameChar(c):
+        return true
+    return c == 47 or c == 126
+
+dfn ghHexVal(c: Int) -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return 0 - 1
+
+// ghParseSpec parses "github:<owner>/<repo>[@<ref>]" into
+// [owner, repo, ref]; ref is "" when omitted (the default branch head).
+// Returns an empty array for a malformed spec.
+dfn ghParseSpec(spec: Str) -> [Str]:
+    var bad = make_array(0, "")
+    if len(spec) < 8 or slice(spec, 0, 7) != "github:":
+        return bad
+    var rest = slice(spec, 7, len(spec))
+    var slash = -1
+    var i = 0
+    while i < len(rest):
+        if rest[i] == 47:
+            slash = i
+            break
+        i = i + 1
+    if slash <= 0:
+        return bad
+    var owner = slice(rest, 0, slash)
+    var tail = slice(rest, slash + 1, len(rest))
+    if len(tail) == 0:
+        return bad
+    var at = -1
+    i = 0
+    while i < len(tail):
+        if tail[i] == 64:
+            at = i
+            break
+        i = i + 1
+    var repo = tail
+    var ref = ""
+    if at >= 0:
+        repo = slice(tail, 0, at)
+        ref = slice(tail, at + 1, len(tail))
+        if len(ref) == 0 or ref[0] == 47 or ref[len(ref) - 1] == 47:
+            return bad
+        var ri = 0
+        while ri < len(ref):
+            if not ghIsRefChar(ref[ri]):
+                return bad
+            ri = ri + 1
+        if pkgFindSub(ref, "..") >= 0:
+            return bad
+    if len(repo) >= 4 and slice(repo, len(repo) - 4, len(repo)) == ".git":
+        repo = slice(repo, 0, len(repo) - 4)
+    if len(owner) == 0 or len(repo) == 0:
+        return bad
+    if pkgFindSub(owner, "..") >= 0 or pkgFindSub(repo, "..") >= 0:
+        return bad
+    i = 0
+    while i < len(owner):
+        if not ghIsNameChar(owner[i]):
+            return bad
+        i = i + 1
+    i = 0
+    while i < len(repo):
+        if not ghIsNameChar(repo[i]):
+            return bad
+        i = i + 1
+    var out = make_array(0, "")
+    push(out, owner)
+    push(out, repo)
+    push(out, ref)
+    return out
+
+dfn pkgFindSub(hay: Str, needle: Str) -> Int:
+    var i = 0
+    while i + len(needle) <= len(hay):
+        if slice(hay, i, i + len(needle)) == needle:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn ghUrlEnc(s: Str) -> Str:
+    var hd = "0123456789ABCDEF"
+    var out = ""
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if ghIsRefChar(c) and c != 47:
+            out = out + slice(s, i, i + 1)
+        else:
+            out = out + "%" + slice(hd, (c >> 4) & 15, ((c >> 4) & 15) + 1) + slice(hd, c & 15, (c & 15) + 1)
+        i = i + 1
+    return out
+
+// ghShaFromJson crudely extracts the commit SHA from a GitHub API
+// commit response: the first "sha" key holds the commit's own SHA.
+dfn ghShaFromJson(text: Str) -> Str:
+    var at = pkgFindSub(text, "\"sha\"")
+    if at < 0:
+        return ""
+    var i = at + 5
+    while i < len(text) and text[i] != 58:
+        i = i + 1
+    if i >= len(text):
+        return ""
+    i = i + 1
+    while i < len(text) and (text[i] == 32 or text[i] == 34 or text[i] == 9 or text[i] == 10 or text[i] == 13):
+        i = i + 1
+    var sha = ""
+    while i < len(text) and len(sha) < 40:
+        var c = text[i]
+        if ghHexVal(c) < 0:
+            break
+        sha = sha + slice(text, i, i + 1)
+        i = i + 1
+    if len(sha) != 40:
+        return ""
+    return sha
+
+// ---------------------------------------------------------------------------
+// native HTTPS on Windows via WinHTTP (@dlopen/@dlsym/@call_ptr; the
+// MS-x64 convention @call_ptr uses on PE matches the Win32 ABI).
+
+dfn ghIsNull(p: Ptr) -> Bool:
+    var r = false
+    [unlock-memory-partial]:
+        r = @pbits(p) == 0
+    return r
+
+dfn ghFromBits(v: Int) -> Ptr:
+    var r: Ptr
+    [unlock-memory-partial]:
+        r = @pfrombits(v)
+    return r
+
+dfn ghNullPtr() -> Ptr:
+    var r: Ptr
+    [unlock-memory-partial]:
+        r = @pfrombits(0)
+    return r
+
+dfn ghWide(s: Str) -> Str:
+    var out = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        push(out, s[i] & 255)
+        push(out, 0)
+        i = i + 1
+    push(out, 0)
+    push(out, 0)
+    return str_from_bytes(out)
+
+dfn ghHttpWin(host: Str, path: Str) -> [Int]:
+    var out = make_array(0, 0)
+    var lib = @dlopen("winhttp.dll")
+    if ghIsNull(lib):
+        return out
+    var fOpen = @dlsym(lib, "WinHttpOpen")
+    var fConnect = @dlsym(lib, "WinHttpConnect")
+    var fOpenReq = @dlsym(lib, "WinHttpOpenRequest")
+    var fSend = @dlsym(lib, "WinHttpSendRequest")
+    var fRecv = @dlsym(lib, "WinHttpReceiveResponse")
+    var fQueryH = @dlsym(lib, "WinHttpQueryHeaders")
+    var fAvail = @dlsym(lib, "WinHttpQueryDataAvailable")
+    var fRead = @dlsym(lib, "WinHttpReadData")
+    var fClose = @dlsym(lib, "WinHttpCloseHandle")
+    if ghIsNull(fOpen) or ghIsNull(fConnect) or ghIsNull(fOpenReq) or ghIsNull(fSend) or ghIsNull(fRecv) or ghIsNull(fQueryH) or ghIsNull(fAvail) or ghIsNull(fRead) or ghIsNull(fClose):
+        return out
+    var ua = ghWide("velocodex/0.1.0")
+    var hostW = ghWide(host)
+    var pathW = ghWide(path)
+    var verbW = ghWide("GET")
+    var session = 0
+    var connect = 0
+    var request = 0
+    [unlock-memory-partial]:
+        session = @call_ptr(fOpen, @str_ptr(ua), 1, ghNullPtr(), ghNullPtr(), 0)
+        if session == 0:
+            return out
+        connect = @call_ptr(fConnect, ghFromBits(session), @str_ptr(hostW), 443, 0)
+        if connect == 0:
+            @call_ptr(fClose, ghFromBits(session))
+            return out
+        request = @call_ptr(fOpenReq, ghFromBits(connect), @str_ptr(verbW), @str_ptr(pathW), ghNullPtr(), ghNullPtr(), ghNullPtr(), 8388608)
+        if request == 0:
+            @call_ptr(fClose, ghFromBits(connect))
+            @call_ptr(fClose, ghFromBits(session))
+            return out
+        var okSend = @call_ptr(fSend, ghFromBits(request), ghNullPtr(), 0, ghNullPtr(), 0, 0, 0)
+        var okRecv = 0
+        if okSend != 0:
+            okRecv = @call_ptr(fRecv, ghFromBits(request), ghNullPtr())
+        if okSend == 0 or okRecv == 0:
+            @call_ptr(fClose, ghFromBits(request))
+            @call_ptr(fClose, ghFromBits(connect))
+            @call_ptr(fClose, ghFromBits(session))
+            return out
+        // Status code must be 200 before the body is trusted.
+        var statusBuf = @alloc(8)
+        var lenBuf = @alloc(8)
+        @store_u32(lenBuf, 4)
+        var okH = @call_ptr(fQueryH, ghFromBits(request), 536870931, ghNullPtr(), statusBuf, lenBuf, ghNullPtr())
+        var status = 0
+        if okH != 0:
+            status = @load_u32(statusBuf)
+        if okH == 0 or status != 200:
+            @call_ptr(fClose, ghFromBits(request))
+            @call_ptr(fClose, ghFromBits(connect))
+            @call_ptr(fClose, ghFromBits(session))
+            return out
+        var buf = @alloc(65536)
+        var availP = @alloc(8)
+        var readP = @alloc(8)
+        var done = false
+        var gotTotal = 0
+        var nextMark = 524288
+        while not done:
+            var okA = @call_ptr(fAvail, ghFromBits(request), availP)
+            var avail = 0
+            if okA != 0:
+                avail = @load_u32(availP)
+            if okA == 0 or avail == 0:
+                done = true
+            else:
+                var want = avail
+                if want > 65536:
+                    want = 65536
+                var okR = @call_ptr(fRead, ghFromBits(request), buf, want, readP)
+                var got = 0
+                if okR != 0:
+                    got = @load_u32(readP)
+                if okR == 0:
+                    done = true
+                else:
+                    var base = @pbits(buf)
+                    var j = 0
+                    while j < got:
+                        push(out, @load_u8(@pfrombits(base + j)))
+                        j = j + 1
+                    gotTotal = gotTotal + got
+                    if gotTotal >= nextMark:
+                        eprintln("  ... downloaded " + str(gotTotal / 1024) + " KB")
+                        nextMark = nextMark + 524288
+        @call_ptr(fClose, ghFromBits(request))
+        @call_ptr(fClose, ghFromBits(connect))
+        @call_ptr(fClose, ghFromBits(session))
+    return out
+
+// fetchToFile downloads https://<host><path> to dest. Windows tries the
+// native WinHTTP path first; every platform falls back to spawning curl
+// (and wget on ELF). Returns false when all routes fail.
+dfn fetchToFile(host: Str, path: Str, dest: Str) -> Bool:
+    var url = "https://" + host + path
+    if @platform() == "windows":
+        var bytes = ghHttpWin(host, path)
+        if len(bytes) > 0:
+            write_file(dest, str_from_bytes(bytes))
+            return true
+        var code = run_wait_max("cmd.exe /c curl -fsSL --retry 2 -o \"" + dest + "\" \"" + url + "\"", 300000)
+        if code == 0 and file_exists(dest):
+            return true
+        return false
+    var code = run_wait_max("curl -fsSL --retry 2 -o " + dest + " " + url, 300000)
+    if code == 0 and file_exists(dest):
+        return true
+    code = run_wait_max("wget -q -O " + dest + " " + url, 300000)
+    if code == 0 and file_exists(dest):
+        return true
+    return false
+
+// ghResolveSha resolves owner/repo@ref to a full commit SHA through the
+// GitHub API, using tmpFile as scratch. Returns "" on failure.
+dfn ghResolveSha(owner: Str, repo: Str, ref: Str, tmpFile: Str) -> Str:
+    var wantRef = ref
+    if len(wantRef) == 0:
+        wantRef = "HEAD"
+    var path = "/repos/" + owner + "/" + repo + "/commits/" + ghUrlEnc(wantRef)
+    if not fetchToFile("api.github.com", path, tmpFile):
+        return ""
+    var js = read_file(tmpFile)
+    remove_file(tmpFile)
+    return ghShaFromJson(js)
+
+// fetchGhEnsure makes every github: dependency of the project present:
+// missing SHAs are resolved (and the lockfile rewritten), missing cache
+// entries are downloaded and extracted. Returns "" on success.
+// st.depShas is mutated in place (the array is shared with the caller).
+dfn fetchGhEnsure(st: PkgState) -> Str:
+    var changed = false
+    var cacheBase = modJoin(modJoin(st.dir, ".velo"), "cache")
+    var i = 0
+    // Worklist: a fetched package appends its own github dependencies, so
+    // nested packages are installed too (the project lock pins them all).
+    while i < len(st.depNames):
+        var spec = st.depSpecs[i]
+        if len(spec) >= 7 and slice(spec, 0, 7) == "github:":
+            var parts = ghParseSpec(spec)
+            if len(parts) == 0:
+                return "invalid github dependency \"" + spec + "\" in velo.toml (expected github:<owner>/<repo>[@<ref>])"
+            var sha = st.depShas[i]
+            if len(sha) != 40:
+                eprintln("  resolving " + spec + " ...")
+                tarMkdirP(cacheBase)
+                var tmp = modJoin(cacheBase, ".api.json")
+                sha = ghResolveSha(parts[0], parts[1], parts[2], tmp)
+                if len(sha) == 0:
+                    return "cannot resolve " + spec + " to a commit SHA (network access to github.com is required on first install)"
+                st.depShas[i] = sha
+                changed = true
+            var dir = modJoin(cacheBase, sha)
+            if not file_exists(modJoin(dir, ".velo-ok")):
+                eprintln("  downloading " + parts[0] + "/" + parts[1] + " @" + slice(sha, 0, 8) + " ...")
+                tarMkdirP(cacheBase)
+                var tgz = modJoin(cacheBase, sha + ".tar.gz")
+                var path = "/" + parts[0] + "/" + parts[1] + "/tar.gz/" + sha
+                if not fetchToFile("codeload.github.com", path, tgz):
+                    return "cannot download " + spec + "@" + sha + " from codeload.github.com (network access is required on first install)"
+                eprintln("  extracting " + parts[1] + " @" + slice(sha, 0, 8) + " ...")
+                var data = make_array(0, 0)
+                var raw = read_file(tgz)
+                var di = 0
+                while di < len(raw):
+                    push(data, raw[di])
+                    di = di + 1
+                var err = tarExtractGz(data, dir)
+                remove_file(tgz)
+                if len(err) > 0:
+                    return "installing " + spec + ": " + err
+                write_file(modJoin(dir, ".velo-ok"), "ok\n")
+                eprintln("  installed " + parts[1] + " @" + slice(sha, 0, 8))
+            // dependencies declared by the package itself
+            var subMp = modJoin(dir, "velo.toml")
+            if file_exists(subMp):
+                var sst = pkgParseManifest(read_file(subMp), subMp)
+                var j = 0
+                while j < len(sst.depNames):
+                    if pkgIsGithubSpec(sst.depSpecs[j]):
+                        var have = false
+                        var k = 0
+                        while k < len(st.depNames):
+                            if st.depNames[k] == sst.depNames[j]:
+                                have = true
+                            k = k + 1
+                        if not have:
+                            push(st.depNames, sst.depNames[j])
+                            push(st.depPaths, "")
+                            push(st.depSpecs, sst.depSpecs[j])
+                            push(st.depShas, "")
+                            changed = true
+                    j = j + 1
+        i = i + 1
+    if changed:
+        write_file(modJoin(st.dir, "velo.lock"), pkgLockText(st))
+    return ""
+
+// --- official package registry ---
+// registry.toml in velocodex-dev/velo-registry maps an alias to a GitHub
+// repository, so `velocodex add ui` works without the full spec. The repo
+// tarball is cached under .velo/registry/<sha>.
+
+dfn regTrim(s: Str) -> Str:
+    var a = 0
+    var z = len(s)
+    while a < z and (s[a] == 32 or s[a] == 9 or s[a] == 13):
+        a = a + 1
+    while z > a and (s[z - 1] == 32 or s[z - 1] == 9 or s[z - 1] == 13):
+        z = z - 1
+    return slice(s, a, z)
+
+dfn regLookup(text: Str, alias: Str) -> Str:
+    var i = 0
+    var start = 0
+    while i <= len(text):
+        if i == len(text) or text[i] == 10:
+            var line = slice(text, start, i)
+            var eq = 0 - 1
+            var j = 0
+            while j < len(line):
+                if line[j] == 61:
+                    eq = j
+                j = j + 1
+            if eq > 0:
+                var key = regTrim(slice(line, 0, eq))
+                var val = regTrim(slice(line, eq + 1, len(line)))
+                if len(val) >= 2 and val[0] == 34:
+                    val = slice(val, 1, len(val) - 1)
+                if key == alias:
+                    return "github:" + val
+            start = i + 1
+        i = i + 1
+    return ""
+
+dfn registryResolve(alias: Str) -> Str:
+    eprintln("  resolving \"" + alias + "\" in registry ...")
+    tarMkdirP(".velo/registry")
+    var tmp = ".velo/registry/.api.json"
+    var sha = ghResolveSha("velocodex-dev", "velo-registry", "master", tmp)
+    if len(sha) != 40:
+        return ""
+    var dir = modJoin(".velo/registry", sha)
+    var regFile = modJoin(dir, "registry.toml")
+    if not file_exists(regFile):
+        tarMkdirP(dir)
+        var tgz = modJoin(".velo/registry", sha + ".tar.gz")
+        if not fetchToFile("codeload.github.com", "/velocodex-dev/velo-registry/tar.gz/" + sha, tgz):
+            return ""
+        var raw = read_file(tgz)
+        var data = make_array(0, 0)
+        var di = 0
+        while di < len(raw):
+            push(data, raw[di] & 255)
+            di = di + 1
+        remove_file(tgz)
+        var err = tarExtractGz(data, dir)
+        if len(err) > 0:
+            return ""
+    if not file_exists(regFile):
+        return ""
+    return regLookup(read_file(regFile), alias)

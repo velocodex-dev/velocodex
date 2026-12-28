@@ -1,0 +1,4 @@
+// Concatenation is defined for two Str operands only; mixing types must fail
+// closed instead of picking an implicit conversion.
+println("a" + 1)
+exit(0)

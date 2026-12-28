@@ -1,0 +1,36 @@
+# Build products and scratch output
+/build/
+/build-test/
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+*.so
+*.dll
+*.dylib
+*.wasm
+
+# Velocodex sidecars and caches
+.velo/
+*.velomap
+*.velosrc
+*.velobytes
+*.veloi
+
+# Local secrets and environment files (never commit)
+/.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors and OS noise
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

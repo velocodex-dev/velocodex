@@ -1,0 +1,4 @@
+let x: uint8 = 300
+println(x)
+let y: UInt16 = 70000
+println(y)

@@ -1,0 +1,230 @@
+// Velocodex standard library: concrete sets (spec section 10.3, std:set).
+//
+// Hash sets with separate chaining over dense element arrays - the same
+// index shape as std:map:
+//   xs    the live elements, contiguous (iteration order)
+//   head  bucket -> first element index, -1 for an empty bucket
+//   next  element -> next element in the same bucket, -1 at the end
+// Membership is O(1) average instead of a linear scan, and the table
+// rehashes at a 3/4 load factor. Deletion unlinks the element and moves the
+// last one into its place (repairing that element's chain link).
+//
+// The functions carry a `set_` prefix so importing std:set together with
+// std:map (whose operations are unprefixed) never produces a name clash.
+// No generics yet, so Int and Str are separate concrete types.
+
+// --- Str-key index ---
+
+dfn setHashStr(s: Str) -> Int:
+    var h = 2166136261
+    var i = 0
+    while i < len(s):
+        // Keep the word positive so the modulo is a plain bucket number.
+        h = ((h ^ s[i]) * 16777619) & 2147483647
+        i = i + 1
+    return h
+
+dfn setHeadNew() -> [Int]:
+    return make_array(16, 0 - 1)
+
+dfn setFindStr(xs: [Str], head: [Int], next: [Int], v: Str) -> Int:
+    if len(head) == 0:
+        return 0 - 1
+    var b = setHashStr(v) % len(head)
+    var i = head[b]
+    while i >= 0:
+        if xs[i] == v:
+            return i
+        i = next[i]
+    return 0 - 1
+
+// setGrowStr rebuilds the bucket table at twice the size and relinks every
+// element (next is rewritten in place). The caller stores the returned head.
+dfn setGrowStr(xs: [Str], next: [Int], head: [Int]) -> [Int]:
+    var cap = 32
+    if len(head) > 0:
+        cap = len(head) * 2
+    var nh = make_array(cap, 0 - 1)
+    var i = 0
+    while i < len(xs):
+        var b = setHashStr(xs[i]) % cap
+        next[i] = nh[b]
+        nh[b] = i
+        i = i + 1
+    return nh
+
+dfn setDelStr(xs: [Str], head: [Int], next: [Int], v: Str) -> Bool:
+    if len(head) == 0:
+        return false
+    var b = setHashStr(v) % len(head)
+    var i = head[b]
+    var prev = 0 - 1
+    while i >= 0 and xs[i] != v:
+        prev = i
+        i = next[i]
+    if i < 0:
+        return false
+    if prev < 0:
+        head[b] = next[i]
+    else:
+        next[prev] = next[i]
+    var last = len(xs) - 1
+    if i != last:
+        // The last element moves into the hole; its chain predecessor (or
+        // the bucket head) must point at the new index instead.
+        var lb = setHashStr(xs[last]) % len(head)
+        var j = head[lb]
+        var lp = 0 - 1
+        while j != last:
+            lp = j
+            j = next[j]
+        if lp < 0:
+            head[lb] = i
+        else:
+            next[lp] = i
+        xs[i] = xs[last]
+        next[i] = next[last]
+    pop(xs)
+    pop(next)
+    return true
+
+// --- Int-key index ---
+
+dfn setHashInt(v: Int) -> Int:
+    var h = (v * 2654435761) & 2147483647
+    return h ^ (h >> 16)
+
+dfn setFindInt(xs: [Int], head: [Int], next: [Int], v: Int) -> Int:
+    if len(head) == 0:
+        return 0 - 1
+    var b = setHashInt(v) % len(head)
+    var i = head[b]
+    while i >= 0:
+        if xs[i] == v:
+            return i
+        i = next[i]
+    return 0 - 1
+
+dfn setGrowInt(xs: [Int], next: [Int], head: [Int]) -> [Int]:
+    var cap = 32
+    if len(head) > 0:
+        cap = len(head) * 2
+    var nh = make_array(cap, 0 - 1)
+    var i = 0
+    while i < len(xs):
+        var b = setHashInt(xs[i]) % cap
+        next[i] = nh[b]
+        nh[b] = i
+        i = i + 1
+    return nh
+
+dfn setDelInt(xs: [Int], head: [Int], next: [Int], v: Int) -> Bool:
+    if len(head) == 0:
+        return false
+    var b = setHashInt(v) % len(head)
+    var i = head[b]
+    var prev = 0 - 1
+    while i >= 0 and xs[i] != v:
+        prev = i
+        i = next[i]
+    if i < 0:
+        return false
+    if prev < 0:
+        head[b] = next[i]
+    else:
+        next[prev] = next[i]
+    var last = len(xs) - 1
+    if i != last:
+        var lb = setHashInt(xs[last]) % len(head)
+        var j = head[lb]
+        var lp = 0 - 1
+        while j != last:
+            lp = j
+            j = next[j]
+        if lp < 0:
+            head[lb] = i
+        else:
+            next[lp] = i
+        xs[i] = xs[last]
+        next[i] = next[last]
+    pop(xs)
+    pop(next)
+    return true
+
+// --- Int set ---
+
+struct SetInt:
+    xs: [Int]
+    head: [Int]
+    next: [Int]
+
+dfn set_new() -> SetInt:
+    return SetInt(make_array(0, 0), setHeadNew(), make_array(0, 0))
+
+// set_add reports whether the value was newly inserted (false = duplicate).
+dfn set_add(s: SetInt, v: Int) -> Bool:
+    if setFindInt(s.xs, s.head, s.next, v) >= 0:
+        return false
+    var b = setHashInt(v) % len(s.head)
+    push(s.xs, v)
+    push(s.next, s.head[b])
+    s.head[b] = len(s.xs) - 1
+    if len(s.xs) * 4 > len(s.head) * 3:
+        s.head = setGrowInt(s.xs, s.next, s.head)
+    return true
+
+dfn set_has(s: SetInt, v: Int) -> Bool:
+    return setFindInt(s.xs, s.head, s.next, v) >= 0
+
+// set_del removes the value (unordered compaction); false when absent.
+dfn set_del(s: SetInt, v: Int) -> Bool:
+    return setDelInt(s.xs, s.head, s.next, v)
+
+dfn set_size(s: SetInt) -> Int:
+    return len(s.xs)
+
+dfn set_items(s: SetInt) -> [Int]:
+    var out = make_array(0, 0)
+    var i = 0
+    while i < len(s.xs):
+        push(out, s.xs[i])
+        i = i + 1
+    return out
+
+// --- Str set ---
+
+struct SetStr:
+    xs: [Str]
+    head: [Int]
+    next: [Int]
+
+dfn set_new_str() -> SetStr:
+    return SetStr(make_array(0, ""), setHeadNew(), make_array(0, 0))
+
+dfn set_add_str(s: SetStr, v: Str) -> Bool:
+    if setFindStr(s.xs, s.head, s.next, v) >= 0:
+        return false
+    var b = setHashStr(v) % len(s.head)
+    push(s.xs, v)
+    push(s.next, s.head[b])
+    s.head[b] = len(s.xs) - 1
+    if len(s.xs) * 4 > len(s.head) * 3:
+        s.head = setGrowStr(s.xs, s.next, s.head)
+    return true
+
+dfn set_has_str(s: SetStr, v: Str) -> Bool:
+    return setFindStr(s.xs, s.head, s.next, v) >= 0
+
+dfn set_del_str(s: SetStr, v: Str) -> Bool:
+    return setDelStr(s.xs, s.head, s.next, v)
+
+dfn set_size_str(s: SetStr) -> Int:
+    return len(s.xs)
+
+dfn set_items_str(s: SetStr) -> [Str]:
+    var out = make_array(0, "")
+    var i = 0
+    while i < len(s.xs):
+        push(out, s.xs[i])
+        i = i + 1
+    return out

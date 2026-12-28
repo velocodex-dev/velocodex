@@ -1,0 +1,11 @@
+// Assigning the counter inside the body invalidates the length guard, so
+// the guarded index keeps its bounds check and traps: nothing is printed
+// and the process exits 70, exactly like an unguarded index.
+
+var s = "abc"
+var i = 0
+var sum = 0
+while i < len(s):
+    i = 99
+    sum = sum + s[i]
+println(sum)

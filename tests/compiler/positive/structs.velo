@@ -1,0 +1,11 @@
+struct Point:
+    x: Int
+    y: Int
+let p = Point(3, 4)
+println(p.x)
+println(p.y)
+p.x = p.x + 10
+println(p.x)
+let q = p
+q.y = 99
+println(p.y)

@@ -1,0 +1,27 @@
+// Velocodex self-host: deterministic .velobytes sidecar. Rows are keyed by the
+// absolute image address so a crash dump can be matched without another base.
+// The x64 backend supplies function spans; the rows are rendered by
+// back/common/sidecar.velo.
+import "../../core/hex.velo"
+import "../../core/str.velo"
+import "../common/sidecar.velo"
+import "../x64/cg/state.velo"
+import "../x64/bytes.velo"
+import "layout.velo"
+
+dfn renderBytes(g: Cg, textSize: Int) -> Str:
+    var fns = make_array(0, SideFn("", 0, 0, 0))
+    var i = 0
+    while i < len(g.fnName):
+        if g.fnOff[i] != 0:
+            var fend = g.entry
+            var j = i + 1
+            while j < len(g.fnName):
+                if g.fnOff[j] != 0:
+                    fend = g.fnOff[j]
+                    break
+                j = j + 1
+            push(fns, SideFn(g.fnName[i], g.fnOff[i], fend - g.fnOff[i], diagLineAt(g.diag, g.fnLine[i])))
+        i = i + 1
+    var entrySize = bcur(g.code) - g.entry
+    return sideBytes(TEXT_RVA, IMAGE_BASE, textSize, fns, g.entry, entrySize, g.code.b)

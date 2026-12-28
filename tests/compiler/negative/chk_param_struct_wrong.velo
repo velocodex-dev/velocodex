@@ -1,0 +1,5 @@
+struct P:
+    x: Int
+dfn g(p: P) -> Int:
+    return p.x
+println(g(1))

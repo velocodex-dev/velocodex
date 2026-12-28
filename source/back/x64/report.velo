@@ -1,0 +1,28 @@
+// linux_x64/PE backend report adapter: expose the codegen census through the
+// shared BuildReport shape so main.velo does not branch on Cg vs AGCg.
+
+import "../common/report.velo"
+import "cg/state.velo"
+import "cg/stmt.velo"
+
+dfn cgBuildReport(g: Cg, wantExplain: Int) -> BuildReport:
+    var r = BuildReport(g.fnName, g.stKind, g.stLine, g.stFile, g.stFunc, g.stProof, g.cpOkCache, make_array(0, ""), g.nStmt, g.nRegion, 0, 0)
+    if wantExplain != 0:
+        var verdicts: [Str] = make_array(0, "")
+        var frames = 0
+        var li = 0
+        while li < len(g.fnName):
+            if cgFrameOk(g, li):
+                frames = frames + 1
+            push(verdicts, cgExplainFn(g, li))
+            li = li + 1
+        var loops = 0
+        var ci = 0
+        while ci < len(g.cpOkCache):
+            if g.cpOkCache[ci] == 1:
+                loops = loops + 1
+            ci = ci + 1
+        r.verdicts = verdicts
+        r.frames = frames
+        r.loops = loops
+    return r

@@ -1,0 +1,457 @@
+// Velocodex bridge: the `velocodex bridge` verbs (design/06 section 7).
+// Scope: PE and ELF64 x64 libraries, manifest schema 1 / abi velo-c-1,
+// wrapper generation via @dlopen/@dlsym/@call_ptr, PE export checks and
+// ELF64 `.dynsym` export checks, and an FNV-1a32 integrity lock. `check`
+// also runs each declared function once with benign arguments through the
+// generated wrapper (probe execution, probe.velo; --no-probe opts out).
+
+import "manifest.velo"
+import "gen.velo"
+import "../host.velo"
+import "peexport.velo"
+import "elfexport.velo"
+import "probe.velo"
+import "../load/mod.velo"
+
+dfn bDie(msg: Str) -> Unit:
+    eprintln("error[VLE6002]: bridge: " + msg)
+    exit(1)
+
+dfn bUsage() -> Unit:
+    eprintln("usage: velocodex bridge init <name> [rust|go|c]")
+    eprintln("       velocodex bridge build <manifest.veloi>")
+    eprintln("       velocodex bridge sync <manifest.veloi> [-o <out.velo>]")
+    eprintln("       velocodex bridge check <manifest.veloi> [--no-probe]")
+    eprintln("       velocodex bridge clean <manifest.veloi>")
+    exit(1)
+
+dfn bLoadManifest(path: Str) -> MResult:
+    if not file_exists(path):
+        bDie("manifest not found: " + path)
+    var r = parseManifest(read_file(path))
+    if len(r.err) > 0:
+        bDie(r.err + " (" + path + ")")
+    return r
+
+dfn bDirOf(path: Str) -> Str:
+    var d = modDir(path)
+    if len(d) == 0:
+        return "."
+    return d
+
+dfn bIsAbsPath(p: Str) -> Bool:
+    if len(p) == 0:
+        return false
+    if p[0] == 47 or p[0] == 92:
+        return true
+    if len(p) > 1:
+        if p[1] == 58:
+            return true
+    return false
+
+dfn bJoinLib(dir: Str, name: Str) -> Str:
+    if len(name) == 0:
+        return ""
+    if bIsAbsPath(name):
+        return name
+    return dir + "/" + name
+
+// bLibPath prefers the host platform, then the other one, beside the
+// manifest or under lib/. Absolute library paths are used as written.
+dfn bLibPath(dir: Str, m: Manifest) -> Str:
+    var names: [Str] = make_array(0, "")
+    if @platform() == "windows":
+        push(names, m.libWin)
+        if m.libLinux != "":
+            push(names, m.libLinux)
+    else:
+        if m.libLinux != "":
+            push(names, m.libLinux)
+        push(names, m.libWin)
+    var i = 0
+    while i < len(names):
+        var nm = names[i]
+        if len(nm) > 0:
+            var cand = bJoinLib(dir, nm)
+            if file_exists(cand):
+                return cand
+            if not bIsAbsPath(nm):
+                cand = dir + "/lib/" + nm
+                if file_exists(cand):
+                    return cand
+        i = i + 1
+    return ""
+
+dfn bCheckExports(m: Manifest, libPath: Str) -> Str:
+    var head = read_file(libPath)
+    var res = peExports(libPath)
+    if len(head) >= 4 and head[0] == 127 and head[1] == 69 and head[2] == 76 and head[3] == 70:
+        res = elfExports(libPath)
+    if len(res.err) > 0:
+        return res.err
+    var syms = make_array(0, "")
+    var i = 0
+    while i < len(m.funcs):
+        push(syms, m.funcs[i].symbol)
+        i = i + 1
+    i = 0
+    while i < len(m.handles):
+        push(syms, m.handles[i].create)
+        push(syms, m.handles[i].destroy)
+        i = i + 1
+    i = 0
+    while i < len(syms):
+        var found = false
+        var j = 0
+        while j < len(res.names):
+            if res.names[j] == syms[i]:
+                found = true
+            j = j + 1
+        if not found:
+            return "bridge symbol not found: " + syms[i] + " (rebuild the crate with `velocodex bridge build` or fix the manifest)"
+        i = i + 1
+    var prefix = m.crateName + "_"
+    i = 0
+    while i < len(res.names):
+        var e = res.names[i]
+        if len(e) > len(prefix) and slice(e, 0, len(prefix)) == prefix:
+            var known = false
+            var j = 0
+            while j < len(syms):
+                if syms[j] == e:
+                    known = true
+                j = j + 1
+            if not known:
+                return "export not in manifest: " + e
+        i = i + 1
+    return ""
+
+dfn bLockGet(content: Str, key: Str) -> Str:
+    var want = key + "="
+    var at = 0
+    while at < len(content):
+        var eol = at
+        while eol < len(content) and content[eol] != 10:
+            eol = eol + 1
+        var line = slice(content, at, eol)
+        if len(line) >= len(want) and slice(line, 0, len(want)) == want:
+            return slice(line, len(want), len(line))
+        at = eol + 1
+    return ""
+
+dfn bWriteLock(dir: Str, m: Manifest, manifestPath: Str, libPath: Str) -> Unit:
+    var lock = "# velo bridge lock v1\n"
+    lock = lock + "abi=" + m.abi + "\n"
+    lock = lock + "crate=" + m.crateName + "\n"
+    lock = lock + "version=" + m.version + "\n"
+    lock = lock + "manifest_fnv1a32=" + fnv32hex(read_file(manifestPath)) + "\n"
+    lock = lock + "library_fnv1a32=" + fnv32hex(read_file(libPath)) + "\n"
+    write_file(dir + "/" + m.crateName + ".lock", lock)
+
+dfn bVerifyLock(dir: Str, m: Manifest, manifestPath: Str, libPath: Str) -> Unit:
+    var lockPath = dir + "/" + m.crateName + ".lock"
+    if not file_exists(lockPath):
+        return
+    var content = read_file(lockPath)
+    var mh = bLockGet(content, "manifest_fnv1a32")
+    if len(mh) > 0 and mh != fnv32hex(read_file(manifestPath)):
+        bDie("manifest changed since the lockfile was written; run `velocodex bridge build " + manifestPath + "` to refresh it")
+    var lh = bLockGet(content, "library_fnv1a32")
+    if len(lh) > 0 and len(libPath) > 0 and lh != fnv32hex(read_file(libPath)):
+        bDie("library changed since the lockfile was written; run `velocodex bridge build " + manifestPath + "` to refresh it")
+
+dfn cmdBridge(av: [Str]) -> Unit:
+    if len(av) < 2:
+        bUsage()
+    var sub = av[1]
+    if sub == "init":
+        if len(av) < 3:
+            bUsage()
+        var lang = "rust"
+        if len(av) > 3:
+            lang = av[3]
+        bInit(av[2], lang)
+        return
+    if sub == "sync":
+        if len(av) < 3:
+            bUsage()
+        var r = bLoadManifest(av[2])
+        var out = ""
+        var i = 3
+        while i < len(av):
+            if av[i] == "-o" and i + 1 < len(av):
+                out = av[i + 1]
+                i = i + 2
+            else:
+                bUsage()
+        if len(out) == 0:
+            out = bDirOf(av[2]) + "/" + r.m.crateName + ".velo"
+        write_file(out, genWrapper(r.m))
+        println("bridge: wrote " + out + " (" + str(len(r.m.funcs)) + " functions)")
+        return
+    if sub == "build":
+        if len(av) < 3:
+            bUsage()
+        bBuild(av[2])
+        return
+    if sub == "check":
+        if len(av) < 3:
+            bUsage()
+        var noProbe = 0
+        var ci = 3
+        while ci < len(av):
+            if av[ci] == "--no-probe":
+                noProbe = 1
+            else:
+                bUsage()
+            ci = ci + 1
+        var r = bLoadManifest(av[2])
+        var dir = bDirOf(av[2])
+        var libPath = bLibPath(dir, r.m)
+        bVerifyLock(dir, r.m, av[2], libPath)
+        if len(libPath) == 0:
+            bDie("library not found: " + r.m.libWin + " (run `velocodex bridge build " + av[2] + "`)")
+        var err = bCheckExports(r.m, libPath)
+        if len(err) > 0:
+            bDie(err)
+        println("bridge check ok: " + r.m.crateName + " (" + str(len(r.m.funcs)) + " functions)")
+        if noProbe == 0:
+            bRunProbes(dir, r.m, libPath)
+        return
+    if sub == "clean":
+        if len(av) < 3:
+            bUsage()
+        var r = bLoadManifest(av[2])
+        var dir = bDirOf(av[2])
+        remove_file(dir + "/" + r.m.crateName + ".velo")
+        // Never delete an absolute library path: it belongs to the system.
+        if not bIsAbsPath(r.m.libWin):
+            remove_file(dir + "/" + r.m.libWin)
+        if len(r.m.libLinux) > 0 and not bIsAbsPath(r.m.libLinux):
+            remove_file(dir + "/" + r.m.libLinux)
+        remove_file(dir + "/" + r.m.crateName + ".lock")
+        println("bridge: cleaned " + r.m.crateName)
+        return
+    bUsage()
+
+dfn bBuildCmd(m: Manifest) -> Str:
+    if @platform() == "windows":
+        if m.buildWin != "":
+            return m.buildWin
+    else:
+        if m.buildLin != "":
+            return m.buildLin
+    return m.build
+
+dfn bShellLine(dir: Str, cmd: Str) -> Str:
+    if @platform() == "windows":
+        return "cmd.exe /c cd /d \"" + dir + "\" && " + cmd
+    return "sh -c \"cd '" + dir + "' && " + cmd + "\""
+
+// bFindBuilt locates the library after a build: beside the manifest, under
+// lib/, or in cargo target/release (copied next to the manifest so @dlopen
+// finds it).
+dfn bFindBuilt(dir: Str, m: Manifest) -> Str:
+    var names: [Str] = make_array(0, "")
+    push(names, m.libWin)
+    if m.libLinux != "":
+        push(names, m.libLinux)
+    var i = 0
+    while i < len(names):
+        if not bIsAbsPath(names[i]):
+            var tr = dir + "/target/release/" + names[i]
+            if file_exists(tr):
+                var dst = bJoinLib(dir, names[i])
+                write_file(dst, read_file(tr))
+                return dst
+        i = i + 1
+    return bLibPath(dir, m)
+
+dfn bBuild(manifestPath: Str) -> Unit:
+    var r = bLoadManifest(manifestPath)
+    var m = r.m
+    var dir = bDirOf(manifestPath)
+    var cmd = bBuildCmd(m)
+    if cmd == "":
+        if file_exists(dir + "/Cargo.toml"):
+            cmd = "cargo build --release"
+    if cmd != "":
+        var code = run_wait_max(bShellLine(dir, cmd), 600000)
+        if code != 0:
+            bDie("build command failed (exit " + str(code) + "): " + cmd)
+    var libPath = bFindBuilt(dir, m)
+    if libPath == "":
+        var libs = m.libWin
+        if m.libLinux != "":
+            libs = libs + " / " + m.libLinux
+        bDie("library not found after build: " + libs + " (put it beside the manifest or under lib/)")
+    var wrapper = dir + "/" + m.crateName + ".velo"
+    write_file(wrapper, genWrapper(m))
+    var err = bCheckExports(m, libPath)
+    if len(err) > 0:
+        bDie(err)
+    bWriteLock(dir, m, manifestPath, libPath)
+    println("bridge: built " + m.crateName + " (" + str(len(m.funcs)) + " functions, wrapper " + wrapper + ")")
+
+dfn bMkdir(path: Str) -> Unit:
+    if @platform() == "windows":
+        var code = run_wait_max("cmd.exe /c mkdir \"" + path + "\"", 60000)
+        if code != 0:
+            bDie("cannot create directory " + path + " (exit " + str(code) + ")")
+        return
+    // Linux x64/ARM64: use the mkdir/mkdirat syscall helper directly, no
+    // cmd.exe dependency.
+    var r = makeDir(path)
+    if r != 0:
+        bDie("cannot create directory " + path + " (errno " + str(0 - r) + ")")
+
+dfn bInit(name: Str, lang: Str) -> Unit:
+    if not bIsIdent(name):
+        bDie("crate name must be an identifier, got \"" + name + "\"")
+    if lang == "rust":
+        bInitRust(name)
+        return
+    if lang == "go":
+        bInitGo(name)
+        return
+    if lang == "c":
+        bInitC(name)
+        return
+    bDie("unknown bridge language \"" + lang + "\" (expected rust, go, or c)")
+
+dfn bInitRust(name: Str) -> Unit:
+    if file_exists(name + "/Cargo.toml"):
+        bDie("crate " + name + " already exists here")
+    bMkdir(name)
+    bMkdir(name + "/src")
+    write_file(name + "/Cargo.toml", "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n")
+    write_file(name + "/src/lib.rs", bLibRs(name))
+    write_file(name + "/" + name + ".veloi", bManifestTemplate(name))
+    println("bridge: initialized Rust cdylib " + name + " (edit src/lib.rs and " + name + ".veloi, then: velocodex bridge build " + name + "/" + name + ".veloi)")
+
+dfn bInitGo(name: Str) -> Unit:
+    if file_exists(name + "/go.mod"):
+        bDie("package " + name + " already exists here")
+    bMkdir(name)
+    write_file(name + "/go.mod", "module " + name + "\n\ngo 1.21\n")
+    write_file(name + "/main.go", bGoMain(name))
+    write_file(name + "/" + name + ".veloi", bManifestGo(name))
+    println("bridge: initialized Go c-shared library " + name + " (edit main.go and " + name + ".veloi, then: velocodex bridge build " + name + "/" + name + ".veloi)")
+
+dfn bInitC(name: Str) -> Unit:
+    if file_exists(name + "/lib.c"):
+        bDie("library " + name + " already exists here")
+    bMkdir(name)
+    write_file(name + "/lib.c", bCMain(name))
+    write_file(name + "/" + name + ".veloi", bManifestC(name))
+    println("bridge: initialized C shared library " + name + " (edit lib.c and " + name + ".veloi, then: velocodex bridge build " + name + "/" + name + ".veloi)")
+
+dfn bLibRs(name: Str) -> Str:
+    var out = "// Generated by `velocodex bridge init` - replace the example functions\n"
+    out = out + "// with your crate's real exports, keeping the #[no_mangle] names in\n"
+    out = out + "// sync with the .veloi manifest.\n\n"
+    out = out + "#[no_mangle]\n"
+    out = out + "pub extern \"C\" fn " + name + "_add(a: i64, b: i64) -> i64 {\n"
+    out = out + "    match std::panic::catch_unwind(|| a + b) {\n"
+    out = out + "        Ok(v) => v,\n"
+    out = out + "        Err(_) => 0,\n"
+    out = out + "    }\n"
+    out = out + "}\n\n"
+    out = out + "#[no_mangle]\n"
+    out = out + "pub extern \"C\" fn " + name + "_greet(out: *mut u8, cap: usize) -> usize {\n"
+    out = out + "    let s = b\"hello from rust\";\n"
+    out = out + "    if !out.is_null() && cap >= s.len() {\n"
+    out = out + "        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), out, s.len()); }\n"
+    out = out + "    }\n"
+    out = out + "    s.len()\n"
+    out = out + "}\n"
+    return out
+
+dfn bManifestTemplate(name: Str) -> Str:
+    var out = "{\n"
+    out = out + "  \"schema\": 1,\n"
+    out = out + "  \"abi\": \"velo-c-1\",\n"
+    out = out + "  \"crate\": \"" + name + "\",\n"
+    out = out + "  \"version\": \"0.1.0\",\n"
+    out = out + "  \"library\": {\"windows\": \"" + name + ".dll\", \"linux\": \"lib" + name + ".so\"},\n"
+    out = out + "  \"functions\": [\n"
+    out = out + "    {\"name\": \"add\", \"symbol\": \"" + name + "_add\",\n"
+    out = out + "     \"params\": [{\"name\": \"a\", \"type\": \"Int\"}, {\"name\": \"b\", \"type\": \"Int\"}],\n"
+    out = out + "     \"ret\": \"Int\"},\n"
+    out = out + "    {\"name\": \"greet\", \"symbol\": \"" + name + "_greet\",\n"
+    out = out + "     \"params\": [], \"ret\": \"Str\"}\n"
+    out = out + "  ],\n"
+    out = out + "  \"handles\": []\n"
+    out = out + "}\n"
+    return out
+
+dfn bManifestGo(name: Str) -> Str:
+    var out = "{\n"
+    out = out + "  \"schema\": 1,\n"
+    out = out + "  \"abi\": \"velo-c-1\",\n"
+    out = out + "  \"crate\": \"" + name + "\",\n"
+    out = out + "  \"version\": \"0.1.0\",\n"
+    out = out + "  \"library\": {\"windows\": \"" + name + ".dll\", \"linux\": \"lib" + name + ".so\"},\n"
+    out = out + "  \"build_windows\": \"go build -buildmode=c-shared -o " + name + ".dll .\",\n"
+    out = out + "  \"build_linux\": \"go build -buildmode=c-shared -o lib" + name + ".so .\",\n"
+    out = out + "  \"functions\": [\n"
+    out = out + "    {\"name\": \"add\", \"symbol\": \"" + name + "_add\",\n"
+    out = out + "     \"params\": [{\"name\": \"a\", \"type\": \"Int\"}, {\"name\": \"b\", \"type\": \"Int\"}],\n"
+    out = out + "     \"ret\": \"Int\"},\n"
+    out = out + "    {\"name\": \"greet\", \"symbol\": \"" + name + "_greet\",\n"
+    out = out + "     \"params\": [], \"ret\": \"CStr\"}\n"
+    out = out + "  ],\n"
+    out = out + "  \"handles\": []\n"
+    out = out + "}\n"
+    return out
+
+dfn bManifestC(name: Str) -> Str:
+    var out = "{\n"
+    out = out + "  \"schema\": 1,\n"
+    out = out + "  \"abi\": \"velo-c-1\",\n"
+    out = out + "  \"crate\": \"" + name + "\",\n"
+    out = out + "  \"version\": \"0.1.0\",\n"
+    out = out + "  \"library\": {\"windows\": \"" + name + ".dll\", \"linux\": \"lib" + name + ".so\"},\n"
+    out = out + "  \"build_windows\": \"cc -shared -o " + name + ".dll lib.c\",\n"
+    out = out + "  \"build_linux\": \"cc -shared -fPIC -o lib" + name + ".so lib.c\",\n"
+    out = out + "  \"functions\": [\n"
+    out = out + "    {\"name\": \"add\", \"symbol\": \"" + name + "_add\",\n"
+    out = out + "     \"params\": [{\"name\": \"a\", \"type\": \"Int\"}, {\"name\": \"b\", \"type\": \"Int\"}],\n"
+    out = out + "     \"ret\": \"Int\"},\n"
+    out = out + "    {\"name\": \"greet\", \"symbol\": \"" + name + "_greet\",\n"
+    out = out + "     \"params\": [], \"ret\": \"CStr\"}\n"
+    out = out + "  ],\n"
+    out = out + "  \"handles\": []\n"
+    out = out + "}\n"
+    return out
+
+dfn bGoMain(name: Str) -> Str:
+    var out = "package main\n\n"
+    out = out + "/*\n#include <stdlib.h>\n*/\n"
+    out = out + "import \"C\"\n\n"
+    out = out + "//export " + name + "_add\n"
+    out = out + "func " + name + "_add(a int64, b int64) int64 {\n"
+    out = out + "    return a + b\n"
+    out = out + "}\n\n"
+    out = out + "//export " + name + "_greet\n"
+    out = out + "func " + name + "_greet() *C.char {\n"
+    out = out + "    return C.CString(\"hello from go\")\n"
+    out = out + "}\n\n"
+    out = out + "func main() {}\n"
+    return out
+
+dfn bCMain(name: Str) -> Str:
+    var out = "#include <stdint.h>\n\n"
+    out = out + "#if defined(_WIN32)\n"
+    out = out + "#define VELO_EXPORT __declspec(dllexport)\n"
+    out = out + "#else\n"
+    out = out + "#define VELO_EXPORT __attribute__((visibility(\"default\")))\n"
+    out = out + "#endif\n\n"
+    out = out + "VELO_EXPORT int64_t " + name + "_add(int64_t a, int64_t b) {\n"
+    out = out + "    return a + b;\n"
+    out = out + "}\n\n"
+    out = out + "VELO_EXPORT const char *" + name + "_greet(void) {\n"
+    out = out + "    return \"hello from c\";\n"
+    out = out + "}\n"
+    return out
+

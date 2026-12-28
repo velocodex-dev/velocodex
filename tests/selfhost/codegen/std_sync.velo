@@ -1,0 +1,22 @@
+import "std:sync"
+
+let wg = waitgroup_new()
+waitgroup_add(wg, 2)
+waitgroup_done(wg)
+println("wg pending")
+waitgroup_done(wg)
+waitgroup_wait(wg)
+println("wg done")
+
+let o = once_new()
+println(once_try(o))
+println(once_try(o))
+once_end(o)
+println(once_done(o))
+
+let l = rwlock_new()
+rwlock_rlock(l)
+rwlock_runlock(l)
+rwlock_wlock(l)
+rwlock_wunlock(l)
+println("rw ok")

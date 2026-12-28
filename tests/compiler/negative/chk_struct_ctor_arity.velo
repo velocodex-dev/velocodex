@@ -1,0 +1,4 @@
+struct P:
+    x: Int
+    y: Int
+let p = P(1)

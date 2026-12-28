@@ -1,0 +1,459 @@
+// Velocodex self-host: module loading for `import "path"` and
+// `import "path" as alias`. A module path resolves against the importing file,
+// `.`/`..` are normalized, and every module is loaded at most once
+// (depth-first, like Python's import graph).
+//
+// Imports are recorded per importer so the checker can apply the one rule the
+// alias introduces: a name reachable only through an aliased import is not
+// visible unqualified in that file.
+
+struct Mod:
+    nfile: Int
+    files: [Str]
+    stack: [Str]
+    nimp: Int
+    impf: [Int]
+    impp: [Str]
+    impa: [Str]
+    ilines: [Int]
+    uranges: [Int]
+    // [start, end] pairs of blocks marked [unlock-memory-partial], recorded
+    // by the parser and stamped into the packed ncol flag bits after the module ranges.
+    pranges: [Int]
+    seenHead: [Int]
+    seenNext: [Int]
+    embNames: [Str]
+    embSrcs: [Str]
+    embFacade: Int
+    embLoaded: Int
+    // Build-wide manual-memory switches: unlockCli mirrors -unlock-memory on
+    // the command line; unlockNoted makes the package-mode info notice print
+    // at most once per parse run.
+    unlockCli: Int
+    unlockNoted: Int
+    // hashOn enables per-module content hashing during load (incremental
+    // builds only). hPaths/hVals store "<path> -> 8-hex FNV-1a".
+    hashOn: Int
+    hPaths: [Str]
+    hVals: [Str]
+    // Sub-phase timers for --stats=time (nanoseconds, accumulated across
+    // modules): import resolution, file read, lexing imported modules,
+    // content hashing, unlock stamping, and the linker pass.
+    tmResolve: Int
+    tmRead: Int
+    tmLex: Int
+    tmHash: Int
+    tmStamp: Int
+    tmLink: Int
+
+dfn newMod() -> Mod:
+    return Mod(0, make_array(0, ""), make_array(0, ""), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(8192, 0 - 1), make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), 0, 0, 0, 0, 0, 0)
+
+dfn modSep(c: Int) -> Bool:
+    if c == 47:
+        return true
+    if c == 92:
+        return true
+    return false
+
+dfn modAbs(p: Str) -> Bool:
+    if len(p) == 0:
+        return false
+    if modSep(p[0]):
+        return true
+    if len(p) > 1:
+        if p[1] == 58:
+            return true
+    return false
+
+// modNorm unifies separators and removes `.`/`..` segments. Two spellings of
+// the same file must compare equal, otherwise a diamond import would load and
+// check the module twice.
+dfn modNorm(p: Str) -> Str:
+    var root = ""
+    var i = 0
+    if len(p) > 1:
+        if p[1] == 58:
+            root = slice(p, 0, 2)
+            i = 2
+    if i == 0 and len(p) > 0:
+        if modSep(p[0]):
+            root = "/"
+            i = 1
+    var seg: [Str] = make_array(0, "")
+    var cur = ""
+    while i <= len(p):
+        var c = 0
+        if i < len(p):
+            c = p[i]
+        if i == len(p) or modSep(c):
+            if len(cur) > 0:
+                if cur == ".":
+                    cur = ""
+                else:
+                    if cur == ".." and len(seg) > 0 and seg[len(seg) - 1] != "..":
+                        pop(seg)
+                        cur = ""
+                    else:
+                        push(seg, cur)
+                        cur = ""
+            else:
+                cur = ""
+        else:
+            cur = cur + slice(p, i, i + 1)
+        i = i + 1
+    var out = root
+    var j = 0
+    while j < len(seg):
+        if j > 0 or len(root) > 0:
+            out = out + "/"
+        out = out + seg[j]
+        j = j + 1
+    if len(out) == 0:
+        return "."
+    return out
+
+dfn modDir(p: Str) -> Str:
+    var i = len(p) - 1
+    while i >= 0:
+        if modSep(p[i]):
+            return slice(p, 0, i)
+        i = i - 1
+    return ""
+
+dfn modJoin(dir: Str, rel: Str) -> Str:
+    if modAbs(rel):
+        return modNorm(rel)
+    if len(dir) == 0:
+        return modNorm(rel)
+    return modNorm(dir + "/" + rel)
+
+// Seed-compatible module spelling: an import without an extension means the
+// .velo file next to the importer. Both the recorded import graph and the file
+// read must use the same spelling.
+dfn modHasVelo(s: Str) -> Bool:
+    if len(s) < 5:
+        return false
+    if slice(s, len(s) - 5, len(s)) == ".velo":
+        return true
+    return false
+
+dfn modSpecPath(dir: Str, spec: Str) -> Str:
+    if modHasVelo(spec):
+        return modJoin(dir, spec)
+    return modJoin(dir, spec + ".velo")
+
+dfn modBusy(m: Mod, path: Str) -> Bool:
+    var i = 0
+    while i < len(m.stack):
+        if m.stack[i] == path:
+            return true
+        i = i + 1
+    return false
+
+dfn modSeen(m: Mod, path: Str) -> Bool:
+    if len(m.seenHead) == 0:
+        var i = 0
+        while i < len(m.files):
+            if m.files[i] == path:
+                return true
+            i = i + 1
+        return false
+    var i = m.seenHead[modPathHash(path)]
+    while i >= 0:
+        if m.files[i] == path:
+            return true
+        i = m.seenNext[i]
+    return false
+
+// modPathHash is the shared djb2 bucket hash (8192 buckets) behind the
+// name indexes in the checker, linker, and codegen.
+// modHash8 must stay byte-identical to graphFnv1a+graphHex8: the
+// manifest hit check re-hashes files with graphFnv1a and compares
+// against hashes recorded here during load, and unit cache filenames
+// embed the same digest. (It previously used a different mix, which
+// only went unnoticed because hashOn was dropped before load and the
+// graph fell back to re-reading every file.)
+dfn modHash8(s: Str) -> Str:
+    var h = 2166136261
+    var i = 0
+    while i < len(s):
+        h = h ^ s[i]
+        h = (h * 16777619) & 4294967295
+        i = i + 1
+    var d = "0123456789abcdef"
+    var out = ""
+    var j = 0
+    while j < 8:
+        let sh = (7 - j) * 4
+        let nib = (h >> sh) & 15
+        out = out + slice(d, nib, nib + 1)
+        j = j + 1
+    return out
+
+dfn modHashSet(m: Mod, path: Str, src: Str) -> Unit:
+    if m.hashOn == 0:
+        return
+    push(m.hPaths, path)
+    push(m.hVals, modHash8(src))
+
+// modHashSetVal records a hash the caller already computed (the AST
+// slice cache keys its records by the same digest).
+dfn modHashSetVal(m: Mod, path: Str, val: Str) -> Unit:
+    if m.hashOn == 0:
+        return
+    push(m.hPaths, path)
+    push(m.hVals, val)
+
+dfn modHashGet(m: Mod, path: Str) -> Str:
+    var i = 0
+    while i < len(m.hPaths):
+        if m.hPaths[i] == path:
+            return m.hVals[i]
+        i = i + 1
+    return ""
+
+dfn modPathHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+// modNoteSeen records a loaded file in the seen index. files and seenNext
+// grow in lockstep so seenNext[i] chains bucket entries of files[i].
+dfn modNoteSeen(m: Mod, path: Str) -> Unit:
+    push(m.files, path)
+    if len(m.seenHead) > 0:
+        push(m.seenNext, m.seenHead[modPathHash(path)])
+        m.seenHead[modPathHash(path)] = len(m.files) - 1
+
+dfn modChain(m: Mod) -> Str:
+    var s = ""
+    var i = 0
+    while i < len(m.stack):
+        if i > 0:
+            s = s + " -> "
+        s = s + m.stack[i]
+        i = i + 1
+    return s
+
+// Embedded standard library (backend-appended): when the compiler builds
+// itself, the backends append every std module source the loader read
+// from disk (see stdfacade.velo) as a trailer blob on the output binary.
+// A lone velocodex binary can then resolve std:<name> imports in a
+// directory with no std/ folder by reading its own executable trailer.
+// User programs never carry the blob: it is appended only when the
+// facade module was part of the compiled graph. The wasm backend carries
+// the identical blob bytes in an active data segment instead (a trailer
+// is not valid inside a module, and a module cannot read itself); see
+// stdEmbWasmLoad and wgProgram's data section.
+dfn stdEmbItoa(n: Int) -> Str:
+ var d = "0123456789"
+ var s = ""
+ var m = n
+ while m > 0:
+  s = slice(d, m % 10, m % 10 + 1) + s
+  m = m / 10
+ return s
+
+dfn stdEmbAtoi(s: Str) -> Int:
+ var v = 0
+ var i = 0
+ while i < len(s):
+  v = v * 10 + (s[i] - 48)
+  i = i + 1
+ return v
+
+dfn stdEmbNameOfPath(path: Str) -> Str:
+ var at = -1
+ var i = 0
+ while i + 4 <= len(path):
+  if slice(path, i, i + 4) == "std/":
+   at = i
+  i = i + 1
+ if at < 0:
+  return ""
+ var nmEnd = len(path)
+ if nmEnd - (at + 4) <= 5:
+  return ""
+ if slice(path, nmEnd - 5, nmEnd) != ".velo":
+  return ""
+ return slice(path, at + 4, nmEnd - 5)
+
+dfn stdEmbRegister(m: Mod, name: Str, src: Str) -> Unit:
+ var i = 0
+ while i < len(m.embNames):
+  if m.embNames[i] == name:
+   return
+  i = i + 1
+ push(m.embNames, name)
+ push(m.embSrcs, src)
+ return
+
+dfn stdEmbLe64(v: Int) -> Str:
+ var b = make_array(8, 0)
+ var i = 0
+ while i < 8:
+  b[i] = (v >> (i * 8)) & 255
+  i = i + 1
+ return str_from_bytes(b)
+
+dfn stdEmbFromLe(s: Str, at: Int) -> Int:
+ var v = 0
+ var i = 7
+ while i >= 0:
+  v = (v << 8) | s[at + i]
+  i = i - 1
+ return v
+
+dfn stdEmbBlob(m: Mod) -> Str:
+ var blob = ""
+ var i = 0
+ while i < len(m.embNames):
+  var src = m.embSrcs[i]
+  blob = blob + "VSTD1 " + m.embNames[i] + " " + stdEmbItoa(len(src)) + "\n" + src
+  i = i + 1
+ return blob + stdEmbLe64(len(blob)) + "VSTDEMB1"
+
+// stdEmbParse registers every VSTD1 record in data[pos..blobEnd]. Shared
+// by the native trailer reader and the wasm data-segment reader below, so
+// both hosts parse byte-identical blobs.
+dfn stdEmbParse(m: Mod, data: Str, pos: Int, blobEnd: Int) -> Unit:
+ var ok = 1
+ while pos < blobEnd and ok == 1:
+  if slice(data, pos, pos + 6) != "VSTD1 ":
+   ok = 0
+  else:
+   var sp = pos + 6
+   var ne = sp
+   while ne < blobEnd and data[ne] != 32:
+    ne = ne + 1
+   var nl = ne + 1
+   var numEnd = nl
+   while numEnd < blobEnd and data[numEnd] != 10:
+    numEnd = numEnd + 1
+   var slen = stdEmbAtoi(slice(data, nl, numEnd))
+   var srcAt = numEnd + 1
+   stdEmbRegister(m, slice(data, sp, ne), slice(data, srcAt, srcAt + slen))
+   pos = srcAt + slen
+ return
+
+// stdEmbWasmLoad is the wasm host's own-image reader: a module cannot read
+// itself (@exe_path is ""), so the wasm backend instead places the same
+// stdEmbBlob bytes in an active data segment and records {ptr, len} in the
+// fixed header cells at linear-memory 24/28 (beside the heap cursor cells
+// at 16/20, below the 512.. scratch). Zero cells mean no blob was embedded
+// (every program except a facade-carrying compiler build), exactly like a
+// native binary without the trailer. The blob sits below the bump heap, so
+// checkpoint restores can never rewind over it.
+dfn stdEmbWasmLoad(m: Mod) -> Unit:
+ if @platform() != "wasm":
+  return
+ var ptr = 0
+ var blen = 0
+ [unlock-memory-partial]:
+  ptr = @load_u32(@pfrombits(24))
+  blen = @load_u32(@pfrombits(28))
+ if ptr <= 0 or blen <= 16:
+  return
+ var bytes = make_array(blen, 0)
+ var i = 0
+ [unlock-memory-partial]:
+  while i < blen:
+   bytes[i] = @load_u8(@pfrombits(ptr + i))
+   i = i + 1
+ var data = str_from_bytes(bytes)
+ if slice(data, blen - 8, blen) != "VSTDEMB1":
+  return
+ var inner = stdEmbFromLe(data, blen - 16)
+ if inner < 0 or inner > blen - 16:
+  return
+ stdEmbParse(m, data, blen - 16 - inner, blen - 16)
+ return
+
+dfn stdEmbOwnLoad(m: Mod) -> Unit:
+ if m.embLoaded != 0:
+  return
+ m.embLoaded = 1
+ // The running image first, mirroring /proc/self/exe winning over
+ // VELO_STD/PATH candidates on native hosts. The embNames guard matches
+ // the candidate loop below: once any std module was read from disk, the
+ // embedded copy is not consulted (disk std shadows as a whole).
+ if len(m.embNames) == 0:
+  stdEmbWasmLoad(m)
+  if len(m.embNames) > 0:
+   return
+ var cands = make_array(0, "")
+ push(cands, "/proc/self/exe")
+ // The running image itself: on Windows /proc does not exist, so a compiler
+ // invoked by path (not on PATH, not in the cwd) would otherwise never find
+ // the std sources embedded in its own trailer. @exe_path is "" on targets
+ // that cannot name their image (linux_arm64), where /proc covers it anyway.
+ var ownPath = @exe_path()
+ if len(ownPath) > 0:
+  push(cands, ownPath)
+ // VELO_STD points at a std source tree, and PATH finds the compiler when
+ // it is installed: a script anywhere must still resolve `import "std:..."`.
+ var stdHome = env("VELO_STD")
+ if len(stdHome) > 0:
+  push(cands, stdHome + "/velocodex.exe")
+ var pathEnv = env("PATH")
+ var sep = ":"
+ var slash = "/"
+ var exeName = "velocodex"
+ if @platform() == "windows":
+  sep = ";"
+  slash = "\\"
+  exeName = "velocodex.exe"
+ var pi = 0
+ var pstart = 0
+ while pi <= len(pathEnv):
+  if pi == len(pathEnv) or pathEnv[pi] == sep[0]:
+   var pdir = slice(pathEnv, pstart, pi)
+   if len(pdir) > 0:
+    push(cands, pdir + slash + exeName)
+   pstart = pi + 1
+  pi = pi + 1
+ push(cands, "velocodex.exe")
+ push(cands, "velocodex")
+ push(cands, "./velocodex.exe")
+ push(cands, "./velocodex")
+ var ci = 0
+ while ci < len(cands) and len(m.embNames) == 0:
+  var path = cands[ci]
+  if file_exists(path):
+   var data = read_file(path)
+   var n = len(data)
+   if n >= 16 and slice(data, n - 8, n) == "VSTDEMB1":
+    var blen = stdEmbFromLe(data, n - 16)
+    var pos = n - 16 - blen
+    var blobEnd = n - 16
+    if pos >= 0:
+     stdEmbParse(m, data, pos, blobEnd)
+  ci = ci + 1
+ return
+
+dfn stdEmbForPath(m: Mod, path: Str) -> Str:
+ var name = stdEmbNameOfPath(path)
+ if name == "":
+  return ""
+ var i = 0
+ while i < len(m.embNames):
+  if m.embNames[i] == name:
+   return m.embSrcs[i]
+  i = i + 1
+ stdEmbOwnLoad(m)
+ i = 0
+ while i < len(m.embNames):
+  if m.embNames[i] == name:
+   return m.embSrcs[i]
+  i = i + 1
+ return ""
+
+dfn stdEmbAppend(path: Str, m: Mod) -> Unit:
+ if m.embFacade == 0:
+  return
+ write_file(path, read_file(path) + stdEmbBlob(m))
+ return

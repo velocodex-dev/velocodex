@@ -1,0 +1,4 @@
+println(1 < 2 and 3 < 4)
+println(1 < 2 and 3 > 4)
+println(1 < 2 or 3 > 4)
+println(1 > 2 or 3 > 4)

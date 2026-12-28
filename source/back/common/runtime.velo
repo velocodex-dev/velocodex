@@ -1,0 +1,62 @@
+// Velocodex self-host: shared runtime protocol constants.
+//
+// Task states, channel block layout, reservation sizes, and the common panic
+// messages are part of the runtime contract every backend must emit. They live
+// here once; target backends only implement the architecture-specific emit
+// mechanics around them.
+
+// Cooperative task protocol (states 2..9 are shared; the idle/running pair
+// depends on each backend's scheduler convention).
+const RT_ST_SLEEP = 2
+const RT_ST_DONE = 4
+const RT_ST_CANC = 5
+const RT_ST_IOREAD = 6
+const RT_ST_IOWRITE = 7
+const RT_ST_PAN = 8
+const RT_ST_WAIT = 9
+const RT_TASK_STACK = 262144
+
+// Growable-string marker in the block metadata word ([payload-24] on
+// x64): set only by the string-append helper on blocks it allocated with
+// spare capacity for a uniqueness-proven accumulator variable, cleared
+// at every aliasing transfer (store, pass, push, return, compaction)
+// before the alias becomes observable. Plain strings carry 0 there.
+const RT_STR_GROW_MAGIC = 449580517
+const RT_TASK_ARENA = 67108864
+
+// Channel block layout (+0 cap +8 count +16 head +24 tail +32 closed +40 buf
+// +48 slotFull +56 slotVal +64 sendQHead +72 sendQTail +80 recvQHead
+// +88 recvQTail +96 nodeBumpOff; +104 waiter pool: 32 x 16 B nodes).
+const RT_CH_CAP = 0
+const RT_CH_COUNT = 8
+const RT_CH_HEAD = 16
+const RT_CH_TAIL = 24
+const RT_CH_CLOSED = 32
+const RT_CH_BUF = 40
+const RT_CH_SLOTF = 48
+const RT_CH_SLOTV = 56
+const RT_CH_SENDQ = 64
+const RT_CH_QSTRIDE = 16
+const RT_CH_NBUMP = 96
+const RT_CH_POOL = 104
+const RT_CH_NODE = 16
+const RT_CH_POOL_BYTES = 512
+const RT_CH_BLOCK_BYTES = 616
+
+// Common runtime panic messages (exact bytes printed to stderr).
+const RT_PANIC_PREFIX = "panic: "
+const RT_PANIC_ARENA = "panic: arena exhausted\n"
+const RT_PANIC_CHANNEL_ALLOC = "panic: channel alloc failed\n"
+const RT_PANIC_DIV_ZERO = "panic: division by zero\n"
+const RT_PANIC_INDEX = "panic: index out of bounds\n"
+const RT_PANIC_OVERFLOW = "panic: integer overflow\n"
+const RT_PANIC_INVALID_FREE = "panic: invalid or double free\n"
+const RT_PANIC_NULL = "panic: null dereference\n"
+const RT_PANIC_OOM = "panic: out of memory\n"
+const RT_PANIC_POP_EMPTY = "panic: pop from empty array\n"
+const RT_PANIC_READ_FILE = "panic: read_file failed\n"
+const RT_PANIC_WRITE_FILE = "panic: write_file failed\n"
+const RT_PANIC_SEND_CLOSED = "panic: send on closed channel\n"
+const RT_PANIC_TASK_DEADLOCK = "panic: task deadlock\n"
+const RT_PANIC_TASK_SPAWN = "panic: task spawn failed\n"
+const RT_PANIC_STACK = "panic: stack overflow (recursion too deep)\n"

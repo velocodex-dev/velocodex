@@ -1,0 +1,5 @@
+// unlock-memory
+// Directive + -unlock-safety: raw access outside [unlock-memory-partial] is allowed.
+var p = @alloc(8)
+@store_u64(p, 77)
+println(str(@load_u64(p)))

@@ -1,0 +1,13 @@
+// A managed return neutralizes the frame checkpoint: cgEmitFnInner stores the
+// post-compaction cursor back into the checkpoint slot before restoring, so
+// nothing allocated by the frame is actually reclaimed (F2). Let-bindings keep
+// the results live, so no statement scratch hides the effect: addresses differ
+// per call.
+dfn make(n: Int) -> Str:
+    let s = "v" + str(n)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(s))))
+    return s
+let a = make(1)
+let b = make(2)
+println(a + b)

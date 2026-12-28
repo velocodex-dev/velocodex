@@ -1,0 +1,13 @@
+// linux_arm64 codegen facade. The monolithic backend was split into
+// cg/state, cg/types, cg/equal, cg/expr, cg/intrinsic, cg/call, cg/match,
+// cg/stmt and cg/emit; importers keep using `arm64/cg.velo`.
+
+import "cg/state.velo"
+import "cg/types.velo"
+import "cg/equal.velo"
+import "cg/expr.velo"
+import "cg/intrinsic.velo"
+import "cg/call.velo"
+import "cg/match.velo"
+import "cg/stmt.velo"
+import "cg/emit.velo"

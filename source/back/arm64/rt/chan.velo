@@ -1,0 +1,263 @@
+// linux_arm64 channel runtime helpers (shared protocol bodies in
+// back/common/lower.velo; this file supplies the ARM64 op closures).
+
+import "../../common/runtime.velo"
+import "../../common/lower.velo"
+import "../cg/state.velo"
+import "../isa.velo"
+import "layout.velo"
+import "core.velo"
+// Channel runtime emitter protocol (target-neutral bodies in
+// back/common/lower.velo; this file supplies the ARM64 op closures).
+dfn agChanArg(g: AGCg, slot: Int, idx: Int) -> Unit:
+    var d = 0 - 8 * slot
+    if idx == 0:
+        aStUn(g.code, 0, 29, d)
+    elif idx == 1:
+        aStUn(g.code, 1, 29, d)
+    elif idx == 2:
+        aStUn(g.code, 2, 29, d)
+    else:
+        aStUn(g.code, 3, 29, d)
+
+dfn agChanEnter(g: AGCg, slots: Int) -> Unit:
+    agEnterFrame(g, slots * 8)
+
+dfn agChanLeave(g: AGCg) -> Unit:
+    agLeaveFrame(g)
+
+dfn agChanRetSlot(g: AGCg, slot: Int) -> Unit:
+    agLdSlot(g, 0, slot)
+    agChanLeave(g)
+
+dfn agChanRetImm(g: AGCg, v: Int) -> Unit:
+    aMovImm(g.code, 0, v)
+    agChanLeave(g)
+
+dfn agChanJz(g: AGCg, slot: Int, lab: Int) -> Unit:
+    agLdSlot(g, 9, slot)
+    agEmitCbz(g, g.code, 9, lab)
+
+dfn agChanJnz(g: AGCg, slot: Int, lab: Int) -> Unit:
+    agLdSlot(g, 9, slot)
+    agEmitCbnz(g, g.code, 9, lab)
+
+dfn agChanCond(op: Int) -> Int:
+    if op == RTC_JC_EQ:
+        return 0
+    if op == RTC_JC_NE:
+        return 1
+    if op == RTC_JC_LT:
+        return 11
+    if op == RTC_JC_LE:
+        return 13
+    if op == RTC_JC_GT:
+        return 12
+    return 10
+
+dfn agChanJcc(g: AGCg, a: Int, op: Int, b: Int, lab: Int) -> Unit:
+    agLdSlot(g, 9, a)
+    agLdSlot(g, 10, b)
+    aCmpReg(g.code, 9, 10)
+    agEmitBcond(g, g.code, agChanCond(op), lab)
+
+dfn agChanJccImm(g: AGCg, slot: Int, op: Int, imm: Int, lab: Int) -> Unit:
+    agLdSlot(g, 9, slot)
+    if imm >= 0 and imm <= 4095:
+        aCmpImm(g.code, 9, imm)
+    else:
+        aMovImm(g.code, 10, imm)
+        aCmpReg(g.code, 9, 10)
+    agEmitBcond(g, g.code, agChanCond(op), lab)
+
+dfn agChanSetImm(g: AGCg, dst: Int, v: Int) -> Unit:
+    aMovImm(g.code, 9, v)
+    agStSlot(g, 9, dst)
+
+dfn agChanMov(g: AGCg, dst: Int, src: Int) -> Unit:
+    agLdSlot(g, 9, src)
+    agStSlot(g, 9, dst)
+
+dfn agChanAddImm(g: AGCg, dst: Int, src: Int, v: Int) -> Unit:
+    agLdSlot(g, 9, src)
+    if v >= 0 and v <= 4095:
+        aAddImm(g.code, 9, 9, v)
+    else:
+        aMovImm(g.code, 10, v)
+        aAddReg(g.code, 9, 9, 10)
+    agStSlot(g, 9, dst)
+
+dfn agChanSubImm(g: AGCg, dst: Int, src: Int, v: Int) -> Unit:
+    agLdSlot(g, 9, src)
+    if v >= 0 and v <= 4095:
+        aSubImm(g.code, 9, 9, v)
+    else:
+        aMovImm(g.code, 10, v)
+        aSubReg(g.code, 9, 9, 10)
+    agStSlot(g, 9, dst)
+
+dfn agChanAddSlot(g: AGCg, dst: Int, a: Int, b: Int) -> Unit:
+    agLdSlot(g, 9, a)
+    agLdSlot(g, 10, b)
+    aAddReg(g.code, 9, 9, 10)
+    agStSlot(g, 9, dst)
+
+dfn agChanShlImm(g: AGCg, dst: Int, src: Int, sh: Int) -> Unit:
+    agLdSlot(g, 9, src)
+    aLslImm(g.code, 9, 9, sh)
+    agStSlot(g, 9, dst)
+
+dfn agChanLdField(g: AGCg, dst: Int, base: Int, off: Int) -> Unit:
+    agLdSlot(g, 9, base)
+    aLdrImm(g.code, 9, 9, off)
+    agStSlot(g, 9, dst)
+
+dfn agChanStField(g: AGCg, src: Int, base: Int, off: Int) -> Unit:
+    agLdSlot(g, 9, base)
+    agLdSlot(g, 10, src)
+    aStrImm(g.code, 10, 9, off)
+
+dfn agChanStImm(g: AGCg, base: Int, off: Int, v: Int) -> Unit:
+    agLdSlot(g, 9, base)
+    aMovImm(g.code, 10, v)
+    aStrImm(g.code, 10, 9, off)
+
+dfn agChanLoadCur(g: AGCg, dst: Int) -> Unit:
+    agTkCell(g, 9, TKC_CUR)
+    aLdrImm(g.code, 10, 9, 0)
+    agStSlot(g, 10, dst)
+
+dfn agChanNwaitAdd(g: AGCg, delta: Int) -> Unit:
+    agTkCell(g, 9, TKC_NWAIT)
+    aLdrImm(g.code, 10, 9, 0)
+    if delta >= 0:
+        aAddImm(g.code, 10, 10, delta)
+    else:
+        aSubImm(g.code, 10, 10, 0 - delta)
+    aStrImm(g.code, 10, 9, 0)
+
+dfn agChanTaskOff(field: Int) -> Int:
+    if field == RTC_TF_STATE:
+        return TK_OFF_STATE
+    if field == RTC_TF_SELWAKE:
+        return TK_OFF_SELWAKE
+    if field == RTC_TF_CANCEL:
+        return TK_OFF_CANCEL
+    return TK_OFF_JOINER
+
+dfn agChanTaskLoad(g: AGCg, dst: Int, task: Int, field: Int) -> Unit:
+    agLdSlot(g, 9, task)
+    aLdrImm(g.code, 9, 9, agChanTaskOff(field))
+    agStSlot(g, 9, dst)
+
+dfn agChanTaskStore(g: AGCg, src: Int, task: Int, field: Int) -> Unit:
+    agLdSlot(g, 9, task)
+    agLdSlot(g, 10, src)
+    aStrImm(g.code, 10, 9, agChanTaskOff(field))
+
+dfn agChanTaskStoreImm(g: AGCg, task: Int, field: Int, v: Int) -> Unit:
+    agLdSlot(g, 9, task)
+    aMovImm(g.code, 10, v)
+    aStrImm(g.code, 10, 9, agChanTaskOff(field))
+
+dfn agChanEnq(g: AGCg, slot: Int) -> Unit:
+    agLdSlot(g, 0, slot)
+    agEmitBl(g, g.code, g.rtTkEnq)
+
+dfn agChanPanicClosed(g: AGCg) -> Unit:
+    agAddrRo(g, 0, agStrLit(g, RT_PANIC_SEND_CLOSED))
+    aLdrImm(g.code, 1, 0, 0)
+    aAddImm(g.code, 0, 0, 8)
+    agEmitBl(g, g.code, g.rtPanicRt)
+
+dfn agChanOps(g: AGCg) -> SlotOps:
+    let inArg = dfn(a: Int, b: Int) -> Unit = agChanArg(g, a, b)
+    let enter = dfn(n: Int) -> Unit = agChanEnter(g, n)
+    let leave = dfn() -> Unit = agChanLeave(g)
+    let retSlot = dfn(s: Int) -> Unit = agChanRetSlot(g, s)
+    let retImm = dfn(v: Int) -> Unit = agChanRetImm(g, v)
+    let newLab = dfn() -> Int = agLab(g)
+    let setLab = dfn(l: Int) -> Unit = agSet(g, l)
+    let jump = dfn(l: Int) -> Unit = agEmitB(g, g.code, l)
+    let jz = dfn(s: Int, l: Int) -> Unit = agChanJz(g, s, l)
+    let jnz = dfn(s: Int, l: Int) -> Unit = agChanJnz(g, s, l)
+    let jcc = dfn(a: Int, op: Int, b: Int, l: Int) -> Unit = agChanJcc(g, a, op, b, l)
+    let jccImm = dfn(s: Int, op: Int, v: Int, l: Int) -> Unit = agChanJccImm(g, s, op, v, l)
+    let setImm = dfn(d: Int, v: Int) -> Unit = agChanSetImm(g, d, v)
+    let movSlot = dfn(d: Int, s: Int) -> Unit = agChanMov(g, d, s)
+    let addImm = dfn(d: Int, s: Int, v: Int) -> Unit = agChanAddImm(g, d, s, v)
+    let subImm = dfn(d: Int, s: Int, v: Int) -> Unit = agChanSubImm(g, d, s, v)
+    let addSlot = dfn(d: Int, a: Int, b: Int) -> Unit = agChanAddSlot(g, d, a, b)
+    let shlImm = dfn(d: Int, s: Int, v: Int) -> Unit = agChanShlImm(g, d, s, v)
+    let ldField = dfn(d: Int, b: Int, off: Int) -> Unit = agChanLdField(g, d, b, off)
+    let stField = dfn(s: Int, b: Int, off: Int) -> Unit = agChanStField(g, s, b, off)
+    let stImm = dfn(b: Int, off: Int, v: Int) -> Unit = agChanStImm(g, b, off, v)
+    let loadCur = dfn(d: Int) -> Unit = agChanLoadCur(g, d)
+    let nwaitAdd = dfn(v: Int) -> Unit = agChanNwaitAdd(g, v)
+    let taskLoad = dfn(d: Int, t: Int, f: Int) -> Unit = agChanTaskLoad(g, d, t, f)
+    let taskStore = dfn(s: Int, t: Int, f: Int) -> Unit = agChanTaskStore(g, s, t, f)
+    let taskStoreImm = dfn(t: Int, f: Int, v: Int) -> Unit = agChanTaskStoreImm(g, t, f, v)
+    let callCurInit = dfn() -> Unit = agEmitBl(g, g.code, g.rtTkCurInit)
+    let callSched = dfn() -> Unit = agEmitBl(g, g.code, g.rtTkSched)
+    let callYield = dfn() -> Unit = agEmitBl(g, g.code, g.rtTkYield)
+    let callEnq = dfn(s: Int) -> Unit = agChanEnq(g, s)
+    let panicClosed = dfn() -> Unit = agChanPanicClosed(g)
+    return SlotOps(inArg, enter, leave, retSlot, retImm, newLab, setLab, jump, jz, jnz, jcc, jccImm, setImm, movSlot, addImm, subImm, addSlot, shlImm, ldField, stField, stImm, loadCur, nwaitAdd, taskLoad, taskStore, taskStoreImm, callCurInit, callSched, callYield, callEnq, panicClosed)
+
+
+dfn agEmitRtChan(g: AGCg) -> Unit:
+    var x = g.code
+    agSet(g, g.rtChNew)
+    aMovReg(x, 19, 0)
+    var lcwFail = agLab(g)
+    var lcwCap1 = agLab(g)
+    var lcwOk = agLab(g)
+    aMovImm(x, 9, 16777216)
+    aCmpReg(x, 19, 9)
+    agEmitBcond(g, x, 8, lcwFail)
+    aCmpImm(x, 19, 0)
+    agEmitBcond(g, x, 0, lcwCap1)
+    aMovReg(x, 20, 19)
+    agEmitB(g, x, lcwOk)
+    agSet(g, lcwCap1)
+    aMovImm(x, 20, 1)
+    agSet(g, lcwOk)
+    aMovImm(x, 9, 8)
+    aMul(x, 1, 20, 9)
+    aAddImm(x, 1, 1, 4096)
+    aMovImm(x, 0, 0)
+    aMovImm(x, 2, 3)
+    aMovImm(x, 3, 34)
+    aMovImm(x, 4, -1)
+    aMovImm(x, 5, 0)
+    aMovImm(x, 8, 222)
+    aSvc(x)
+    aCmpImm(x, 0, 0)
+    agEmitBcond(g, x, 11, lcwFail)
+    aStrImm(x, 19, 0, CH_CAP)
+    aAddImm(x, 9, 0, 4096)
+    aStrImm(x, 9, 0, CH_BUF)
+    aRet(x)
+    agSet(g, lcwFail)
+    agAddrRo(g, 0, agStrLit(g, RT_PANIC_CHANNEL_ALLOC))
+    aLdrImm(x, 1, 0, 0)
+    aAddImm(x, 0, 0, 8)
+    agEmitBl(g, x, g.rtPanicRt)
+    aRet(x)
+    agSet(g, g.rtChSend)
+    rtChSendBody(agChanOps(g))
+    agSet(g, g.rtChRecv)
+    rtChRecvBody(agChanOps(g))
+    agSet(g, g.rtChTrySend)
+    rtChTrySendBody(agChanOps(g))
+    agSet(g, g.rtChTryRecv)
+    rtChTryRecvBody(agChanOps(g))
+    agSet(g, g.rtChClose)
+    rtChCloseBody(agChanOps(g))
+    agSet(g, g.rtChIsClosed)
+    rtChIsClosedBody(agChanOps(g))
+    agSet(g, g.rtChSel2)
+    rtChSelectBody(agChanOps(g), 2)
+    agSet(g, g.rtChSel3)
+    rtChSelectBody(agChanOps(g), 3)
+    return

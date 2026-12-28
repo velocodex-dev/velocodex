@@ -1,0 +1,5 @@
+import "modules/publib"
+println(_pub_int())
+println(_PUB_NAME)
+var b = _PubBox(11)
+println(b.v)

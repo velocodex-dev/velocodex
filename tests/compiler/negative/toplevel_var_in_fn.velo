@@ -1,0 +1,9 @@
+// A top-level let/var is an entry-script local, not a global: function bodies
+// do not see it. The rule is documented in design/velocodex.ebnf; const is the
+// global mechanism.
+var g = 1
+
+dfn f() -> Int:
+    return g
+
+println(str(f()))

@@ -1,0 +1,19 @@
+var n = 0
+while n < 3:
+    n = n + 1
+
+for i in 0..<10:
+    if i == 3:
+        continue
+    else if i == 8:
+        break
+    else:
+        n = n + i
+
+match n:
+    case 0:
+        println("zero")
+    case 1:
+        println("one")
+    case _:
+        println("many")

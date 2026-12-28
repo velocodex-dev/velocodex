@@ -1,0 +1,125 @@
+// Velocodex self-host: reader for the deterministic .velosrc sidecar. Records
+// are absolute RVAs and a source position; generated helpers use "-". The
+// nearest record at or before an instruction annotates that instruction, which
+// is exactly how the seed consumes the file.
+
+import "read.velo"
+import "mapread.velo"
+import "../../core/str.velo"
+
+struct SrcFile:
+    ok: Int
+    err: Str
+    textRva: Int
+    textSize: Int
+    haveText: Int
+    rvas: [Int]
+    files: [Str]
+    lines: [Int]
+    cols: [Int]
+
+dfn newSrcFile() -> SrcFile:
+    return SrcFile(0, "", 0, 0, 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0))
+
+dfn srcFail(s: SrcFile, why: Str) -> Unit:
+    s.ok = 0
+    s.err = why
+
+// srcPos splits "path:line:col" at the last two colons, so a Windows drive
+// letter or a colon inside a path is harmless.
+dfn srcPos(loc: Str, s: SrcFile) -> Int:
+    if loc == "-":
+        push(s.files, "-")
+        push(s.lines, 0)
+        push(s.cols, 0)
+        return 1
+    var c2 = len(loc) - 1
+    while c2 >= 0:
+        if loc[c2] == 58:
+            break
+        c2 = c2 - 1
+    if c2 <= 0:
+        return 0
+    var c1 = c2 - 1
+    while c1 >= 0:
+        if loc[c1] == 58:
+            break
+        c1 = c1 - 1
+    if c1 <= 0:
+        return 0
+    // path:line:col -- the positions are decimal, only the RVA is hex.
+    var ln = decInt(slice(loc, c1 + 1, c2))
+    var col = decInt(slice(loc, c2 + 1, len(loc)))
+    if ln < 0 or col < 0:
+        return 0
+    push(s.files, slice(loc, 0, c1))
+    push(s.lines, ln)
+    push(s.cols, col)
+    return 1
+
+dfn srcParse(raw: Str, s: SrcFile) -> Unit:
+    var lineStart = 0
+    var i = 0
+    var first = 1
+    var pending = 0
+    while i <= len(raw):
+        if i == len(raw) or raw[i] == 10:
+            var line = slice(raw, lineStart, i)
+            if len(line) > 0:
+                if line[len(line) - 1] == 13:
+                    line = slice(line, 0, len(line) - 1)
+            if len(line) > 0:
+                var w = mapWords(line)
+                if first == 1:
+                    if len(w) != 2 or w[0] != "velosrc" or w[1] != "1":
+                        srcFail(s, "bad .velosrc header")
+                        return
+                    first = 0
+                else:
+                    if w[0] == "text":
+                        if len(w) != 5 or w[1] != "rva" or w[3] != "size":
+                            srcFail(s, "bad text line")
+                            return
+                        s.textRva = hexNum(w[2])
+                        s.textSize = hexNum(w[4])
+                        if s.textRva < 0 or s.textSize < 0:
+                            srcFail(s, "bad text range")
+                            return
+                        s.haveText = 1
+                    else:
+                        if w[0] == "src":
+                            if len(w) != 3:
+                                srcFail(s, "bad src line")
+                                return
+                            var rva = hexNum(w[1])
+                            if rva < 0:
+                                srcFail(s, "bad src rva")
+                                return
+                            push(s.rvas, rva)
+                            if srcPos(w[2], s) == 0:
+                                srcFail(s, "bad source position")
+                                return
+                        else:
+                            srcFail(s, "unknown .velosrc record")
+                            return
+            lineStart = i + 1
+        i = i + 1
+    if first == 1:
+        srcFail(s, "empty .velosrc")
+        return
+    if s.haveText == 0:
+        srcFail(s, "missing text range")
+        return
+    s.ok = 1
+
+// srcAt returns the index of the nearest record at or before rva, or -1.
+dfn srcAt(s: SrcFile, rva: Int) -> Int:
+    var lo = 0
+    var hi = len(s.rvas)
+    while lo < hi:
+        var mid = (lo + hi) / 2
+        if s.rvas[mid] <= rva:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo - 1

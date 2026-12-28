@@ -1,0 +1,1233 @@
+// Velocodex self-host: expression checking, including the builtin call
+// signatures.
+
+import "../../core/str.velo"
+import "../../core/intr.velo"
+import "../../core/types.velo"
+import "../ast/tags.velo"
+import "../load/astcache.velo"
+import "state.velo"
+import "types.velo"
+import "../tokens.velo"
+
+dfn intrWant(k: Chk, argv: [Int], idx: Int, want: Str, name: Str, line: Int) -> Unit:
+    var at = checkExpr(k, argv[idx])
+    if at == "<error>":
+        return
+    if want == "Ptr" and at == "Int":
+        if nodeTag(k, argv[idx]) == N_INT and k.ast.nx[argv[idx] - 1] == "0":
+            return
+    if at != want:
+        cerr(k, "VLE4001", "@" + name + " argument " + str(idx + 1) + " must be " + want + ", got " + at, line)
+
+dfn intrArity(k: Chk, argv: [Int], n: Int, name: Str, line: Int) -> Bool:
+    if len(argv) != n:
+        cerr(k, "VLE4001", "@" + name + " expects " + str(n) + " argument(s)", line)
+        return false
+    return true
+
+dfn intrManual(k: Chk, id: Int, name: Str, line: Int) -> Unit:
+    if k.inManual > 0:
+        return
+    if intrMemoryAccess(name) and id > 0 and id <= k.ast.nnode:
+        var f = (k.ast.ncol[id - 1] >> 33) & 3
+        // Bit 2: the owning package declares [unlock-memory] in velo.toml,
+        // so its header modules need no CLI flag. Bit 1 + -unlock-memory is
+        // the classic unlocked module/partial-line path.
+        if (f & 2) != 0:
+            return
+        if k.unlockCli == 1 and (f & 1) != 0:
+            return
+    cerr(k, "VLE4901", "@" + name + " may only be used inside [unlock-memory-partial]:, or in an unlock-memory module/block built with -unlock-memory", line)
+
+// taskSpawnFlatCheck validates a @task_spawn argument (ADR-017 Fase B
+// v1): when the argument is @addr(structVar), every struct field must
+// be a flat Int/Float/Bool/Ptr (the bytes are copied into the task
+// arena; managed fields are rejected until deep copy lands), and a
+// literal size argument must match the struct size exactly.
+dfn taskSpawnFlatCheck(k: Chk, argNode: Int, sizeNode: Int, line: Int) -> Unit:
+    var inner = argNode
+    if nodeTag(k, argNode) == N_INTRINSIC and k.ast.nx[argNode - 1] == "addr":
+        var al = nodeList(k, k.ast.na[argNode - 1])
+        if len(al) == 1:
+            inner = al[0]
+    if inner == argNode:
+        return
+    var t = checkExpr(k, inner)
+    var si = syFind(k, t)
+    if si < 0:
+        return
+    var i = k.sym.syo[si]
+    while i < k.sym.syo[si] + k.sym.syc[si]:
+        var ft = k.sym.syt[i]
+        if ft != "Int" and ft != "Float" and ft != "Bool" and ft != "Ptr":
+            cerr(k, "VLE4901", "@task_spawn argument struct field " + k.sym.syf[i] + " has type " + ft + "; task arguments must be flat (Int/Float/Bool/Ptr) in Fase B v1 (ADR-017)", line)
+        i = i + 1
+    if nodeTag(k, sizeNode) == N_INT:
+        var want = 8 * k.sym.syc[si]
+        var lit = k.ast.nx[sizeNode - 1]
+        var got = 0
+        var li = 0
+        while li < len(lit):
+            var lc = chAt(lit, li)
+            if lc != 95:
+                got = got * 10 + (lc - 48)
+            li = li + 1
+        if got != want:
+            cerr(k, "VLE4001", "@task_spawn size argument is " + lit + " but struct " + t + " is " + str(want) + " bytes", line)
+    return
+
+// taskSpawnSafeCheck validates spawn(fn, arg): fn is one-argument
+// dfn(Ptr) -> Unit and arg is a scalar or flat struct (copied into the
+// task arena by the runtime). No unlock block is required.
+dfn taskSpawnSafeCheck(k: Chk, argv: [Int], line: Int) -> Unit:
+    var fnNode = argv[0]
+    if nodeTag(k, fnNode) == N_ID:
+        var fnm = k.ast.nx[fnNode - 1]
+        if varFind(k, fnm) < 0:
+            var fi = fnFindVisible(k, fnm, line, k.ast.nd[fnNode - 1])
+            if fi >= 0:
+                if k.sym.fnc[fi] != 1 or k.sym.fnp[k.sym.fno[fi]] != "Ptr" or k.sym.fnr[fi] != "Unit":
+                    cerr(k, "VLE4001", "spawn function must have type dfn(Ptr) -> Unit", line)
+                checkExpr(k, fnNode)
+            else:
+                cerr(k, "VLE3301", "unknown function " + fnm, line)
+        else:
+            var ft0 = checkExpr(k, fnNode)
+            if not isFnTy(ft0) or len(fnTyParams(ft0)) != 1 or fnTyParams(ft0)[0] != "Ptr" or fnTyRet(ft0) != "Unit":
+                cerr(k, "VLE4001", "spawn function must have type dfn(Ptr) -> Unit, got " + ft0, line)
+    else:
+        var ft = checkExpr(k, fnNode)
+        if not isFnTy(ft) or len(fnTyParams(ft)) != 1 or fnTyParams(ft)[0] != "Ptr" or fnTyRet(ft) != "Unit":
+            cerr(k, "VLE4001", "spawn first argument must be dfn(Ptr) -> Unit, got " + ft, line)
+    var at = checkExpr(k, argv[1])
+    if at == "Int" or at == "Float" or at == "Bool" or at == "Ptr" or at == "<error>":
+        return
+    var si = syFind(k, at)
+    if si < 0:
+        cerr(k, "VLE4001", "spawn second argument must be Int, Float, Bool, Ptr, or a flat struct, got " + at, line)
+        return
+    var i = k.sym.syo[si]
+    while i < k.sym.syo[si] + k.sym.syc[si]:
+        var ft2 = k.sym.syt[i]
+        if ft2 != "Int" and ft2 != "Float" and ft2 != "Bool" and ft2 != "Ptr":
+            cerr(k, "VLE4901", "spawn argument struct field " + k.sym.syf[i] + " has type " + ft2 + "; spawn arguments must be flat (Int/Float/Bool/Ptr)", line)
+        i = i + 1
+    return
+
+// nodeList materializes a linked AST child list (the nn chain starting at
+// head) into a plain [Int]. It lives on its own so the list's allocations
+// are frame-reclaimable: the only escaping work in the callers is diagnostic
+// reporting, which must not poison the argv scratch every call node builds.
+dfn nodeList(k: Chk, head: Int) -> [Int]:
+    var out = make_array(0, 0)
+    var a = head
+    while a != 0:
+        push(out, a)
+        a = k.ast.nn[a - 1]
+    return out
+
+// checkIntrinsic type-checks the implemented intrinsics: @alloc/@free/@realloc
+// need no manual block; the raw accesses are confined to
+// [unlock-memory-partial]:; everything else stays fail-closed VLE4901.
+dfn checkIntrinsic(k: Chk, id: Int) -> Str:
+    var line = nodeLine(k, id)
+    var name = k.ast.nx[id - 1]
+    var argv = nodeList(k, k.ast.na[id - 1])
+    var sp = intrSpec(name)
+    if len(sp) == 0:
+        cerr(k, "VLE4901", "intrinsic @" + name + " is not implemented in the stage-0 compiler yet", line)
+        return "<error>"
+    // The manual-access rule runs before arity, exactly like the hand-written chain
+    // did: a raw access outside [unlock-memory-partial]: reports VLE4901 even when its operand
+    // count is also wrong.
+    if sp[1] == "1":
+        intrManual(k, id, name, line)
+    if name == "call_ptr":
+        if len(argv) < 1:
+            cerr(k, "VLE4001", "@call_ptr expects at least 1 argument(s)", line)
+            return "Int"
+        intrWant(k, argv, 0, "Ptr", name, line)
+        var ci = 1
+        while ci < len(argv):
+            var at = checkExpr(k, argv[ci])
+            if at != "<error>" and at != "Int" and at != "Float" and at != "Bool" and at != "Ptr":
+                cerr(k, "VLE4001", "@call_ptr arguments must be Int, Float, Bool, or Ptr, got " + at, line)
+            ci = ci + 1
+        return "Int"
+    var want = len(sp) - 2
+    if not intrArity(k, argv, want, name, line):
+        return sp[0]
+    var ai = 0
+    while ai < want:
+        if sp[2 + ai] != "*":
+            intrWant(k, argv, ai, sp[2 + ai], name, line)
+        ai = ai + 1
+    if name == "addr":
+        var an = argv[0]
+        var isFn = false
+        if nodeTag(k, an) == N_ID and varFind(k, k.ast.nx[an - 1]) < 0:
+            var afnm = k.ast.nx[an - 1]
+            var aqual = k.ast.nd[an - 1]
+            var afi = fnFindVisible(k, afnm, line, aqual)
+            if afi >= 0:
+                var avis = false
+                if aqual > 0:
+                    avis = privateVisible(k, afnm, nodeLine(k, k.sym.fnid[afi]), line)
+                else:
+                    avis = declVisible(k, nodeLine(k, k.sym.fnid[afi]), line, afnm)
+                if avis:
+                    isFn = true
+        if not isFn:
+            var at2 = checkExpr(k, argv[0])
+            if at2 != "<error>" and at2 != "Str" and at2 != "Ptr" and not isArr(at2) and not isTuple(at2) and syFind(k, at2) < 0 and enFind(k, at2) < 0:
+                cerr(k, "VLE4001", "@addr argument must be a managed value, got " + at2, line)
+    if name == "task_spawn":
+        taskSpawnFlatCheck(k, argv[1], argv[2], line)
+    return sp[0]
+    return "<error>"
+
+dfn checkCallArgs(k: Chk, argv: [Int]) -> Unit:
+    var i = 0
+    while i < len(argv):
+        checkExpr(k, argv[i])
+        i = i + 1
+
+// fnFindVisible picks the first declaration of `name` that is visible at
+// `line`: two modules may export the same name (one plain-imported, one
+// aliased), and first-match lookup would find the hidden aliased one and
+// wrongly reject the call. When nothing is visible it returns the first
+// match so the caller's visibility check produces the diagnostic.
+dfn fnFindVisible(k: Chk, name: Str, line: Int, qual: Int) -> Int:
+    var i = 0
+    var found = 0 - 1
+    while i < k.sym.nfn:
+        if k.sym.fnn[i] == name:
+            if found < 0:
+                found = i
+            var vis = false
+            if qual > 0:
+                vis = privateVisible(k, name, nodeLine(k, k.sym.fnid[i]), line)
+            else:
+                vis = declVisible(k, nodeLine(k, k.sym.fnid[i]), line, name)
+            if vis:
+                return i
+        i = i + 1
+    return found
+
+// lamAddCap records one capture on a lambda node, deduplicated by name. Each
+// lambda has its own prepend-linked list in capName/capTy/capNext (nd stores
+// the 1-based head, 0 = empty), so nested lambdas never interleave slices.
+dfn lamAddCap(k: Chk, node: Int, name: Str, ty: Str, line: Int) -> Unit:
+    var e = k.ast.nd[node - 1]
+    while e != 0:
+        var ei = e - 1
+        if k.ast.capName[ei] == name:
+            return
+        e = k.ast.capNext[ei]
+    astcChkEvCapture(node, name, ty)
+    var ni = len(k.ast.capName)
+    push(k.ast.capName, name)
+    push(k.ast.capTy, ty)
+    push(k.ast.capNext, k.ast.nd[node - 1])
+    k.ast.nd[node - 1] = ni + 1
+    k.ast.ncol[node - 1] = k.ast.ncol[node - 1] + 34359738368
+
+// lamCapture propagates a captured free variable to the target lambda and to
+// every enclosing lambda between the variable's owner and the target, so each
+// nested closure creation can read the value from its own capture slot.
+dfn lamCapture(k: Chk, name: Str, ty: Str, line: Int, vi: Int) -> Unit:
+    if len(k.lamStop) == 0:
+        return
+    var owner = 0 - 1
+    var s = len(k.lamStop) - 1
+    while s >= 0:
+        if vi >= k.lamStop[s]:
+            owner = s
+            break
+        s = s - 1
+    var idx = owner + 1
+    while idx < len(k.lamNodes):
+        lamAddCap(k, k.lamNodes[idx], name, ty, line)
+        idx = idx + 1
+
+dfn checkFnValueCall(k: Chk, fty: Str, id: Int, line: Int) -> Str:
+    if not isFnTy(fty):
+        if fty != "<error>":
+            cerr(k, "VLE4001", "callee is not a function (got " + fty + ")", line)
+        return "<error>"
+    var ps = fnTyParams(fty)
+    var rt = fnTyRet(fty)
+    var argv = nodeList(k, k.ast.nc[id - 1])
+    var n = len(argv)
+    if n != len(ps):
+        cerr(k, "VLE4001", "closure expects " + str(len(ps)) + " argument(s), got " + str(n), line)
+        var ci = 0
+        while ci < n:
+            checkExpr(k, argv[ci])
+            ci = ci + 1
+        return rt
+    var i = 0
+    while i < n:
+        var at = checkExpr(k, argv[i])
+        if at != ps[i] and at != "<error>":
+            cerr(k, "VLE4001", "argument " + str(i + 1) + " of closure must be " + ps[i] + ", got " + at, nodeLine(k, argv[i]))
+        i = i + 1
+    return rt
+
+dfn checkLambda(k: Chk, id: Int) -> Str:
+    var line = nodeLine(k, id)
+    var ret = checkType(k, k.ast.nt[id - 1], line)
+    var ptypes = make_array(0, "")
+    var p = k.ast.na[id - 1]
+    while p != 0:
+        push(ptypes, checkType(k, k.ast.nt[p - 1], nodeLine(k, p)))
+        p = k.ast.nn[p - 1]
+    var oldInfn = k.infn
+    var oldFret = k.fret
+    var oldLoop = k.loopd
+    var outerNv = k.vars.nv
+    k.infn = 1
+    k.fret = ret
+    k.loopd = 0
+    push(k.lamNodes, id)
+    push(k.lamStop, outerNv)
+    pushScope(k)
+    var p2 = k.ast.na[id - 1]
+    var pi = 0
+    while p2 != 0:
+        varDecl(k, k.ast.nx[p2 - 1], ptypes[pi], nodeLine(k, p2))
+        p2 = k.ast.nn[p2 - 1]
+        pi = pi + 1
+    checkBlock(k, k.ast.nc[id - 1])
+    if ret != "Unit":
+        if not blockReturns(k, k.ast.nc[id - 1]):
+            cerr(k, "VLE4001", "closure must return " + ret, line)
+    popScope(k)
+    pop(k.lamNodes)
+    pop(k.lamStop)
+    k.infn = oldInfn
+    k.fret = oldFret
+    k.loopd = oldLoop
+    return fnTyBuild(ptypes, ret)
+
+dfn checkCall(k: Chk, id: Int) -> Str:
+    var line = nodeLine(k, id)
+    var callee = k.ast.na[id - 1]
+    // `Enum.Variant(payload)` is a call whose callee is a member read; the
+    // variant path checks the payload and returns the enum type.
+    if nodeTag(k, callee) == N_FIELD:
+        var fbase0 = k.ast.na[callee - 1]
+        var enumCtor0 = false
+        if fbase0 != 0 and nodeTag(k, fbase0) == N_ID:
+            if enFind(k, k.ast.nx[fbase0 - 1]) >= 0:
+                enumCtor0 = true
+        if enumCtor0:
+            // The arguments belong to the call node, so hand them to the
+            // member node once; the variant path then sees one payload list.
+            k.ast.nc[callee - 1] = k.ast.nc[id - 1]
+            astcChkEvEnumNc(callee, k.ast.nc[id - 1])
+            return checkExpr(k, callee)
+        return checkFnValueCall(k, checkExpr(k, callee), id, line)
+    if nodeTag(k, callee) == N_ID:
+        var vn = k.ast.nx[callee - 1]
+        if (varFind(k, vn) >= 0 or globFind(k, vn) >= 0) and k.ast.nd[callee - 1] == 0:
+            var vty0 = checkExpr(k, callee)
+            if not isFnTy(vty0):
+                if vty0 != "<error>":
+                    cerr(k, "VLE3301", "cannot call " + vn + " as a function (type " + vty0 + ")", line)
+                return "<error>"
+            return checkFnValueCall(k, vty0, id, line)
+    else:
+        return checkFnValueCall(k, checkExpr(k, callee), id, line)
+    var name = k.ast.nx[callee - 1]
+    var argv = nodeList(k, k.ast.nc[id - 1])
+    var n = len(argv)
+    if name == "spawn":
+        if n != 2:
+            cerr(k, "VLE4001", "spawn expects (fn, arg)", line)
+            checkCallArgs(k, argv)
+            return "Ptr"
+        taskSpawnSafeCheck(k, argv, line)
+        return "Ptr"
+    if name == "int":
+        if n != 1:
+            cerr(k, "VLE4001", "int expects exactly one argument", line)
+            return "Int"
+        var a0 = checkExpr(k, argv[0])
+        if a0 != "Int" and a0 != "Bool" and a0 != "Float" and a0 != "Str" and a0 != "<error>" and enFind(k, a0) < 0:
+            cerr(k, "VLE4001", "int requires Int, Float, Bool, Str, or enum", line)
+        return "Int"
+    if name == "str":
+        if n != 1:
+            cerr(k, "VLE4001", "str expects exactly one argument", line)
+            return "Str"
+        var s0 = checkExpr(k, argv[0])
+        if s0 != "Str" and s0 != "Int" and s0 != "Bool" and s0 != "Float" and s0 != "Ptr" and s0 != "<error>" and enFind(k, s0) < 0:
+            cerr(k, "VLE4001", "str requires Str, Int, Float, Bool, Ptr, or enum", line)
+        return "Str"
+    if name == "float":
+        if n != 1:
+            cerr(k, "VLE4001", "float expects exactly one argument", line)
+            return "Float"
+        var f0 = checkExpr(k, argv[0])
+        if f0 != "Int" and f0 != "Float" and f0 != "Str" and f0 != "<error>":
+            cerr(k, "VLE4001", "float requires Int, Float, or Str", line)
+        return "Float"
+    if name == "len":
+        if n != 1:
+            cerr(k, "VLE4001", "len expects exactly one argument", line)
+            return "Int"
+        var l0 = checkExpr(k, argv[0])
+        if l0 != "Str" and not isArr(l0) and l0 != "<error>":
+            cerr(k, "VLE4001", "len requires Str or array", line)
+        return "Int"
+    if name == "push":
+        if n != 2:
+            cerr(k, "VLE4001", "push expects (array, value)", line)
+            return "Unit"
+        var p0 = checkExpr(k, argv[0])
+        var p1 = checkExpr(k, argv[1])
+        if not isArr(p0):
+            if p0 != "<error>":
+                cerr(k, "VLE4001", "push requires an array", line)
+        else:
+            if p1 != elemOf(p0) and p1 != "<error>":
+                cerr(k, "VLE4001", "push value must be " + elemOf(p0), line)
+        return p0
+    if name == "arr_extend" and k.ast.nd[callee - 1] == 0:
+        if n != 3:
+            cerr(k, "VLE4001", "arr_extend expects (array, count, value)", line)
+            checkCallArgs(k, argv)
+            return "Unit"
+        var e0 = checkExpr(k, argv[0])
+        var e1 = checkExpr(k, argv[1])
+        var e2 = checkExpr(k, argv[2])
+        if not isArr(e0):
+            if e0 != "<error>":
+                cerr(k, "VLE4001", "arr_extend requires an array", line)
+        else:
+            if e2 != elemOf(e0) and e2 != "<error>":
+                cerr(k, "VLE4001", "arr_extend value must be " + elemOf(e0), line)
+        if e1 != "Int" and e1 != "<error>":
+            cerr(k, "VLE4001", "arr_extend count must be Int", line)
+        return e0
+    if name == "pop":
+        if n != 1:
+            cerr(k, "VLE4001", "pop expects one array argument", line)
+            return "<error>"
+        var q0 = checkExpr(k, argv[0])
+        if not isArr(q0):
+            cerr(k, "VLE4001", "pop requires an array", line)
+            return "<error>"
+        return elemOf(q0)
+    if name == "slice":
+        if n != 3:
+            cerr(k, "VLE4001", "slice expects (array, start, end)", line)
+            checkCallArgs(k, argv)
+            return "<error>"
+        var w0 = checkExpr(k, argv[0])
+        var w1 = checkExpr(k, argv[1])
+        var w2 = checkExpr(k, argv[2])
+        if w0 != "Str" and not isArr(w0):
+            cerr(k, "VLE4001", "slice requires an array or Str", line)
+            return "<error>"
+        if w1 != "Int" or w2 != "Int":
+            cerr(k, "VLE4001", "slice bounds must be Int", line)
+        return w0
+    if name == "make_array":
+        if n != 2:
+            cerr(k, "VLE4001", "make_array expects (Int, value)", line)
+            checkCallArgs(k, argv)
+            return "<error>"
+        var m0 = checkExpr(k, argv[0])
+        var m1 = checkExpr(k, argv[1])
+        if m0 != "Int" and m0 != "<error>":
+            cerr(k, "VLE4001", "make_array count must be Int", line)
+        if m1 == "Unit" or m1 == "<error>":
+            cerr(k, "VLE4001", "make_array element type is invalid", line)
+            return "<error>"
+        return "[" + m1 + "]"
+    if name == "args":
+        if n != 0:
+            cerr(k, "VLE4001", "args expects no arguments", line)
+        return "[Str]"
+    if name == "str_from_bytes" and k.ast.nd[callee - 1] == 0:
+        if n != 1:
+            cerr(k, "VLE4001", "str_from_bytes expects one [Int] argument", line)
+            return "Str"
+        var b0 = checkExpr(k, argv[0])
+        if b0 != "[Int]" and b0 != "<error>":
+            cerr(k, "VLE4001", "str_from_bytes expects [Int]", line)
+        return "Str"
+    if name == "str_join" and k.ast.nd[callee - 1] == 0:
+        if n != 2:
+            cerr(k, "VLE4001", "str_join expects ([Str], Str) arguments", line)
+            checkCallArgs(k, argv)
+            return "Str"
+        var j0 = checkExpr(k, argv[0])
+        var j1 = checkExpr(k, argv[1])
+        if j0 != "[Str]" and j0 != "<error>":
+            cerr(k, "VLE4001", "str_join expects [Str] parts, got " + j0, line)
+        if j1 != "Str" and j1 != "<error>":
+            cerr(k, "VLE4001", "str_join expects a Str separator, got " + j1, line)
+        return "Str"
+    if name == "str_buf_append" and k.ast.nd[callee - 1] == 0:
+        if n != 2:
+            cerr(k, "VLE4001", "str_buf_append expects ([Int], Str) arguments", line)
+            checkCallArgs(k, argv)
+            return "Unit"
+        var ba0 = checkExpr(k, argv[0])
+        var ba1 = checkExpr(k, argv[1])
+        if ba0 != "[Int]" and ba0 != "<error>":
+            cerr(k, "VLE4001", "str_buf_append expects [Int] buffer, got " + ba0, line)
+        if ba1 != "Str" and ba1 != "<error>":
+            cerr(k, "VLE4001", "str_buf_append expects a Str text, got " + ba1, line)
+        return "Unit"
+    if name == "str_buf_append_byte" and k.ast.nd[callee - 1] == 0:
+        if n != 2:
+            cerr(k, "VLE4001", "str_buf_append_byte expects ([Int], Int) arguments", line)
+            checkCallArgs(k, argv)
+            return "Unit"
+        var bb0 = checkExpr(k, argv[0])
+        var bb1 = checkExpr(k, argv[1])
+        if bb0 != "[Int]" and bb0 != "<error>":
+            cerr(k, "VLE4001", "str_buf_append_byte expects [Int] buffer, got " + bb0, line)
+        if bb1 != "Int" and bb1 != "<error>":
+            cerr(k, "VLE4001", "str_buf_append_byte expects an Int byte, got " + bb1, line)
+        return "Unit"
+    if name == "str_buf_str" and k.ast.nd[callee - 1] == 0:
+        if n != 1:
+            cerr(k, "VLE4001", "str_buf_str expects one [Int] argument", line)
+            return "Str"
+        var bs0 = checkExpr(k, argv[0])
+        if bs0 != "[Int]" and bs0 != "<error>":
+            cerr(k, "VLE4001", "str_buf_str expects [Int]", line)
+        return "Str"
+    if name == "str_split" and k.ast.nd[callee - 1] == 0:
+        if n != 2:
+            cerr(k, "VLE4001", "str_split expects (Str, Str) arguments", line)
+            checkCallArgs(k, argv)
+            return "[Str]"
+        var s0 = checkExpr(k, argv[0])
+        var s1 = checkExpr(k, argv[1])
+        if s0 != "Str" and s0 != "<error>":
+            cerr(k, "VLE4001", "str_split expects Str subject, got " + s0, line)
+        if s1 != "Str" and s1 != "<error>":
+            cerr(k, "VLE4001", "str_split expects a Str separator, got " + s1, line)
+        return "[Str]"
+    if (name == "str_upper" or name == "str_lower") and k.ast.nd[callee - 1] == 0:
+        if n != 1:
+            cerr(k, "VLE4001", name + " expects one Str argument", line)
+            checkCallArgs(k, argv)
+            return "Str"
+        var u0 = checkExpr(k, argv[0])
+        if u0 != "Str" and u0 != "<error>":
+            cerr(k, "VLE4001", name + " expects Str, got " + u0, line)
+        return "Str"
+    if name == "read_file":
+        if n != 1:
+            cerr(k, "VLE4001", "read_file expects one Str argument", line)
+            return "Str"
+        var r0 = checkExpr(k, argv[0])
+        if r0 != "Str" and r0 != "<error>":
+            cerr(k, "VLE4001", "read_file expects one Str argument", line)
+        return "Str"
+    if name == "list_dir":
+        if n != 1:
+            cerr(k, "VLE4001", "list_dir expects one Str argument", line)
+            return "[Str]"
+        var ld0 = checkExpr(k, argv[0])
+        if ld0 != "Str" and ld0 != "<error>":
+            cerr(k, "VLE4001", "list_dir expects one Str argument", line)
+        return "[Str]"
+    if name == "env":
+        if n != 1:
+            cerr(k, "VLE4001", "env expects one Str argument", line)
+            return "Str"
+        var ev0 = checkExpr(k, argv[0])
+        if ev0 != "Str" and ev0 != "<error>":
+            cerr(k, "VLE4001", "env expects one Str argument", line)
+        return "Str"
+    if name == "cwd":
+        if n != 0:
+            cerr(k, "VLE4001", "cwd expects no arguments", line)
+            return "Str"
+        return "Str"
+
+    if name == "run_wait":
+        if n != 1:
+            cerr(k, "VLE4001", "run_wait expects one Str argument", line)
+            return "Int"
+        var q0 = checkExpr(k, argv[0])
+        if q0 != "Str" and q0 != "<error>":
+            cerr(k, "VLE4001", "run_wait expects one Str argument", line)
+        return "Int"
+    if name == "run_wait_max":
+        if n != 2:
+            cerr(k, "VLE4001", "run_wait_max expects (Str, Int)", line)
+            return "Int"
+        var w0 = checkExpr(k, argv[0])
+        if w0 != "Str" and w0 != "<error>":
+            cerr(k, "VLE4001", "run_wait_max expects (Str, Int)", line)
+        var w1 = checkExpr(k, argv[1])
+        if w1 != "Int" and w1 != "<error>":
+            cerr(k, "VLE4001", "run_wait_max expects (Str, Int)", line)
+        return "Int"
+    if name == "remove_file":
+        if n != 1:
+            cerr(k, "VLE4001", "remove_file expects one Str argument", line)
+            return "Bool"
+        var d0 = checkExpr(k, argv[0])
+        if d0 != "Str" and d0 != "<error>":
+            cerr(k, "VLE4001", "remove_file expects one Str argument", line)
+        return "Bool"
+    if name == "rename_file":
+        if n != 2:
+            cerr(k, "VLE4001", "rename_file expects (Str from, Str to)", line)
+            checkCallArgs(k, argv)
+            return "Bool"
+        var rn0 = checkExpr(k, argv[0])
+        var rn1 = checkExpr(k, argv[1])
+        if rn0 != "Str" or rn1 != "Str":
+            cerr(k, "VLE4001", "rename_file expects (Str from, Str to)", line)
+        return "Bool"
+    if name == "file_exists":
+        if n != 1:
+            cerr(k, "VLE4001", "file_exists expects one Str argument", line)
+            return "Bool"
+        var e0 = checkExpr(k, argv[0])
+        if e0 != "Str" and e0 != "<error>":
+            cerr(k, "VLE4001", "file_exists expects one Str argument", line)
+        return "Bool"
+    if name == "write_file":
+        if n != 2:
+            cerr(k, "VLE4001", "write_file expects (Str path, Str content)", line)
+            checkCallArgs(k, argv)
+            return "Unit"
+        var x0 = checkExpr(k, argv[0])
+        var x1 = checkExpr(k, argv[1])
+        if x0 != "Str" or x1 != "Str":
+            cerr(k, "VLE4001", "write_file expects (Str path, Str content)", line)
+        return "Unit"
+    if name == "write_bytes":
+        if n != 2:
+            cerr(k, "VLE4001", "write_bytes expects (Str path, [Int] bytes)", line)
+            checkCallArgs(k, argv)
+            return "Unit"
+        var w0 = checkExpr(k, argv[0])
+        var w1 = checkExpr(k, argv[1])
+        if w0 != "Str":
+            cerr(k, "VLE4001", "write_bytes expects (Str path, [Int] bytes)", line)
+        if w1 != "[Int]" and w1 != "<error>":
+            cerr(k, "VLE4001", "write_bytes expects [Int] bytes", line)
+        return "Unit"
+    if name == "exit":
+        if n != 1:
+            cerr(k, "VLE4001", "exit expects one Int argument", line)
+            return "Unit"
+        var e0 = checkExpr(k, argv[0])
+        if e0 != "Int" and e0 != "<error>":
+            cerr(k, "VLE4001", "exit expects one Int argument", line)
+        return "Unit"
+    if name == "panic":
+        if n != 1:
+            cerr(k, "VLE4001", "panic expects one Str argument", line)
+            return "Unit"
+        var n0 = checkExpr(k, argv[0])
+        if n0 != "Str" and n0 != "<error>":
+            cerr(k, "VLE4001", "panic expects one Str argument", line)
+        return "Unit"
+    if name == "assert":
+        if n != 1:
+            cerr(k, "VLE4001", "assert expects one Bool argument", line)
+            return "Unit"
+        var c0 = checkExpr(k, argv[0])
+        if c0 != "Bool" and c0 != "<error>":
+            cerr(k, "VLE4001", "assert expects one Bool argument", line)
+        return "Unit"
+    if name == "ticks":
+        if n != 0:
+            cerr(k, "VLE4001", "ticks takes no arguments", line)
+        return "Int"
+    if name == "print" or name == "println" or name == "eprint" or name == "eprintln":
+        if n != 1:
+            cerr(k, "VLE4001", name + " expects exactly one argument", line)
+        else:
+            var p0 = checkExpr(k, argv[0])
+            if p0 != "Str" and p0 != "Int" and p0 != "Float" and p0 != "Bool" and p0 != "<error>" and enFind(k, p0) < 0:
+                cerr(k, "VLE4001", name + " requires Str, Int, Float, Bool, or enum", line)
+        return "Unit"
+    if name == "equal" or name == "same":
+        if n != 2:
+            cerr(k, "VLE4001", name + " expects two arguments", line)
+            return "Bool"
+        var ea = checkExpr(k, argv[0])
+        var eb = checkExpr(k, argv[1])
+        if ea != eb:
+            if ea != "<error>" and eb != "<error>":
+                cerr(k, "VLE4001", name + " requires matching operand types", line)
+        if name == "same":
+            if ea != "<error>":
+                if ea != "Str" and ea != "Ptr" and not isArr(ea) and not isTuple(ea) and syFind(k, ea) < 0 and not enumFat(k, enFind(k, ea)):
+                    cerr(k, "VLE4001", "same requires a managed value or Ptr", line)
+        return "Bool"
+    var si = syFind(k, name)
+    if si >= 0:
+        if k.ast.nd[callee - 1] > 0:
+            if not privateVisible(k, name, nodeLine(k, k.sym.syi[si]), line):
+                si = 0 - 1
+        else:
+            if not declVisible(k, nodeLine(k, k.sym.syi[si]), line, name):
+                si = 0 - 1
+    if si >= 0:
+        if n != k.sym.syc[si]:
+            cerr(k, "VLE4001", "struct " + name + " expects " + str(k.sym.syc[si]) + " field value(s), got " + str(n), line)
+            return name
+        var i = 0
+        while i < n:
+            var at = checkExpr(k, argv[i])
+            var want = k.sym.syt[k.sym.syo[si] + i]
+            if at != want and at != "<error>":
+                cerr(k, "VLE4001", "field " + k.sym.syf[k.sym.syo[si] + i] + " must be " + want + ", got " + at, nodeLine(k, argv[i]))
+            i = i + 1
+        return name
+    var fi = fnFindVisible(k, name, line, k.ast.nd[callee - 1])
+    if fi >= 0:
+        if k.ast.nd[callee - 1] > 0:
+            if not privateVisible(k, name, nodeLine(k, k.sym.fnid[fi]), line):
+                fi = 0 - 1
+        else:
+            if not declVisible(k, nodeLine(k, k.sym.fnid[fi]), line, name):
+                fi = 0 - 1
+    if fi < 0:
+        cerr(k, "VLE3301", "unknown function " + name, nodeLine(k, callee))
+        return "<error>"
+    if n != k.sym.fnc[fi]:
+        cerr(k, "VLE4001", name + " expects " + str(k.sym.fnc[fi]) + " argument(s), got " + str(n), line)
+        return k.sym.fnr[fi]
+    // Any argument count is accepted: the x64 backend passes the first six in
+    // registers and the rest on the stack, the ARM64 backend the first eight
+    // in x0-x7 and the rest on the stack. Extern calls use the foreign ABI
+    // marshaler either way.
+    var j = 0
+    while j < n:
+        var want2 = k.sym.fnp[k.sym.fno[fi] + j]
+        var at2 = "Ptr"
+        var rawFn = false
+        if want2 == "Ptr" and nodeTag(k, argv[j]) == N_ID:
+            var fnNm = k.ast.nx[argv[j] - 1]
+            if varFind(k, fnNm) < 0:
+                if fnFindVisible(k, fnNm, nodeLine(k, argv[j]), k.ast.nd[argv[j] - 1]) >= 0:
+                    rawFn = true
+        if not rawFn:
+            at2 = checkExpr(k, argv[j])
+        if at2 != want2 and at2 != "<error>":
+            cerr(k, "VLE4001", "argument " + str(j + 1) + " of " + name + " must be " + want2 + ", got " + at2, nodeLine(k, argv[j]))
+        j = j + 1
+    return k.sym.fnr[fi]
+
+dfn checkMatchExpr(k: Chk, id: Int) -> Str:
+    var line = nodeLine(k, id)
+    var st = checkExpr(k, k.ast.na[id - 1])
+    if st != "Int" and st != "Bool" and st != "Str" and enFind(k, st) < 0:
+        if st != "<error>":
+            cerr(k, "VLE4001", "match currently supports Int, Bool, Str, or enum subjects", line)
+    var subjEi = enFind(k, st)
+    var cover = make_array(0, 0)
+    if subjEi >= 0:
+        cover = make_array(k.sym.envn[subjEi], 0)
+    var sawTrue = 0
+    var sawFalse = 0
+    var wild = false
+    var result = ""
+    var c = k.ast.nb[id - 1]
+    while c != 0:
+        pushScope(k)
+        var pat = k.ast.na[c - 1]
+        var pt = nodeTag(k, pat)
+        var pl = nodeLine(k, pat)
+        if pt == PAT_NAME:
+            wild = true
+            if k.ast.nx[pat - 1] != "_":
+                varDecl(k, k.ast.nx[pat - 1], st, pl)
+        if pt == PAT_LIT:
+            var kd = k.ast.nd[pat - 1]
+            if st == "Int":
+                if kd != 0:
+                    cerr(k, "VLE4001", "Int match case requires an Int literal", pl)
+            if st == "Bool":
+                if kd != 2:
+                    cerr(k, "VLE4001", "Bool match case requires true or false", pl)
+                if k.ast.nb[pat - 1] == 1:
+                    sawTrue = 1
+                else:
+                    sawFalse = 1
+            if st == "Str":
+                if kd != 1:
+                    cerr(k, "VLE4001", "Str match case requires a string literal", pl)
+            if st != "Int" and st != "Bool" and st != "Str":
+                cerr(k, "VLE4001", "literal case does not match subject type", pl)
+        if pt == PAT_RANGE:
+            if k.ast.nb[pat - 1] > k.ast.na[pat - 1]:
+                cerr(k, "VLE2005", "range pattern is empty", pl)
+            if st != "Int":
+                cerr(k, "VLE4001", "range case requires an Int subject", pl)
+        if pt == PAT_QUAL:
+            if subjEi < 0:
+                cerr(k, "VLE4001", "qualified case requires an enum subject", pl)
+            else:
+                var en = k.ast.nx[pat - 1]
+                var vn = k.ast.nt[pat - 1]
+                if en != st:
+                    cerr(k, "VLE4001", "case variant must belong to " + st, pl)
+                var vo = enumOrd(k, subjEi, vn)
+                if vo < 0:
+                    cerr(k, "VLE3302", "enum " + st + " has no variant " + vn, pl)
+                else:
+                    if vo < len(cover):
+                        cover[vo] = 1
+                var pty = enumPayTy(k, subjEi, vo)
+                var bind = k.ast.nd[c - 1]
+                if bind == 0 and pty != "":
+                    cerr(k, "VLE4001", "variant " + st + "." + vn + " carries a " + pty + " payload; bind it with (" + vn + " name)", pl)
+                if bind != 0:
+                    if pty == "":
+                        if vo >= 0:
+                            cerr(k, "VLE4001", "variant " + st + "." + vn + " takes no payload", pl)
+                    else:
+                        varDecl(k, k.ast.nx[bind - 1], pty, nodeLine(k, bind))
+        var body = k.ast.nb[c - 1]
+        var stmt = 0
+        if body != 0:
+            if nodeTag(k, body) == N_BLOCK:
+                stmt = k.ast.na[body - 1]
+            else:
+                stmt = body
+        if stmt == 0 or nodeTag(k, stmt) != N_EXPR:
+            cerr(k, "VLE4001", "match expression case must end in an expression", pl)
+        else:
+            var bt = checkExpr(k, k.ast.na[stmt - 1])
+            if len(result) == 0:
+                result = bt
+            else:
+                if bt != result and bt != "<error>" and result != "<error>":
+                    cerr(k, "VLE4001", "match expression case type mismatch: " + bt + " vs " + result, pl)
+        popScope(k)
+        c = k.ast.nn[c - 1]
+    if not wild:
+        if st == "Int" or st == "Str":
+            cerr(k, "VLE4001", "match over " + st + " requires a case _", line)
+        if st == "Bool":
+            if sawTrue == 0 or sawFalse == 0:
+                cerr(k, "VLE4001", "match over Bool must cover both true and false (or add case _)", line)
+        if subjEi >= 0:
+            var mi = 0
+            while mi < len(cover):
+                if cover[mi] == 0:
+                    cerr(k, "VLE4001", "match over " + st + " does not cover " + k.sym.env[k.sym.eno[subjEi] + mi] + " (add that case or case _)", line)
+                mi = mi + 1
+    k.ast.nt[id - 1] = result
+    astcChkEvMatch(id, result)
+    return result
+
+// Long left-deep chains (1 + 1 + ... with thousands of terms, p.next.next...)
+// fold iteratively in the parser, so the AST spine is unbounded while the
+// nesting limit only guards recursive descent. Recursing down the spine in
+// checkExpr overflowed the compiler stack (segfault near 5,745 terms). The
+// helpers below combine one spine node at a time so a deep spine can be
+// walked iteratively bottom-up, in exactly the order recursion visited it:
+// leftmost base first, then each right operand and node from the bottom.
+// Shallow spines keep the original recursive path (no allocation, no cost
+// on ordinary code); only spines deeper than the gate go iterative.
+const CHK_SPINE_GATE = 64
+
+dfn checkBinCombine(k: Chk, id: Int, lt: Str, rt: Str) -> Str:
+    var bop = k.ast.nd[id - 1]
+    var line = nodeLine(k, id)
+    if bop == T_PLUS:
+        if lt == "Str" and rt == "Str":
+            return "Str"
+        if lt == "Int" and rt == "Int":
+            return "Int"
+        if lt == "Float" and rt == "Float":
+            return "Float"
+        if lt != "<error>" and rt != "<error>":
+            cerr(k, "VLE4001", "+ requires two Int, two Float, or two Str operands", line)
+        return "<error>"
+    if bop == T_MINUS or bop == T_STAR or bop == T_SLASH:
+        if lt == "Int" and rt == "Int":
+            return "Int"
+        if lt == "Float" and rt == "Float":
+            return "Float"
+        if lt != "<error>" and rt != "<error>":
+            cerr(k, "VLE4001", "arithmetic requires two Int or two Float operands", line)
+        return "<error>"
+    if bop == T_PCT:
+        if lt != "Int" or rt != "Int":
+            if lt != "<error>" and rt != "<error>":
+                cerr(k, "VLE4001", "% requires Int operands", line)
+        return "Int"
+    if bop == T_SHL or bop == T_SHR or bop == T_AMP or bop == T_PIPE or bop == T_CARET:
+        if lt != "Int" or rt != "Int":
+            if lt != "<error>" and rt != "<error>":
+                cerr(k, "VLE4001", "bitwise/shift operators require Int operands", line)
+        return "Int"
+    if bop == T_EQ or bop == T_NE or bop == T_LT or bop == T_LE or bop == T_GT or bop == T_GE:
+        if lt != rt:
+            if lt != "<error>" and rt != "<error>":
+                cerr(k, "VLE4001", "comparison requires matching operand types", line)
+        if lt != "Int" and lt != "Bool" and lt != "Str" and lt != "Float" and lt != "<error>" and enFind(k, lt) < 0:
+            cerr(k, "VLE4001", "comparison requires Int, Float, Bool, Str, or enum", line)
+        return "Bool"
+    if bop == T_DOTDOT or bop == T_DOTDOTLT:
+        if lt != "Int" or rt != "Int":
+            if lt != "<error>" and rt != "<error>":
+                cerr(k, "VLE4001", "range endpoints must be Int", line)
+        return "Int"
+    if bop == T_AND or bop == T_OR:
+        if lt != "Bool" or rt != "Bool":
+            if lt != "<error>" and rt != "<error>":
+                cerr(k, "VLE4001", "logical operators require Bool operands", line)
+        return "Bool"
+    cerr(k, "VLE4001", "unsupported binary operator", line)
+    return "<error>"
+
+dfn checkBinSpineDeep(k: Chk, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and nodeTag(k, cur) == N_BIN:
+        n = n + 1
+        if n > CHK_SPINE_GATE:
+            return true
+        cur = k.ast.nb[cur - 1]
+    return false
+
+dfn checkBinSpine(k: Chk, id: Int) -> Str:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and nodeTag(k, cur) == N_BIN:
+        push(spine, cur)
+        cur = k.ast.nb[cur - 1]
+    var lt = checkExpr(k, cur)
+    var i = len(spine) - 1
+    while i >= 0:
+        var node = spine[i]
+        var rt = checkExpr(k, k.ast.nc[node - 1])
+        lt = checkBinCombine(k, node, lt, rt)
+        i = i - 1
+    return lt
+
+dfn checkIndexApply(k: Chk, id: Int, bt: Str, it: Str) -> Str:
+    var line = nodeLine(k, id)
+    var res = "<error>"
+    if bt == "Str":
+        res = "Int"
+    else:
+        if isArr(bt):
+            res = elemOf(bt)
+        else:
+            if bt != "<error>":
+                cerr(k, "VLE4001", "indexing requires an array or Str", line)
+    if it != "Int" and it != "<error>":
+        cerr(k, "VLE4001", "index must be Int", line)
+    return res
+
+// checkFieldApply applies one field read to an already-checked base type.
+// The enum-variant form (Color.Red, base is a type name) is not handled
+// here; it only occurs at the bottom of a spine and goes through the
+// ordinary recursive path for that single node.
+dfn checkFieldApply(k: Chk, id: Int, fb: Str) -> Str:
+    var line = nodeLine(k, id)
+    var fname = k.ast.nx[id - 1]
+    var eib = enFind(k, fb)
+    if eib >= 0:
+        var vb = enumOrd(k, eib, fname)
+        if vb < 0:
+            cerr(k, "VLE3302", "enum " + fb + " has no variant " + fname, line)
+            return "<error>"
+        var ptyb = enumPayTy(k, eib, vb)
+        if ptyb == "":
+            cerr(k, "VLE4001", "variant " + fb + "." + fname + " carries no payload to read", line)
+            return "<error>"
+        return ptyb
+    if isTuple(fb):
+        var tp = tupleTyParts(fb)
+        var tix = decInt(fname)
+        if tix < 0 or tix >= len(tp):
+            cerr(k, "VLE3302", "tuple index out of range", line)
+            return "<error>"
+        return tp[tix]
+    var ft = fieldType(k, fb, fname)
+    if len(ft) > 0:
+        return ft
+    if syFind(k, fb) >= 0:
+        cerr(k, "VLE3302", "struct " + fb + " has no field " + fname, line)
+    else:
+        if fb != "<error>":
+            cerr(k, "VLE3302", "field access requires a struct or tuple", line)
+    return "<error>"
+
+dfn checkPostSpineDeep(k: Chk, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and (nodeTag(k, cur) == N_FIELD or nodeTag(k, cur) == N_INDEX):
+        n = n + 1
+        if n > CHK_SPINE_GATE:
+            return true
+        cur = k.ast.na[cur - 1]
+    return false
+
+dfn checkPostSpine(k: Chk, id: Int) -> Str:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and (nodeTag(k, cur) == N_FIELD or nodeTag(k, cur) == N_INDEX):
+        push(spine, cur)
+        cur = k.ast.na[cur - 1]
+    var i = len(spine) - 1
+    var bt = ""
+    var bottom = spine[i]
+    if nodeTag(k, bottom) == N_FIELD and cur != 0 and nodeTag(k, cur) == N_ID and enFind(k, k.ast.nx[cur - 1]) >= 0:
+        // Enum-variant bottom (Color.Red.next...): one recursive step for
+        // the bottom node only; its base is a name, so depth stays 1.
+        bt = checkExpr(k, bottom)
+        i = i - 1
+    else:
+        bt = checkExpr(k, cur)
+    while i >= 0:
+        var node = spine[i]
+        if nodeTag(k, node) == N_INDEX:
+            var it = checkExpr(k, k.ast.nb[node - 1])
+            bt = checkIndexApply(k, node, bt, it)
+        else:
+            bt = checkFieldApply(k, node, bt)
+        i = i - 1
+    return bt
+
+dfn checkExpr(k: Chk, id: Int) -> Str:
+    if id == 0:
+        return "Unit"
+    var t = nodeTag(k, id)
+    var line = nodeLine(k, id)
+    if t == N_INT:
+        return "Int"
+    if t == N_FLOAT:
+        return "Float"
+    if t == N_STR:
+        return "Str"
+    if t == N_BOOL:
+        return "Bool"
+    if t == N_MATCH:
+        return checkMatchExpr(k, id)
+    if t == N_ID:
+        var name = k.ast.nx[id - 1]
+        // nd == 1 marks a name that arrived as `m.fn`; the parser already
+        // proved it belongs to the aliased module, so the alias-hiding rule
+        // that applies to unqualified names must not undo it here.
+        var qual = k.ast.nd[id - 1]
+        var vi = varFind(k, name)
+        if vi >= 0:
+            var vty = k.vars.vty[vi]
+            if len(k.lamStop) > 0:
+                if vi < k.lamStop[len(k.lamStop) - 1]:
+                    lamCapture(k, name, vty, line, vi)
+            return vty
+        var ci = cnFind(k, name)
+        if ci >= 0:
+            var cvis = false
+            if qual == 1:
+                cvis = privateVisible(k, name, nodeLine(k, k.sym.cnid[ci]), line)
+            else:
+                cvis = declVisible(k, nodeLine(k, k.sym.cnid[ci]), line, name)
+            if cvis:
+                return k.sym.cnt[ci]
+        var gi = globFind(k, name)
+        if gi >= 0:
+            return k.sym.gt[gi]
+        var fvalue = fnFindVisible(k, name, line, qual)
+        if fvalue >= 0:
+            var fvis = false
+            if qual > 0:
+                fvis = privateVisible(k, name, nodeLine(k, k.sym.fnid[fvalue]), line)
+            else:
+                fvis = declVisible(k, nodeLine(k, k.sym.fnid[fvalue]), line, name)
+            if not fvis:
+                fvalue = 0 - 1
+        if fvalue >= 0:
+            var fl = k.ast.nl[id - 1]
+            var fc = k.ast.ncol[id - 1] & 4294967295
+            var fbase = k.sym.fno[fvalue]
+            var fcnt = k.sym.fnc[fvalue]
+            var fpts: [Str] = make_array(0, "")
+            var aph = 0
+            var apt = 0
+            var aah = 0
+            var aat = 0
+            var pj = 0
+            while pj < fcnt:
+                var pty = k.sym.fnp[fbase + pj]
+                push(fpts, pty)
+                var pnm = "a" + str(pj)
+                var pn = nnode(k.ast, N_PARAM, fl, fc)
+                k.ast.nx[pn - 1] = pnm
+                k.ast.nt[pn - 1] = pty
+                if aph == 0:
+                    aph = pn
+                else:
+                    k.ast.nn[apt - 1] = pn
+                apt = pn
+                var an = nnode(k.ast, N_ID, fl, fc)
+                k.ast.nx[an - 1] = pnm
+                if aah == 0:
+                    aah = an
+                else:
+                    k.ast.nn[aat - 1] = an
+                aat = an
+                pj = pj + 1
+            var fnode = nnode(k.ast, N_ID, fl, fc)
+            k.ast.nx[fnode - 1] = name
+            var fcall = nnode(k.ast, N_CALL, fl, fc)
+            k.ast.na[fcall - 1] = fnode
+            k.ast.nc[fcall - 1] = aah
+            k.ast.nd[fcall - 1] = aat
+            var fret = nnode(k.ast, N_RETURN, fl, fc)
+            k.ast.na[fret - 1] = fcall
+            var fblk = nnode(k.ast, N_BLOCK, fl, fc)
+            k.ast.na[fblk - 1] = fret
+            k.ast.nb[fblk - 1] = fret
+            k.ast.nc[fblk - 1] = 1
+            var frt = k.sym.fnr[fvalue]
+            astcChkEvDesugar(id, name, frt, fpts, fl, fc)
+            k.ast.ntag[id - 1] = N_FN
+            k.ast.nx[id - 1] = ""
+            k.ast.nt[id - 1] = frt
+            k.ast.na[id - 1] = aph
+            k.ast.nb[id - 1] = apt
+            k.ast.nc[id - 1] = fblk
+            k.ast.nd[id - 1] = 0
+            k.ast.ncol[id - 1] = k.ast.ncol[id - 1] & 34359738367
+            return fnTyBuild(fpts, frt)
+        var why = "unknown name " + name
+        if k.infn != 0 and nameIn(k.topNames, name):
+            why = why + " (a top-level let/var is an entry-script local and is not visible inside functions; pass it as a parameter or declare it const)"
+        cerr(k, "VLE3301", why, line)
+        return "<error>"
+    if t == N_FN:
+        return checkLambda(k, id)
+    if t == N_UNARY:
+        var op = k.ast.nd[id - 1]
+        var at = checkExpr(k, k.ast.na[id - 1])
+        if op == T_MINUS:
+            if at != "Int" and at != "Float" and at != "<error>":
+                cerr(k, "VLE4001", "unary minus requires Int or Float", line)
+            return at
+        if op == T_NOT:
+            if at != "Bool" and at != "<error>":
+                cerr(k, "VLE4001", "not requires Bool", line)
+            return "Bool"
+        if op == T_TILDE:
+            if at != "Int" and at != "<error>":
+                cerr(k, "VLE4001", "~ requires Int", line)
+            return "Int"
+        cerr(k, "VLE4001", "invalid unary operator", line)
+        return "<error>"
+    if t == N_BIN:
+        if checkBinSpineDeep(k, id):
+            return checkBinSpine(k, id)
+        var lt = checkExpr(k, k.ast.nb[id - 1])
+        var rt = checkExpr(k, k.ast.nc[id - 1])
+        return checkBinCombine(k, id, lt, rt)
+    if t == N_CALL:
+        return checkCall(k, id)
+    if t == N_INDEX:
+        if checkPostSpineDeep(k, id):
+            return checkPostSpine(k, id)
+        var bt = checkExpr(k, k.ast.na[id - 1])
+        var it = checkExpr(k, k.ast.nb[id - 1])
+        return checkIndexApply(k, id, bt, it)
+    if t == N_TUPLE:
+        var tn = k.ast.nb[id - 1]
+        // `()` is the Unit value; a one-element tuple is not a type.
+        if tn == 0:
+            return "Unit"
+        if tn < 2:
+            cerr(k, "VLE4001", "a tuple needs at least two elements", line)
+            return "<error>"
+        var tt = "("
+        var ti = 0
+        var te = k.ast.na[id - 1]
+        while te != 0:
+            var tt0 = checkExpr(k, k.ast.na[te - 1])
+            if ti > 0:
+                tt = tt + ", "
+            tt = tt + tt0
+            ti = ti + 1
+            te = k.ast.nb[te - 1]
+        return tt + ")"
+    if t == N_ARRAY:
+        // Elements must agree on one type; the empty literal carries no type to
+        // infer from, so it stays an error instead of silently becoming [Int].
+        var nel = k.ast.nb[id - 1]
+        if nel == 0:
+            cerr(k, "VLE4001", "cannot infer the element type of an empty array literal", line)
+            return "<error>"
+        var ae = k.ast.na[id - 1]
+        var aety = ""
+        var seen = 0
+        while ae != 0:
+            var at0 = checkExpr(k, k.ast.na[ae - 1])
+            if seen == 0:
+                if at0 != "<error>":
+                    aety = at0
+                    seen = 1
+            else:
+                if at0 != aety and at0 != "<error>":
+                    cerr(k, "VLE4001", "array elements must share one type: " + aety + " and " + at0, nodeLine(k, ae))
+            ae = k.ast.nb[ae - 1]
+        if seen == 0:
+            return "<error>"
+        return "[" + aety + "]"
+    if t == N_FIELD:
+        if checkPostSpineDeep(k, id):
+            return checkPostSpine(k, id)
+        var fb = "<error>"
+        var b = k.ast.na[id - 1]
+        var fname = k.ast.nx[id - 1]
+        // `Color.Red` is not a field read: the base is a type name, so the
+        // member must be one of that enum's variants and the value is its
+        // ordinal. Qualified `m.Color.Red` arrives here as a marked N_ID.
+        if nodeTag(k, b) == N_ID:
+            var bname = k.ast.nx[b - 1]
+            var ei = enFind(k, bname)
+            if ei >= 0:
+                var evis = false
+                if k.ast.nd[b - 1] > 0:
+                    evis = privateVisible(k, bname, nodeLine(k, k.sym.eni[ei]), line)
+                else:
+                    evis = declVisible(k, nodeLine(k, k.sym.eni[ei]), line, bname)
+                if evis:
+                    var ord = enumOrd(k, ei, fname)
+                    if ord < 0:
+                        cerr(k, "VLE3302", "enum " + bname + " has no variant " + fname, line)
+                        return "<error>"
+                    var pty = enumPayTy(k, ei, ord)
+                    var parg = k.ast.nc[id - 1]
+                    if pty == "":
+                        if parg != 0:
+                            cerr(k, "VLE4001", "variant " + bname + "." + fname + " takes no payload", line)
+                            return "<error>"
+                        return bname
+                    if parg == 0 or k.ast.nn[parg - 1] != 0:
+                        cerr(k, "VLE4001", "variant " + bname + "." + fname + " needs exactly one payload", line)
+                        return "<error>"
+                    var aty = checkExpr(k, parg)
+                    if aty != pty and aty != "<error>":
+                        cerr(k, "VLE4001", "payload of " + bname + "." + fname + " must be " + pty + ", got " + aty, line)
+                        return "<error>"
+                    return bname
+        fb = checkExpr(k, b)
+        return checkFieldApply(k, id, fb)
+    if t == N_INTRINSIC:
+        return checkIntrinsic(k, id)
+    cerr(k, "VLE4901", "expression is not implemented in the stage-0 checker yet", line)
+    return "<error>"

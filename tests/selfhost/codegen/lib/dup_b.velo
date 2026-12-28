@@ -1,0 +1,8 @@
+dfn f(x: Int) -> Int:
+    return x + 2
+
+struct Box:
+    value: Int
+
+dfn box(v: Int) -> Box:
+    return Box(v + 1)

@@ -1,0 +1,14 @@
+dfn add5(a: Int, b: Int, c: Int, d: Int, e: Int) -> Int:
+    return ((a + b) + (c + d)) + e
+
+dfn add6(a: Int, b: Int, c: Int, d: Int, e: Int, g: Int) -> Int:
+    return add5(a, b, c, d, e) + g
+
+dfn deep(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int) -> Int:
+    if n <= 0:
+        return add6(a, b, c, d, e, n)
+    return deep(n - 1, b, c, d, e, a)
+
+println(str(add5(1, 2, 3, 4, 5)))
+println(str(add6(1, 2, 3, 4, 5, 6)))
+println(str(deep(4, 1, 2, 3, 4, 5)))

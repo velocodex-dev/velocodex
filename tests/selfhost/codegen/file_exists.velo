@@ -1,0 +1,4 @@
+println(str(file_exists("probe-tmp/definitely-absent")))
+write_file("fixture_exists.txt", "x")
+println(str(file_exists("fixture_exists.txt")))
+println(str(file_exists("probe-tmp/definitely-absent")))

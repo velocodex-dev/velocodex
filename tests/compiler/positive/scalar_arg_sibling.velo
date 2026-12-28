@@ -1,0 +1,7 @@
+dfn f(a: Int, b: Int) -> Int:
+    return a * 10 + b
+
+dfn g(x: Int) -> Int32:
+    return x + 1
+
+println(f(g(4), 7))

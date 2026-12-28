@@ -1,0 +1,76 @@
+// std:set, std:deque, std:heap, std:binary, std:rand, std:map Int variant,
+// and the std:str additions (parse_float, repeat, padding, split_lines).
+import "std:set"
+import "std:deque"
+import "std:heap"
+import "std:binary"
+import "std:rand"
+import "std:str" as st
+import "std:map"
+
+let s = set_new()
+println(set_add(s, 3))
+println(set_add(s, 3))
+println(set_add(s, 7))
+println(set_has(s, 3))
+println(set_has(s, 5))
+println(set_del(s, 3))
+println(set_del(s, 3))
+println(set_size(s))
+println(set_items(s)[0])
+
+let q = dq_new()
+dq_push_back(q, 1)
+dq_push_back(q, 2)
+dq_push_front(q, 0)
+println(dq_size(q))
+println(dq_pop_front(q))
+println(dq_back(q))
+println(dq_pop_back(q))
+println(dq_pop_front(q))
+
+let h = heap_new()
+heap_push(h, 5)
+heap_push(h, 1)
+heap_push(h, 3)
+println(heap_pop(h))
+println(heap_pop(h))
+println(heap_pop(h))
+
+let bs = make_array(0, 0)
+put_u16(bs, 4660)
+put_u32(bs, 2309737967)
+println(get_u16(bs, 0))
+println(get_u32(bs, 2))
+
+let vi = make_array(0, 0)
+put_varint(vi, 300)
+println(get_varint(vi, 0))
+println(varint_next(vi, 0))
+println(zigzag(0 - 3))
+println(unzigzag(zigzag(0 - 3)))
+
+let r = rng_new(42)
+let a = rng_next(r)
+let b = rng_next(r)
+println(a == b)
+println(a != 0)
+println(rng_below(r, 10) < 10)
+
+println(st.parse_float("2.5"))
+println(st.repeat("ab", 3))
+println(st.pad_left("7", 3, "0"))
+println(st.pad_right("7", 3, "."))
+let lines = st.split_lines("a\r\nb\nc")
+println(len(lines))
+println(lines[0])
+println(lines[2])
+
+let m = new_int()
+put_int(m, 10, 100)
+put_int(m, 20, 200)
+put_int(m, 10, 111)
+println(get_int(m, 10, 0))
+println(get_int(m, 99, 0 - 1))
+println(has_int(m, 20))
+println(size_int(m))

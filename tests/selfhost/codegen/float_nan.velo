@@ -1,0 +1,9 @@
+var z = 0.0
+var n = z / z
+println(n == n)
+println(n != n)
+println(n < 1.0)
+println(n <= 1.0)
+println(n > 1.0)
+println(n >= 1.0)
+println(str(n))

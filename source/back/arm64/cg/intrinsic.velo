@@ -1,0 +1,1569 @@
+// linux_arm64 codegen intrinsics (@...) and manual-memory safety checks.
+
+import "../../common/runtime.velo"
+import "state.velo"
+import "types.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../../../core/intr.velo"
+import "../../../core/manual.velo"
+import "../isa.velo"
+
+// agIntrArg evaluates one intrinsic argument and spills it, so a later
+// argument (or the pointer itself) can be evaluated into x0 without
+// clobbering it. Returns the argument type, or "<error>".
+dfn agIntrArg(g: AGCg, f: AGFn, id: Int) -> Str:
+    var t = agExpr(g, f, id)
+    if t == "<error>":
+        return "<error>"
+    aPush16(g.code, 0)
+    return t
+
+// Raw-memory intrinsics (@load_u8 and friends) on linux_arm64. Value
+// convention matches agExpr: the result lands in x0, Floats as bit
+// patterns. Manual-mode safety checks run only for intrinsics in an
+// `unlock-memory` module (checker already enforced -unlock-safety);
+// locked code pays nothing. @alloc blocks carry the LIVE magic at
+// [ptr-16] and the size at [ptr-8] (user ptr = block+16); @free stamps
+// DEAD after checking, so a double free is caught. Blocks <= 127 B are
+// reused through exact-size bins (H_SLOT_BIN_BASE..+127), like the x64
+// free-list; @free pushes with an LL/SC loop and @alloc pops with one.
+dfn agUnlockedNode(g: AGCg, id: Int) -> Bool:
+    return id > 0 and id <= g.ast.nnode and (g.ast.ncol[id - 1] & 25769803776) != 0
+
+dfn agUnlockPtrCheck(g: AGCg, f: AGFn, id: Int) -> Unit:
+    if not agUnlockedNode(g, id):
+        return
+    agEmitCbz(g, g.code, 0, agPnBranch(g, f, g.rtPanicNull))
+
+dfn agUnlockMagicCheck(g: AGCg, f: AGFn, id: Int) -> Unit:
+    if not agUnlockedNode(g, id):
+        return
+    aSubImm(g.code, 2, 0, 16)
+    aLdrImm(g.code, 2, 2, 0)
+    aMovImm(g.code, 3, MAN_MAGIC_LIVE)
+    aCmpReg(g.code, 2, 3)
+    agEmitBcond(g, g.code, 1, agPnBranch(g, f, g.rtPanicFree))
+
+dfn agUnlockMagicStore(g: AGCg, id: Int, magic: Int) -> Unit:
+    if not agUnlockedNode(g, id):
+        return
+    aMovImm(g.code, 3, magic)
+    aSubImm(g.code, 2, 0, 16)
+    aStrImm(g.code, 3, 2, 0)
+
+dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var name = g.ast.nx[id - 1]
+    var argv = agArgv(g, g.ast.na[id - 1])
+    // One signature table for checker and codegen; the per-name emission
+    // below still decides what this backend can actually produce.
+    if not intrKnown(name):
+        agErr(g, "codegen: intrinsic @" + name + " is not implemented yet on linux_arm64", line)
+        return "<error>"
+    if name == "alloc":
+        if len(argv) != 1:
+            agErr(g, "codegen: @alloc expects 1 argument", line)
+            return "<error>"
+        var tn = agIntrArg(g, f, argv[0])
+        if tn == "<error>":
+            return "<error>"
+        agSite(g, f, 5)
+        var lDone = agLab(g)
+        if agUnlockedNode(g, id):
+            var lNoBin = agLab(g)
+            var lPopRetry = agLab(g)
+            aCmpImm(g.code, 0, MAN_BIN_LIMIT)
+            agEmitBcond(g, g.code, 8, lNoBin)
+            agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
+            aLslImm(g.code, 12, 0, 3)
+            aAddReg(g.code, 11, 11, 12)
+            agSet(g, lPopRetry)
+            aLdaxr(g.code, 12, 11)
+            agEmitCbz(g, g.code, 12, lNoBin)
+            aLdrImm(g.code, 13, 12, 8)
+            aStlxr(g.code, 14, 11, 13)
+            agEmitCbnz(g, g.code, 14, lPopRetry)
+            aMovImm(g.code, 13, MAN_MAGIC_LIVE)
+            aStrImm(g.code, 13, 12, 0)
+            aStrImm(g.code, 0, 12, 8)
+            aAddImm(g.code, 0, 12, 16)
+            aPop16(g.code, 1)
+            agEmitB(g, g.code, lDone)
+            agSet(g, lNoBin)
+        aAddImm(g.code, 0, 0, 16)
+        agEmitBl(g, g.code, g.rtBump)
+        if agUnlockedNode(g, id):
+            aMovImm(g.code, 2, MAN_MAGIC_LIVE)
+            aStrImm(g.code, 2, 0, 0)
+        aPop16(g.code, 1)
+        aStrImm(g.code, 1, 0, 8)
+        aAddImm(g.code, 0, 0, 16)
+        agSet(g, lDone)
+        return "Ptr"
+    if name == "free":
+        if len(argv) != 1:
+            agErr(g, "codegen: @free expects 1 argument", line)
+            return "<error>"
+        var tf = agExpr(g, f, argv[0])
+        if tf == "<error>":
+            return "<error>"
+        if agUnlockedNode(g, id):
+            var ldone = agLab(g)
+            var lNoBin = agLab(g)
+            var lRetry = agLab(g)
+            agEmitCbz(g, g.code, 0, ldone)
+            agUnlockMagicCheck(g, f, id)
+            agUnlockMagicStore(g, id, MAN_MAGIC_DEAD)
+            aSubImm(g.code, 10, 0, 16)
+            aLdrImm(g.code, 9, 10, 8)
+            aCmpImm(g.code, 9, MAN_BIN_LIMIT)
+            agEmitBcond(g, g.code, 8, lNoBin)
+            agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
+            aLslImm(g.code, 12, 9, 3)
+            aAddReg(g.code, 11, 11, 12)
+            agSet(g, lRetry)
+            aLdaxr(g.code, 12, 11)
+            aStrImm(g.code, 12, 10, 8)
+            aStlxr(g.code, 13, 11, 10)
+            agEmitCbnz(g, g.code, 13, lRetry)
+            agSet(g, lNoBin)
+            agSet(g, ldone)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "realloc":
+        if len(argv) != 2:
+            agErr(g, "codegen: @realloc expects 2 arguments", line)
+            return "<error>"
+        var tn2 = agIntrArg(g, f, argv[1])
+        if tn2 == "<error>":
+            return "<error>"
+        var tp2 = agExpr(g, f, argv[0])
+        if tp2 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        var lnew = agLab(g)
+        var lhave = agLab(g)
+        var lset = agLab(g)
+        var ltop = agLab(g)
+        var lcopy = agLab(g)
+        agEmitCbz(g, g.code, 0, lnew)
+        if agUnlockedNode(g, id):
+            agUnlockMagicCheck(g, f, id)
+            agUnlockMagicStore(g, id, MAN_MAGIC_DEAD)
+        aLdUn(g.code, 2, 0, 0 - 8)
+        aCmpReg(g.code, 1, 2)
+        agEmitBcond(g, g.code, 9, lhave)
+        agSet(g, lnew)
+        aPush16(g.code, 0)
+        aPush16(g.code, 1)
+        aMovReg(g.code, 0, 1)
+        aAddImm(g.code, 0, 0, 16)
+        agEmitBl(g, g.code, g.rtBump)
+        aMovReg(g.code, 3, 0)
+        aPop16(g.code, 1)
+        aPop16(g.code, 0)
+        if agUnlockedNode(g, id):
+            aMovImm(g.code, 4, MAN_MAGIC_LIVE)
+            aStrImm(g.code, 4, 3, 0)
+        aStrImm(g.code, 1, 3, 8)
+        aAddImm(g.code, 3, 3, 16)
+        agEmitCbz(g, g.code, 0, lset)
+        aLdUn(g.code, 4, 0, 0 - 8)
+        aCmpReg(g.code, 4, 1)
+        agEmitBcond(g, g.code, 13, lcopy)
+        aMovReg(g.code, 4, 1)
+        agSet(g, lcopy)
+        aMovImm(g.code, 5, 0)
+        agSet(g, ltop)
+        aCmpReg(g.code, 5, 4)
+        agEmitBcond(g, g.code, 10, lset)
+        aLdrbReg(g.code, 6, 0, 5)
+        aStrbReg(g.code, 6, 3, 5)
+        aAddImm(g.code, 5, 5, 1)
+        agEmitB(g, g.code, ltop)
+        agSet(g, lset)
+        aMovReg(g.code, 0, 3)
+        agSet(g, lhave)
+        return "Ptr"
+    if name == "load_u64" or name == "load_f64":
+        if len(argv) != 1:
+            agErr(g, "codegen: @" + name + " expects 1 argument", line)
+            return "<error>"
+        var tl = agExpr(g, f, argv[0])
+        if tl == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrImm(g.code, 0, 0, 0)
+        if name == "load_f64":
+            return "Float"
+        return "Int"
+    if name == "load_f32":
+        if len(argv) != 1:
+            agErr(g, "codegen: @load_f32 expects 1 argument", line)
+            return "<error>"
+        var tlf = agExpr(g, f, argv[0])
+        if tlf == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrF32Imm(g.code, 0, 0, 0)
+        aFcvtDfromS(g.code, 0, 0)
+        aFmovF2G(g.code, 0, 0)
+        return "Float"
+    if name == "load_u8":
+        if len(argv) != 1:
+            agErr(g, "codegen: @load_u8 expects 1 argument", line)
+            return "<error>"
+        var tl8 = agExpr(g, f, argv[0])
+        if tl8 == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrbImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "load_u16":
+        if len(argv) != 1:
+            agErr(g, "codegen: @load_u16 expects 1 argument", line)
+            return "<error>"
+        var tl16 = agExpr(g, f, argv[0])
+        if tl16 == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrhImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "load_u32":
+        if len(argv) != 1:
+            agErr(g, "codegen: @load_u32 expects 1 argument", line)
+            return "<error>"
+        var tl32 = agExpr(g, f, argv[0])
+        if tl32 == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrwImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "udiv" or name == "umod":
+        if len(argv) != 2:
+            agErr(g, "codegen: @" + name + " expects 2 arguments", line)
+            return "<error>"
+        var tr = agIntrArg(g, f, argv[1])
+        if tr == "<error>":
+            return "<error>"
+        var tl = agExpr(g, f, argv[0])
+        if tl == "<error>":
+            return "<error>"
+        aMovReg(g.code, 9, 0)
+        aPop16(g.code, 0)
+        agEmitCbz(g, g.code, 0, agPnBranch(g, f, g.rtPanicDiv))
+        if name == "udiv":
+            aUdiv(g.code, 0, 9, 0)
+        else:
+            aUdiv(g.code, 10, 9, 0)
+            aMsub(g.code, 0, 10, 0, 9)
+        return "Int"
+    if name == "load_i8":
+        if len(argv) != 1:
+            agErr(g, "codegen: @load_i8 expects 1 argument", line)
+            return "<error>"
+        var tli8 = agExpr(g, f, argv[0])
+        if tli8 == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrsbImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "load_i16":
+        if len(argv) != 1:
+            agErr(g, "codegen: @load_i16 expects 1 argument", line)
+            return "<error>"
+        var tli16 = agExpr(g, f, argv[0])
+        if tli16 == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrshImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "load_i32":
+        if len(argv) != 1:
+            agErr(g, "codegen: @load_i32 expects 1 argument", line)
+            return "<error>"
+        var tli32 = agExpr(g, f, argv[0])
+        if tli32 == "<error>":
+            return "<error>"
+        agUnlockPtrCheck(g, f, id)
+        aLdrswImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "store_u64" or name == "store_u8" or name == "store_u16" or name == "store_u32" or name == "store_i8" or name == "store_i16" or name == "store_i32" or name == "store_f64":
+        if len(argv) != 2:
+            agErr(g, "codegen: @" + name + " expects 2 arguments", line)
+            return "<error>"
+        var tv = agIntrArg(g, f, argv[1])
+        if tv == "<error>":
+            return "<error>"
+        var tsp = agExpr(g, f, argv[0])
+        if tsp == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agUnlockPtrCheck(g, f, id)
+        if name == "store_u8" or name == "store_i8":
+            aStrbImm(g.code, 1, 0, 0)
+        else if name == "store_u16" or name == "store_i16":
+            aStrhImm(g.code, 1, 0, 0)
+        else if name == "store_u32" or name == "store_i32":
+            aStrwImm(g.code, 1, 0, 0)
+        else:
+            aStrImm(g.code, 1, 0, 0)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "store_f32":
+        if len(argv) != 2:
+            agErr(g, "codegen: @store_f32 expects 2 arguments", line)
+            return "<error>"
+        var tvf = agIntrArg(g, f, argv[1])
+        if tvf == "<error>":
+            return "<error>"
+        var tspf = agExpr(g, f, argv[0])
+        if tspf == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agUnlockPtrCheck(g, f, id)
+        aFmovG2F(g.code, 1, 1)
+        aFcvtSfromD(g.code, 1, 1)
+        aStrF32Imm(g.code, 1, 0, 0)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "memcpy":
+        if len(argv) != 3:
+            agErr(g, "codegen: @memcpy expects 3 arguments", line)
+            return "<error>"
+        var tn3 = agIntrArg(g, f, argv[2])
+        if tn3 == "<error>":
+            return "<error>"
+        var ts3 = agIntrArg(g, f, argv[1])
+        if ts3 == "<error>":
+            return "<error>"
+        var td3 = agExpr(g, f, argv[0])
+        if td3 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        aMovImm(g.code, 3, 0)
+        var lmTop = agLab(g)
+        var lmDone = agLabSet(g, lmTop)
+        aCmpReg(g.code, 3, 2)
+        agEmitBcond(g, g.code, 10, lmDone)
+        aLdrbReg(g.code, 4, 1, 3)
+        aStrbReg(g.code, 4, 0, 3)
+        aAddImm(g.code, 3, 3, 1)
+        agEmitB(g, g.code, lmTop)
+        agSet(g, lmDone)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "memset":
+        if len(argv) != 3:
+            agErr(g, "codegen: @memset expects 3 arguments", line)
+            return "<error>"
+        var tn4 = agIntrArg(g, f, argv[2])
+        if tn4 == "<error>":
+            return "<error>"
+        var tv4 = agIntrArg(g, f, argv[1])
+        if tv4 == "<error>":
+            return "<error>"
+        var tp4 = agExpr(g, f, argv[0])
+        if tp4 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        aMovImm(g.code, 3, 0)
+        var lsTop = agLab(g)
+        var lsDone = agLabSet(g, lsTop)
+        aCmpReg(g.code, 3, 2)
+        agEmitBcond(g, g.code, 10, lsDone)
+        aStrbReg(g.code, 1, 0, 3)
+        aAddImm(g.code, 3, 3, 1)
+        agEmitB(g, g.code, lsTop)
+        agSet(g, lsDone)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "syscall":
+        if len(argv) != 7:
+            agErr(g, "codegen: @syscall expects 7 arguments", line)
+            return "<error>"
+        // argv[0] is the syscall number (x8); argv[1..6] are the Linux
+        // args a1..a6 (x0..x5). Spilled in order, so the pops land a6 in
+        // x5 down to a1 in x0, with the number last into x8.
+        var si = 0
+        while si < 7:
+            var ta = agIntrArg(g, f, argv[si])
+            if ta == "<error>":
+                return "<error>"
+            si = si + 1
+        aPop16(g.code, 5)
+        aPop16(g.code, 4)
+        aPop16(g.code, 3)
+        aPop16(g.code, 2)
+        aPop16(g.code, 1)
+        aPop16(g.code, 0)
+        aPop16(g.code, 8)
+        aSvc(g.code)
+        return "Int"
+    if name == "addr":
+        if len(argv) != 1:
+            agErr(g, "codegen: @addr expects 1 argument", line)
+            return "<error>"
+        var an = argv[0]
+        var fnIdx = 0 - 1
+        if g.ast.ntag[an - 1] == N_ID:
+            var nm2 = g.ast.nx[an - 1]
+            if agLocalFind(f, nm2) < 0 and agConstFind(g, nm2) < 0 and agGlobFind(g, nm2) < 0:
+                fnIdx = agFnFind(g, nm2)
+        if fnIdx >= 0:
+            var at = aAdrp(g.code, 0)
+            var addAt = bcur(g.code)
+            aAddImm(g.code, 0, 0, 0)
+            agPat(g, at, g.fnLab[fnIdx], 5, 0, addAt)
+            return "Ptr"
+        var taddr = agExpr(g, f, an)
+        if taddr == "<error>":
+            return "<error>"
+        // ARM64 struct boxes are array boxes ([len][?][data]); @addr
+        // of a struct must yield the field block (data at box+16) so
+        // the x64 contract (@addr(job)+0 == first field, used by
+        // task_spawn/thread_spawn arg passing) holds identically.
+        // Arrays keep returning the box itself: the ARM64 runtime and the
+        // arm64 suites are written against that, so do not change it to
+        // box+16 without re-validating everything (it broke 6 tests).
+        if stFind(g.st, taddr) >= 0:
+            aLdrImm(g.code, 0, 0, 16)
+        return "Ptr"
+    if name == "write" or name == "read":
+        if len(argv) != 3:
+            agErr(g, "codegen: @" + name + " expects 3 arguments", line)
+            return "<error>"
+        var tn5 = agIntrArg(g, f, argv[2])
+        if tn5 == "<error>":
+            return "<error>"
+        var tb5 = agIntrArg(g, f, argv[1])
+        if tb5 == "<error>":
+            return "<error>"
+        var tf5 = agExpr(g, f, argv[0])
+        if tf5 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        if name == "write":
+            aMovImm(g.code, 8, 64)
+        else:
+            aMovImm(g.code, 8, 63)
+        aSvc(g.code)
+        // Negative errno maps to -1, matching the x64 fd-table result.
+        aCmpImm(g.code, 0, 0)
+        var lrwx = agLab(g)
+        agEmitBcond(g, g.code, 10, lrwx)
+        aMovImm(g.code, 0, 0 - 1)
+        agSet(g, lrwx)
+        return "Int"
+    if name == "open":
+        if len(argv) != 2:
+            agErr(g, "codegen: @open expects 2 arguments", line)
+            return "<error>"
+        var tfl2 = agIntrArg(g, f, argv[1])
+        if tfl2 == "<error>":
+            return "<error>"
+        var tpa = agExpr(g, f, argv[0])
+        if tpa == "<error>":
+            return "<error>"
+        aPush16(g.code, 0)
+        aMovImm(g.code, 0, 4104)
+        agEmitBl(g, g.code, g.rtBump)
+        aMovReg(g.code, 10, 0)
+        aPop16(g.code, 9)
+        aPop16(g.code, 1)
+        aSubImm(g.code, 14, 9, 8)
+        aLdrImm(g.code, 14, 14, 0)
+        aMovImm(g.code, 11, 0)
+        var lcpO = agLab(g)
+        var lokO = agLab(g)
+        var lbadO = agLab(g)
+        var laftO = agLab(g)
+        var ldsvc = agLabSet(g, lcpO)
+        aCmpReg(g.code, 11, 14)
+        agEmitBcond(g, g.code, 10, lokO)
+        aCmpImm(g.code, 11, 4096)
+        agEmitBcond(g, g.code, 10, lbadO)
+        aAddReg(g.code, 12, 9, 11)
+        aLdrbImm(g.code, 13, 12, 0)
+        agEmitCbz(g, g.code, 13, lokO)
+        aAddReg(g.code, 12, 10, 11)
+        aStrbImm(g.code, 13, 12, 0)
+        aAddImm(g.code, 11, 11, 1)
+        agEmitB(g, g.code, lcpO)
+        agSet(g, lokO)
+        aAddReg(g.code, 12, 10, 11)
+        aStrbImm(g.code, 31, 12, 0)
+        aMovImm(g.code, 2, 0)
+        aCmpImm(g.code, 1, 0)
+        agEmitBcond(g, g.code, 0, ldsvc)
+        aCmpImm(g.code, 1, 1)
+        var beq1 = aBcond(g.code, 0)
+        var lwr1 = agLab(g)
+        agPat(g, beq1, lwr1, 1, 0, 0)
+        aCmpImm(g.code, 1, 2)
+        var beq2 = aBcond(g.code, 0)
+        var lwr2 = agLab(g)
+        agPat(g, beq2, lwr2, 1, 0, 0)
+        agEmitB(g, g.code, lbadO)
+        agSet(g, lwr1)
+        aMovImm(g.code, 2, 577)
+        agEmitB(g, g.code, ldsvc)
+        agSet(g, lwr2)
+        aMovImm(g.code, 2, 66)
+        agSet(g, ldsvc)
+        aMovImm(g.code, 0, 0)
+        aSubImm(g.code, 0, 0, 100)
+        aMovReg(g.code, 1, 10)
+        aMovImm(g.code, 3, 420)
+        aMovImm(g.code, 8, 56)
+        aSvc(g.code)
+        aCmpImm(g.code, 0, 0)
+        var lrokO = agLab(g)
+        agEmitBcond(g, g.code, 10, lrokO)
+        agEmitB(g, g.code, lbadO)
+        agSet(g, lrokO)
+        agEmitB(g, g.code, laftO)
+        agSet(g, lbadO)
+        aMovImm(g.code, 0, 0 - 1)
+        agSet(g, laftO)
+        return "Int"
+    if name == "close":
+        if len(argv) != 1:
+            agErr(g, "codegen: @close expects 1 argument", line)
+            return "<error>"
+        var tc3 = agExpr(g, f, argv[0])
+        if tc3 == "<error>":
+            return "<error>"
+        var lbadC = agLab(g)
+        var lokC = agLab(g)
+        var lendC = agLab(g)
+        aCmpImm(g.code, 0, 3)
+        agEmitBcond(g, g.code, 11, lbadC)
+        aMovImm(g.code, 8, 57)
+        aSvc(g.code)
+        aCmpImm(g.code, 0, 0)
+        agEmitBcond(g, g.code, 10, lokC)
+        agEmitB(g, g.code, lbadC)
+        agSet(g, lokC)
+        agEmitB(g, g.code, lendC)
+        agSet(g, lbadC)
+        aMovImm(g.code, 0, 0 - 1)
+        agSet(g, lendC)
+        return "Int"
+    if name == "pipe":
+        if len(argv) != 0:
+            agErr(g, "codegen: @pipe expects 0 arguments", line)
+            return "<error>"
+        agEmitBl(g, g.code, g.rtPipe)
+        return "[Int]"
+    if name == "spawn":
+        if len(argv) != 3:
+            agErr(g, "codegen: @spawn expects 3 arguments", line)
+            return "<error>"
+        var tsp2 = agIntrArg(g, f, argv[2])
+        if tsp2 == "<error>":
+            return "<error>"
+        var tsp1 = agIntrArg(g, f, argv[1])
+        if tsp1 == "<error>":
+            return "<error>"
+        var tsp0 = agExpr(g, f, argv[0])
+        if tsp0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        agEmitBl(g, g.code, g.rtSpawn)
+        return "Int"
+    if name == "wait":
+        if len(argv) != 1:
+            agErr(g, "codegen: @wait expects 1 argument", line)
+            return "<error>"
+        var twt = agExpr(g, f, argv[0])
+        if twt == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtProcWait)
+        return "Int"
+    if name == "exit":
+        if len(argv) != 1:
+            agErr(g, "codegen: @exit expects 1 argument", line)
+            return "<error>"
+        var te = agExpr(g, f, argv[0])
+        if te == "<error>":
+            return "<error>"
+        agEmitB(g, g.code, g.rtExit)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "panic":
+        if len(argv) != 1:
+            agErr(g, "codegen: @panic expects 1 argument", line)
+            return "<error>"
+        var tpan = agExpr(g, f, argv[0])
+        if tpan == "<error>":
+            return "<error>"
+        aLdrImm(g.code, 1, 0, 0)
+        agEmitBl(g, g.code, g.rtPanicUser)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "args":
+        if len(argv) != 0:
+            agErr(g, "codegen: @args expects 0 arguments", line)
+            return "<error>"
+        agSite(g, f, 20)
+        agAddrGlob(g, 0, g.heapIdx + 1)
+        aLdrImm(g.code, 0, 0, 0)
+        return "[Str]"
+    if name == "platform":
+        agAddrRo(g, 0, agStrLit(g, "linux"))
+        return "Str"
+    if name == "exe_path":
+        return agExePath(g, f, line)
+    if name == "wall_ns":
+        aSubImm(g.code, 31, 31, 16)
+        aMovImm(g.code, 0, 0)
+        aAddImm(g.code, 1, 31, 0)
+        aMovImm(g.code, 8, 113)
+        aSvc(g.code)
+        aLdrImm(g.code, 0, 31, 0)
+        aMovImm(g.code, 9, 1000000000)
+        aMul(g.code, 0, 0, 9)
+        aLdrImm(g.code, 1, 31, 8)
+        aAddReg(g.code, 0, 0, 1)
+        aAddImm(g.code, 31, 31, 16)
+        return "Int"
+    if name == "sleep_ms":
+        if len(argv) != 1:
+            agErr(g, "codegen: @sleep_ms expects 1 argument", line)
+            return "<error>"
+        var tsleep = agExpr(g, f, argv[0])
+        if tsleep == "<error>":
+            return "<error>"
+        // Task-aware path (ADR-017): inside a task, block on the
+        // timer list; CUR == 0 keeps the raw nanosleep below. Both paths
+        // must be emitted: the raw one is reached by the cbz, so the task
+        // path branches over it to a join label instead of returning early
+        // (an early return left the cbz target unset and the sleep code
+        // dead, which jumped into the text gap at run time).
+        agTkCell(g, 9, TKC_CUR)
+        aLdrImm(g.code, 10, 9, 0)
+        var lraw = agLab(g)
+        var ljoin = agLab(g)
+        agEmitCbz(g, g.code, 10, lraw)
+        agEmitBl(g, g.code, g.rtTkSleep)
+        aMovImm(g.code, 0, 0)
+        agEmitB(g, g.code, ljoin)
+        agSet(g, lraw)
+        // x0 = ms. Real nanosleep (syscall 101) on a stack timespec;
+        // the kernel writes the unslept remainder back into the same
+        // struct on interruption, so retrying while x0 == -4 sleeps
+        // the full span. Negative durations return immediately.
+        var lretry = agLab(g)
+        var ldone = agLab(g)
+        aCmpImm(g.code, 0, 0)
+        agEmitBcond(g, g.code, 11, ldone)
+        aSubImm(g.code, 31, 31, 16)
+        aMovImm(g.code, 9, 1000)
+        aUdiv(g.code, 2, 0, 9)
+        aMsub(g.code, 3, 2, 9, 0)
+        aMovImm(g.code, 4, 1000000)
+        aMul(g.code, 3, 3, 4)
+        aStrImm(g.code, 2, 31, 0)
+        aStrImm(g.code, 3, 31, 8)
+        agSet(g, lretry)
+        aAddImm(g.code, 0, 31, 0)
+        aMovReg(g.code, 1, 0)
+        aMovImm(g.code, 8, 101)
+        aSvc(g.code)
+        aMovImm(g.code, 9, 4)
+        aSubImm(g.code, 9, 9, 8)
+        aCmpReg(g.code, 0, 9)
+        agEmitBcond(g, g.code, 0, lretry)
+        aAddImm(g.code, 31, 31, 16)
+        agSet(g, ldone)
+        agSet(g, ljoin)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "time_ns":
+        if len(argv) != 0:
+            agErr(g, "codegen: @time_ns expects 0 arguments", line)
+            return "<error>"
+        aSubImm(g.code, 31, 31, 16)
+        aMovImm(g.code, 0, 1)
+        aAddImm(g.code, 1, 31, 0)
+        aMovImm(g.code, 8, 113)
+        aSvc(g.code)
+        aLdrImm(g.code, 0, 31, 0)
+        aMovImm(g.code, 9, 1000000000)
+        aMul(g.code, 0, 0, 9)
+        aLdrImm(g.code, 1, 31, 8)
+        aAddReg(g.code, 0, 0, 1)
+        aAddImm(g.code, 31, 31, 16)
+        return "Int"
+    if name == "rdtsc":
+        if len(argv) != 0:
+            agErr(g, "codegen: @rdtsc expects 0 arguments", line)
+            return "<error>"
+        // CNTVCT_EL0: the counter register @rdtsc reads on ARM64 (x86
+        // reads the TSC). Its frequency is platform-defined
+        // (CNTFRQ_EL0); std:time cycles_hz() calibrates it against
+        // the monotonic clock. This used to fall through to the
+        // time_ms branch and return milliseconds -- not a tick count.
+        bdword(g.code, 0xD53BE040)
+        return "Int"
+    if name == "time_ms":
+        if len(argv) != 0:
+            agErr(g, "codegen: @" + name + " expects 0 arguments", line)
+            return "<error>"
+        aSubImm(g.code, 31, 31, 16)
+        aMovImm(g.code, 0, 1)
+        aAddImm(g.code, 1, 31, 0)
+        aMovImm(g.code, 8, 113)
+        aSvc(g.code)
+        aLdrImm(g.code, 0, 31, 0)
+        aLdrImm(g.code, 1, 31, 8)
+        aAddImm(g.code, 31, 31, 16)
+        aMovImm(g.code, 9, 1000)
+        aMul(g.code, 0, 0, 9)
+        aMovImm(g.code, 9, 1000000)
+        aUdiv(g.code, 1, 1, 9)
+        aAddReg(g.code, 0, 0, 1)
+        return "Int"
+    if name == "fabs":
+        if len(argv) != 1:
+            agErr(g, "codegen: @fabs expects 1 argument", line)
+            return "<error>"
+        var tfa = agExpr(g, f, argv[0])
+        if tfa == "<error>":
+            return "<error>"
+        aMovImm(g.code, 9, 9223372036854775807)
+        aAndReg(g.code, 0, 0, 9)
+        return "Float"
+    if name == "copysign":
+        if len(argv) != 2:
+            agErr(g, "codegen: @copysign expects 2 arguments", line)
+            return "<error>"
+        var tca = agIntrArg(g, f, argv[0])
+        if tca == "<error>":
+            return "<error>"
+        var tcb = agExpr(g, f, argv[1])
+        if tcb == "<error>":
+            return "<error>"
+        aMovImm(g.code, 9, 0 - 9223372036854775807 - 1)
+        aAndReg(g.code, 0, 0, 9)
+        aMovReg(g.code, 10, 0)
+        aPop16(g.code, 0)
+        aMovImm(g.code, 9, 9223372036854775807)
+        aAndReg(g.code, 0, 0, 9)
+        aOrrReg(g.code, 0, 0, 10)
+        return "Float"
+    if name == "sqrt" or name == "floor" or name == "ceil" or name == "trunc":
+        if len(argv) != 1:
+            agErr(g, "codegen: @" + name + " expects 1 argument", line)
+            return "<error>"
+        var tfl = agExpr(g, f, argv[0])
+        if tfl == "<error>":
+            return "<error>"
+        aFmovG2F(g.code, 0, 0)
+        if name == "sqrt":
+            aFsqrt(g.code, 0, 0)
+            aFmovF2G(g.code, 0, 0)
+            return "Float"
+        // floor/ceil/trunc mirror the x64 lowering (convert to int,
+        // adjust, convert back) instead of FRINTM/P/Z: FCVTZS is in the
+        // baseline VSIL decoder, and the |x| >= 2^63 / NaN bail matches
+        // x64 bit for bit (the operand returns unchanged).
+        var lfdone = agLab(g)
+        aMovReg(g.code, 9, 0)
+        aMovReg(g.code, 10, 9)
+        aMovImm(g.code, 11, 9223372036854775807)
+        aAndReg(g.code, 10, 10, 11)
+        aFmovG2F(g.code, 1, 10)
+        aMovImm(g.code, 10, 4890909195324359000)  // double bits of 2^63
+        aFmovG2F(g.code, 2, 10)
+        aFcmp(g.code, 1, 2)
+        agEmitBcond(g, g.code, 6, lfdone)
+        agEmitBcond(g, g.code, 2, lfdone)
+        aFcvtzs(g.code, 0, 0)
+        if name == "trunc":
+            aScvtf(g.code, 0, 0)
+            aFmovF2G(g.code, 0, 0)
+            agEmitB(g, g.code, lfdone)
+        else:
+            aScvtf(g.code, 0, 0)
+            aFmovG2F(g.code, 1, 9)
+            aFcmp(g.code, 0, 1)
+            var lfadj = agLab(g)
+            var lffin = agLab(g)
+            if name == "floor":
+                agEmitBcond(g, g.code, 12, lfadj)
+            else:
+                agEmitBcond(g, g.code, 11, lfadj)
+            agEmitB(g, g.code, lffin)
+            agSet(g, lfadj)
+            if name == "floor":
+                aSubImm(g.code, 0, 0, 1)
+            else:
+                aAddImm(g.code, 0, 0, 1)
+            agSet(g, lffin)
+            aScvtf(g.code, 0, 0)
+            aFmovF2G(g.code, 0, 0)
+        agSet(g, lfdone)
+        return "Float"
+    if name == "simd_add_f64" or name == "simd_mul_f64" or name == "simd_dot_f64" or name == "simd_sum_f64" or name == "sse_add_f64" or name == "sse_mul_f64" or name == "sse_dot_f64" or name == "sse_sum_f64":
+        var is_add = name == "simd_add_f64" or name == "sse_add_f64"
+        var is_mul = name == "simd_mul_f64" or name == "sse_mul_f64"
+        var is_dot = name == "simd_dot_f64" or name == "sse_dot_f64"
+        // The scalar double loops below are the portable semantics both
+        // simd_* and sse_* share on ARM64 (no NEON 2-double path is emitted).
+        if is_add or is_mul:
+            if len(argv) != 4:
+                agErr(g, "codegen: @" + name + " expects 4 arguments", line)
+                return "<error>"
+            var tn = agIntrArg(g, f, argv[3])
+            var tb = agIntrArg(g, f, argv[2])
+            var ta = agIntrArg(g, f, argv[1])
+            var td = agExpr(g, f, argv[0])
+            if td == "<error>" or ta == "<error>" or tb == "<error>" or tn == "<error>":
+                return "<error>"
+            aPop16(g.code, 1)
+            aPop16(g.code, 2)
+            aPop16(g.code, 3)
+            // x0=dst, x1=a, x2=b, x3=n; x5/x6/x7 walk the three buffers.
+            aMovReg(g.code, 7, 0)
+            aMovReg(g.code, 5, 1)
+            aMovReg(g.code, 6, 2)
+            aMovImm(g.code, 4, 0)
+            var lsmTop = agLab(g)
+            agSet(g, lsmTop)
+            aCmpReg(g.code, 4, 3)
+            var lsmDone = agLab(g)
+            agEmitBcond(g, g.code, 10, lsmDone)
+            aLdrImm(g.code, 9, 5, 0)
+            aFmovG2F(g.code, 0, 9)
+            aLdrImm(g.code, 10, 6, 0)
+            aFmovG2F(g.code, 1, 10)
+            if is_add:
+                aFadd(g.code, 0, 0, 1)
+            else:
+                aFmul(g.code, 0, 0, 1)
+            aFmovF2G(g.code, 9, 0)
+            aStrImm(g.code, 9, 7, 0)
+            aAddImm(g.code, 5, 5, 8)
+            aAddImm(g.code, 6, 6, 8)
+            aAddImm(g.code, 7, 7, 8)
+            aAddImm(g.code, 4, 4, 1)
+            agEmitB(g, g.code, lsmTop)
+            agSet(g, lsmDone)
+            aMovImm(g.code, 0, 0)
+            return "Unit"
+        if is_dot:
+            if len(argv) != 3:
+                agErr(g, "codegen: @" + name + " expects 3 arguments", line)
+                return "<error>"
+            var tn2 = agIntrArg(g, f, argv[2])
+            var tb2 = agIntrArg(g, f, argv[1])
+            var ta2 = agExpr(g, f, argv[0])
+            if ta2 == "<error>" or tb2 == "<error>" or tn2 == "<error>":
+                return "<error>"
+            aPop16(g.code, 1)
+            aPop16(g.code, 2)
+            // x0=a, x1=b, x2=n; x5/x6 walk the two buffers, d0 accumulates.
+            aMovReg(g.code, 5, 0)
+            aMovReg(g.code, 6, 1)
+            aMovImm(g.code, 4, 0)
+            aFmovG2F(g.code, 0, 31)
+            var lsdTop = agLab(g)
+            agSet(g, lsdTop)
+            aCmpReg(g.code, 4, 2)
+            var lsdDone = agLab(g)
+            agEmitBcond(g, g.code, 10, lsdDone)
+            aLdrImm(g.code, 9, 5, 0)
+            aFmovG2F(g.code, 1, 9)
+            aLdrImm(g.code, 10, 6, 0)
+            aFmovG2F(g.code, 2, 10)
+            aFmul(g.code, 1, 1, 2)
+            aFadd(g.code, 0, 0, 1)
+            aAddImm(g.code, 5, 5, 8)
+            aAddImm(g.code, 6, 6, 8)
+            aAddImm(g.code, 4, 4, 1)
+            agEmitB(g, g.code, lsdTop)
+            agSet(g, lsdDone)
+            aFmovF2G(g.code, 0, 0)
+            return "Float"
+        if len(argv) != 2:
+            agErr(g, "codegen: @" + name + " expects 2 arguments", line)
+            return "<error>"
+        var tn3 = agIntrArg(g, f, argv[1])
+        var tp3 = agExpr(g, f, argv[0])
+        if tp3 == "<error>" or tn3 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        // x0=p, x1=n; x5 walks the buffer, d0 accumulates.
+        aMovReg(g.code, 5, 0)
+        aMovImm(g.code, 4, 0)
+        aFmovG2F(g.code, 0, 31)
+        var lssTop = agLab(g)
+        agSet(g, lssTop)
+        aCmpReg(g.code, 4, 1)
+        var lssDone = agLab(g)
+        agEmitBcond(g, g.code, 10, lssDone)
+        aLdrImm(g.code, 9, 5, 0)
+        aFmovG2F(g.code, 1, 9)
+        aFadd(g.code, 0, 0, 1)
+        aAddImm(g.code, 5, 5, 8)
+        aAddImm(g.code, 4, 4, 1)
+        agEmitB(g, g.code, lssTop)
+        agSet(g, lssDone)
+        aFmovF2G(g.code, 0, 0)
+        return "Float"
+    if name == "fround":
+        if len(argv) != 1:
+            agErr(g, "codegen: @fround expects 1 argument", line)
+            return "<error>"
+        var tfr = agExpr(g, f, argv[0])
+        if tfr == "<error>":
+            return "<error>"
+        aFmovG2F(g.code, 0, 0)
+        aFcvtSfromD(g.code, 0, 0)
+        aFcvtDfromS(g.code, 0, 0)
+        aFmovF2G(g.code, 0, 0)
+        return "Float"
+    if name == "fbits":
+        if len(argv) != 1:
+            agErr(g, "codegen: @fbits expects 1 argument", line)
+            return "<error>"
+        var tfb = agExpr(g, f, argv[0])
+        if tfb == "<error>":
+            return "<error>"
+        return "Int"
+    if name == "ffrombits":
+        if len(argv) != 1:
+            agErr(g, "codegen: @ffrombits expects 1 argument", line)
+            return "<error>"
+        var tff = agExpr(g, f, argv[0])
+        if tff == "<error>":
+            return "<error>"
+        return "Float"
+    if name == "atomic_add":
+        if len(argv) != 2:
+            agErr(g, "codegen: @atomic_add expects 2 arguments", line)
+            return "<error>"
+        var tav = agIntrArg(g, f, argv[1])
+        if tav == "<error>":
+            return "<error>"
+        var tap = agExpr(g, f, argv[0])
+        if tap == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        var laTop = agMark(g)
+        aLdaxr(g.code, 2, 0)
+        aAddReg(g.code, 3, 2, 1)
+        aStlxr(g.code, 4, 0, 3)
+        agEmitCbnz(g, g.code, 4, laTop)
+        aMovReg(g.code, 0, 2)
+        return "Int"
+    if name == "cas":
+        if len(argv) != 3:
+            agErr(g, "codegen: @cas expects 3 arguments", line)
+            return "<error>"
+        var tds = agIntrArg(g, f, argv[2])
+        if tds == "<error>":
+            return "<error>"
+        var tes = agIntrArg(g, f, argv[1])
+        if tes == "<error>":
+            return "<error>"
+        var tps = agExpr(g, f, argv[0])
+        if tps == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        var lcTop = agLab(g)
+        var lcFail = agLab(g)
+        var lcDone = agLabSet(g, lcTop)
+        aLdaxr(g.code, 3, 0)
+        aCmpReg(g.code, 3, 1)
+        agEmitBcond(g, g.code, 1, lcFail)
+        aStlxr(g.code, 4, 0, 2)
+        agEmitCbnz(g, g.code, 4, lcTop)
+        aMovImm(g.code, 0, 1)
+        agEmitB(g, g.code, lcDone)
+        agSet(g, lcFail)
+        aMovImm(g.code, 0, 0)
+        agSet(g, lcDone)
+        return "Bool"
+    if name == "fence":
+        if len(argv) != 0:
+            agErr(g, "codegen: @fence expects 0 arguments", line)
+            return "<error>"
+        aDmbIsh(g.code)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "str_ptr":
+        if len(argv) != 1:
+            agErr(g, "codegen: @str_ptr expects 1 argument", line)
+            return "<error>"
+        var tsp2 = agExpr(g, f, argv[0])
+        if tsp2 == "<error>":
+            return "<error>"
+        aAddImm(g.code, 0, 0, 8)
+        return "Ptr"
+    if name == "str_len":
+        if len(argv) != 1:
+            agErr(g, "codegen: @str_len expects 1 argument", line)
+            return "<error>"
+        var tsl = agExpr(g, f, argv[0])
+        if tsl == "<error>":
+            return "<error>"
+        aLdrImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "pbits":
+        if len(argv) != 1:
+            agErr(g, "codegen: @pbits expects 1 argument", line)
+            return "<error>"
+        var tpb = agExpr(g, f, argv[0])
+        if tpb == "<error>":
+            return "<error>"
+        return "Int"
+    if name == "pfrombits":
+        if len(argv) != 1:
+            agErr(g, "codegen: @pfrombits expects 1 argument", line)
+            return "<error>"
+        var tpf = agExpr(g, f, argv[0])
+        if tpf == "<error>":
+            return "<error>"
+        return "Ptr"
+    if name == "thread_spawn":
+        if len(argv) != 2:
+            agErr(g, "codegen: @thread_spawn expects 2 arguments", line)
+            return "<error>"
+        var tpar = agIntrArg(g, f, argv[1])
+        if tpar == "<error>":
+            return "<error>"
+        var tst = agExpr(g, f, argv[0])
+        if tst == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtThreadSpawn)
+        return "Ptr"
+    if name == "thread_join":
+        if len(argv) != 1:
+            agErr(g, "codegen: @thread_join expects 1 argument", line)
+            return "<error>"
+        var tjn = agExpr(g, f, argv[0])
+        if tjn == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtThreadJoin)
+        return "Unit"
+    if name == "task_spawn":
+        if len(argv) != 3:
+            agErr(g, "codegen: @task_spawn expects 3 arguments", line)
+            return "<error>"
+        var tka2 = agIntrArg(g, f, argv[2])
+        if tka2 == "<error>":
+            return "<error>"
+        var tka1 = agIntrArg(g, f, argv[1])
+        if tka1 == "<error>":
+            return "<error>"
+        var tke0 = agExpr(g, f, argv[0])
+        if tke0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        agEmitBl(g, g.code, g.rtTkSpawn)
+        return "Ptr"
+    if name == "task_join":
+        if len(argv) != 1:
+            agErr(g, "codegen: @task_join expects 1 argument", line)
+            return "<error>"
+        var tkj = agExpr(g, f, argv[0])
+        if tkj == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtTkJoin)
+        return "Unit"
+    if name == "task_yield":
+        if len(argv) != 0:
+            agErr(g, "codegen: @task_yield expects 0 arguments", line)
+            return "<error>"
+        agEmitBl(g, g.code, g.rtTkYield)
+        return "Unit"
+    if name == "task_cancel":
+        if len(argv) != 1:
+            agErr(g, "codegen: @task_cancel expects 1 argument", line)
+            return "<error>"
+        var tkc = agExpr(g, f, argv[0])
+        if tkc == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtTkCancel)
+        return "Bool"
+    if name == "chan_new":
+        if len(argv) != 1:
+            agErr(g, "codegen: @chan_new expects 1 argument", line)
+            return "<error>"
+        var tcn = agExpr(g, f, argv[0])
+        if tcn == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtChNew)
+        return "Ptr"
+    if name == "chan_send":
+        if len(argv) != 2:
+            agErr(g, "codegen: @chan_send expects 2 arguments", line)
+            return "<error>"
+        var tcse1 = agIntrArg(g, f, argv[1])
+        if tcse1 == "<error>":
+            return "<error>"
+        var tcse0 = agExpr(g, f, argv[0])
+        if tcse0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtChSend)
+        return "Unit"
+    if name == "chan_recv":
+        if len(argv) != 1:
+            agErr(g, "codegen: @chan_recv expects 1 argument", line)
+            return "<error>"
+        var tcr = agExpr(g, f, argv[0])
+        if tcr == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtChRecv)
+        return "Int"
+    if name == "chan_try_send":
+        if len(argv) != 2:
+            agErr(g, "codegen: @chan_try_send expects 2 arguments", line)
+            return "<error>"
+        var tct1 = agIntrArg(g, f, argv[1])
+        if tct1 == "<error>":
+            return "<error>"
+        var tct0 = agExpr(g, f, argv[0])
+        if tct0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtChTrySend)
+        return "Bool"
+    if name == "chan_try_recv":
+        if len(argv) != 2:
+            agErr(g, "codegen: @chan_try_recv expects 2 arguments", line)
+            return "<error>"
+        var tcu1 = agIntrArg(g, f, argv[1])
+        if tcu1 == "<error>":
+            return "<error>"
+        var tcu0 = agExpr(g, f, argv[0])
+        if tcu0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtChTryRecv)
+        return "Bool"
+    if name == "chan_close":
+        if len(argv) != 1:
+            agErr(g, "codegen: @chan_close expects 1 argument", line)
+            return "<error>"
+        var tcc = agExpr(g, f, argv[0])
+        if tcc == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtChClose)
+        return "Unit"
+    if name == "chan_is_closed":
+        if len(argv) != 1:
+            agErr(g, "codegen: @chan_is_closed expects 1 argument", line)
+            return "<error>"
+        var tci = agExpr(g, f, argv[0])
+        if tci == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtChIsClosed)
+        return "Bool"
+    if name == "chan_select2":
+        if len(argv) != 3:
+            agErr(g, "codegen: @chan_select2 expects 3 arguments", line)
+            return "<error>"
+        var tcs22 = agIntrArg(g, f, argv[2])
+        if tcs22 == "<error>":
+            return "<error>"
+        var tcs21 = agIntrArg(g, f, argv[1])
+        if tcs21 == "<error>":
+            return "<error>"
+        var tcs20 = agExpr(g, f, argv[0])
+        if tcs20 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        agEmitBl(g, g.code, g.rtChSel2)
+        return "Int"
+    if name == "chan_select3":
+        if len(argv) != 4:
+            agErr(g, "codegen: @chan_select3 expects 4 arguments", line)
+            return "<error>"
+        var tcs33 = agIntrArg(g, f, argv[3])
+        if tcs33 == "<error>":
+            return "<error>"
+        var tcs32 = agIntrArg(g, f, argv[2])
+        if tcs32 == "<error>":
+            return "<error>"
+        var tcs31 = agIntrArg(g, f, argv[1])
+        if tcs31 == "<error>":
+            return "<error>"
+        var tcs30 = agExpr(g, f, argv[0])
+        if tcs30 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        aPop16(g.code, 3)
+        agEmitBl(g, g.code, g.rtChSel3)
+        return "Int"
+    if name == "net_listen":
+        if len(argv) != 1:
+            agErr(g, "codegen: @net_listen expects 1 argument", line)
+            return "<error>"
+        var tnl = agExpr(g, f, argv[0])
+        if tnl == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtNetListen)
+        return "Int"
+    if name == "net_connect":
+        if len(argv) != 1:
+            agErr(g, "codegen: @net_connect expects 1 argument", line)
+            return "<error>"
+        var tnc = agExpr(g, f, argv[0])
+        if tnc == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtNetConnect)
+        return "Int"
+    if name == "net_connect_start":
+        if len(argv) != 2:
+            agErr(g, "codegen: @net_connect_start expects 2 arguments", line)
+            return "<error>"
+        var tncs1 = agIntrArg(g, f, argv[1])
+        if tncs1 == "<error>":
+            return "<error>"
+        var tncs0 = agExpr(g, f, argv[0])
+        if tncs0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtNetConnStart)
+        return "Int"
+    if name == "net_connect_to":
+        if len(argv) != 2:
+            agErr(g, "codegen: @net_connect_to expects 2 arguments", line)
+            return "<error>"
+        var tnct1 = agIntrArg(g, f, argv[1])
+        if tnct1 == "<error>":
+            return "<error>"
+        var tnct0 = agExpr(g, f, argv[0])
+        if tnct0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtNetConnectTo)
+        return "Int"
+    if name == "net_setopt":
+        if len(argv) != 4:
+            agErr(g, "codegen: @net_setopt expects 4 arguments", line)
+            return "<error>"
+        var tst3 = agIntrArg(g, f, argv[3])
+        if tst3 == "<error>":
+            return "<error>"
+        var tst2 = agIntrArg(g, f, argv[2])
+        if tst2 == "<error>":
+            return "<error>"
+        var tst1 = agIntrArg(g, f, argv[1])
+        if tst1 == "<error>":
+            return "<error>"
+        var tst0 = agExpr(g, f, argv[0])
+        if tst0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        aPop16(g.code, 3)
+        agEmitBl(g, g.code, g.rtNetSetopt)
+        return "Int"
+    if name == "net_udp":
+        if len(argv) != 2:
+            agErr(g, "codegen: @net_udp expects 2 arguments", line)
+            return "<error>"
+        var tnu1 = agIntrArg(g, f, argv[1])
+        if tnu1 == "<error>":
+            return "<error>"
+        var tnu0 = agExpr(g, f, argv[0])
+        if tnu0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtNetUdp)
+        return "Int"
+    if name == "net_accept":
+        if len(argv) != 1:
+            agErr(g, "codegen: @net_accept expects 1 argument", line)
+            return "<error>"
+        var tna = agExpr(g, f, argv[0])
+        if tna == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtNetAccept)
+        return "Int"
+    if name == "net_read":
+        if len(argv) != 3:
+            agErr(g, "codegen: @net_read expects 3 arguments", line)
+            return "<error>"
+        var tnr2 = agIntrArg(g, f, argv[2])
+        if tnr2 == "<error>":
+            return "<error>"
+        var tnr1 = agIntrArg(g, f, argv[1])
+        if tnr1 == "<error>":
+            return "<error>"
+        var tnr0 = agExpr(g, f, argv[0])
+        if tnr0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        agEmitBl(g, g.code, g.rtNetRead)
+        return "Int"
+    if name == "net_write":
+        if len(argv) != 3:
+            agErr(g, "codegen: @net_write expects 3 arguments", line)
+            return "<error>"
+        var tnw2 = agIntrArg(g, f, argv[2])
+        if tnw2 == "<error>":
+            return "<error>"
+        var tnw1 = agIntrArg(g, f, argv[1])
+        if tnw1 == "<error>":
+            return "<error>"
+        var tnw0 = agExpr(g, f, argv[0])
+        if tnw0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        agEmitBl(g, g.code, g.rtNetWrite)
+        return "Int"
+    if name == "net_close":
+        if len(argv) != 1:
+            agErr(g, "codegen: @net_close expects 1 argument", line)
+            return "<error>"
+        var tncl = agExpr(g, f, argv[0])
+        if tncl == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtNetClose)
+        return "Int"
+    if name == "io_wait":
+        if len(argv) != 2:
+            agErr(g, "codegen: @io_wait expects 2 arguments", line)
+            return "<error>"
+        var tiw1 = agIntrArg(g, f, argv[1])
+        if tiw1 == "<error>":
+            return "<error>"
+        var tiw0 = agExpr(g, f, argv[0])
+        if tiw0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtTkIoWait)
+        return "Unit"
+    if name == "net_raise_fd_limit":
+        if len(argv) != 0:
+            agErr(g, "codegen: @net_raise_fd_limit expects 0 arguments", line)
+            return "<error>"
+        agEmitBl(g, g.code, g.rtNetRaiseLim)
+        return "Bool"
+    if name == "net_poll":
+        if len(argv) != 4:
+            agErr(g, "codegen: @net_poll expects 4 arguments", line)
+            return "<error>"
+        var tnp3 = agIntrArg(g, f, argv[3])
+        if tnp3 == "<error>":
+            return "<error>"
+        var tnp2 = agIntrArg(g, f, argv[2])
+        if tnp2 == "<error>":
+            return "<error>"
+        var tnp1 = agIntrArg(g, f, argv[1])
+        if tnp1 == "<error>":
+            return "<error>"
+        var tnp0 = agExpr(g, f, argv[0])
+        if tnp0 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        aPop16(g.code, 2)
+        aPop16(g.code, 3)
+        agEmitBl(g, g.code, g.rtNetPoll)
+        return "Int"
+    if name == "call_ptr":
+        var nargs = len(argv) - 1
+        if nargs < 0:
+            agErr(g, "codegen: @call_ptr expects at least 1 argument", line)
+            return "<error>"
+        // AAPCS64: GP args take x0..x7 and Float args take d0..d7 with
+        // independent counters; overflow goes to the stack as packed 8-byte
+        // slots (first stack arg at [sp]). Arguments are evaluated into frame
+        // slots first so the stack area can be laid out contiguously.
+        agPushScope(f)
+        var slots = make_array(0, 0)
+        var tys = make_array(0, "")
+        var ai = 1
+        while ai <= nargs:
+            var at2 = agExpr(g, f, argv[ai])
+            if at2 == "<error>":
+                agPopScope(f)
+                return "<error>"
+            var sl2 = agDeclare(g, f, "", at2)
+            agStSlot(g, 0, sl2)
+            push(slots, sl2)
+            push(tys, at2)
+            ai = ai + 1
+        var kinds = make_array(nargs, 0)
+        var regs = make_array(nargs, 0)
+        var stkSlots = make_array(0, 0)
+        var ngp = 0
+        var nfp = 0
+        var nstk = 0
+        var ci = 0
+        while ci < nargs:
+            if tys[ci] == "Float":
+                if nfp < 8:
+                    kinds[ci] = 1
+                    regs[ci] = nfp
+                    nfp = nfp + 1
+                else:
+                    kinds[ci] = 2
+                    push(stkSlots, slots[ci])
+                    nstk = nstk + 1
+            else:
+                if ngp < 8:
+                    kinds[ci] = 0
+                    regs[ci] = ngp
+                    ngp = ngp + 1
+                else:
+                    kinds[ci] = 2
+                    push(stkSlots, slots[ci])
+                    nstk = nstk + 1
+            ci = ci + 1
+        var tfp = agExpr(g, f, argv[0])
+        if tfp == "<error>":
+            agPopScope(f)
+            return "<error>"
+        var sfp = agDeclare(g, f, "", "Ptr")
+        agStSlot(g, 0, sfp)
+        // Two ABIs share @call_ptr (mirrors the x64 ELF dispatch): a
+        // Velocodex function address (@addr) expects the internal
+        // convention (x0-x7 GP bits for every scalar, ninth argument
+        // onward in 16-byte stack slots), a native @dlopen/@dlsym
+        // pointer expects AAPCS64 above. The image is a non-PIE EXEC
+        // at 0x400000 with code below 2^31; dlopen mappings live far
+        // above, so the pointer value selects the convention.
+        agLdSlot(g, 9, sfp)
+        aLsrImm(g.code, 10, 9, 31)
+        var natLab = agLab(g)
+        var doneLab = agLab(g)
+        agEmitCbnz(g, g.code, 10, natLab)
+        var si2 = nargs - 1
+        while si2 >= 8:
+            agLdSlot(g, 0, slots[si2])
+            aPush16(g.code, 0)
+            si2 = si2 - 1
+        var ri3 = 0
+        while ri3 < nargs and ri3 < 8:
+            agLdSlot(g, ri3, slots[ri3])
+            ri3 = ri3 + 1
+        agLdSlot(g, 9, sfp)
+        aBlr(g.code, 9)
+        var nstkIn = nargs - 8
+        if nstkIn > 0:
+            aAddImm(g.code, 31, 31, 16 * nstkIn)
+        agEmitB(g, g.code, doneLab)
+        agSet(g, natLab)
+        var stkAmt = 0
+        if nstk > 0:
+            stkAmt = agAlignUp(nstk * 8, 16)
+            aSubImm(g.code, 31, 31, stkAmt)
+            var sj = 0
+            while sj < nstk:
+                agLdSlot(g, 9, stkSlots[sj])
+                agStSpOff(g, 9, sj * 8)
+                sj = sj + 1
+        var ri2 = 0
+        while ri2 < nargs:
+            if kinds[ri2] == 0:
+                agLdSlot(g, regs[ri2], slots[ri2])
+            else:
+                if kinds[ri2] == 1:
+                    agLdSlot(g, 9, slots[ri2])
+                    aFmovG2F(g.code, regs[ri2], 9)
+            ri2 = ri2 + 1
+        agLdSlot(g, 9, sfp)
+        aBlr(g.code, 9)
+        if stkAmt > 0:
+            aAddImm(g.code, 31, 31, stkAmt)
+        agSet(g, doneLab)
+        agPopScope(f)
+        return "Int"
+    if name == "dlopen":
+        if len(argv) != 1:
+            agErr(g, "codegen: @dlopen expects 1 argument", line)
+            return "<error>"
+        var tdl = agExpr(g, f, argv[0])
+        if tdl == "<error>":
+            return "<error>"
+        agCStringOnStack(g)
+        aAddImm(g.code, 0, 31, 0)
+        aMovImm(g.code, 1, 2)
+        var dslot = g.heapIdx + H_SLOT_BIN_BASE + H_SLOT_BIN_COUNT + agExtCount(g)
+        agAddrGlob(g, 9, dslot)
+        aLdrImm(g.code, 9, 9, 0)
+        aBlr(g.code, 9)
+        aAddImm(g.code, 31, 31, 512)
+        return "Ptr"
+    if name == "dlsym":
+        if len(argv) != 2:
+            agErr(g, "codegen: @dlsym expects 2 arguments", line)
+            return "<error>"
+        agPushScope(f)
+        var thd = agExpr(g, f, argv[0])
+        if thd == "<error>":
+            agPopScope(f)
+            return "<error>"
+        var shd = agDeclare(g, f, "", "Ptr")
+        agStSlot(g, 0, shd)
+        var tns = agExpr(g, f, argv[1])
+        if tns == "<error>":
+            agPopScope(f)
+            return "<error>"
+        agCStringOnStack(g)
+        aAddImm(g.code, 1, 31, 0)
+        agLdSlot(g, 0, shd)
+        var sslot = g.heapIdx + H_SLOT_BIN_BASE + H_SLOT_BIN_COUNT + agExtCount(g) + 1
+        agAddrGlob(g, 9, sslot)
+        aLdrImm(g.code, 9, 9, 0)
+        aBlr(g.code, 9)
+        aAddImm(g.code, 31, 31, 512)
+        agPopScope(f)
+        return "Ptr"
+    agErr(g, "codegen: intrinsic @" + name + " is not implemented yet on linux_arm64", line)
+    return "<error>"
+
+// agCStringOnStack copies the Str handle in x0 into a 512-byte NUL-terminated
+// buffer on the stack (sp lowered by 512; caller restores it) so a C ABI
+// callee can read it as a char*. The copied length is clamped to 504 bytes.
+// The loop copies 8-byte chunks: Str records are 8-byte aligned in the arena
+// and rodata, and the byte at offset len is then zeroed as the terminator.
+dfn agCStringOnStack(g: AGCg) -> Unit:
+    aLdrImm(g.code, 1, 0, 0)
+    aAddImm(g.code, 2, 0, 8)
+    aMovImm(g.code, 5, 504)
+    aCmpReg(g.code, 1, 5)
+    var lsmall = agLab(g)
+    agEmitBcond(g, g.code, 9, lsmall)
+    aMovImm(g.code, 1, 504)
+    agSet(g, lsmall)
+    aSubImm(g.code, 31, 31, 512)
+    aAddImm(g.code, 3, 31, 0)
+    aMovImm(g.code, 4, 0)
+    var ltop = agLab(g)
+    agSet(g, ltop)
+    aCmpReg(g.code, 4, 1)
+    var ldone = agLab(g)
+    agEmitBcond(g, g.code, 10, ldone)
+    aLdrImm(g.code, 9, 2, 0)
+    aStrImm(g.code, 9, 3, 0)
+    aAddImm(g.code, 2, 2, 8)
+    aAddImm(g.code, 3, 3, 8)
+    aAddImm(g.code, 4, 4, 8)
+    agEmitB(g, g.code, ltop)
+    agSet(g, ldone)
+    aAddImm(g.code, 3, 31, 0)
+    aAddReg(g.code, 3, 3, 1)
+    aStrbImm(g.code, 31, 3, 0)
+    return

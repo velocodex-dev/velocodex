@@ -1,0 +1,12 @@
+// unlock-memory
+// @free returns an exact-size block (<= 127 B) to its bin and the next @alloc
+// of the same size pops it, so the arena no longer grows forever in manual mode.
+var p = @alloc(8)
+[unlock-memory-partial]:
+    @free(p)
+var q = @alloc(8)
+[unlock-memory-partial]:
+    if @pbits(q) == @pbits(p):
+        println("reuse yes")
+    else:
+        println("reuse no")

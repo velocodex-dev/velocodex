@@ -1,0 +1,84 @@
+// Velocodex self-host: machine-level operations on managed arrays under ADR-016.
+// An array value is an 8-byte handle H with the managed header behind it
+// (meta/len/cap at H-24/H-16/H-8), the element buffer pointer at H+0, and a
+// reserved word at H+8. The length load and the jb therefore still come from
+// isa/str.velo, but every element access first dereferences H. Struct fields are
+// inline and use the raw payload helpers; the walkers (expr, assign) own the
+// recursion into subexpressions, and this module only emits leaf sequences.
+
+import "../isa/arr.velo"
+import "../isa/str.velo"
+import "state.velo"
+import "types.velo"
+
+// cgArrBounds traps through .bounds_fail when rcx is at or past the length in
+// rax. The base must stay in rax and the index in rcx.
+dfn cgArrBounds(g: Cg) -> Unit:
+    var lok = cgLab(g)
+    iCmpStrLen(g.code)
+    cgPatch(g, iJb(g.code), lok)
+    cgFix(g, 3)
+    cgSet(g, lok)
+
+// cgArrIndexOp loads the element at rax[rcx] as an 8-byte value, after the
+// same bounds check a string index gets.
+dfn cgArrIndexOp(g: Cg) -> Unit:
+    cgArrBounds(g)
+    iLoadRaxRax0(g.code)
+    iArrElemRaxRcx(g.code)
+
+// Guarded twin of cgArrIndexOp without the bounds check (see cgStrIndexOpNB).
+dfn cgArrIndexOpNB(g: Cg) -> Unit:
+    iLoadRaxRax0(g.code)
+    iArrElemRaxRcx(g.code)
+
+// cgArrStoreRdxRcx writes rax into rdx[rcx]; the caller has already evaluated
+// the value and reloaded base and index from frame temporaries. rdx holds the
+// handle, so it is dereferenced to the element buffer just before the store.
+dfn cgArrStoreRdxRcx(g: Cg) -> Unit:
+    iLoadRdxRdx0(g.code)
+    iArrStoreRdxRcxRax(g.code)
+
+// cgArrStoreAt writes rax through the array in rcx at a constant element
+// offset, which is how the literal builder fills a fresh handle's buffer.
+dfn cgArrStoreAt(g: Cg, d: Int) -> Unit:
+    iLoadRcxRcx0(g.code)
+    iArrStoreDisp(g.code, d)
+
+// cgRawStoreAt writes through rcx as a plain payload, which is how struct
+// literals fill their inline fields.
+dfn cgRawStoreAt(g: Cg, d: Int) -> Unit:
+    iArrStoreDisp(g.code, d)
+
+// cgRawElemAt loads the word at a constant inline-payload offset, which is how
+// struct fields read their words.
+dfn cgRawElemAt(g: Cg, d: Int) -> Unit:
+    iArrElemRaxDisp(g.code, d)
+
+// cgArrLenOp loads the length word into eax; arrays and strings share the
+// managed header, so the same instruction serves both.
+dfn cgArrLenOp(g: Cg) -> Unit:
+    iStrLen(g.code)
+
+// cgArrSliceCall records an .array_slice call site. It takes the same three
+// registers as .str_slice and returns a fresh array of the subject's type.
+dfn cgArrSliceCall(g: Cg) -> Unit:
+    cgFix(g, 8)
+
+// cgPushCall records an .array_push call site. rcx carries the handle and rax
+// the value; the helper returns the same handle in rax, so the caller does not
+// need to write it back for aliases to observe the new length.
+dfn cgPushCall(g: Cg) -> Unit:
+    cgFix(g, 11)
+
+// cgPopCall records an .array_pop call site. rcx carries the handle and rax
+// returns the removed element.
+dfn cgPopCall(g: Cg) -> Unit:
+    cgFix(g, 12)
+
+// cgExtendCall records an .array_extend call site. rcx carries the
+// handle, rdx the count, r8 the fill value; the helper returns the
+// same handle in rax.
+dfn cgExtendCall(g: Cg) -> Unit:
+    cgFix(g, 86)
+

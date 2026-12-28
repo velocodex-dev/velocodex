@@ -1,0 +1,3 @@
+let t = (1, 2)
+let i = 1
+println(t.i)

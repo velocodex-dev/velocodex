@@ -1,0 +1,11 @@
+dfn add(a: Int, b: Int) -> Int:
+    return a + b
+
+dfn apply(f: dfn(Int, Int) -> Int, x: Int, y: Int) -> Int:
+    return f(x, y)
+
+let f = add
+println(str(f(2, 3)))
+println(str(apply(add, 4, 5)))
+let g = f
+println(str(g(10, 20)))

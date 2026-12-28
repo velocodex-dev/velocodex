@@ -1,0 +1,29 @@
+// linux_arm64 runtime facade: emits runtime helpers in the original
+// monolithic order, with each family implemented under rt/*.velo.
+
+import "cg/state.velo"
+import "rt/layout.velo"
+import "rt/core.velo"
+import "rt/heap.velo"
+import "rt/str.velo"
+import "rt/arr.velo"
+import "rt/file.velo"
+import "rt/float.velo"
+import "rt/process.velo"
+import "rt/task.velo"
+import "rt/panic.velo"
+import "rt/chan.velo"
+import "rt/net.velo"
+
+dfn agEmitRt(g: AGCg) -> Unit:
+    agEmitRtCore(g)
+    agEmitRtHeap(g)
+    agEmitRtStr(g)
+    agEmitRtArr(g)
+    agEmitRtFile(g)
+    agEmitRtFloat(g)
+    agEmitRtProc(g)
+    agEmitRtTask(g)
+    agEmitRtPanic(g)
+    agEmitRtChan(g)
+    agEmitRtNet(g)

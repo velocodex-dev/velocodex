@@ -1,0 +1,10 @@
+// int(Str) parses a decimal prefix: whitespace, one sign, then digits.
+println(int("42"))
+println(int("-7"))
+println(int("+8"))
+println(int("  123abc"))
+println(int("abc"))
+println(int(""))
+println(int(str(456)))
+println(int("0x10"))
+println(int("007"))

@@ -1,0 +1,230 @@
+// Velocodex self-host: parser state, cursor, token expectations, and the single
+// error exit path. The parser only reads the lexer and writes the AST arena.
+
+import "../../core/diag.velo"
+import "../../core/types.velo"
+import "../ast/arena.velo"
+import "../lex/scan.velo"
+import "../load/mod.velo"
+import "../tokens.velo"
+
+struct Parse:
+    lex: Lex
+    ast: Ast
+    diag: Diag
+    mod: Mod
+    dir: Str
+    curf: Int
+    constNames: [Str]
+    constNodes: [Int]
+    // Recursive-descent depth. Hostile input such as "((((...))))" or a
+    // long unary chain would otherwise grow the native stack without bound;
+    // every recursive entry point is wrapped by pDepthEnter/pDepthLeave.
+    depth: Int
+    // Set when an expression completed with an indented block (block lambda):
+    // that block's dedent already consumed the statement newline.
+    afterBlock: Int
+    // Cached current token kind/line/col, maintained by padv/pSync so the
+    // recursive-descent hot paths read fields instead of calling pcur/pline
+    // per token. pcur/pline remain for non-hot callers and must agree.
+    cur: Int
+    cline: Int
+    ccol: Int
+
+dfn newParse(lx: Lex, d: Diag, path: Str) -> Parse:
+    return Parse(lx, newAst(), d, newMod(), modDir(path), 0, make_array(0, ""), make_array(0, 0), 0, 0, lexKindAt(lx, 0), lexLineAt(lx, 0), lexColAt(lx, 0))
+
+// The documented nesting cap. Exceeding it is a clean VLE2001, never a
+// stack overflow, and the counter is restored so quiet mode (the language
+// server) keeps parsing the rest of the document.
+const PMAX_DEPTH = 512
+
+dfn pDepthEnter(p: Parse, line: Int) -> Bool:
+    p.depth = p.depth + 1
+    if p.depth > PMAX_DEPTH:
+        pfailLine(p, "VLE2001", "nesting too deep (limit " + str(PMAX_DEPTH) + ")", line)
+        p.depth = p.depth - 1
+        return false
+    return true
+
+dfn pDepthLeave(p: Parse) -> Unit:
+    if p.depth > 0:
+        p.depth = p.depth - 1
+
+dfn lexKindAt(lx: Lex, at: Int) -> Int:
+ if at < 0 or at >= lx.ntok:
+  return T_EOF
+ return lx.tk[at]
+
+dfn lexLineAt(lx: Lex, at: Int) -> Int:
+ if at >= 0 and at < lx.ntok:
+  return lx.tl[at]
+ if lx.ntok > 0:
+  return lx.tl[lx.ntok - 1]
+ return 1
+
+dfn lexColAt(lx: Lex, at: Int) -> Int:
+ if at >= 0 and at < lx.ntok:
+  return lx.tc[at]
+ return 1
+
+dfn pSync(p: Parse) -> Unit:
+ p.cur = lexKindAt(p.lex, p.lex.pos)
+ p.cline = lexLineAt(p.lex, p.lex.pos)
+ p.ccol = lexColAt(p.lex, p.lex.pos)
+
+dfn pcur(p: Parse) -> Int:
+ if p.lex.pos < 0 or p.lex.pos >= p.lex.ntok:
+  return T_EOF
+ return p.lex.tk[p.lex.pos]
+
+dfn padv(p: Parse) -> Int:
+ var k = p.cur
+ p.lex.pos = p.lex.pos + 1
+ pSync(p)
+ return k
+
+// ppeek looks one token ahead without consuming it (T_EOF past the end).
+dfn ppeek(p: Parse) -> Int:
+ var at = p.lex.pos + 1
+ if at < 0 or at >= p.lex.ntok:
+  return T_EOF
+ return p.lex.tk[at]
+
+// pname reports whether the current token can stand in for a declaration name.
+// `Int`, `Str`, `Bool`, and `Unit` lex as type keywords, yet the language lets an
+// enum or variant use those words, so the parser accepts both kinds of token
+// wherever a member name is expected.
+dfn pname(p: Parse) -> Bool:
+ var k = pcur(p)
+ if k == T_ID or k == T_INT_T or k == T_STR_T or k == T_BOOL_T or k == T_UNIT_T:
+  return true
+ return false
+
+dfn pline(p: Parse) -> Int:
+ if p.lex.pos >= 0 and p.lex.pos < p.lex.ntok:
+  return p.lex.tl[p.lex.pos]
+ if p.lex.ntok > 0:
+  return p.lex.tl[p.lex.ntok - 1]
+ return 1
+
+// pfail reports the first syntax error in the same format the seed frontend
+// uses and stops. The parser has no recovery, so this is the only error a
+// compile can produce on the parse path.
+
+// Quiet mode (the language server's publishDiagnostics) records the
+// first error and keeps parsing instead of dying: the caller only
+// needs the diagnostic, and the partially built tree is discarded.
+// A pfail consumes one token so token-driven loops keep progressing. A
+// second pfail at end of input simply returns: every caller loop ends at
+// T_EOF, and killing the process would take the language server down with
+// the document. The CLI path (quiet == 0) is unchanged: record and die on
+// the first pfail.
+dfn pfailLine(p: Parse, code: Str, msg: Str, line: Int) -> Unit:
+ if p.diag.quiet != 0 and p.diag.failed != 0 and p.lex.pos >= p.lex.ntok:
+  return
+ if p.diag.failed == 0:
+  p.diag.failed = 1
+  p.diag.code = code
+  p.diag.msg = msg
+  p.diag.line = line
+ if p.diag.quiet != 0:
+  padv(p)
+  return
+ die(p.diag)
+
+dfn pfail(p: Parse, code: Str, msg: Str) -> Unit:
+ pfailLine(p, code, msg, pline(p))
+
+dfn paccept(p: Parse, k: Int) -> Bool:
+ if pcur(p) == k:
+  padv(p)
+  return true
+ return false
+
+dfn pexpect(p: Parse, k: Int, msg: Str) -> Unit:
+ if pcur(p) != k:
+  pfail(p, "VLE2001", msg)
+ padv(p)
+
+// pexpectCode is pexpect for the places where the seed reports a more specific
+// code than the generic unexpected-token one, such as VLE2002 for a struct that
+// keeps its fields on the name line.
+dfn pexpectCode(p: Parse, k: Int, code: Str, msg: Str) -> Unit:
+ if pcur(p) != k:
+  pfail(p, code, msg)
+ padv(p)
+
+dfn pskip(p: Parse) -> Unit:
+ while pcur(p) == T_NL:
+  padv(p)
+
+// pheaderColon requires the ':' that closes a block header line before its
+// newline (colon+indent style: `struct S:`, `fn f() -> Int:`, `match x:`).
+// pblock owns the same colon for every other block; the two never apply to
+// the same header.
+dfn pheaderColon(p: Parse) -> Unit:
+ pexpect(p, T_COLON, "expected : before an indented block")
+
+dfn ptype(p: Parse) -> Str:
+    if not pDepthEnter(p, pline(p)):
+        return "Int"
+    var t = ptypeInner(p)
+    pDepthLeave(p)
+    return t
+
+dfn ptypeInner(p: Parse) -> Str:
+ var k = pcur(p)
+ if k == T_LBRACK:
+  padv(p)
+  var inner = ptype(p)
+  pexpect(p, T_RBRACK, "expected ] after element type")
+  return "[" + inner + "]"
+ if k == T_FN:
+  padv(p)
+  pexpect(p, T_LPAREN, "expected ( in function type")
+  var ts = "dfn("
+  var tn = 0
+  while pcur(p) != T_RPAREN:
+   if tn > 0:
+    ts = ts + ", "
+   ts = ts + ptype(p)
+   tn = tn + 1
+   if not paccept(p, T_COMMA):
+    break
+  pexpect(p, T_RPAREN, "expected ) after function type")
+  pexpect(p, T_ARROW, "expected -> after function type parameters")
+  return ts + ")->" + ptype(p)
+ if k == T_LPAREN:
+  padv(p)
+  var ts = "("
+  var tn = 0
+  while pcur(p) != T_RPAREN:
+   if tn > 0:
+    ts = ts + ", "
+   ts = ts + ptype(p)
+   tn = tn + 1
+   if not paccept(p, T_COMMA):
+    break
+  pexpect(p, T_RPAREN, "expected ) after tuple type")
+  return ts + ")"
+ if k == T_INT_T:
+  padv(p)
+  return "Int"
+ if k == T_STR_T:
+  padv(p)
+  return "Str"
+ if k == T_BOOL_T:
+  padv(p)
+  return "Bool"
+ if k == T_UNIT_T:
+  padv(p)
+  return "Unit"
+ if k == T_ID:
+  var s = p.lex.tv[p.lex.pos]
+  if scalarExtended(s):
+   p.ast.scal[0] = 1
+  padv(p)
+  return s
+ pfail(p, "VLE2001", "expected type")
+ return ""

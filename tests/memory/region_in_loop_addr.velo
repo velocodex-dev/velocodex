@@ -1,0 +1,9 @@
+// A region inside a loop that the loop proof rejects (it has no N_REGION
+// case) keeps its own checkpoint per iteration: addresses repeat.
+var i = 0
+while i < 3:
+    region:
+        let p = [i]
+        [unlock-memory-partial]:
+            println("addr " + str(@pbits(@addr(p))))
+    i = i + 1

@@ -1,0 +1,330 @@
+// Velocodex self-host: target-neutral value lowering IR.
+//
+// Lowering emits target-neutral slot operations through the shared SlotOps
+// protocol (back/common/lower.velo) plus the value-specific hooks below.
+// Backends provide slots, evaluation, word/float/str comparison, aggregate
+// accessors and enum/struct metadata; the recursive equality lowering is
+// written once here.
+
+import "../../core/str.velo"
+import "../../front/ast/arena.velo"
+import "../../front/ast/tags.velo"
+import "lower.velo"
+import "types.velo"
+
+struct ValOps:
+    newSlot: dfn() -> Int
+    markSlots: dfn() -> Int
+    releaseSlots: dfn(Int) -> Unit
+    evalExpr: dfn(Int) -> Str
+    storeResult: dfn(Int) -> Unit
+    loadResult: dfn(Int) -> Unit
+    cmpWord: dfn(Int, Int, Int) -> Unit
+    cmpFloat: dfn(Int, Int, Int) -> Unit
+    cmpStr: dfn(Int, Int, Int) -> Unit
+    arrLen: dfn(Int, Int) -> Unit
+    arrElem: dfn(Int, Int, Int) -> Unit
+    recLoad: dfn(Int, Int, Int) -> Unit
+    fatTag: dfn(Int, Int) -> Unit
+    fatPay: dfn(Int, Int) -> Unit
+    enumFind: dfn(Str) -> Int
+    enumFat: dfn(Int) -> Bool
+    enumCount: dfn(Int) -> Int
+    enumPayTy: dfn(Int, Int) -> Str
+    structFind: dfn(Str) -> Int
+    structFieldCount: dfn(Int) -> Int
+    structFieldTy: dfn(Int, Int) -> Str
+    arityErr: dfn(Int) -> Unit
+    sameTypeErr: dfn(Int) -> Unit
+    unsupportedErr: dfn(Str) -> Unit
+    loadStrLit: dfn(Int, Str) -> Unit
+    enumOrd: dfn(Int, Str) -> Int
+    declareBind: dfn(Str, Str, Int, Int) -> Unit
+    matchBlock: dfn(Int) -> Unit
+    matchExprBlock: dfn(Int, Int) -> Unit
+    caseBegin: dfn() -> Unit
+    caseEnd: dfn() -> Unit
+    matchErrSubject: dfn(Int) -> Unit
+    matchErrUnknown: dfn(Int) -> Unit
+    matchErrBind: dfn(Int) -> Unit
+    hasFail: dfn() -> Bool
+
+// valEqFields compares inline record words in declaration order.
+dfn valEqFields(o: SlotOps, v: ValOps, types: [Str], sa: Int, sb: Int, res: Int) -> Unit:
+    var lfalse = o.newLab()
+    var ldone = o.newLab()
+    var ta = v.newSlot()
+    var tb = v.newSlot()
+    var i = 0
+    while i < len(types):
+        v.recLoad(ta, sa, i * 8)
+        v.recLoad(tb, sb, i * 8)
+        valEqSlots(o, v, types[i], ta, tb, res)
+        o.jz(res, lfalse)
+        i = i + 1
+    o.setImm(res, 1)
+    o.jump(ldone)
+    o.setLab(lfalse)
+    o.setImm(res, 0)
+    o.setLab(ldone)
+
+// valEqArr compares lengths then elements with one shared loop.
+dfn valEqArr(o: SlotOps, v: ValOps, ty: Str, sa: Int, sb: Int, res: Int) -> Unit:
+    var et = tyElem(ty)
+    var lfalse = o.newLab()
+    var ldone = o.newLab()
+    var lloop = o.newLab()
+    var lend = o.newLab()
+    var la = v.newSlot()
+    var lb = v.newSlot()
+    var idx = v.newSlot()
+    var ea = v.newSlot()
+    var eb = v.newSlot()
+    v.arrLen(la, sa)
+    v.arrLen(lb, sb)
+    v.cmpWord(res, la, lb)
+    o.jz(res, lfalse)
+    o.setImm(idx, 0)
+    o.setLab(lloop)
+    o.jcc(idx, RTC_JC_GE, la, lend)
+    v.arrElem(ea, sa, idx)
+    v.arrElem(eb, sb, idx)
+    valEqSlots(o, v, et, ea, eb, res)
+    o.jz(res, lfalse)
+    o.addImm(idx, idx, 1)
+    o.jump(lloop)
+    o.setLab(lend)
+    o.setImm(res, 1)
+    o.jump(ldone)
+    o.setLab(lfalse)
+    o.setImm(res, 0)
+    o.setLab(ldone)
+
+// valEqEnum compares a fat enum tag, then the payload of the matching arm.
+dfn valEqEnum(o: SlotOps, v: ValOps, ei: Int, sa: Int, sb: Int, res: Int) -> Unit:
+    var lfalse = o.newLab()
+    var ldone = o.newLab()
+    var tagA = v.newSlot()
+    var tagB = v.newSlot()
+    var payA = v.newSlot()
+    var payB = v.newSlot()
+    v.fatTag(tagA, sa)
+    v.fatTag(tagB, sb)
+    v.cmpWord(res, tagA, tagB)
+    o.jz(res, lfalse)
+    var cnt = v.enumCount(ei)
+    var vi = 0
+    while vi < cnt:
+        var lnext = o.newLab()
+        o.jccImm(tagA, RTC_JC_NE, vi, lnext)
+        var pty = v.enumPayTy(ei, vi)
+        if pty != "":
+            v.fatPay(payA, sa)
+            v.fatPay(payB, sb)
+            valEqSlots(o, v, pty, payA, payB, res)
+            o.jz(res, lfalse)
+        else:
+            o.setImm(res, 1)
+        o.jump(ldone)
+        o.setLab(lnext)
+        vi = vi + 1
+    o.jump(lfalse)
+    o.setLab(lfalse)
+    o.setImm(res, 0)
+    o.setLab(ldone)
+
+// valEqSlots lowers deep equality for a static type into slot operations.
+dfn valEqSlots(o: SlotOps, v: ValOps, ty: Str, sa: Int, sb: Int, res: Int) -> Unit:
+    if ty == "Int" or ty == "Bool" or ty == "Unit" or ty == "Ptr":
+        v.cmpWord(res, sa, sb)
+        return
+    if ty == "Float":
+        v.cmpFloat(res, sa, sb)
+        return
+    if ty == "Str":
+        v.cmpStr(res, sa, sb)
+        return
+    var ei = v.enumFind(ty)
+    if ei >= 0:
+        if not v.enumFat(ei):
+            v.cmpWord(res, sa, sb)
+            return
+        valEqEnum(o, v, ei, sa, sb, res)
+        return
+    if tyIsArr(ty):
+        valEqArr(o, v, ty, sa, sb, res)
+        return
+    var fields = make_array(0, "")
+    var ok = true
+    if isTuple(ty):
+        fields = tupleTyParts(ty)
+    else:
+        var si = v.structFind(ty)
+        if si >= 0:
+            var fi = 0
+            while fi < v.structFieldCount(si):
+                push(fields, v.structFieldTy(si, fi))
+                fi = fi + 1
+        else:
+            ok = false
+    if ok:
+        valEqFields(o, v, fields, sa, sb, res)
+        return
+    v.unsupportedErr(ty)
+    o.setImm(res, 0)
+
+// valEqCall evaluates both operands, checks their static types, and lowers
+// either pointer equality (same) or deep equality.
+dfn valEqCall(o: SlotOps, v: ValOps, argv: [Int], same: Bool, line: Int) -> Str:
+    if len(argv) != 2:
+        v.arityErr(line)
+        return "<error>"
+    var mark = v.markSlots()
+    var sa = v.newSlot()
+    var sb = v.newSlot()
+    var res = v.newSlot()
+    var lt = v.evalExpr(argv[0])
+    if lt == "<error>":
+        v.releaseSlots(mark)
+        return "<error>"
+    v.storeResult(sa)
+    var rt = v.evalExpr(argv[1])
+    if rt == "<error>":
+        v.releaseSlots(mark)
+        return "<error>"
+    if rt != lt:
+        v.sameTypeErr(line)
+        v.releaseSlots(mark)
+        return "<error>"
+    v.storeResult(sb)
+    if same:
+        v.cmpWord(res, sa, sb)
+    else:
+        valEqSlots(o, v, lt, sa, sb, res)
+    v.loadResult(res)
+    v.releaseSlots(mark)
+    return "Bool"
+
+// ---- portable match lowering ----------------------------------------------
+// Pattern tests and case dispatch are target-neutral; AST shape and constants
+// are read directly from the shared Ast, and target hooks bind locals/emit
+// case bodies.
+
+dfn valMatchExpr(o: SlotOps, v: ValOps, ast: Ast, id: Int) -> Unit:
+    var st = v.evalExpr(ast.na[id - 1])
+    if st == "<error>":
+        return
+    if st != "Int" and st != "Bool" and st != "Str" and v.enumFind(st) < 0:
+        v.matchErrSubject(ast.nl[id - 1])
+        return
+    var subj = v.newSlot()
+    v.storeResult(subj)
+    var res = v.newSlot()
+    var lend = o.newLab()
+    var c = ast.nb[id - 1]
+    while c != 0:
+        var pat = ast.na[c - 1]
+        var nxt = o.newLab()
+        var body = o.newLab()
+        v.caseBegin()
+        var ok = valMatchPat(o, v, ast, pat, subj, st, body, nxt, c)
+        if not ok:
+            v.caseEnd()
+            return
+        o.jump(nxt)
+        o.setLab(body)
+        v.matchExprBlock(ast.nb[c - 1], res)
+        v.caseEnd()
+        if v.hasFail():
+            return
+        o.jump(lend)
+        o.setLab(nxt)
+        c = ast.nn[c - 1]
+    o.setLab(lend)
+    v.loadResult(res)
+
+dfn valMatchPat(o: SlotOps, v: ValOps, ast: Ast, pat: Int, subj: Int, subjTy: Str, body: Int, nxt: Int, cid: Int) -> Bool:
+    var ptag = ast.ntag[pat - 1]
+    if ptag == PAT_NAME:
+        if ast.nx[pat - 1] != "_":
+            v.declareBind(ast.nx[pat - 1], subjTy, subj, ast.nl[pat - 1])
+        o.jump(body)
+        return true
+    if ptag == PAT_LIT:
+        if ast.nd[pat - 1] == 1:
+            var lit = v.newSlot()
+            var cmp = v.newSlot()
+            v.loadStrLit(lit, ast.nx[pat - 1])
+            v.cmpStr(cmp, subj, lit)
+            o.jnz(cmp, body)
+            return true
+        o.jccImm(subj, RTC_JC_EQ, ast.nb[pat - 1], body)
+        return true
+    if ptag == PAT_RANGE:
+        var ok = o.newLab()
+        o.jccImm(subj, RTC_JC_GE, ast.nb[pat - 1], ok)
+        o.jump(nxt)
+        o.setLab(ok)
+        o.jccImm(subj, RTC_JC_GT, ast.na[pat - 1], nxt)
+        o.jump(body)
+        return true
+    if ptag == PAT_QUAL:
+        var ei = v.enumFind(ast.nx[pat - 1])
+        var ord = 0 - 1
+        if ei >= 0:
+            ord = v.enumOrd(ei, ast.nt[pat - 1])
+        if ei < 0 or ord < 0:
+            v.matchErrUnknown(pat)
+            return false
+        var fat = v.enumFat(ei)
+        var tag = v.newSlot()
+        if fat:
+            v.fatTag(tag, subj)
+        else:
+            o.movSlot(tag, subj)
+        o.jccImm(tag, RTC_JC_NE, ord, nxt)
+        var binds = ast.nd[cid - 1]
+        if binds != 0:
+            var pty = v.enumPayTy(ei, ord)
+            if not fat or pty == "":
+                v.matchErrBind(pat)
+                return false
+            var pay = v.newSlot()
+            v.fatPay(pay, subj)
+            v.declareBind(ast.nx[binds - 1], pty, pay, ast.nl[binds - 1])
+        o.jump(body)
+        return true
+    v.matchErrUnknown(pat)
+    return false
+
+dfn valMatch(o: SlotOps, v: ValOps, ast: Ast, id: Int) -> Unit:
+    var line = ast.nl[id - 1]
+    var st = v.evalExpr(ast.na[id - 1])
+    if st == "<error>":
+        return
+    if st != "Int" and st != "Bool" and st != "Str" and v.enumFind(st) < 0:
+        v.matchErrSubject(line)
+        return
+    var subj = v.newSlot()
+    v.storeResult(subj)
+    var lend = o.newLab()
+    var c = ast.nb[id - 1]
+    while c != 0:
+        var pat = ast.na[c - 1]
+        var nxt = o.newLab()
+        var body = o.newLab()
+        v.caseBegin()
+        var ok = valMatchPat(o, v, ast, pat, subj, st, body, nxt, c)
+        if not ok:
+            v.caseEnd()
+            return
+        o.jump(nxt)
+        o.setLab(body)
+        v.matchBlock(ast.nb[c - 1])
+        v.caseEnd()
+        if v.hasFail():
+            return
+        o.jump(lend)
+        o.setLab(nxt)
+        c = ast.nn[c - 1]
+    o.setLab(lend)

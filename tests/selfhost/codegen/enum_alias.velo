@@ -1,0 +1,5 @@
+import "lib/enumlib.velo" as m
+
+println(int(m.Color.Green))
+println(int(m.flip(m.Color.Green)))
+println(str(m.Color.Red))

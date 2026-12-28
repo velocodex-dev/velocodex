@@ -1,0 +1,78 @@
+import "std:str"
+import "std:math"
+import "std:path" as path
+import "std:sort"
+import "std:map"
+import "std:fs"
+import "std:test"
+import "std:os"
+import "std:io"
+
+dfn cmp_desc(a: Int, b: Int) -> Int:
+    return b - a
+
+println(trim("  hi  "))
+println(upper("aBc"))
+println(lower("AbC"))
+println(join(split("a,b,c", ","), "-"))
+println(contains("hello", "ell"))
+println(starts_with("hello", "he"))
+println(ends_with("hello", "lo"))
+println(replace("a-a-a", "a", "bb"))
+println(find("hello", "l"))
+println(format_float(1.5))
+println(min(3, 7) + max(3, 7) + abs(0 - 5) + mod(17, 5))
+println(floor(2.75))
+println(ceil(2.25))
+println(sqrt(16.0))
+println(is_nan(nan()))
+println(path.join("a/b", "../c"))
+println(path.base("/a/b/c.txt"))
+println(path.dir("/a/b/c.txt"))
+println(path.ext("/a/b/c.txt"))
+println(path.normalize("a//b/./c/../d"))
+println(path.is_abs("/x"))
+println(path.is_abs("rel"))
+let xs = make_array(4, 0)
+xs[0] = 5
+xs[1] = 2
+xs[2] = 9
+xs[3] = 1
+let sorted = ints(xs)
+println(sorted[0])
+println(sorted[3])
+let words = make_array(3, "")
+words[0] = "pear"
+words[1] = "apple"
+words[2] = "kiwi"
+let sword = strs(words)
+println(sword[0])
+println(sword[2])
+var byDesc = make_array(0, 0)
+[unlock-memory-partial]:
+    byDesc = by(xs, @addr(cmp_desc))
+println(byDesc[0])
+println(byDesc[3])
+let m = new()
+put(m, "k", 3)
+println(get(m, "k", 0))
+println(has(m, "x"))
+println(size(m))
+del(m, "k")
+println(size(m))
+write_text("velo_std_tmp.txt", "data")
+println(read_text("velo_std_tmp.txt"))
+println(exists("velo_std_tmp.txt"))
+remove("velo_std_tmp.txt")
+println(exists("velo_std_tmp.txt"))
+assert_true(true, "ok")
+assert_eq_int(2, 2, "eq")
+println("asserts ok")
+var iobuf = @alloc(4)
+println(stdin_read(iobuf, 0))
+@free(iobuf)
+println(stdout_write(""))
+println(platform() == "windows" or platform() == "linux")
+sleep_ms(1)
+println(now_ms() >= 0)
+println("done")

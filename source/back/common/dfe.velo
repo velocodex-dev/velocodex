@@ -1,0 +1,104 @@
+// Velocodex self-host: dead-function elimination shared by both backends.
+//
+// Reachability starts at the top-level statements and enters a function body
+// only through a call or @addr of its name. Generic AST edges must never cross
+// into a fnBody node: chunk BLOCK nodes are chained across the whole file in
+// parse order, so a generic walk would mark every function alive.
+
+import "../../front/ast/arena.velo"
+import "../../front/ast/tags.velo"
+
+dfn dfeHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+dfn dfeNameFind(fnName: [Str], head: [Int], next: [Int], name: Str) -> Int:
+    var i = head[dfeHash(name)]
+    while i >= 0:
+        if fnName[i] == name:
+            return i
+        i = next[i]
+    return 0 - 1
+
+dfn dfeReach(ast: Ast, fnName: [Str], fnBody: [Int]) -> [Int]:
+    var seen = make_array(len(ast.nt), 0)
+    var work = make_array(0, 0)
+    var bound = len(ast.nt)
+    var isBody = make_array(len(ast.nt), 0)
+    var bi = 0
+    while bi < len(fnName):
+        if fnBody[bi] >= 1 and fnBody[bi] <= bound:
+            isBody[fnBody[bi] - 1] = 1
+        bi = bi + 1
+    // Name index: one bucket chain per function, built once per program.
+    var hashHead = make_array(8192, 0 - 1)
+    var hashNext = make_array(len(fnName), 0)
+    bi = 0
+    while bi < len(fnName):
+        var h = dfeHash(fnName[bi])
+        hashNext[bi] = hashHead[h]
+        hashHead[h] = bi
+        bi = bi + 1
+    // Anonymous closure bodies are not reachable from the top-level item
+    // chain (calls go through values), so seed every N_FN with no name.
+    var lscan = 1
+    while lscan <= bound:
+        if ast.ntag[lscan - 1] == N_FN and ast.nx[lscan - 1] == "":
+            var lb = ast.nc[lscan - 1]
+            if lb >= 1 and lb <= bound:
+                push(work, lb)
+        lscan = lscan + 1
+    var it = ast.ihead
+    while it != 0 and it >= 1 and it <= bound:
+        var t = ast.ntag[it - 1]
+        if t != N_FN and t != N_CONST and t != N_STRUCT and t != N_ENUM and t != N_EXTERN:
+            push(work, it)
+        it = ast.nn[it - 1]
+    while len(work) > 0:
+        var node = pop(work)
+        if node < 1 or node > bound:
+            continue
+        if seen[node - 1] != 0:
+            continue
+        seen[node - 1] = 1
+        var t2 = ast.ntag[node - 1]
+        if t2 == N_CALL:
+            var callee = ast.na[node - 1]
+            if callee >= 1 and callee <= bound:
+                if ast.ntag[callee - 1] == N_ID:
+                    var fi = dfeNameFind(fnName, hashHead, hashNext, ast.nx[callee - 1])
+                    if fi >= 0:
+                        push(work, fnBody[fi])
+        if t2 == N_ID:
+            var fiId = dfeNameFind(fnName, hashHead, hashNext, ast.nx[node - 1])
+            if fiId >= 0:
+                push(work, fnBody[fiId])
+        if t2 == N_INTRINSIC and ast.nx[node - 1] == "addr":
+            var a1 = ast.na[node - 1]
+            if a1 >= 1 and a1 <= bound:
+                if ast.ntag[a1 - 1] == N_ID:
+                    var fi2 = dfeNameFind(fnName, hashHead, hashNext, ast.nx[a1 - 1])
+                    if fi2 >= 0:
+                        push(work, fnBody[fi2])
+        if t2 == N_FN or t2 == N_CONST or t2 == N_STRUCT or t2 == N_ENUM or t2 == N_EXTERN:
+            var nx1 = ast.nn[node - 1]
+            if nx1 >= 1 and nx1 <= bound and isBody[nx1 - 1] == 0:
+                push(work, nx1)
+            continue
+        var c1 = ast.na[node - 1]
+        if c1 >= 1 and c1 <= bound and isBody[c1 - 1] == 0 and seen[c1 - 1] == 0:
+            push(work, c1)
+        var c2 = ast.nb[node - 1]
+        if c2 >= 1 and c2 <= bound and isBody[c2 - 1] == 0 and seen[c2 - 1] == 0:
+            push(work, c2)
+        var c3 = ast.nc[node - 1]
+        if c3 >= 1 and c3 <= bound and isBody[c3 - 1] == 0 and seen[c3 - 1] == 0:
+            push(work, c3)
+        var c4 = ast.nn[node - 1]
+        if c4 >= 1 and c4 <= bound and isBody[c4 - 1] == 0 and seen[c4 - 1] == 0:
+            push(work, c4)
+    return seen

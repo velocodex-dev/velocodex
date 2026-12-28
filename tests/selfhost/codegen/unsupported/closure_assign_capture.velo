@@ -1,0 +1,8 @@
+dfn make() -> Int:
+    let x = 1
+    let f = dfn() -> Int:
+        x = 2
+        return x
+    return f()
+
+println(make())

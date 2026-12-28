@@ -1,0 +1,11 @@
+// Velocodex standard library: thin system helpers (spec section 10.3,
+// std:sys).
+
+dfn program_name() -> Str:
+    var a = args()
+    if len(a) == 0:
+        return ""
+    return a[0]
+
+dfn fatal(msg: Str) -> Unit:
+    panic(msg)

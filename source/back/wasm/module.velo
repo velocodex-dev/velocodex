@@ -1,0 +1,827 @@
+// Velocodex self-host: wasm32 module assembly - sections, imports, exports, code
+// bodies, data, and the wgProgram driver (entry plus user functions).
+import "state.velo"
+import "bytes.velo"
+import "isa.velo"
+import "expr.velo"
+import "stmt.velo"
+import "agg.velo"
+import "../../front/ast/tags.velo"
+import "../../front/parse/cursor.velo"
+
+// wgBodyFx assembles one function body (locals header plus code),
+// rewriting every DFE fixup operand recorded for this owner to the
+// compacted index space: direct calls to nImp + rank, import calls to
+// impRank, call_indirect signatures to the arity type index, and
+// function values to rank * 2 + lambdaFlag (the table slot).
+dfn wgBodyFx(g: WG, owner: Int, off: Int, ln: Int, nloc: Int, npar: Int, fxStart: [Int], fxLast: [Int], rank: [Int], impRank: [Int], arityTypeIdx: [Int], nImp: Int) -> [Int]:
+    var fb: [Int] = make_array(0, 0)
+    var extra = nloc - npar
+    if extra > 0:
+        wvec(1, fb)
+        uleb(extra, fb)
+        push(fb, 126)
+    else:
+        wvec(0, fb)
+    var slot = owner
+    if slot < 0:
+        slot = len(g.fnName)
+    var cur = 0
+    var i = fxStart[slot]
+    while i >= 0 and i < fxLast[slot]:
+        var j = cur
+        while j < g.fxPos[i]:
+            push(fb, g.out[off + j])
+            j = j + 1
+        var kind = g.fxKind[i]
+        var tgt = g.fxTgt[i]
+        if kind == 0:
+            uleb(nImp + rank[tgt], fb)
+        elif kind == 1:
+            uleb(impRank[tgt], fb)
+        elif kind == 2:
+            uleb(arityTypeIdx[tgt], fb)
+        else:
+            sleb(rank[tgt / 2] * 2 + tgt % 2, fb)
+        cur = g.fxEnd[i]
+        i = i + 1
+    while cur < ln:
+        push(fb, g.out[off + cur])
+        cur = cur + 1
+    return fb
+
+// wgFixedType emits one of the fixed WASI Preview 1 import signature
+// shapes (the historical type ids 0..12; 11 was the entry type and is
+// emitted separately, so it never reaches here as an import shape).
+dfn wgFixedType(ts: [Int], t: Int) -> Unit:
+    if t == 0:
+        // (i32,i32,i32,i32)->i32
+        push(ts, 96)
+        wvec(4, ts)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 1:
+        // (i32)->()
+        push(ts, 96)
+        wvec(1, ts)
+        push(ts, 127)
+        wvec(0, ts)
+    elif t == 2:
+        // path_open (5 i32, 2 i64, 2 i32)->i32
+        push(ts, 96)
+        wvec(9, ts)
+        var t0 = 0
+        while t0 < 5:
+            push(ts, 127)
+            t0 = t0 + 1
+        push(ts, 126)
+        push(ts, 126)
+        push(ts, 127)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 3:
+        // fd_close (i32)->i32
+        push(ts, 96)
+        wvec(1, ts)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 4:
+        // path_filestat_get (5 i32)->i32
+        push(ts, 96)
+        wvec(5, ts)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 5:
+        // path_unlink_file / fd_prestat_dir_name (3 i32)->i32
+        push(ts, 96)
+        wvec(3, ts)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 6:
+        // path_rename (6 i32)->i32
+        push(ts, 96)
+        wvec(6, ts)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 7 or t == 8:
+        // args/environ sizes_get and get (2 i32)->i32
+        push(ts, 96)
+        wvec(2, ts)
+        push(ts, 127)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 9:
+        // clock_time_get (i32,i64,i32)->i32
+        push(ts, 96)
+        wvec(3, ts)
+        push(ts, 127)
+        push(ts, 126)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 10:
+        // poll_oneoff (4 i32)->i32
+        push(ts, 96)
+        wvec(4, ts)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+    elif t == 12:
+        // fd_readdir (i32,i32,i32,i64,i32)->i32
+        push(ts, 96)
+        wvec(5, ts)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 127)
+        push(ts, 126)
+        push(ts, 127)
+        wvec(1, ts)
+        push(ts, 127)
+
+dfn wgCompileUser(g: WG, fi: Int) -> Unit:
+    wgResetFn(g)
+    g.curFn = fi
+    wrStackEnter(g)
+    var lam = g.fnLam[fi]
+    if lam > 0:
+        wgDeclareTy(g, "@env", "Ptr")
+    var pr = g.fnPar[fi]
+    while pr != 0:
+        wgDeclareTy(g, g.ast.nx[pr - 1], g.ast.nt[pr - 1])
+        pr = g.ast.nn[pr - 1]
+    if lam > 0:
+        var capE = g.ast.nd[lam - 1]
+        var ci = 0
+        var envSlot = wgFind(g, "@env")
+        while capE != 0:
+            var capIdx = capE - 1
+            var cl = wgDeclareTy(g, g.ast.capName[capIdx], g.ast.capTy[capIdx])
+            wrLGet(g, envSlot)
+            wrI64(g, ci * 8)
+            push(g.code, 124)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, cl)
+            capE = g.ast.capNext[capIdx]
+            ci = ci + 1
+    g.fnCp = 0 - 1
+    g.fnManaged = 0
+    g.fnRestore = 0
+    g.curRetTy = g.fnRet[fi]
+    var frt = g.curRetTy
+    var fman = wgIsManagedTy(g, frt)
+    if not wgEscNode(g, g.fnBody[fi]):
+        if frt == "Int" or frt == "Bool" or frt == "Float" or frt == "Unit":
+            g.fnCp = wrCursorSave(g)
+            g.fnRestore = 1
+        elif fman and wgCompactSafeTy(g, frt):
+            g.fnCp = wrCursorSave(g)
+            g.fnManaged = 1
+    // The body sits in block { loop { ...; br 1 } } so a self tail
+    // call (return <self>(args), mirroring the native cgTailCall) can
+    // reassign the parameters and branch back instead of growing the
+    // host stack: constant-stack tail recursion without relying on
+    // the host implementing the tail-call proposal. ctl counts both
+    // wrappers, so every relative branch depth inside stays correct
+    // and a tail branch targets depth ctl - 2.
+    push(g.code, 2)
+    push(g.code, 64)
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 2
+    wgBlock(g, g.fnBody[fi])
+    if g.fail != 0:
+        return
+    push(g.code, 12)
+    uleb(1, g.code)
+    push(g.code, 11)
+    push(g.code, 11)
+    g.ctl = g.ctl - 2
+    if g.fnRestore != 0 and g.fnCp >= 0:
+        wrCursorRestore(g, g.fnCp)
+    wrStackLeave(g)
+    wgGuardPatch(g)
+    append(g.code, i64const(0))
+    push(g.code, 11)    // function end
+    g.fnLocals[fi] = g.maxLocals
+    g.fnOff[fi] = len(g.out)
+    append(g.out, g.code)
+    g.fnLen[fi] = len(g.out) - g.fnOff[fi]
+
+dfn wgCompileHelper(g: WG, fi: Int) -> Unit:
+    wgResetFn(g)
+    g.curFn = fi
+    if g.fnName[fi] != "#rt_stackpanic":
+        wrStackEnter(g)
+    g.fnCp = 0 - 1
+    g.fnManaged = 0
+    g.fnRestore = 0
+    var nm = g.fnName[fi]
+    if nm == "#rt_itoa":
+        var a0 = wgDeclareTy(g, "a", "Int")
+        wrIntValToStr(g, a0)
+    elif nm == "#rt_streq":
+        var a1 = wgDeclareTy(g, "a", "Int")
+        var b1 = wgDeclareTy(g, "b", "Int")
+        wrStrEqSlots(g, a1, b1)
+    elif nm == "#rt_concat":
+        var a2 = wgDeclareTy(g, "a", "Int")
+        var b2 = wgDeclareTy(g, "b", "Int")
+        wrStrConcatSlots(g, a2, b2)
+    elif nm == "#rt_append":
+        var a6 = wgDeclareTy(g, "a", "Int")
+        var b6 = wgDeclareTy(g, "b", "Int")
+        wrStrAppendSlots(g, a6, b6)
+    elif nm == "#rt_accclear":
+        var a7 = wgDeclareTy(g, "a", "Int")
+        wrLGet(g, a7)
+        wrAccClearBody(g)
+    elif nm == "#rt_slice":
+        var a3 = wgDeclareTy(g, "a", "Int")
+        var b3 = wgDeclareTy(g, "b", "Int")
+        var c3 = wgDeclareTy(g, "c", "Int")
+        wrStrSliceSlots(g, a3, b3, c3)
+    elif nm == "#rt_ftoa":
+        var a4 = wgDeclareTy(g, "a", "Int")
+        wrFloatToStrSlot(g, a4)
+    elif nm == "#rt_printint":
+        var a5 = wgDeclareTy(g, "a", "Int")
+        var b5 = wgDeclareTy(g, "b", "Int")
+        wgPrintIntSlot(g, a5, b5)
+        wrI64(g, 0)
+    elif nm == "#rt_stackpanic":
+        wrStackPanicBody(g)
+    if nm != "#rt_stackpanic":
+        // The helper result is on the stack; park it across the leave
+        // call, which returns its own dummy i64.
+        var res = wgTmp(g)
+        wrLSet(g, res)
+        wrStackLeave(g)
+        wrLGet(g, res)
+    wgGuardPatch(g)
+    push(g.code, 11)
+    g.fnLocals[fi] = g.maxLocals
+    g.fnOff[fi] = len(g.out)
+    append(g.out, g.code)
+    g.fnLen[fi] = len(g.out) - g.fnOff[fi]
+
+dfn wgCompileEntry(g: WG) -> Unit:
+    wgResetFn(g)
+    g.curFn = 0 - 1
+    g.fnCp = 0 - 1
+    var it = g.ast.ihead
+    while it != 0:
+        var t = g.ast.ntag[it - 1]
+        if (t == N_LET or t == N_VAR) and g.ast.na[it - 1] != 1:
+            // Global initialisation in ihead order, interleaved with the
+            // other top-level statements exactly like x64 entry: an
+            // initializer may call functions and read earlier globals,
+            // and a function called before this point reads the
+            // zero-initialised wasm global.
+            var gi = wgGlobFind(g, g.ast.nx[it - 1])
+            wgExpr(g, g.ast.nb[it - 1])
+            if g.ast.ntag[g.ast.nb[it - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[it - 1] - 1] != g.ast.nx[it - 1]:
+                wrAccClearTransfer(g, g.ast.nb[it - 1], wgTypeOf(g, g.ast.nb[it - 1]))
+            if gi >= 0:
+                wrGlobSet(g, gi)
+            else:
+                push(g.code, 26)
+            if g.fail != 0:
+                return
+        elif t != N_FN and t != N_CONST and t != N_STRUCT and t != N_ENUM and t != N_EXTERN:
+            wgStmt(g, it)
+            if g.fail != 0:
+                return
+        it = g.ast.nn[it - 1]
+    push(g.code, 11)    // end of the entry function
+    g.entryLocals = g.maxLocals
+    g.entryOff = len(g.out)
+    append(g.out, g.code)
+    g.entryLen = len(g.out) - g.entryOff
+
+dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
+    var g = wgNew(p)
+    g.checkMem = cm
+    // Pass 1: collect top-level user functions (forward refs and recursion).
+    var it = g.ast.ihead
+    while it != 0:
+        if g.ast.ntag[it - 1] == N_CONST:
+            push(g.constName, g.ast.nx[it - 1])
+            if g.ast.nd[it - 1] == T_INT:
+                push(g.constVal, g.ast.nb[it - 1])
+                push(g.constStr, "")
+                push(g.constKind, 1)
+            else:
+                push(g.constVal, 0)
+                push(g.constStr, g.ast.nt[it - 1])
+                push(g.constKind, 2)
+        if g.ast.ntag[it - 1] == N_STRUCT:
+            push(g.stName, g.ast.nx[it - 1])
+            push(g.stHead, g.ast.na[it - 1])
+        if g.ast.ntag[it - 1] == N_ENUM:
+            push(g.enName, g.ast.nx[it - 1])
+            push(g.enHead, g.ast.na[it - 1])
+        if g.ast.ntag[it - 1] == N_FN:
+            push(g.fnName, g.ast.nx[it - 1])
+            push(g.fnRet, g.ast.nt[it - 1])
+            push(g.fnBody, g.ast.nc[it - 1])
+            var ph = g.ast.na[it - 1]
+            push(g.fnPar, ph)
+            var pc = 0
+            var q = ph
+            while q != 0:
+                pc = pc + 1
+                q = g.ast.nn[q - 1]
+            push(g.fnNpar, pc)
+            push(g.fnLocals, 0)
+            push(g.fnOff, 0)
+            push(g.fnLen, 0)
+            push(g.fnLam, 0)
+        it = g.ast.nn[it - 1]
+    // Collect module globals in declaration order (top-level let/var,
+    // excluding tuple-split lets, which stay entry locals like x64).
+    // Types come from the annotation when present, else from the
+    // initializer with earlier globals already registered, so
+    // `var b = a + 1` sees a's type. Duplicate names across modules are
+    // a checker error (VLE3201): the linker prefixes fn/struct/enum/
+    // const duplicates but globals keep one flat namespace.
+    var git = g.ast.ihead
+    while git != 0:
+        var gt = g.ast.ntag[git - 1]
+        if (gt == N_LET or gt == N_VAR) and g.ast.na[git - 1] != 1:
+            var gty = g.ast.nt[git - 1]
+            if len(gty) == 0:
+                gty = wgTypeOf(g, g.ast.nb[git - 1])
+            wgGlobAdd(g, g.ast.nx[git - 1], gty)
+        git = g.ast.nn[git - 1]
+    var lnode = 1
+    while lnode <= g.ast.nnode:
+        if g.ast.ntag[lnode - 1] == N_FN and g.ast.nx[lnode - 1] == "":
+            push(g.fnName, "#lam" + str(lnode))
+            push(g.fnRet, g.ast.nt[lnode - 1])
+            push(g.fnBody, g.ast.nc[lnode - 1])
+            var lph = g.ast.na[lnode - 1]
+            push(g.fnPar, lph)
+            var lpc = 1
+            var lq = lph
+            while lq != 0:
+                lpc = lpc + 1
+                lq = g.ast.nn[lq - 1]
+            push(g.fnNpar, lpc)
+            push(g.fnLocals, 0)
+            push(g.fnOff, 0)
+            push(g.fnLen, 0)
+            push(g.fnLam, lnode)
+        lnode = lnode + 1
+    var hNames: [Str] = make_array(0, "")
+    push(hNames, "#rt_itoa")
+    push(hNames, "#rt_streq")
+    push(hNames, "#rt_concat")
+    push(hNames, "#rt_slice")
+    push(hNames, "#rt_ftoa")
+    push(hNames, "#rt_printint")
+    push(hNames, "#rt_append")
+    push(hNames, "#rt_accclear")
+    push(hNames, "#rt_stackpanic")
+    var hArity: [Int] = make_array(0, 0)
+    push(hArity, 1)
+    push(hArity, 2)
+    push(hArity, 2)
+    push(hArity, 3)
+    push(hArity, 1)
+    push(hArity, 2)
+    push(hArity, 2)
+    push(hArity, 1)
+    push(hArity, 0)
+    var hi = 0
+    while hi < len(hNames):
+        push(g.fnName, hNames[hi])
+        push(g.fnRet, "Int")
+        push(g.fnBody, 0)
+        push(g.fnPar, 0)
+        push(g.fnNpar, hArity[hi])
+        push(g.fnLocals, 0)
+        push(g.fnOff, 0)
+        push(g.fnLen, 0)
+        push(g.fnLam, 0)
+        hi = hi + 1
+    var nfn = len(g.fnName)
+    g.guardGlob = len(g.glName)
+    g.stackPanic = wgFnFind(g, "#rt_stackpanic")
+    // Pass 2: dead-function elimination by emission closure. Compile
+    // the entry body first; every direct call or function-value site
+    // it emits records a fixup (WG.fxFn), and compiling a referenced
+    // function appends its own fixups, so one forward scan over the
+    // fixup list compiles exactly the reachable set -- user functions,
+    // lambdas, and runtime helpers alike (the stack-guard panic helper
+    // is reached from every function prologue, accumulator helpers
+    // only from accumulator sites, and so on). Functions never
+    // referenced from the entry are never compiled: no body, no
+    // literal-pool entries, no export. This mirrors native DFE
+    // reachability, with emission sites as ground truth instead of an
+    // AST walk, so no reference form (call, closure value, @addr,
+    // spawn argument, method) can be missed. Compile order is
+    // discovery order; emission order below is the original function
+    // index order among the alive set, so output is deterministic.
+    var alive = make_array(nfn, 0)
+    wgCompileEntry(g)
+    if g.fail != 0:
+        return g.fail
+    var fxScan = 0
+    while fxScan < len(g.fxKind):
+        var fk = g.fxKind[fxScan]
+        if fk == 0 or fk == 3:
+            var tfi = g.fxTgt[fxScan]
+            if fk == 3:
+                tfi = tfi / 2
+            if alive[tfi] == 0:
+                alive[tfi] = 1
+                if g.fnBody[tfi] == 0:
+                    wgCompileHelper(g, tfi)
+                else:
+                    wgCompileUser(g, tfi)
+                if g.fail != 0:
+                    return g.fail
+        fxScan = fxScan + 1
+    // Compact indices: alive defined functions keep their relative
+    // order (rank = table slot), used WASI imports keep theirs, and
+    // signatures are deduplicated -- import signatures by their fixed
+    // shape, defined functions by arity (all values are i64).
+    var rank = make_array(nfn, 0 - 1)
+    var nAlive = 0
+    var fi = 0
+    while fi < nfn:
+        if alive[fi] != 0:
+            rank[fi] = nAlive
+            nAlive = nAlive + 1
+        fi = fi + 1
+    var impUsed = make_array(18, 0)
+    var hasInd = 0
+    var maxArity = 0
+    var fxI = 0
+    while fxI < len(g.fxKind):
+        if g.fxKind[fxI] == 1:
+            impUsed[g.fxTgt[fxI]] = 1
+        elif g.fxKind[fxI] == 2:
+            hasInd = 1
+            if g.fxTgt[fxI] > maxArity:
+                maxArity = g.fxTgt[fxI]
+        fxI = fxI + 1
+    fi = 0
+    while fi < nfn:
+        if alive[fi] != 0 and g.fnNpar[fi] > maxArity:
+            maxArity = g.fnNpar[fi]
+        fi = fi + 1
+    var impRank = make_array(18, 0 - 1)
+    var nImp = 0
+    var ii = 0
+    while ii < 18:
+        if impUsed[ii] != 0:
+            impRank[ii] = nImp
+            nImp = nImp + 1
+        ii = ii + 1
+    var impNames: [Str] = make_array(0, "")
+    push(impNames, "fd_write")
+    push(impNames, "proc_exit")
+    push(impNames, "fd_read")
+    push(impNames, "fd_close")
+    push(impNames, "path_open")
+    push(impNames, "path_filestat_get")
+    push(impNames, "path_unlink_file")
+    push(impNames, "path_rename")
+    push(impNames, "args_sizes_get")
+    push(impNames, "args_get")
+    push(impNames, "environ_sizes_get")
+    push(impNames, "environ_get")
+    push(impNames, "clock_time_get")
+    push(impNames, "poll_oneoff")
+    push(impNames, "fd_prestat_get")
+    push(impNames, "fd_prestat_dir_name")
+    push(impNames, "fd_readdir")
+    push(impNames, "path_create_directory")
+    var impTypes: [Int] = make_array(0, 0)
+    push(impTypes, 0)
+    push(impTypes, 1)
+    push(impTypes, 0)
+    push(impTypes, 3)
+    push(impTypes, 2)
+    push(impTypes, 4)
+    push(impTypes, 5)
+    push(impTypes, 6)
+    push(impTypes, 7)
+    push(impTypes, 8)
+    push(impTypes, 7)
+    push(impTypes, 8)
+    push(impTypes, 9)
+    push(impTypes, 10)
+    push(impTypes, 7)
+    push(impTypes, 5)
+    push(impTypes, 12)
+    push(impTypes, 5)
+    // Type indices: used import shapes in fixed-shape order, then the
+    // entry ()->(), then one (i64^k)->i64 per used arity ascending.
+    var impTypeIdx = make_array(13, 0 - 1)
+    ii = 0
+    while ii < 18:
+        if impUsed[ii] != 0:
+            impTypeIdx[impTypes[ii]] = 0
+        ii = ii + 1
+    var arityUsed = make_array(maxArity + 1, 0)
+    fi = 0
+    while fi < nfn:
+        if alive[fi] != 0:
+            arityUsed[g.fnNpar[fi]] = 1
+        fi = fi + 1
+    fxI = 0
+    while fxI < len(g.fxKind):
+        if g.fxKind[fxI] == 2:
+            arityUsed[g.fxTgt[fxI]] = 1
+        fxI = fxI + 1
+    var nextTy = 0
+    var oldTy = 0
+    while oldTy < 13:
+        if impTypeIdx[oldTy] == 0:
+            impTypeIdx[oldTy] = nextTy
+            nextTy = nextTy + 1
+        oldTy = oldTy + 1
+    var entryType = nextTy
+    nextTy = nextTy + 1
+    var arityTypeIdx = make_array(maxArity + 1, 0 - 1)
+    var ak = 0
+    while ak <= maxArity:
+        if arityUsed[ak] != 0:
+            arityTypeIdx[ak] = nextTy
+            nextTy = nextTy + 1
+        ak = ak + 1
+    var entryIdx = nImp + nAlive
+    var m: [Int] = make_array(0, 0)
+    push(m, 0)
+    push(m, 97)
+    push(m, 115)
+    push(m, 109)
+    push(m, 1)
+    push(m, 0)
+    push(m, 0)
+    push(m, 0)
+    var ts: [Int] = make_array(0, 0)
+    wvec(nextTy, ts)
+    oldTy = 0
+    while oldTy < 13:
+        if impTypeIdx[oldTy] >= 0:
+            wgFixedType(ts, oldTy)
+        oldTy = oldTy + 1
+    push(ts, 96)
+    wvec(0, ts)
+    wvec(0, ts)
+    ak = 0
+    while ak <= maxArity:
+        if arityUsed[ak] != 0:
+            push(ts, 96)
+            wvec(ak, ts)
+            var pi = 0
+            while pi < ak:
+                push(ts, 126)
+                pi = pi + 1
+            wvec(1, ts)
+            push(ts, 126)
+        ak = ak + 1
+    wsection(1, ts, m)
+    // WASI Preview 1 imports: only those a reachable body calls.
+    var im: [Int] = make_array(0, 0)
+    wvec(nImp, im)
+    ii = 0
+    while ii < 18:
+        if impUsed[ii] != 0:
+            wname("wasi_snapshot_preview1", im)
+            wname(impNames[ii], im)
+            push(im, 0)
+            uleb(impTypeIdx[impTypes[ii]], im)
+        ii = ii + 1
+    wsection(2, im, m)
+    // defined functions: alive functions then entry ()->()
+    var fs: [Int] = make_array(0, 0)
+    wvec(nAlive + 1, fs)
+    fi = 0
+    while fi < nfn:
+        if alive[fi] != 0:
+            uleb(arityTypeIdx[g.fnNpar[fi]], fs)
+        fi = fi + 1
+    uleb(entryType, fs)
+    wsection(3, fs, m)
+    // table of alive defined functions for call_indirect (slot = rank);
+    // omitted entirely when no reachable body calls indirectly
+    if hasInd != 0:
+        var tb: [Int] = make_array(0, 0)
+        wvec(1, tb)
+        push(tb, 112)
+        push(tb, 0)
+        uleb(nAlive, tb)
+        wsection(4, tb, m)
+    // memory: 64 pages
+    var mem: [Int] = make_array(0, 0)
+    wvec(1, mem)
+    push(mem, 0)
+    uleb(64, mem)
+    wsection(5, mem, m)
+    // globals: one mutable i64 per module global, zero-initialised,
+    // plus one mutable i32 stack-guard depth counter appended last
+    // (index g.guardGlob == len(g.glName), so user global indices are
+    // unchanged). A wasm global (rather than a linear-memory slot)
+    // cannot collide with the rodata pool, scratch, or bump heap,
+    // needs no base indirection, and is outside the arena so
+    // checkpoint restores can never rewind over it.
+    var gs: [Int] = make_array(0, 0)
+    wvec(len(g.glName) + 1, gs)
+    var gi2 = 0
+    while gi2 < len(g.glName):
+        push(gs, 126)   // i64
+        push(gs, 1)     // mutable
+        push(gs, 66)    // i64.const
+        push(gs, 0)
+        push(gs, 11)    // end
+        gi2 = gi2 + 1
+    push(gs, 127)   // i32 guard depth
+    push(gs, 1)     // mutable
+    push(gs, 65)    // i32.const
+    push(gs, 0)
+    push(gs, 11)    // end
+    wsection(6, gs, m)
+    // exports: memory, _start, and every alive named user function
+    // (helpers and lambdas are internal and no longer exported)
+    var nExp = 2
+    fi = 0
+    while fi < nfn:
+        if alive[fi] != 0 and g.fnBody[fi] != 0 and g.fnLam[fi] == 0:
+            nExp = nExp + 1
+        fi = fi + 1
+    var ex: [Int] = make_array(0, 0)
+    wvec(nExp, ex)
+    wname("memory", ex)
+    push(ex, 2)
+    uleb(0, ex)
+    wname("_start", ex)
+    push(ex, 0)
+    uleb(entryIdx, ex)
+    fi = 0
+    while fi < nfn:
+        if alive[fi] != 0 and g.fnBody[fi] != 0 and g.fnLam[fi] == 0:
+            wname(g.fnName[fi], ex)
+            push(ex, 0)
+            uleb(nImp + rank[fi], ex)
+        fi = fi + 1
+    wsection(7, ex, m)
+    if hasInd != 0:
+        // element segment: table 0 at offset 0 holds every alive
+        // defined function in rank order
+        var el: [Int] = make_array(0, 0)
+        wvec(1, el)
+        push(el, 0)
+        push(el, 65)
+        push(el, 0)
+        push(el, 11)
+        wvec(nAlive, el)
+        fi = 0
+        while fi < nfn:
+            if alive[fi] != 0:
+                uleb(nImp + rank[fi], el)
+            fi = fi + 1
+        wsection(9, el, m)
+    // Fixup ranges per owner: each body compiles atomically, so its
+    // sites are contiguous in the fixup list (entry owner -1 last).
+    var fxStart = make_array(nfn + 1, 0 - 1)
+    var fxLast = make_array(nfn + 1, 0 - 1)
+    fxI = 0
+    while fxI < len(g.fxKind):
+        var slot = g.fxFn[fxI]
+        if slot < 0:
+            slot = nfn
+        if fxStart[slot] < 0:
+            fxStart[slot] = fxI
+        fxLast[slot] = fxI + 1
+        fxI = fxI + 1
+    // code
+    var co: [Int] = make_array(0, 0)
+    wvec(nAlive + 1, co)
+    fi = 0
+    while fi < nfn:
+        if alive[fi] != 0:
+            var fb = wgBodyFx(g, fi, g.fnOff[fi], g.fnLen[fi], g.fnLocals[fi], g.fnNpar[fi], fxStart, fxLast, rank, impRank, arityTypeIdx, nImp)
+            uleb(len(fb), co)
+            append(co, fb)
+        fi = fi + 1
+    var eb = wgBodyFx(g, 0 - 1, g.entryOff, g.entryLen, g.entryLocals, 0, fxStart, fxLast, rank, impRank, arityTypeIdx, nImp)
+    uleb(len(eb), co)
+    append(co, eb)
+    wsection(10, co, m)
+    // Embedded std blob, mirroring the native trailer rule exactly: only
+    // when the stdfacade module was part of the compiled graph (i.e. the
+    // compiler building itself) does the output carry the std sources.
+    // A trailer is not valid inside a wasm module and the module cannot
+    // read itself, so the identical stdEmbBlob bytes go in an active data
+    // segment right after the literal pool, below the bump heap (checkpoint
+    // restores can never rewind over it), with {ptr, len} in the fixed
+    // header cells at 24/28 for stdEmbWasmLoad. A custom section was
+    // rejected: it is unreadable from inside the module, so it could only
+    // duplicate the data segment for tooling at full blob size again.
+    // Programs without the facade emit no blob and no header segment, so
+    // their modules stay byte-identical (hello wasm unchanged).
+    var blob = ""
+    if p.mod.embFacade != 0:
+        blob = stdEmbBlob(p.mod)
+    var blobOff = 1024 + len(g.ro)
+    // data: heap cell at 16 (above the string pool), then literals at 1024
+    var heapStart = blobOff + len(blob)
+    if heapStart < 65536:
+        heapStart = 65536
+    heapStart = (heapStart + 7) & (0 - 8)
+    var da: [Int] = make_array(0, 0)
+    if len(blob) > 0:
+        wvec(4, da)
+    else:
+        wvec(2, da)
+    push(da, 0)
+    append(da, i32const(16))
+    push(da, 11)
+    uleb(8, da)
+    push(da, heapStart & 255)
+    push(da, (heapStart >> 8) & 255)
+    push(da, (heapStart >> 16) & 255)
+    push(da, (heapStart >> 24) & 255)
+    push(da, 16)
+    push(da, 0)
+    push(da, 0)
+    push(da, 0)
+    push(da, 0)
+    append(da, i32const(1024))
+    push(da, 11)
+    uleb(len(g.ro), da)
+    append(da, g.ro)
+    if len(blob) > 0:
+        // header cells at 24: blob ptr, then blob len (both i32 LE)
+        push(da, 0)
+        append(da, i32const(24))
+        push(da, 11)
+        uleb(8, da)
+        push(da, blobOff & 255)
+        push(da, (blobOff >> 8) & 255)
+        push(da, (blobOff >> 16) & 255)
+        push(da, (blobOff >> 24) & 255)
+        push(da, len(blob) & 255)
+        push(da, (len(blob) >> 8) & 255)
+        push(da, (len(blob) >> 16) & 255)
+        push(da, (len(blob) >> 24) & 255)
+        // the blob itself, byte-identical to the native trailer
+        push(da, 0)
+        append(da, i32const(blobOff))
+        push(da, 11)
+        uleb(len(blob), da)
+        var bi = 0
+        var blen16 = len(blob) & (0 - 16)
+        while bi < blen16:
+            push(da, blob[bi])
+            push(da, blob[bi + 1])
+            push(da, blob[bi + 2])
+            push(da, blob[bi + 3])
+            push(da, blob[bi + 4])
+            push(da, blob[bi + 5])
+            push(da, blob[bi + 6])
+            push(da, blob[bi + 7])
+            push(da, blob[bi + 8])
+            push(da, blob[bi + 9])
+            push(da, blob[bi + 10])
+            push(da, blob[bi + 11])
+            push(da, blob[bi + 12])
+            push(da, blob[bi + 13])
+            push(da, blob[bi + 14])
+            push(da, blob[bi + 15])
+            bi = bi + 16
+        while bi < len(blob):
+            push(da, blob[bi])
+            bi = bi + 1
+    wsection(11, da, m)
+    write_bytes(out, m)
+    return 0

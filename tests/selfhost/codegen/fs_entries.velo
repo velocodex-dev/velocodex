@@ -1,0 +1,29 @@
+// std:fs::entries wraps the list_dir builtin (PE x64 only for now).
+import "std:fs"
+
+write_file("probe_dir_test.txt", "x")
+let xs = entries(".")
+println(len(xs) > 0)
+var found = false
+for x in xs:
+    if x == "probe_dir_test.txt":
+        found = true
+println(found)
+remove_file("probe_dir_test.txt")
+println(len(entries("no_such_dir_xyz")) == 0)
+// Root patterns on Linux ELF: both "/" and "/*" must preserve the lone
+// separator prefix instead of trimming it to an empty openat path.
+if @platform() == "linux":
+    let rootBare = list_dir("/")
+    let rootStar = list_dir("/*")
+    println(len(rootBare) > 0)
+    println(len(rootStar) > 0)
+    var sawDot = false
+    for name in rootBare:
+        if name == "." or name == "..":
+            sawDot = true
+    println(sawDot)
+else:
+    println(true)
+    println(true)
+    println(false)

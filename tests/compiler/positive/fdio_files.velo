@@ -1,0 +1,21 @@
+[unlock-memory-partial]:
+    let path = "velo_fdio_tmp.txt"
+    let w = @open(@str_ptr(path), 1)
+    println(w >= 3)
+    let msg = "hello fdio"
+    println(@write(w, @str_ptr(msg), @str_len(msg)))
+    println(@close(w))
+    println(@close(w))
+    let r = @open(@str_ptr(path), 0)
+    println(r >= 3)
+    let buf = @alloc(32)
+    println(@read(r, buf, 10))
+    println(@load_u8(buf))
+    println(@close(r))
+    println(@open(@str_ptr("velo_fdio_missing.txt"), 0))
+    println(@open(@str_ptr(path), 9))
+    println(@write(9, buf, 1))
+    println(@close(2))
+    println(@close(999))
+remove_file("velo_fdio_tmp.txt")
+println("done")

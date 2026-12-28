@@ -1,0 +1,1168 @@
+// linux_arm64 statement codegen: declarations, assignment, control flow,
+// cleanup, region restore, tail calls, and function bodies.
+
+import "state.velo"
+import "types.velo"
+import "match.velo"
+import "../../common/reclaim.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../isa.velo"
+
+// agCleanupsFrom emits cleanup actions (spec 5.8) for scopes depth..top,
+// innermost first and LIFO within a scope, mirroring x64 cgCleanupsFrom.
+// Registration is compile-time (agStmt N_CLEANUP); every unwind path
+// (block end here, break/continue/return in agStmt) emits the actions
+// before jumping out, so they still see the scope's locals alive.
+dfn agCleanupsFrom(g: AGCg, f: AGFn, depth: Int) -> Unit:
+    var s = len(g.clScopes) - 1
+    while s >= depth:
+        var acts = g.clScopes[s]
+        var i = len(acts) - 1
+        while i >= 0:
+            var t = agExpr(g, f, acts[i])
+            if t == "<error>":
+                return
+            i = i - 1
+        s = s - 1
+
+// agRegionRestoreTo unwinds the arena checkpoints of every region entered at
+// or inside cleanup depth `depth`, innermost first, before break/continue
+// restore the loop watermark (mirrors x64 cgRegionRestoreTo).
+dfn agRegionRestoreTo(g: AGCg, f: AGFn, depth: Int) -> Unit:
+    while len(f.regCp) > 0:
+        var last = len(f.regCp) - 1
+        if f.regClDepth[last] < depth:
+            return
+        agCpRestore(g, f.regCp[last])
+        pop(f.regCp)
+        pop(f.regClDepth)
+
+// agTailCall recognizes `return <self>(args)` (at most 8 arguments, x0-x7):
+// the arguments are evaluated into frame temporaries, cleanups run, the
+// values move into the parameter registers, and the epilogue (sp = fp,
+// restore fp/lr) is followed by a branch back to the function entry --
+// constant stack for tail-recursive loops, the same rewrite the x64
+// backend does in cgTailCall. Returns 1 when the tail sequence was
+// emitted, 0 when the call is not tail-callable here (mutual recursion, a
+// shadowing local, or more arguments than registers falls back to a plain
+// call, which is always correct, only stack-growing).
+dfn agTailCall(g: AGCg, f: AGFn, e: Int) -> Int:
+    if f.isTop != 0 or g.curFn < 0:
+        return 0
+    if g.ast.ntag[e - 1] != N_CALL:
+        return 0
+    var callee = g.ast.na[e - 1]
+    if g.ast.ntag[callee - 1] != N_ID:
+        return 0
+    var name = g.ast.nx[callee - 1]
+    if agLocalFind(f, name) > 0:
+        return 0
+    if g.fnName[g.curFn] != name:
+        return 0
+    var argv = agArgv(g, g.ast.nc[e - 1])
+    var n = len(argv)
+    if n > 8 or n != g.fnNPar[g.curFn]:
+        return 0
+    agPushScope(f)
+    var slots = make_array(0, 0)
+    var i = 0
+    while i < n:
+        var at = agExpr(g, f, argv[i])
+        agAccClearTransfer(g, f, argv[i], at)
+        if at == "<error>":
+            agPopScope(f)
+            return 1
+        var sl = agDeclare(g, f, "", at)
+        agStSlot(g, 0, sl)
+        push(slots, sl)
+        i = i + 1
+    agCleanupsFrom(g, f, 0)
+    var j = 0
+    while j < n:
+        agLdSlot(g, j, slots[j])
+        j = j + 1
+    agPopScope(f)
+    // Restore the caller's promoted-Float registers before re-entering:
+    // the prologue saves them again (mirrors the x64 tail-call fix).
+    agPromRestore(g, f)
+    aAddImm(g.code, 31, 29, 0)
+    aLdpPost(g.code, 29, 30, 31, 16)
+    agEmitB(g, g.code, g.fnLab[g.curFn])
+    return 1
+
+dfn agBlock(g: AGCg, f: AGFn, id: Int) -> Unit:
+    if g.fail != 0:
+        return
+    if id == 0:
+        return
+    agPushScope(f)
+    push(g.clScopes, make_array(0, 0))
+    f.depth = f.depth + 1
+    var s = g.ast.na[id - 1]
+    while s != 0:
+        agStmt(g, f, s)
+        if g.fail != 0:
+            break
+        s = g.ast.nn[s - 1]
+    agCleanupsFrom(g, f, len(g.clScopes) - 1)
+    pop(g.clScopes)
+    f.depth = f.depth - 1
+    agPopScope(f)
+
+dfn agStoreName(g: AGCg, f: AGFn, name: Str, line: Int) -> Unit:
+    var slot = agLocalFind(f, name)
+    if slot > 0:
+        agStSlot(g, 0, slot)
+        return
+    var gi = agGlobFind(g, name)
+    if gi >= 0:
+        agAddrGlob(g, 9, gi)
+        aStrImm(g.code, 0, 9, 0)
+        return
+    agErr(g, "codegen: assignment to unknown name " + name + " on linux_arm64", line)
+
+// agAccShape returns the right operand when assignment id has the
+// string accumulation shape `name = name + rhs`, else 0 (mirrors x64
+// cgAccShape).
+dfn agAccShape(g: AGCg, id: Int, name: Str) -> Int:
+    var rhs = g.ast.nb[id - 1]
+    if rhs == 0 or g.ast.ntag[rhs - 1] != N_BIN or g.ast.nd[rhs - 1] != T_PLUS:
+        return 0
+    var bl = g.ast.nb[rhs - 1]
+    if bl == 0 or g.ast.ntag[bl - 1] != N_ID or g.ast.nx[bl - 1] != name:
+        return 0
+    return g.ast.nc[rhs - 1]
+
+// agAccEligible runs (and caches) the accumulator uniqueness proof
+// from back/common/reclaim.velo, exactly as x64 cgAccEligible does:
+// threaded programs never take the fast path, a global is scanned at
+// top level and in every non-extern function that does not shadow it
+// with a parameter, a top-level block local at top level only, and a
+// function local in its own function. state[0] counts declarations
+// of the name; the verdict requires exactly one.
+dfn agAccEligible(g: AGCg, f: AGFn, name: Str, isGlobal: Int) -> Bool:
+    if g.threaded != 0:
+        return false
+    var key = ""
+    if isGlobal != 0:
+        key = "glob:" + name
+    else:
+        if f.isTop != 0:
+            key = "top:" + name
+        else:
+            key = str(g.curFn) + ":" + name
+    var i = 0
+    while i < len(g.accKey):
+        if g.accKey[i] == key:
+            return g.accVal[i] != 0
+        i = i + 1
+    var cx = ReclaimCtx(g.ast, 1, g.threaded, f.vn, f.vt, g.gName, g.gType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNPar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, f.vHashHead, f.vHashIdx, f.vHashNext, g.st, g.en)
+    var state = make_array(2, 0)
+    state[1] = 1
+    var ok = false
+    if isGlobal != 0:
+        ok = rcAccScanTop(cx, name, 1, state)
+        state[1] = 0
+        var j = 0
+        while ok and j < len(g.fnName):
+            if g.fnExt[j] == 0:
+                var shadowed = false
+                var pr = g.fnPar[j]
+                while pr != 0:
+                    if g.ast.nx[pr - 1] == name:
+                        shadowed = true
+                    pr = g.ast.nn[pr - 1]
+                if not shadowed:
+                    ok = rcAccScanFn(cx, j, name, 1, state)
+            j = j + 1
+    else:
+        if f.isTop != 0:
+            ok = rcAccScanTop(cx, name, 0, state)
+        else:
+            ok = rcAccScanFn(cx, g.curFn, name, 0, state)
+    var verdict = 0
+    if ok and state[0] == 1:
+        verdict = 1
+    push(g.accKey, key)
+    push(g.accVal, verdict)
+    return verdict != 0
+
+// agAccAppendEmit emits the rtStrAppend call for `name = name + rhs`
+// with the current value already in x0: it is parked before rhs
+// evaluates (preserving the generic cat's left-then-right order even
+// if rhs reads or, for a global, a call rewrites the variable), then
+// rhs lands in x1 and the parked value back in x0. Returns false on
+// a type error (already reported).
+dfn agAccAppendEmit(g: AGCg, f: AGFn, right: Int, line: Int) -> Bool:
+    aPush16(g.code, 0)
+    var rty = agExpr(g, f, right)
+    if rty == "<error>":
+        return false
+    if rty != "Str":
+        agErr(g, "codegen: cannot combine Str with " + rty + " on linux_arm64", line)
+        return false
+    aMovReg(g.code, 1, 0)
+    aPop16(g.code, 0)
+    agSite(g, f, 77)
+    agEmitBl(g, g.code, g.rtStrAppend)
+    return true
+
+
+// ---- Loop fusions (ARM64 parity with x64 cgTryDotVec/cgTryMaskedGather) ----
+// Both fusions recognize exactly the x64 shapes, fail closed on anything
+// else, and additionally accept top-level globals for the accumulator /
+// arrays / state (ARM64 top-level declarations are globals, where x64
+// keeps them in frame locals): values are loaded once into scratch
+// registers and written back at loop end and on the bounds-trap path,
+// so the observable state at a panic matches the generic loop.
+
+dfn agVarTy(g: AGCg, f: AGFn, name: Str) -> Str:
+    var li = agLocalIdx(f, name)
+    if li >= 0:
+        return f.vt[li]
+    var gi = agGlobFind(g, name)
+    if gi >= 0:
+        return g.gType[gi]
+    return ""
+
+dfn agLoadVarX(g: AGCg, f: AGFn, name: Str, reg: Int) -> Unit:
+    var slot = agLocalFind(f, name)
+    if slot > 0:
+        agLdSlot(g, reg, slot)
+        return
+    agAddrGlob(g, reg, agGlobFind(g, name))
+    aLdrImm(g.code, reg, reg, 0)
+
+dfn agStoreVarX(g: AGCg, f: AGFn, name: Str, reg: Int) -> Unit:
+    var slot = agLocalFind(f, name)
+    if slot > 0:
+        agStSlot(g, reg, slot)
+        return
+    var tmp = 9
+    if reg == 9:
+        tmp = 10
+    agAddrGlob(g, tmp, agGlobFind(g, name))
+    aStrImm(g.code, reg, tmp, 0)
+
+dfn agLoadVarD(g: AGCg, f: AGFn, name: Str, dreg: Int) -> Unit:
+    var slot = agLocalFind(f, name)
+    if slot > 0:
+        var pr = agPromRegOf(g, slot)
+        if pr != 0:
+            if pr != dreg:
+                aFmovDD(g.code, dreg, pr)
+            return
+        agLdDSlot(g, dreg, slot)
+        return
+    agAddrGlob(g, 9, agGlobFind(g, name))
+    aLdrDImm(g.code, dreg, 9, 0)
+
+dfn agStoreVarD(g: AGCg, f: AGFn, name: Str, dreg: Int) -> Unit:
+    var slot = agLocalFind(f, name)
+    if slot > 0:
+        var pr = agPromRegOf(g, slot)
+        if pr != 0:
+            if pr != dreg:
+                aFmovDD(g.code, pr, dreg)
+            return
+        agStDSlot(g, dreg, slot)
+        return
+    agAddrGlob(g, 9, agGlobFind(g, name))
+    aStrDImm(g.code, dreg, 9, 0)
+
+// agFuseHi classifies a for-range hi bound like the x64 fusions:
+// kind 1 = Int literal (value in out[1]), kind 2 = Int variable,
+// kind 3 = len(array variable); the variable name lands in nameOut[0].
+// Returns kind 0 for any other shape.
+dfn agFuseHi(g: AGCg, f: AGFn, hiNode: Int, nameOut: [Str]) -> [Int]:
+    var out = make_array(2, 0)
+    if hiNode != 0 and g.ast.ntag[hiNode - 1] == N_INT:
+        out[0] = 1
+        out[1] = g.ast.nb[hiNode - 1]
+    elif hiNode != 0 and g.ast.ntag[hiNode - 1] == N_ID and agVarTy(g, f, g.ast.nx[hiNode - 1]) == "Int":
+        out[0] = 2
+        nameOut[0] = g.ast.nx[hiNode - 1]
+    elif hiNode != 0 and g.ast.ntag[hiNode - 1] == N_CALL:
+        var callee = g.ast.na[hiNode - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID and g.ast.nx[callee - 1] == "len":
+            var argv = agArgv(g, g.ast.nc[hiNode - 1])
+            if len(argv) == 1 and g.ast.ntag[argv[0] - 1] == N_ID and agVarTy(g, f, g.ast.nx[argv[0] - 1]) != "":
+                out[0] = 3
+                nameOut[0] = g.ast.nx[argv[0] - 1]
+    return out
+
+// agFuseLoadHi emits hi into x9 (last, after every other load, because
+// slot addressing uses x9 as its temporary).
+dfn agFuseLoadHi(g: AGCg, f: AGFn, hi: [Int], hiName: Str) -> Unit:
+    if hi[0] == 1:
+        aMovImm(g.code, 9, hi[1])
+    elif hi[0] == 2:
+        agLoadVarX(g, f, hiName, 9)
+    else:
+        agLoadVarX(g, f, hiName, 9)
+        aLdrImm(g.code, 9, 9, 0)
+
+// agTryDotVec is the ARM64 twin of x64 cgTryDotVec, with the same
+// two-accumulator semantics the project owner approved for this exact
+// pattern (2026-12-27): the even lane of v2 accumulates even-index
+// products seeded with the incoming total, the odd lane odd-index
+// products seeded with -0.0, combined once as even + odd before a
+// bounds-checked scalar tail. FMUL.2D + FADD.2D (never FMLA) rounds
+// each product and lane sum exactly like mulpd/addpd, so the result
+// is bit-identical to the x64 fusion for every input, NaN/inf lane
+// behavior included. The pair loop stops at the even floor of
+// min(hi, len(a), len(b)) signed; the tail reproduces the scalar
+// panic point (a checked before b) with total written back first.
+dfn agTryDotVec(g: AGCg, f: AGFn, id: Int) -> Int:
+    var it = g.ast.nb[id - 1]
+    if it == 0 or g.ast.nd[it - 1] != T_DOTDOTLT:
+        return 0
+    var lo = g.ast.nb[it - 1]
+    if lo == 0 or g.ast.ntag[lo - 1] != N_INT or g.ast.nb[lo - 1] != 0:
+        return 0
+    var hiName = make_array(1, "")
+    var hi = agFuseHi(g, f, g.ast.nc[it - 1], hiName)
+    if hi[0] == 0:
+        return 0
+    var iname = g.ast.nx[id - 1]
+    var body = g.ast.nc[id - 1]
+    if body == 0 or g.ast.ntag[body - 1] != N_BLOCK:
+        return 0
+    var s0 = g.ast.na[body - 1]
+    if s0 == 0 or g.ast.nn[s0 - 1] != 0 or g.ast.ntag[s0 - 1] != N_ASSIGN:
+        return 0
+    var lhs = g.ast.na[s0 - 1]
+    if lhs == 0 or g.ast.ntag[lhs - 1] != N_ID:
+        return 0
+    var tname = g.ast.nx[lhs - 1]
+    if tname == iname or agVarTy(g, f, tname) != "Float":
+        return 0
+    var rhs = g.ast.nb[s0 - 1]
+    if rhs == 0 or g.ast.ntag[rhs - 1] != N_BIN or g.ast.nd[rhs - 1] != T_PLUS:
+        return 0
+    var rl = g.ast.nb[rhs - 1]
+    if rl == 0 or g.ast.ntag[rl - 1] != N_ID or g.ast.nx[rl - 1] != tname:
+        return 0
+    var prod = g.ast.nc[rhs - 1]
+    if prod == 0 or g.ast.ntag[prod - 1] != N_BIN or g.ast.nd[prod - 1] != T_STAR:
+        return 0
+    var anames = make_array(2, "")
+    var aside = 0
+    while aside < 2:
+        var ix = g.ast.nb[prod - 1]
+        if aside == 1:
+            ix = g.ast.nc[prod - 1]
+        if ix == 0 or g.ast.ntag[ix - 1] != N_INDEX:
+            return 0
+        var abase = g.ast.na[ix - 1]
+        var aidx = g.ast.nb[ix - 1]
+        if abase == 0 or aidx == 0 or g.ast.ntag[abase - 1] != N_ID or g.ast.ntag[aidx - 1] != N_ID or g.ast.nx[aidx - 1] != iname:
+            return 0
+        anames[aside] = g.ast.nx[abase - 1]
+        if anames[aside] == tname or anames[aside] == iname or agVarTy(g, f, anames[aside]) != "[Float]":
+            return 0
+        aside = aside + 1
+    // Emit. Registers: x9 hi, x10/x11 data pointers (advanced by the
+    // pair loop, so the tail indexes from them directly), x12 i,
+    // x13 pair limit, x14/x15 lengths, v2 packed accumulator.
+    push(g.srcOff, bcur(g.code))
+    push(g.srcLine, g.ast.nl[s0 - 1])
+    push(g.srcCol, g.ast.ncol[s0 - 1] & 4294967295)
+    agLoadVarD(g, f, tname, 2)
+    aMovImm(g.code, 9, 0 - 9223372036854775807 - 1)
+    aInsDLane(g.code, 2, 1, 9)
+    agLoadVarX(g, f, anames[0], 10)
+    aLdrImm(g.code, 14, 10, 0)
+    aLdrImm(g.code, 10, 10, 16)
+    agLoadVarX(g, f, anames[1], 11)
+    aLdrImm(g.code, 15, 11, 0)
+    aLdrImm(g.code, 11, 11, 16)
+    agFuseLoadHi(g, f, hi, hiName[0])
+    aMovReg(g.code, 13, 9)
+    aCmpReg(g.code, 13, 14)
+    var lkeep1 = agLab(g)
+    agEmitBcond(g, g.code, 13, lkeep1)
+    aMovReg(g.code, 13, 14)
+    agSet(g, lkeep1)
+    aCmpReg(g.code, 13, 15)
+    var lkeep2 = agLab(g)
+    agEmitBcond(g, g.code, 13, lkeep2)
+    aMovReg(g.code, 13, 15)
+    agSet(g, lkeep2)
+    aAndImmNeg2(g.code, 13, 13)
+    aMovImm(g.code, 12, 0)
+    var lpair = agLab(g)
+    var lcombine = agLab(g)
+    var ltail = agLab(g)
+    var lend = agLab(g)
+    var ltrap = agLab(g)
+    agSet(g, lpair)
+    aCmpReg(g.code, 12, 13)
+    agEmitBcond(g, g.code, 10, lcombine)
+    aLdrQPost16(g.code, 0, 10)
+    aLdrQPost16(g.code, 1, 11)
+    aFmul2d(g.code, 0, 0, 1)
+    aFadd2d(g.code, 2, 2, 0)
+    aAddImm(g.code, 12, 12, 2)
+    agEmitB(g, g.code, lpair)
+    agSet(g, lcombine)
+    aCmpImm(g.code, 12, 0)
+    agEmitBcond(g, g.code, 0, ltail)
+    aDupD1(g.code, 0, 2)
+    aFadd(g.code, 2, 2, 0)
+    agSet(g, ltail)
+    aCmpReg(g.code, 12, 9)
+    agEmitBcond(g, g.code, 10, lend)
+    aCmpReg(g.code, 12, 14)
+    agEmitBcond(g, g.code, 2, ltrap)
+    aLdrDImm(g.code, 0, 10, 0)
+    aCmpReg(g.code, 12, 15)
+    agEmitBcond(g, g.code, 2, ltrap)
+    aLdrDImm(g.code, 1, 11, 0)
+    aFmul(g.code, 0, 0, 1)
+    aFadd(g.code, 2, 2, 0)
+    aAddImm(g.code, 10, 10, 8)
+    aAddImm(g.code, 11, 11, 8)
+    aAddImm(g.code, 12, 12, 1)
+    agEmitB(g, g.code, ltail)
+    agSet(g, ltrap)
+    agStoreVarD(g, f, tname, 2)
+    agEmitB(g, g.code, agPnBranch(g, f, g.rtPanicIdx))
+    agSet(g, lend)
+    agStoreVarD(g, f, tname, 2)
+    return 1
+
+// agGatherConst mirrors cgGatherConst: an Int literal in i32 range,
+// else the 2^31 sentinel no valid constant equals.
+dfn agGatherConst(g: AGCg, e: Int) -> Int:
+    if e != 0 and g.ast.ntag[e - 1] == N_INT:
+        var v = g.ast.nb[e - 1]
+        if v >= 0 - 2147483648 and v < 2147483648:
+            return v
+    return 2147483648
+
+// agLowMaskBits returns k when v == 2^k - 1 with 1<=k<=63 (the AND
+// immediate form), else 0.
+dfn agLowMaskBits(v: Int) -> Int:
+    if v <= 0:
+        return 0
+    if v & (v + 1) != 0:
+        return 0
+    var k = 0
+    var t = v
+    while t != 0:
+        k = k + 1
+        t = t >> 1
+    return k
+
+// agTryMaskedGather is the ARM64 twin of cgTryMaskedGather:
+//   for i in 0..<hi:
+//       x = (x * A + B) & M        (optional affine update, consts)
+//       total = total + a[x & K]
+// hoists the data pointer/length, keeps counter/total/x in scratch
+// registers, and selects a bounds-check-free loop with one pre-loop
+// guard (len(a) > K); the checked twin reproduces the scalar panic
+// point with x/total written back first. Constants that are low
+// masks use AND immediate; the rest preload into x16/x17, failing
+// closed when more than two need registers.
+dfn agTryMaskedGather(g: AGCg, f: AGFn, id: Int) -> Int:
+    var it = g.ast.nb[id - 1]
+    if it == 0 or g.ast.nd[it - 1] != T_DOTDOTLT:
+        return 0
+    var lo = g.ast.nb[it - 1]
+    if lo == 0 or g.ast.ntag[lo - 1] != N_INT or g.ast.nb[lo - 1] != 0:
+        return 0
+    var hiName = make_array(1, "")
+    var hi = agFuseHi(g, f, g.ast.nc[it - 1], hiName)
+    if hi[0] == 0:
+        return 0
+    var iname = g.ast.nx[id - 1]
+    var body = g.ast.nc[id - 1]
+    if body == 0 or g.ast.ntag[body - 1] != N_BLOCK:
+        return 0
+    var s0 = g.ast.na[body - 1]
+    if s0 == 0 or g.ast.ntag[s0 - 1] != N_ASSIGN:
+        return 0
+    var s1 = g.ast.nn[s0 - 1]
+    var upd = 0
+    var acc = s0
+    if s1 != 0:
+        if g.ast.nn[s1 - 1] != 0 or g.ast.ntag[s1 - 1] != N_ASSIGN:
+            return 0
+        upd = s0
+        acc = s1
+    var lhs = g.ast.na[acc - 1]
+    if lhs == 0 or g.ast.ntag[lhs - 1] != N_ID:
+        return 0
+    var tname = g.ast.nx[lhs - 1]
+    if tname == iname or agVarTy(g, f, tname) != "Int":
+        return 0
+    var rhs = g.ast.nb[acc - 1]
+    if rhs == 0 or g.ast.ntag[rhs - 1] != N_BIN or g.ast.nd[rhs - 1] != T_PLUS:
+        return 0
+    var rl = g.ast.nb[rhs - 1]
+    if rl == 0 or g.ast.ntag[rl - 1] != N_ID or g.ast.nx[rl - 1] != tname:
+        return 0
+    var ix = g.ast.nc[rhs - 1]
+    if ix == 0 or g.ast.ntag[ix - 1] != N_INDEX:
+        return 0
+    var abase = g.ast.na[ix - 1]
+    var aidx = g.ast.nb[ix - 1]
+    if abase == 0 or aidx == 0 or g.ast.ntag[abase - 1] != N_ID:
+        return 0
+    var aname = g.ast.nx[abase - 1]
+    if aname == tname or aname == iname or agVarTy(g, f, aname) != "[Int]":
+        return 0
+    if aidx == 0 or g.ast.ntag[aidx - 1] != N_BIN or g.ast.nd[aidx - 1] != T_AMP:
+        return 0
+    var xnode = g.ast.nb[aidx - 1]
+    var knode = g.ast.nc[aidx - 1]
+    if xnode == 0 or g.ast.ntag[xnode - 1] != N_ID:
+        return 0
+    var xname = g.ast.nx[xnode - 1]
+    var kval = agGatherConst(g, knode)
+    if kval == 2147483648 or kval < 0:
+        return 0
+    if xname == tname or xname == iname or xname == aname or agVarTy(g, f, xname) != "Int":
+        return 0
+    var hasA = 0
+    var hasB = 0
+    var hasM = 0
+    var aval = 0
+    var bval = 0
+    var mval = 0
+    if upd != 0:
+        var ulhs = g.ast.na[upd - 1]
+        if ulhs == 0 or g.ast.ntag[ulhs - 1] != N_ID or g.ast.nx[ulhs - 1] != xname:
+            return 0
+        var e = g.ast.nb[upd - 1]
+        if e != 0 and g.ast.ntag[e - 1] == N_BIN and g.ast.nd[e - 1] == T_AMP:
+            mval = agGatherConst(g, g.ast.nc[e - 1])
+            if mval == 2147483648 or mval < 0:
+                return 0
+            hasM = 1
+            e = g.ast.nb[e - 1]
+        if e != 0 and g.ast.ntag[e - 1] == N_BIN and g.ast.nd[e - 1] == T_PLUS:
+            bval = agGatherConst(g, g.ast.nc[e - 1])
+            if bval == 2147483648:
+                return 0
+            hasB = 1
+            e = g.ast.nb[e - 1]
+        if e != 0 and g.ast.ntag[e - 1] == N_BIN and g.ast.nd[e - 1] == T_STAR:
+            aval = agGatherConst(g, g.ast.nc[e - 1])
+            if aval == 2147483648:
+                return 0
+            hasA = 1
+            e = g.ast.nb[e - 1]
+        if e == 0 or g.ast.ntag[e - 1] != N_ID or g.ast.nx[e - 1] != xname:
+            return 0
+        if hasA == 0 and hasB == 0 and hasM == 0:
+            return 0
+    // Constant register allocation (x16, x17): A always, K/M when not
+    // low masks, B when too large for a short add-immediate chain.
+    var kbits = agLowMaskBits(kval)
+    var mbits = 0
+    if hasM == 1:
+        mbits = agLowMaskBits(mval)
+    var nextReg = 16
+    var areg = 0
+    var kreg = 0
+    var mreg = 0
+    var breg = 0
+    if hasA == 1:
+        areg = nextReg
+        nextReg = nextReg + 1
+    if kbits == 0:
+        kreg = nextReg
+        nextReg = nextReg + 1
+    if hasM == 1 and mbits == 0:
+        mreg = nextReg
+        nextReg = nextReg + 1
+    if hasB == 1 and (bval > 67108864 or bval < 0 - 67108864):
+        breg = nextReg
+        nextReg = nextReg + 1
+    if nextReg > 18:
+        return 0
+    // Emit. Registers: x9 hi, x10 data, x11 len, x12 i, x13 index,
+    // x14 total, x15 x.
+    push(g.srcOff, bcur(g.code))
+    push(g.srcLine, g.ast.nl[acc - 1])
+    push(g.srcCol, g.ast.ncol[acc - 1] & 4294967295)
+    agLoadVarX(g, f, tname, 14)
+    agLoadVarX(g, f, xname, 15)
+    agLoadVarX(g, f, aname, 10)
+    aLdrImm(g.code, 11, 10, 0)
+    aLdrImm(g.code, 10, 10, 16)
+    if areg != 0:
+        aMovImm(g.code, areg, aval)
+    if kreg != 0:
+        aMovImm(g.code, kreg, kval)
+    if mreg != 0:
+        aMovImm(g.code, mreg, mval)
+    if breg != 0:
+        aMovImm(g.code, breg, bval)
+    agFuseLoadHi(g, f, hi, hiName[0])
+    aMovImm(g.code, 12, 0)
+    var lfast = agLab(g)
+    var lslow = agLab(g)
+    var lend = agLab(g)
+    var ltrap = agLab(g)
+    if kreg != 0:
+        aCmpReg(g.code, 11, kreg)
+    else:
+        aMovImm(g.code, 13, kval)
+        aCmpReg(g.code, 11, 13)
+    agEmitBcond(g, g.code, 8, lfast)
+    var ver = 0
+    while ver < 2:
+        if ver == 0:
+            agSet(g, lslow)
+        else:
+            agSet(g, lfast)
+        var ltop = agLab(g)
+        agSet(g, ltop)
+        aCmpReg(g.code, 12, 9)
+        agEmitBcond(g, g.code, 10, lend)
+        if hasA == 1:
+            aMul(g.code, 15, 15, areg)
+        if hasB == 1:
+            if breg != 0:
+                aAddReg(g.code, 15, 15, breg)
+            else:
+                aAddImm(g.code, 15, 15, bval)
+        if hasM == 1:
+            if mbits != 0:
+                aAndImmLowMask(g.code, 15, 15, mbits)
+            else:
+                aAndReg(g.code, 15, 15, mreg)
+        if kbits != 0:
+            aAndImmLowMask(g.code, 13, 15, kbits)
+        else:
+            aAndReg(g.code, 13, 15, kreg)
+        if ver == 0:
+            aCmpReg(g.code, 13, 11)
+            var lok = agLab(g)
+            agEmitBcond(g, g.code, 3, lok)
+            agEmitB(g, g.code, ltrap)
+            agSet(g, lok)
+        aLdrRegLsl3(g.code, 13, 10, 13)
+        aAddReg(g.code, 14, 14, 13)
+        aAddImm(g.code, 12, 12, 1)
+        agEmitB(g, g.code, ltop)
+        if ver == 0:
+            agEmitB(g, g.code, lend)
+        ver = ver + 1
+    agSet(g, ltrap)
+    agStoreVarX(g, f, tname, 14)
+    agStoreVarX(g, f, xname, 15)
+    agEmitB(g, g.code, agPnBranch(g, f, g.rtPanicIdx))
+    agSet(g, lend)
+    agStoreVarX(g, f, tname, 14)
+    agStoreVarX(g, f, xname, 15)
+    return 1
+
+dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
+    if g.fail != 0:
+        return
+    push(g.srcOff, bcur(g.code))
+    push(g.srcLine, g.ast.nl[id - 1])
+    push(g.srcCol, g.ast.ncol[id - 1] & 4294967295)
+    var line = g.ast.nl[id - 1]
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_LET or tag == N_VAR:
+        if g.ast.na[id - 1] == 1:
+            agTupleBind(g, f, id)
+            return
+        // A declaration without an initializer parses to a zero literal; the
+        // annotation supplies its type, exactly like the x64 backend.
+        var init = g.ast.nb[id - 1]
+        var ann = g.ast.nt[id - 1]
+        var ty = ""
+        if len(ann) > 0 and g.ast.ntag[init - 1] == N_ARRAY and g.ast.nb[init - 1] == 0 and agIsArr(ann):
+            aMovImm(g.code, 0, 0)
+            aMovImm(g.code, 1, 0)
+            agEmitBl(g, g.code, g.rtMakeArr)
+            ty = ann
+        else:
+            if len(ann) > 0 and g.ast.ntag[init - 1] == N_TUPLE and g.ast.nb[init - 1] == 0 and ann == "Unit":
+                aMovImm(g.code, 0, 0)
+                ty = "Unit"
+            else:
+                if len(ann) > 0 and g.ast.ntag[init - 1] == N_INT and g.ast.nb[init - 1] == 0 and ann == "Ptr":
+                    aMovImm(g.code, 0, 0)
+                    ty = "Ptr"
+                else:
+                    if (f.isTop == 0 or f.depth != 0) and (len(ann) == 0 or ann == "Float") and agFloatTy(g, f, init):
+                        agFloatExpr(g, f, init, 0, 0)
+                        if g.fail != 0:
+                            ty = "<error>"
+                        else:
+                            ty = "<float-init>"
+                    else:
+                        ty = agExpr(g, f, init)
+                        if g.ast.ntag[init - 1] != N_ID or g.ast.nx[init - 1] != g.ast.nx[id - 1]:
+                            agAccClearTransfer(g, f, init, ty)
+        if ty == "<error>":
+            return
+        if ty == "<float-init>":
+            // Float initializer already evaluated into d0 (see below);
+            // declare first so a promoted slot takes its register
+            // directly, an ordinary slot stores the bits from x0.
+            var fslot = agDeclare(g, f, g.ast.nx[id - 1], "Float")
+            var fpr = agPromRegOf(g, fslot)
+            if fpr != 0:
+                aFmovDD(g.code, fpr, 0)
+            else:
+                aFmovF2G(g.code, 0, 0)
+                agStSlot(g, 0, fslot)
+            return
+        if f.isTop != 0 and f.depth == 0:
+            var gi = agGlobFind(g, g.ast.nx[id - 1])
+            if gi < 0:
+                agErr(g, "codegen: top-level declaration " + g.ast.nx[id - 1] + " missing from globals on linux_arm64", line)
+                return
+            g.gType[gi] = ty
+            agAddrGlob(g, 9, gi)
+            aStrImm(g.code, 0, 9, 0)
+            return
+        var slot = agDeclare(g, f, g.ast.nx[id - 1], ty)
+        agStSlot(g, 0, slot)
+        return
+    if tag == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        if tgt != 0 and g.ast.ntag[tgt - 1] == N_INDEX:
+            var bt3 = agExpr(g, f, g.ast.na[tgt - 1])
+            if bt3 == "<error>":
+                return
+            if agElemType(bt3) == "":
+                agErr(g, "codegen: index assignment on " + bt3 + " is not implemented yet on linux_arm64", line)
+                return
+            aPush16(g.code, 0)
+            var it3 = agExpr(g, f, g.ast.nb[tgt - 1])
+            if it3 == "<error>":
+                return
+            aPush16(g.code, 0)
+            var vt3 = agExpr(g, f, g.ast.nb[id - 1])
+            agAccClearTransfer(g, f, g.ast.nb[id - 1], vt3)
+            if vt3 == "<error>":
+                return
+            aMovReg(g.code, 3, 0)
+            aPop16(g.code, 1)
+            aPop16(g.code, 0)
+            aMovReg(g.code, 2, 3)
+            agEmitBl(g, g.code, g.rtArrSet)
+            return
+        if tgt != 0 and g.ast.ntag[tgt - 1] == N_FIELD:
+            var bt4 = agExpr(g, f, g.ast.na[tgt - 1])
+            if bt4 == "<error>":
+                return
+            var sx4 = stFind(g.st, bt4)
+            if sx4 < 0:
+                agErr(g, "codegen: field assignment requires a struct, got " + bt4 + " on linux_arm64", line)
+                return
+            var fi4 = stField(g.st, sx4, g.ast.nx[tgt - 1])
+            if fi4 < 0:
+                agErr(g, "codegen: struct " + bt4 + " has no field " + g.ast.nx[tgt - 1] + " on linux_arm64", line)
+                return
+            aPush16(g.code, 0)
+            var vt4 = agExpr(g, f, g.ast.nb[id - 1])
+            agAccClearTransfer(g, f, g.ast.nb[id - 1], vt4)
+            if vt4 == "<error>":
+                return
+            var want4 = stFieldTy(g.st, sx4, fi4)
+            if vt4 != want4:
+                agErr(g, "codegen: cannot assign " + vt4 + " to field " + g.ast.nx[tgt - 1] + " of " + bt4 + " on linux_arm64", line)
+                return
+            aMovReg(g.code, 2, 0)
+            agRawStoreTop(g, fi4 * 8)
+            return
+        if tgt == 0 or g.ast.ntag[tgt - 1] != N_ID:
+            agErr(g, "codegen: only name, index, and field assignment are supported on linux_arm64", line)
+            return
+        // String accumulator fast path: name = name + rhs with a
+        // uniqueness-proven Str variable appends in place through
+        // rtStrAppend instead of copying through rtCat every time
+        // (mirrors x64 cgAssign).
+        var accName = g.ast.nx[tgt - 1]
+        var accSlot = agLocalFind(f, accName)
+        var accTy = ""
+        var accGlob = 0
+        if accSlot > 0:
+            accTy = f.vt[agLocalIdx(f, accName)]
+        else:
+            var accGi = agGlobFind(g, accName)
+            if accGi >= 0:
+                accTy = g.gType[accGi]
+                accGlob = 1
+        if accTy == "Str":
+            var accRight = agAccShape(g, id, accName)
+            if accRight != 0 and agAccEligible(g, f, accName, accGlob):
+                if accSlot > 0:
+                    agLdSlot(g, 0, accSlot)
+                else:
+                    agAddrGlob(g, 0, agGlobFind(g, accName))
+                    aLdrImm(g.code, 0, 0, 0)
+                if agAccAppendEmit(g, f, accRight, line):
+                    agStoreName(g, f, accName, line)
+                return
+        // Promoted Float target: accumulation x = x <op> rhs evaluates
+        // rhs into d0 and applies the operator in the register; any
+        // other Float rhs evaluates into d0 and moves across. The
+        // target register is untouched while rhs evaluates (generic
+        // code never writes d8-d15), so rhs may read x itself.
+        var tslot = agLocalFind(f, g.ast.nx[tgt - 1])
+        if tslot > 0:
+            var treg = agPromRegOf(g, tslot)
+            if treg != 0:
+                var rhs = g.ast.nb[id - 1]
+                var accDone = false
+                if g.ast.ntag[rhs - 1] == N_BIN:
+                    var rop = g.ast.nd[rhs - 1]
+                    var rleft = g.ast.nb[rhs - 1]
+                    if (rop == T_PLUS or rop == T_MINUS or rop == T_STAR or rop == T_SLASH) and rleft != 0 and g.ast.ntag[rleft - 1] == N_ID and g.ast.nx[rleft - 1] == g.ast.nx[tgt - 1] and agLocalFind(f, g.ast.nx[rleft - 1]) == tslot and agFloatTy(g, f, g.ast.nc[rhs - 1]):
+                        agFloatExpr(g, f, g.ast.nc[rhs - 1], 0, 0)
+                        if g.fail != 0:
+                            return
+                        if rop == T_PLUS:
+                            aFadd(g.code, treg, treg, 0)
+                        elif rop == T_MINUS:
+                            aFsub(g.code, treg, treg, 0)
+                        elif rop == T_STAR:
+                            aFmul(g.code, treg, treg, 0)
+                        else:
+                            aFdiv(g.code, treg, treg, 0)
+                        accDone = true
+                if not accDone:
+                    var sreg = agFloatSimpleReg(g, f, rhs)
+                    if sreg != 0:
+                        if sreg != treg:
+                            aFmovDD(g.code, treg, sreg)
+                        accDone = true
+                if not accDone and agFloatTy(g, f, rhs):
+                    agFloatExpr(g, f, rhs, 0, 0)
+                    if g.fail != 0:
+                        return
+                    aFmovDD(g.code, treg, 0)
+                    accDone = true
+                if accDone:
+                    return
+        var vt2 = agExpr(g, f, g.ast.nb[id - 1])
+        if g.ast.ntag[g.ast.nb[id - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[id - 1] - 1] != g.ast.nx[tgt - 1]:
+            agAccClearTransfer(g, f, g.ast.nb[id - 1], vt2)
+        if vt2 == "<error>":
+            return
+        agStoreName(g, f, g.ast.nx[tgt - 1], line)
+        return
+    if tag == N_EXPR or tag == N_DISCARD:
+        var se = g.ast.na[id - 1]
+        var scp = 0
+        var sfold = 0
+        if g.threaded != 0:
+            sfold = 1
+        if len(f.loopCp) > 0:
+            if f.loopCp[len(f.loopCp) - 1] > 0:
+                sfold = 1
+        if len(f.regCp) > 0:
+            sfold = 1
+        if sfold == 0 and g.ast.nnode <= 20000:
+            if agCpWalkExpr(g, f, se, make_array(0, ""), make_array(0, ""), make_array(0, "")) and agCpAllocExpr(g, f, se):
+                f.maxloc = f.maxloc + 2
+                f.nloc = f.nloc + 2
+                scp = f.nloc - 1
+                agCpSave(g, scp)
+                g.nStmt = g.nStmt + 1
+                g.cpDepth = g.cpDepth + 1
+        var seTy = agExpr(g, f, se)
+        if seTy == "<error>":
+            if scp > 0:
+                agCpRestore(g, scp)
+                g.cpDepth = g.cpDepth - 1
+            return
+        if scp > 0:
+            agCpRestore(g, scp)
+            g.cpDepth = g.cpDepth - 1
+        return
+    if tag == N_CLEANUP:
+        if len(g.clScopes) == 0:
+            push(g.clScopes, make_array(0, 0))
+        push(g.clScopes[len(g.clScopes) - 1], g.ast.na[id - 1])
+        return
+    if tag == N_IF:
+        var lelse = agLab(g)
+        if agCondShape(g, f, g.ast.na[id - 1]):
+            agCondFalse(g, f, g.ast.na[id - 1], lelse)
+            if g.fail != 0:
+                return
+        else:
+            var ct = agExpr(g, f, g.ast.na[id - 1])
+            if ct == "<error>":
+                return
+            agEmitCbz(g, g.code, 0, lelse)
+        agBlock(g, f, g.ast.nb[id - 1])
+        if g.ast.nc[id - 1] != 0:
+            var lend = agLab(g)
+            agEmitB(g, g.code, lend)
+            agSet(g, lelse)
+            var els = g.ast.nc[id - 1]
+            if g.ast.ntag[els - 1] == N_IF:
+                agStmt(g, f, els)
+            else:
+                agBlock(g, f, els)
+            agSet(g, lend)
+        else:
+            agSet(g, lelse)
+        return
+    if tag == N_WHILE:
+        var cpOkW = agLoopCpOk(g, f, g.ast.nb[id - 1], "", false)
+        var cpSlotW = 0
+        if cpOkW:
+            cpSlotW = agCpSlot(g, f)
+            agCpSave(g, cpSlotW)
+        var ltop = agLab(g)
+        var lend2 = agLabSet(g, ltop)
+        if agCondShape(g, f, g.ast.na[id - 1]):
+            agCondFalse(g, f, g.ast.na[id - 1], lend2)
+            if g.fail != 0:
+                return
+        else:
+            var ct2 = agExpr(g, f, g.ast.na[id - 1])
+            if ct2 == "<error>":
+                return
+            agEmitCbz(g, g.code, 0, lend2)
+        push(f.loopTop, ltop)
+        push(f.loopEnd, lend2)
+        push(f.loopClDepth, len(g.clScopes))
+        push(f.loopCp, cpSlotW)
+        agBlock(g, f, g.ast.nb[id - 1])
+        pop(f.loopTop)
+        pop(f.loopEnd)
+        pop(f.loopClDepth)
+        pop(f.loopCp)
+        if cpSlotW > 0:
+            agCpRestore(g, cpSlotW)
+        agEmitB(g, g.code, ltop)
+        agSet(g, lend2)
+        return
+    if tag == N_FOR:
+        var rng = g.ast.nb[id - 1]
+        var isRange = false
+        if rng != 0 and g.ast.ntag[rng - 1] == N_BIN:
+            var dop0 = g.ast.nd[rng - 1]
+            if dop0 == T_DOTDOT or dop0 == T_DOTDOTLT:
+                isRange = true
+        if not isRange:
+            var collTy = agExpr(g, f, rng)
+            if collTy == "<error>":
+                return
+            var collEt = agElemType(collTy)
+            var isStrIt = 0
+            if collTy == "Str":
+                isStrIt = 1
+                collEt = "Int"
+            if collEt == "":
+                agErr(g, "codegen: for-in currently requires an array or Str, got " + collTy, line)
+                return
+            agPushScope(f)
+            var arrSl = agDeclare(g, f, "", collTy)
+            agStSlot(g, 0, arrSl)
+            var lenSl = agDeclare(g, f, "", "Int")
+            agLdSlot(g, 0, arrSl)
+            aLdrImm(g.code, 0, 0, 0)
+            agStSlot(g, 0, lenSl)
+            var idxSl = agDeclare(g, f, "", "Int")
+            aMovImm(g.code, 0, 0)
+            agStSlot(g, 0, idxSl)
+            agPushScope(f)
+            var varSl2 = agDeclare(g, f, g.ast.nx[id - 1], collEt)
+            var cpOkC = agLoopCpOk(g, f, g.ast.nc[id - 1], g.ast.nx[id - 1], agCpIsFresh(g, f, rng, make_array(0, ""), make_array(0, ""), make_array(0, "")))
+            // Str iteration yields Int bytes: no managed value per iteration,
+            // so no arena checkpoint is needed (mirror of the x64 backend).
+            if isStrIt != 0:
+                cpOkC = false
+            var cpSlotC = 0
+            if cpOkC:
+                cpSlotC = agCpSlot(g, f)
+                agCpSave(g, cpSlotC)
+            var ltopC = agLab(g)
+            var lcontC = agLab(g)
+            var lendC = agLabSet(g, ltopC)
+            agLdSlot(g, 0, idxSl)
+            agLdSlot(g, 9, lenSl)
+            aCmpReg(g.code, 0, 9)
+            agEmitBcond(g, g.code, 10, lendC)
+            if isStrIt != 0:
+                // Str handle: bytes live at [H+8], the loop guard proved the
+                // index in bounds, so only the unsigned byte load remains.
+                agLdSlot(g, 0, arrSl)
+                agLdSlot(g, 9, idxSl)
+                aAddReg(g.code, 0, 0, 9)
+                aLdrbImm(g.code, 0, 0, 8)
+            else:
+                agLdSlot(g, 0, arrSl)
+                aLdrImm(g.code, 0, 0, 16)
+                agLdSlot(g, 9, idxSl)
+                aLslImm(g.code, 9, 9, 3)
+                aAddReg(g.code, 0, 0, 9)
+                aLdrImm(g.code, 0, 0, 0)
+            agStSlot(g, 0, varSl2)
+            push(f.loopTop, lcontC)
+            push(f.loopEnd, lendC)
+            push(f.loopClDepth, len(g.clScopes))
+            push(f.loopCp, cpSlotC)
+            agBlock(g, f, g.ast.nc[id - 1])
+            pop(f.loopTop)
+            pop(f.loopEnd)
+            pop(f.loopClDepth)
+            pop(f.loopCp)
+            agSet(g, lcontC)
+            if cpSlotC > 0:
+                agCpRestore(g, cpSlotC)
+            agLdSlot(g, 0, idxSl)
+            aAddImm(g.code, 0, 0, 1)
+            agStSlot(g, 0, idxSl)
+            agEmitB(g, g.code, ltopC)
+            agSet(g, lendC)
+            agPopScope(f)
+            agPopScope(f)
+            return
+        var dop = g.ast.nd[rng - 1]
+        if dop == T_DOTDOTLT:
+            if agTryDotVec(g, f, id) == 1:
+                return
+            if agTryMaskedGather(g, f, id) == 1:
+                return
+        var lot = agExpr(g, f, g.ast.nb[rng - 1])
+        if lot == "<error>":
+            return
+        agPushScope(f)
+        var cntSlot = agDeclare(g, f, "", "Int")
+        agStSlot(g, 0, cntSlot)
+        var hit2 = agExpr(g, f, g.ast.nc[rng - 1])
+        if hit2 == "<error>":
+            return
+        var hiSlot = agDeclare(g, f, "", "Int")
+        agStSlot(g, 0, hiSlot)
+        agPushScope(f)
+        var varSlot = agDeclare(g, f, g.ast.nx[id - 1], "Int")
+        var cpOkR = agLoopCpOk(g, f, g.ast.nc[id - 1], g.ast.nx[id - 1], false)
+        var cpSlotR = 0
+        if cpOkR:
+            cpSlotR = agCpSlot(g, f)
+            agCpSave(g, cpSlotR)
+        var ltop2 = agLab(g)
+        var lcont = agLab(g)
+        var lend3 = agLabSet(g, ltop2)
+        agLdSlot(g, 0, cntSlot)
+        agLdSlot(g, 9, hiSlot)
+        aCmpReg(g.code, 0, 9)
+        if dop == T_DOTDOTLT:
+            agEmitBcond(g, g.code, 10, lend3)
+        else:
+            agEmitBcond(g, g.code, 12, lend3)
+        agLdSlot(g, 0, cntSlot)
+        agStSlot(g, 0, varSlot)
+        push(f.loopTop, lcont)
+        push(f.loopEnd, lend3)
+        push(f.loopClDepth, len(g.clScopes))
+        push(f.loopCp, cpSlotR)
+        agBlock(g, f, g.ast.nc[id - 1])
+        pop(f.loopTop)
+        pop(f.loopEnd)
+        pop(f.loopClDepth)
+        pop(f.loopCp)
+        agSet(g, lcont)
+        if cpSlotR > 0:
+            agCpRestore(g, cpSlotR)
+        agLdSlot(g, 0, cntSlot)
+        aAddImm(g.code, 0, 0, 1)
+        agStSlot(g, 0, cntSlot)
+        agEmitB(g, g.code, ltop2)
+        agSet(g, lend3)
+        agPopScope(f)
+        agPopScope(f)
+        return
+    if tag == N_RETURN:
+        if f.isTop != 0:
+            agErr(g, "codegen: return outside a function on linux_arm64", line)
+            return
+        if g.ast.na[id - 1] != 0:
+            if agTailCall(g, f, g.ast.na[id - 1]) == 1:
+                return
+            var rt5 = agExpr(g, f, g.ast.na[id - 1])
+            if rt5 == "<error>":
+                return
+            if f.ret == "Str":
+                agAccClearTransfer(g, f, g.ast.na[id - 1], rt5)
+            aPush16(g.code, 0)
+            agCleanupsFrom(g, f, 0)
+            aPop16(g.code, 0)
+        else:
+            agCleanupsFrom(g, f, 0)
+        agEmitB(g, g.code, f.epiLab)
+        return
+    if tag == N_BREAK:
+        if len(f.loopEnd) == 0:
+            agErr(g, "codegen: break outside a loop on linux_arm64", line)
+            return
+        agCleanupsFrom(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
+        agRegionRestoreTo(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
+        if f.loopCp[len(f.loopCp) - 1] > 0:
+            agCpRestore(g, f.loopCp[len(f.loopCp) - 1])
+        agEmitB(g, g.code, f.loopEnd[len(f.loopEnd) - 1])
+        return
+    if tag == N_CONTINUE:
+        if len(f.loopTop) == 0:
+            agErr(g, "codegen: continue outside a loop on linux_arm64", line)
+            return
+        agCleanupsFrom(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
+        agRegionRestoreTo(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
+        if f.loopCp[len(f.loopCp) - 1] > 0:
+            agCpRestore(g, f.loopCp[len(f.loopCp) - 1])
+        agEmitB(g, g.code, f.loopTop[len(f.loopTop) - 1])
+        return
+    if tag == N_REGION:
+        // Same contract as x64 cgStmt: a region is a scoped block with its own
+        // bump checkpoint when the body provably keeps fresh values inside and
+        // may allocate; a region inside a reclaiming loop folds into the loop
+        // watermark (LCA). Unproven bodies keep plain-block lifetime.
+        g.regDepth = g.regDepth + 1
+        var rcp = 0
+        var folded = 0
+        // Rollback is only sound single-threaded (frame and loop checkpoints
+        // already follow this rule).
+        if g.threaded != 0:
+            folded = 1
+        if len(f.loopCp) > 0:
+            if f.loopCp[len(f.loopCp) - 1] > 0:
+                folded = 1
+        if folded == 0:
+            var rbody = g.ast.na[id - 1]
+            if agCpWalkBlock(g, f, rbody, make_array(0, ""), make_array(0, ""), make_array(0, "")) and agCpAnyAllocBlock(g, f, rbody):
+                f.maxloc = f.maxloc + 2
+                f.nloc = f.nloc + 2
+                rcp = f.nloc - 1
+                agCpSave(g, rcp)
+                g.nRegion = g.nRegion + 1
+                push(f.regCp, rcp)
+                push(f.regClDepth, len(g.clScopes))
+        agBlock(g, f, g.ast.na[id - 1])
+        if rcp > 0:
+            agCpRestore(g, rcp)
+            if len(f.regCp) > 0:
+                if f.regCp[len(f.regCp) - 1] == rcp:
+                    pop(f.regCp)
+                    pop(f.regClDepth)
+        g.regDepth = g.regDepth - 1
+        return
+    if tag == N_MANUAL:
+        agBlock(g, f, g.ast.na[id - 1])
+        return
+    if tag == N_BLOCK:
+        agBlock(g, f, id)
+        return
+    if tag == N_MATCH:
+        agMatch(g, f, id)
+        return
+    agErr(g, "codegen: statement kind " + str(tag) + " is not implemented yet on linux_arm64", line)

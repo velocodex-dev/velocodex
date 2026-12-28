@@ -1,0 +1,4 @@
+import "sha2x.velo"
+println(sha256_hex("abc"))
+println(sha256_hex(""))
+println("end")

@@ -1,0 +1,26 @@
+enum Kind:
+    A
+    B
+
+struct Node:
+    kind: Kind
+    value: Int
+
+dfn describe(n: Node) -> Str:
+    match n.kind:
+        case Kind.A:
+            return "a"
+        case Kind.B:
+            return "b"
+    return "?"
+
+dfn describe2(n: Node) -> Str:
+    match n.value:
+        case 0:
+            return "zero"
+        case _:
+            return "nonzero"
+
+println(describe(Node(Kind.B, 4)))
+println(describe2(Node(Kind.A, 0)))
+println(describe2(Node(Kind.A, 9)))

@@ -1,0 +1,6 @@
+import "lib/inner.velo" as m
+import "lib/inner.velo" as k
+
+println(m.bump(3))
+println(k.bump(m.bump(1)))
+println(m.bump(k.bump(0)))

@@ -1,0 +1,10 @@
+let a = "same"
+let b = "same"
+let c = "other"
+println(a == b)
+println(a == c)
+println(a != c)
+println(len(a))
+let empty = ""
+println(len(empty))
+println(a)

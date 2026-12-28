@@ -1,0 +1,12 @@
+enum E:
+    A(Int)
+    B
+
+dfn f(e: E) -> Int:
+    return match e:
+        case E.A:
+            1
+        case E.B:
+            2
+
+println(f(E.B))

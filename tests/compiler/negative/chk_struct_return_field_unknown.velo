@@ -1,0 +1,5 @@
+struct P:
+    x: Int
+dfn f() -> P:
+    return P(1)
+println(f().z)

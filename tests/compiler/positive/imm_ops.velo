@@ -1,0 +1,8 @@
+println(10 + 5)
+println(10 - 5)
+println(10 * 5)
+println(10 & 6)
+println(10 | 5)
+println(10 ^ 3)
+println(10 << 2)
+println(10 >> 1)

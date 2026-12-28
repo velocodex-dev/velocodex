@@ -1,0 +1,481 @@
+// AArch64 decoder for the linux_arm64 backend's --emit-asm listing. It
+// covers exactly the instruction forms back/arm64/isa.velo emits (plus the
+// MOVWide words the arena bootstrap builds inline); anything else decodes
+// to an empty text and the renderer aborts the build, mirroring the x86-64
+// listing contract in back/asm.velo. Every instruction is one 32-bit word,
+// so a listing row always carries four bytes. Branch and compare-branch
+// targets come back relative (rel = byte offset from the next instruction)
+// for the renderer to absolutize; adrp is printed with its final page.
+
+import "../x64/bytes.velo"
+import "../../core/hex.velo"
+
+struct ADec:
+    text: Str
+    mn: Str
+    rel: Int
+    isrel: Int
+
+dfn agDecFail() -> ADec:
+    return ADec("", "", 0, 0)
+
+dfn agDecOk(text: Str) -> ADec:
+    return ADec(text, "", 0, 0)
+
+dfn agDecRel(mn: Str, rel: Int) -> ADec:
+    return ADec("", mn, rel, 1)
+
+dfn agCondName(c: Int) -> Str:
+    if c == 0:
+        return "eq"
+    if c == 1:
+        return "ne"
+    if c == 2:
+        return "cs"
+    if c == 3:
+        return "cc"
+    if c == 4:
+        return "mi"
+    if c == 5:
+        return "pl"
+    if c == 6:
+        return "vs"
+    if c == 7:
+        return "vc"
+    if c == 8:
+        return "hi"
+    if c == 9:
+        return "ls"
+    if c == 10:
+        return "ge"
+    if c == 11:
+        return "lt"
+    if c == 12:
+        return "gt"
+    if c == 13:
+        return "le"
+    if c == 14:
+        return "al"
+    return "nv"
+
+// agRegX names a 64-bit register; reg 31 is sp when sp31 is set, else xzr.
+dfn agRegX(n: Int, sp31: Int) -> Str:
+    if n == 31:
+        if sp31 != 0:
+            return "sp"
+        return "xzr"
+    return "x" + str(n)
+
+dfn agReg(n: Int, sf: Int, sp31: Int) -> Str:
+    if sf == 0:
+        if n == 31:
+            if sp31 != 0:
+                return "wsp"
+            return "wzr"
+        return "w" + str(n)
+    return agRegX(n, sp31)
+
+dfn agImmS(v: Int) -> Str:
+    if v < 0:
+        return "#-0x" + hexStr(0 - v)
+    return "#0x" + hexStr(v)
+
+// Sign-extend the low `bits` of v into a signed Int.
+dfn agSgn(v: Int, bits: Int) -> Int:
+    var m = 1 << bits
+    var x = v % m
+    if x >= (m / 2):
+        x = x - m
+    return x
+
+// agShiftSuffix renders a shifted-register operand tail (", lsl #3").
+dfn agShiftSuffix(sh: Int, imm6: Int) -> Str:
+    if sh == 0 and imm6 == 0:
+        return ""
+    var name = "lsl"
+    if sh == 1:
+        name = "lsr"
+    else:
+        if sh == 2:
+            name = "asr"
+        else:
+            name = "ror"
+    return ", " + name + " #" + str(imm6)
+
+dfn agDecOne(b: [Int], p: Int, baseVa: Int) -> ADec:
+    var w = b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)
+    var rd = w & 31
+    var rn = (w >> 5) & 31
+    var rm = (w >> 16) & 31
+    var sf = (w >> 31) & 1
+    // Fixed encodings first.
+    if w == 0xD503201F:
+        return agDecOk("nop")
+    if w == 0xD5033BBF:
+        return agDecOk("dmb ish")
+    if (w & 0xFFE0001F) == 0xD4000001:
+        return agDecOk("svc " + agImmS((w >> 5) & 65535))
+    if (w & 0xFFFFFFE0) == 0xD53BE040:
+        return agDecOk("mrs " + agRegX(rd, 0) + ", cntvct_el0")
+    if (w & 0xFFFFFC00) == 0xD65F0000:
+        if rn == 30:
+            return agDecOk("ret")
+        return agDecOk("ret " + agRegX(rn, 0))
+    if (w & 0xFFFFFC00) == 0xD63F0000:
+        return agDecOk("blr " + agRegX(rn, 0))
+    // Branches.
+    if (w >> 26) == 5:
+        return agDecRel("b", agSgn(w & 67108863, 26) * 4)
+    if (w >> 26) == 37:
+        return agDecRel("bl", agSgn(w & 67108863, 26) * 4)
+    if ((w >> 24) & 255) == 84 and ((w >> 4) & 1) == 0:
+        return agDecRel("b." + agCondName(w & 15), agSgn((w >> 5) & 524287, 19) * 4)
+    if (w & 0x7F000000) == 0x34000000 or (w & 0x7F000000) == 0x35000000:
+        var mn = "cbz "
+        if ((w >> 24) & 1) != 0:
+            mn = "cbnz "
+        return agDecRel(mn + agReg(rd, sf, 0), agSgn((w >> 5) & 524287, 19) * 4)
+    if (w & 0x9F000000) == 0x90000000:
+        var imm21 = (((w >> 5) & 524287) << 2) | ((w >> 29) & 3)
+        var pc = baseVa + p
+        var page = pc - (pc % 4096)
+        return agDecOk("adrp " + agRegX(rd, 0) + ", 0x" + hexStr(page + agSgn(imm21, 21) * 4096))
+    // Move wide immediate.
+    if ((w >> 24) & 31) == 18:
+        var opc = (w >> 29) & 3
+        if opc != 1:
+            var name = "movn"
+            if opc == 2:
+                name = "movz"
+            else:
+                if opc == 3:
+                    name = "movk"
+            var hw = (w >> 21) & 3
+            var tail = ""
+            if hw != 0:
+                tail = ", lsl #" + str(hw * 16)
+            return agDecOk(name + " " + agReg(rd, sf, 0) + ", " + agImmS((w >> 5) & 65535) + tail)
+    // Add/subtract immediate (and cmp alias).
+    if ((w >> 24) & 31) == 17:
+        var op = (w >> 30) & 1
+        var sflag = (w >> 29) & 1
+        var sh = (w >> 22) & 1
+        var val = ((w >> 10) & 4095) << (sh * 12)
+        if sflag != 0 and rd == 31:
+            if op != 0:
+                return agDecOk("cmp " + agReg(rn, sf, 1) + ", " + agImmS(val))
+            return agDecOk("cmn " + agReg(rn, sf, 1) + ", " + agImmS(val))
+        var name = "add "
+        if op != 0:
+            name = "sub "
+        if sflag != 0:
+            name = name + "s "
+        return agDecOk(name + agReg(rd, sf, 1) + ", " + agReg(rn, sf, 1) + ", " + agImmS(val))
+    // Bitfield immediate moves: UBFM (lsl/lsr aliases) and SBFM (asr).
+    if (w & 0xFFC00000) == 0xD3400000:
+        var immr = (w >> 16) & 63
+        var imms = (w >> 10) & 63
+        if imms == 63:
+            return agDecOk("lsr " + agRegX(rd, 0) + ", " + agRegX(rn, 0) + ", #" + str(immr))
+        if imms + 1 == immr:
+            return agDecOk("lsl " + agRegX(rd, 0) + ", " + agRegX(rn, 0) + ", #" + str(64 - immr))
+        return agDecOk("ubfm " + agRegX(rd, 0) + ", " + agRegX(rn, 0) + ", #" + str(immr) + ", #" + str(imms))
+    if (w & 0xFFC00000) == 0x93400000:
+        var immr2 = (w >> 16) & 63
+        var imms2 = (w >> 10) & 63
+        if imms2 == 63:
+            return agDecOk("asr " + agRegX(rd, 0) + ", " + agRegX(rn, 0) + ", #" + str(immr2))
+        return agDecOk("sbfm " + agRegX(rd, 0) + ", " + agRegX(rn, 0) + ", #" + str(immr2) + ", #" + str(imms2))
+    // Logical shifted register (mov and tst aliases).
+    if ((w >> 24) & 31) == 10:
+        var opc2 = (w >> 29) & 3
+        var sh2 = (w >> 22) & 3
+        var imm6 = (w >> 10) & 63
+        var tail2 = agShiftSuffix(sh2, imm6)
+        if opc2 == 3 and rd == 31:
+            return agDecOk("tst " + agReg(rn, sf, 0) + ", " + agReg(rm, sf, 0) + tail2)
+        if opc2 == 1 and rn == 31 and sh2 == 0 and imm6 == 0:
+            return agDecOk("mov " + agReg(rd, sf, 0) + ", " + agReg(rm, sf, 0))
+        var name2 = "and "
+        if opc2 == 1:
+            name2 = "orr "
+        else:
+            if opc2 == 2:
+                name2 = "eor "
+            else:
+                if opc2 == 3:
+                    name2 = "ands "
+        return agDecOk(name2 + agReg(rd, sf, 0) + ", " + agReg(rn, sf, 0) + ", " + agReg(rm, sf, 0) + tail2)
+    // Add/subtract shifted register (cmp and neg aliases).
+    if ((w >> 24) & 31) == 11:
+        var op3 = (w >> 30) & 1
+        var s3 = (w >> 29) & 1
+        var sh3 = (w >> 22) & 3
+        var imm63 = (w >> 10) & 63
+        var tail3 = agShiftSuffix(sh3, imm63)
+        if s3 != 0 and rd == 31 and op3 != 0:
+            return agDecOk("cmp " + agReg(rn, sf, 0) + ", " + agReg(rm, sf, 0) + tail3)
+        if op3 != 0 and s3 == 0 and rn == 31 and sh3 == 0 and imm63 == 0:
+            return agDecOk("neg " + agReg(rd, sf, 0) + ", " + agReg(rm, sf, 0))
+        var name3 = "add "
+        if op3 != 0:
+            name3 = "sub "
+        if s3 != 0:
+            name3 = "adds "
+            if op3 != 0:
+                name3 = "subs "
+        return agDecOk(name3 + agReg(rd, sf, 0) + ", " + agReg(rn, sf, 0) + ", " + agReg(rm, sf, 0) + tail3)
+    // Multiply-accumulate (mul/madd/mneg/msub aliases).
+    if ((w >> 24) & 31) == 27 and ((w >> 21) & 7) == 0:
+        var ra = (w >> 10) & 31
+        var o0 = (w >> 15) & 1
+        var base3 = agReg(rd, sf, 0) + ", " + agReg(rn, sf, 0) + ", " + agReg(rm, sf, 0)
+        if o0 == 0 and ra == 31:
+            return agDecOk("mul " + base3)
+        if o0 == 0:
+            return agDecOk("madd " + base3 + ", " + agReg(ra, sf, 0))
+        if ra == 31:
+            return agDecOk("mneg " + base3)
+        return agDecOk("msub " + base3 + ", " + agReg(ra, sf, 0))
+    // Data-processing 2-source.
+    if ((w >> 21) & 2047) == 1238:
+        var opc4 = (w >> 10) & 63
+        var name4 = ""
+        if opc4 == 2:
+            name4 = "udiv "
+        else:
+            if opc4 == 3:
+                name4 = "sdiv "
+            else:
+                if opc4 == 8:
+                    name4 = "lsl "
+                else:
+                    if opc4 == 9:
+                        name4 = "lsr "
+                    else:
+                        if opc4 == 10:
+                            name4 = "asr "
+        if len(name4) > 0:
+            return agDecOk(name4 + agReg(rd, sf, 0) + ", " + agReg(rn, sf, 0) + ", " + agReg(rm, sf, 0))
+        return agDecFail()
+    // Conditional select (cset alias).
+    if ((w >> 21) & 2047) == 1236:
+        var cond = (w >> 12) & 15
+        if rn == 31 and rm == 31:
+            return agDecOk("cset " + agReg(rd, sf, 0) + ", " + agCondName(cond ^ 1))
+        var opc5 = (w >> 29) & 3
+        var name5 = "csel "
+        if opc5 == 1:
+            name5 = "csinc "
+        else:
+            if opc5 == 2:
+                name5 = "csinv "
+            else:
+                if opc5 == 3:
+                    name5 = "csneg "
+        return agDecOk(name5 + agReg(rd, sf, 0) + ", " + agReg(rn, sf, 0) + ", " + agReg(rm, sf, 0) + ", " + agCondName(cond))
+    // Pair load/store: stp pre-index, ldp post-index.
+    if (w & 0xFFC00000) == 0xA9800000 or (w & 0xFFC00000) == 0xA8C00000:
+        var imm7 = agSgn((w >> 15) & 127, 7) * 8
+        var rt2 = (w >> 10) & 31
+        if (w & 0xFFC00000) == 0xA9800000:
+            return agDecOk("stp " + agRegX(rd, 0) + ", " + agRegX(rt2, 0) + ", [" + agRegX(rn, 1) + ", " + agImmS(imm7) + "]!")
+        return agDecOk("ldp " + agRegX(rd, 0) + ", " + agRegX(rt2, 0) + ", [" + agRegX(rn, 1) + "], " + agImmS(imm7))
+    // Float load/store (SIMD&FP, unsigned immediate offset, s and d).
+    if (w & 0xBFA00000) == 0xBD000000:
+        var uimmF = (w >> 10) & 4095
+        var offF = uimmF << ((w >> 30) & 3)
+        var memF = "[" + agRegX(rn, 1)
+        if offF != 0:
+            memF = memF + ", " + agImmS(offF)
+        memF = memF + "]"
+        var rtF = "s" + str(rd)
+        if ((w >> 30) & 3) == 3:
+            rtF = "d" + str(rd)
+        if ((w >> 22) & 1) != 0:
+            return agDecOk("ldr " + rtF + ", " + memF)
+        return agDecOk("str " + rtF + ", " + memF)
+    // Load/store unsigned immediate.
+    var uimm = (w >> 10) & 4095
+    if (w & 0xFFC00000) == 0x39400000 or (w & 0xFFC00000) == 0x39000000 or (w & 0xFFC00000) == 0x79400000 or (w & 0xFFC00000) == 0x79000000 or (w & 0xFFC00000) == 0xB9400000 or (w & 0xFFC00000) == 0xB9000000 or (w & 0xFFC00000) == 0xF9400000 or (w & 0xFFC00000) == 0xF9000000:
+        var isLoad = ((w >> 22) & 1) != 0
+        var size = (w >> 30) & 3
+        var mn6 = "str"
+        var rtReg = agRegX(rd, 0)
+        if size == 0:
+            mn6 = "strb"
+        else:
+            if size == 1:
+                mn6 = "strh"
+            else:
+                if size == 2:
+                    mn6 = "str"
+                    rtReg = agReg(rd, 0, 0)
+        var off6 = uimm << size
+        var mem = "[" + agRegX(rn, 1)
+        if off6 != 0:
+            mem = mem + ", " + agImmS(off6)
+        mem = mem + "]"
+        if isLoad:
+            var lmn = "ldr"
+            if size == 0:
+                lmn = "ldrb"
+            else:
+                if size == 1:
+                    lmn = "ldrh"
+            return agDecOk(lmn + " " + rtReg + ", " + mem)
+        return agDecOk(mn6 + " " + rtReg + ", " + mem)
+    // Byte load/store register offset.
+    if (w & 0xFFE00000) == 0x38600000 or (w & 0xFFE00000) == 0x38200000:
+        var opt = (w >> 13) & 7
+        var sbit = (w >> 12) & 1
+        var idx = agRegX(rm, 0)
+        if opt == 3:
+            idx = idx + ", lsl #" + str(sbit)
+        else:
+            var en = "uxtb"
+            if opt == 1:
+                en = "uxth"
+            else:
+                if opt == 2:
+                    en = "uxtw"
+                else:
+                    if opt == 4:
+                        en = "sxtb"
+                    else:
+                        if opt == 5:
+                            en = "sxth"
+                        else:
+                            if opt == 6:
+                                en = "sxtw"
+                            else:
+                                en = "sxtx"
+            idx = idx + ", " + en
+            if sbit != 0:
+                idx = idx + " #1"
+        if (w & 0xFFE00000) == 0x38600000:
+            return agDecOk("ldrb " + agRegX(rd, 0) + ", [" + agRegX(rn, 1) + ", " + idx + "]")
+        return agDecOk("strb " + agRegX(rd, 0) + ", [" + agRegX(rn, 1) + ", " + idx + "]")
+    // Word load/store register offset, lsl #2/#3 (push fast path store).
+    if (w & 0xFFE00C00) == 0xF8200800 or (w & 0xFFE00C00) == 0xF8600800 or (w & 0xFFE00C00) == 0xB8200800 or (w & 0xFFE00C00) == 0xB8600800:
+        var sh9 = ((w >> 30) & 3) * ((w >> 12) & 1)
+        var mn9 = "str"
+        if ((w >> 22) & 1) != 0:
+            mn9 = "ldr"
+        var rt9 = agRegX(rd, 0)
+        if ((w >> 30) & 3) == 2:
+            rt9 = agReg(rd, 0, 0)
+        var idx9 = agRegX(rm, 0)
+        if sh9 != 0:
+            idx9 = idx9 + ", lsl #" + str(sh9)
+        return agDecOk(mn9 + " " + rt9 + ", [" + agRegX(rn, 1) + ", " + idx9 + "]")
+    // Unscaled load/store immediate.
+    if ((w >> 24) & 63) == 56 and ((w >> 21) & 1) == 0:
+        var opc7 = (w >> 22) & 3
+        if opc7 == 0 or opc7 == 1:
+            var size7 = (w >> 30) & 3
+            var imm9 = agSgn((w >> 12) & 511, 9)
+            var mn7 = "stur"
+            var rt7 = agRegX(rd, 0)
+            if size7 == 0:
+                mn7 = "sturb"
+            else:
+                if size7 == 1:
+                    mn7 = "sturh"
+                else:
+                    if size7 == 2:
+                        mn7 = "stur"
+                        rt7 = agReg(rd, 0, 0)
+            if opc7 == 1:
+                mn7 = "ldur"
+                if size7 == 0:
+                    mn7 = "ldurb"
+                else:
+                    if size7 == 1:
+                        mn7 = "ldurh"
+            var mem7 = "[" + agRegX(rn, 1)
+            if imm9 != 0:
+                mem7 = mem7 + ", " + agImmS(imm9)
+            mem7 = mem7 + "]"
+            return agDecOk(mn7 + " " + rt7 + ", " + mem7)
+    // FP unscaled load/store immediate (stur/ldur d, s).
+    if (w & 0xBFA00000) == 0xBC000000:
+        var imm10 = agSgn((w >> 12) & 511, 9)
+        var mn10 = "stur"
+        if ((w >> 22) & 1) != 0:
+            mn10 = "ldur"
+        var rt10 = "d" + str(rd)
+        if ((w >> 30) & 3) == 2:
+            rt10 = "s" + str(rd)
+        var mem10 = "[" + agRegX(rn, 1)
+        if imm10 != 0:
+            mem10 = mem10 + ", " + agImmS(imm10)
+        mem10 = mem10 + "]"
+        return agDecOk(mn10 + " " + rt10 + ", " + mem10)
+    // Exclusives.
+    if (w & 0xFFFFFC00) == 0xC85FFC00:
+        return agDecOk("ldaxr " + agRegX(rd, 0) + ", [" + agRegX(rn, 1) + "]")
+    if (w & 0xFFE0FC00) == 0xC800FC00:
+        return agDecOk("stlxr " + agRegX(rm, 0) + ", " + agRegX(rd, 0) + ", [" + agRegX(rn, 1) + "]")
+    // Floating point conversions and moves.
+    if (w & 0xFFFFFC00) == 0x9E670000:
+        return agDecOk("fmov d" + str(rd) + ", " + agRegX(rn, 0))
+    if (w & 0xFFFFFC00) == 0x9E660000:
+        return agDecOk("fmov " + agRegX(rd, 0) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x9E620000:
+        return agDecOk("scvtf d" + str(rd) + ", " + agRegX(rn, 0))
+    if (w & 0xFFFFFC00) == 0x9E780000:
+        return agDecOk("fcvtzs " + agRegX(rd, 0) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E604000:
+        return agDecOk("fmov d" + str(rd) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E614000:
+        return agDecOk("fneg d" + str(rd) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E61C000:
+        return agDecOk("fsqrt d" + str(rd) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E64C000:
+        return agDecOk("frintp d" + str(rd) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E654000:
+        return agDecOk("frintm d" + str(rd) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E65C000:
+        return agDecOk("frintz d" + str(rd) + ", d" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E22C000:
+        return agDecOk("fcvt d" + str(rd) + ", s" + str(rn))
+    if (w & 0xFFFFFC00) == 0x1E624000:
+        return agDecOk("fcvt s" + str(rd) + ", d" + str(rn))
+    if (w & 0xFFE0FC00) == 0x1E602000:
+        return agDecOk("fcmp d" + str(rn) + ", d" + str(rm))
+    // FP immediate (fmov d, #imm8) from the FP constant pool path.
+    if (w & 0xFFE01FE0) == 0x1E601000:
+        return agDecOk("fmov d" + str(rd) + ", #" + str((w >> 13) & 255))
+    // NEON two-lane double (dot fusion): fmul/fadd v.2d, dup/ins lane,
+    // ldr q post-index. Printed in lane form; values are exact.
+    if (w & 0xFFE0FC00) == 0x6E60DC00:
+        return agDecOk("fmul v" + str(rd) + ".2d, v" + str(rn) + ".2d, v" + str(rm) + ".2d")
+    if (w & 0xFFE0FC00) == 0x4E60D400:
+        return agDecOk("fadd v" + str(rd) + ".2d, v" + str(rn) + ".2d, v" + str(rm) + ".2d")
+    if (w & 0xFFFFFC00) == 0x5E180400:
+        return agDecOk("mov d" + str(rd) + ", v" + str(rn) + ".d[1]")
+    if (w & 0xFFE0FC00) == 0x4E001C00:
+        return agDecOk("mov v" + str(rd) + ".d[" + str((w >> 20) & 1) + "], " + agRegX(rn, 0))
+    if (w & 0xFFC00C00) == 0x3CC00400:
+        return agDecOk("ldr q" + str(rd) + ", [" + agRegX(rn, 1) + "], " + agImmS(agSgn((w >> 12) & 511, 9)))
+    // Logical immediate (and with a low mask / ~1, gather+dot fusion).
+    if (w & 0xFF800000) == 0x92000000:
+        return agDecOk("and " + agRegX(rd, 0) + ", " + agRegX(rn, 0) + ", #mask" + str((w >> 10) & 63))
+    if (w & 0xFFE00C00) == 0x1E600800:
+        var opc8 = (w >> 12) & 15
+        var name8 = ""
+        if opc8 == 0:
+            name8 = "fmul "
+        else:
+            if opc8 == 1:
+                name8 = "fdiv "
+            else:
+                if opc8 == 2:
+                    name8 = "fadd "
+                else:
+                    if opc8 == 3:
+                        name8 = "fsub "
+        if len(name8) > 0:
+            return agDecOk(name8 + "d" + str(rd) + ", d" + str(rn) + ", d" + str(rm))
+    return agDecFail()

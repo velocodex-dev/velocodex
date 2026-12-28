@@ -1,0 +1,6 @@
+let a = 2 + 3 * 4
+println(a)
+println(0 - 17)
+println(100 / 7)
+println(100 % 7)
+exit(0)

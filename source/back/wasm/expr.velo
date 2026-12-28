@@ -1,0 +1,928 @@
+// Velocodex self-host: wasm32 expression codegen - all values are i64 on the
+// wasm operand stack (Bool is 0/1), with user function calls.
+import "state.velo"
+import "bytes.velo"
+import "isa.velo"
+import "rt.velo"
+import "agg.velo"
+import "../../front/ast/tags.velo"
+import "../../front/tokens.velo"
+
+// wgBoolI64 normalises a truth expression to an i64 0/1 value. All expression
+// results are already i64 in this backend.
+dfn wgBoolI64(g: WG, e: Int) -> Unit:
+    wgExpr(g, e)
+
+// wgBinOp maps an operator token to its wasm opcode, or 0 when unsupported.
+dfn wgBinOp(op: Int) -> Int:
+    if op == T_PLUS:
+        return 124
+    if op == T_MINUS:
+        return 125
+    if op == T_STAR:
+        return 126
+    if op == T_SLASH:
+        return 127
+    if op == T_PCT:
+        return 129
+    if op == T_AMP:
+        return 131
+    if op == T_PIPE:
+        return 132
+    if op == T_CARET:
+        return 133
+    if op == T_SHL:
+        return 134
+    if op == T_SHR:
+        return 135
+    if op == T_EQ:
+        return 81
+    if op == T_NE:
+        return 82
+    if op == T_LT:
+        return 83
+    if op == T_GT:
+        return 85
+    if op == T_LE:
+        return 87
+    if op == T_GE:
+        return 89
+    return 0
+
+dfn wgIsCmp(op: Int) -> Int:
+    if op == T_EQ or op == T_NE or op == T_LT or op == T_GT or op == T_LE or op == T_GE:
+        return 1
+    return 0
+
+// wgTypeOf is the small syntactic type view the wasm backend needs to pick
+// Bool/Float/Str/Int code paths (the checker has already validated the AST).
+dfn wgBinSpineDeep(g: WG, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+        n = n + 1
+        if n > 64:
+            return true
+        cur = g.ast.nb[cur - 1]
+    return false
+
+dfn wgPostSpineDeep(g: WG, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and (g.ast.ntag[cur - 1] == N_FIELD or g.ast.ntag[cur - 1] == N_INDEX):
+        n = n + 1
+        if n > 64:
+            return true
+        cur = g.ast.na[cur - 1]
+    return false
+
+dfn wgTypeOf(g: WG, id: Int) -> Str:
+    if wgBinSpineDeep(g, id):
+        var spine: [Int] = make_array(0, 0)
+        var cur = id
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            push(spine, cur)
+            cur = g.ast.nb[cur - 1]
+        var lt = wgTypeOf(g, cur)
+        var i = len(spine) - 1
+        while i >= 0:
+            var bo = g.ast.nd[spine[i] - 1]
+            if bo == T_EQ or bo == T_NE or bo == T_LT or bo == T_GT or bo == T_LE or bo == T_GE or bo == T_AND or bo == T_OR:
+                lt = "Bool"
+            else:
+                var rt = wgTypeOf(g, g.ast.nc[spine[i] - 1])
+                if bo == T_PLUS and (lt == "Str" or rt == "Str"):
+                    lt = "Str"
+                else if lt == "Float" or rt == "Float":
+                    lt = "Float"
+                else:
+                    lt = "Int"
+            i = i - 1
+        return lt
+    if wgPostSpineDeep(g, id):
+        var spine2: [Int] = make_array(0, 0)
+        var cur2 = id
+        while cur2 != 0 and (g.ast.ntag[cur2 - 1] == N_FIELD or g.ast.ntag[cur2 - 1] == N_INDEX):
+            push(spine2, cur2)
+            cur2 = g.ast.na[cur2 - 1]
+        var i2 = len(spine2) - 1
+        var bt = ""
+        var bottom = spine2[i2]
+        if g.ast.ntag[bottom - 1] == N_FIELD and cur2 != 0 and g.ast.ntag[cur2 - 1] == N_ID and wgFind(g, g.ast.nx[cur2 - 1]) < 0 and wgGlobFind(g, g.ast.nx[cur2 - 1]) < 0 and wgEnFind(g, g.ast.nx[cur2 - 1]) >= 0:
+            bt = wgTypeOf(g, bottom)
+            i2 = i2 - 1
+        else:
+            bt = wgTypeOf(g, cur2)
+        while i2 >= 0:
+            var node = spine2[i2]
+            if g.ast.ntag[node - 1] == N_INDEX:
+                bt = wgArrElemTy(bt)
+            else if wgIsTupleTy(bt):
+                bt = wgTupleElemTy(bt, wgParseDigits(g.ast.nx[node - 1]))
+            else:
+                var fsi = wgStFind(g, bt)
+                if fsi >= 0:
+                    bt = wgFieldType(g, fsi, g.ast.nx[node - 1])
+                else:
+                    bt = "Int"
+            i2 = i2 - 1
+        return bt
+    var t = g.ast.ntag[id - 1]
+    if t == N_INT:
+        return "Int"
+    if t == N_BOOL:
+        return "Bool"
+    if t == N_FLOAT:
+        return "Float"
+    if t == N_STR:
+        return "Str"
+    if t == N_FN:
+        if len(g.ast.nt[id - 1]) > 0:
+            return "dfn(?) -> " + g.ast.nt[id - 1]
+        return "Fn"
+    if t == N_INTRINSIC:
+        var inm = g.ast.nx[id - 1]
+        if inm == "platform" or inm == "exe_path":
+            return "Str"
+        if inm == "load_f64":
+            return "Float"
+        if inm == "store_u8" or inm == "store_i8" or inm == "store_u16" or inm == "store_i16" or inm == "store_u32" or inm == "store_i32" or inm == "store_u64" or inm == "store_f64" or inm == "free" or inm == "memset" or inm == "memcpy" or inm == "exit" or inm == "panic" or inm == "fence" or inm == "thread_join" or inm == "task_join" or inm == "task_yield" or inm == "chan_send" or inm == "chan_close" or inm == "io_wait" or inm == "simd_add_f64" or inm == "simd_mul_f64" or inm == "sse_add_f64" or inm == "sse_mul_f64":
+            return "Unit"
+        if inm == "alloc" or inm == "realloc" or inm == "addr" or inm == "str_ptr" or inm == "pfrombits" or inm == "dlopen" or inm == "dlsym" or inm == "thread_spawn" or inm == "task_spawn" or inm == "chan_new":
+            return "Ptr"
+        if inm == "args":
+            return "[Str]"
+        if inm == "pipe":
+            return "[Int]"
+        if inm == "cas" or inm == "task_cancel" or inm == "chan_try_send" or inm == "chan_try_recv" or inm == "chan_is_closed":
+            return "Bool"
+        if inm == "copysign" or inm == "ffrombits" or inm == "sqrt" or inm == "floor" or inm == "ceil" or inm == "trunc" or inm == "fabs" or inm == "fround" or inm == "simd_dot_f64" or inm == "simd_sum_f64" or inm == "sse_dot_f64" or inm == "sse_sum_f64":
+            return "Float"
+        return "Int"
+    if t == N_ARRAY:
+        var ae = g.ast.na[id - 1]
+        if ae == 0:
+            return "[]"
+        var aet = wgTypeOf(g, g.ast.na[ae - 1])
+        return "[" + aet + "]"
+    if t == N_TUPLE:
+        if g.ast.nb[id - 1] == 0:
+            return "Unit"
+        var ts = "("
+        var te = g.ast.na[id - 1]
+        var ti = 0
+        while te != 0:
+            if ti > 0:
+                ts = ts + ","
+            ts = ts + wgTypeOf(g, g.ast.na[te - 1])
+            ti = ti + 1
+            te = g.ast.nb[te - 1]
+        return ts + ")"
+    if t == N_ID:
+        var idn = g.ast.nx[id - 1]
+        var lt = wgLocalType(g, idn)
+        if len(lt) > 0:
+            return lt
+        var cid = wgConstFind(g, idn)
+        if cid >= 0:
+            if g.constKind[cid] == 2:
+                return "Str"
+            return "Int"
+        var gid = wgGlobFind(g, idn)
+        if gid >= 0:
+            return g.glType[gid]
+        return "Int"
+    if t == N_INDEX:
+        var abt = wgTypeOf(g, g.ast.na[id - 1])
+        return wgArrElemTy(abt)
+    if t == N_FIELD:
+        var fb = g.ast.na[id - 1]
+        if g.ast.ntag[fb - 1] == N_ID and wgFind(g, g.ast.nx[fb - 1]) < 0 and wgGlobFind(g, g.ast.nx[fb - 1]) < 0:
+            var fen = wgEnFind(g, g.ast.nx[fb - 1])
+            if fen >= 0:
+                return g.enName[fen]
+        var fbt = wgTypeOf(g, fb)
+        if wgIsTupleTy(fbt):
+            return wgTupleElemTy(fbt, wgParseDigits(g.ast.nx[id - 1]))
+        var fsi = wgStFind(g, fbt)
+        if fsi >= 0:
+            return wgFieldType(g, fsi, g.ast.nx[id - 1])
+        return "Int"
+    if t == N_UNARY:
+        var uo = g.ast.nd[id - 1]
+        if uo == T_NOT:
+            return "Bool"
+        return wgTypeOf(g, g.ast.na[id - 1])
+    if t == N_BIN:
+        var bo = g.ast.nd[id - 1]
+        if bo == T_EQ or bo == T_NE or bo == T_LT or bo == T_GT or bo == T_LE or bo == T_GE or bo == T_AND or bo == T_OR:
+            return "Bool"
+        var lt2 = wgTypeOf(g, g.ast.nb[id - 1])
+        var rt2 = wgTypeOf(g, g.ast.nc[id - 1])
+        if bo == T_PLUS and (lt2 == "Str" or rt2 == "Str"):
+            return "Str"
+        if lt2 == "Float" or rt2 == "Float":
+            return "Float"
+        return "Int"
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if g.ast.ntag[callee - 1] == N_FIELD:
+            var eb = g.ast.na[callee - 1]
+            if g.ast.ntag[eb - 1] == N_ID:
+                var enm = g.ast.nx[eb - 1]
+                var ei = wgEnFind(g, enm)
+                if ei >= 0:
+                    return g.enName[ei]
+        if g.ast.ntag[callee - 1] == N_ID:
+            var nm = g.ast.nx[callee - 1]
+            var sti = wgStFind(g, nm)
+            if sti >= 0:
+                return g.stName[sti]
+            if nm == "read_file" or nm == "cwd" or nm == "env" or nm == "str_from_bytes" or nm == "str_join" or nm == "str_upper" or nm == "str_lower" or nm == "str_buf_str":
+                return "Str"
+            if nm == "write_file" or nm == "write_bytes" or nm == "arr_extend":
+                return "Unit"
+            if nm == "file_exists" or nm == "remove_file" or nm == "rename_file":
+                return "Bool"
+            if nm == "args" or nm == "list_dir" or nm == "str_split":
+                return "[Str]"
+            if nm == "str":
+                return "Str"
+            if nm == "int" or nm == "len":
+                return "Int"
+            if nm == "float":
+                return "Float"
+            if nm == "make_array" or nm == "slice":
+                var ac0 = g.ast.nc[id - 1]
+                if ac0 != 0:
+                    if nm == "make_array":
+                        var varg = g.ast.nn[ac0 - 1]
+                        if varg != 0:
+                            return "[" + wgTypeOf(g, varg) + "]"
+                    else:
+                        return wgTypeOf(g, ac0)
+                return "[]"
+            if nm == "push" or nm == "pop":
+                var ac1 = g.ast.nc[id - 1]
+                if ac1 != 0:
+                    var aty = wgTypeOf(g, ac1)
+                    if wgIsArrTy(aty):
+                        return wgArrElemTy(aty)
+                    return aty
+                return "Int"
+            if nm == "equal" or nm == "same":
+                return "Bool"
+            if nm == "run_wait" or nm == "run_wait_max":
+                return "Int"
+            if nm == "print" or nm == "println" or nm == "eprint" or nm == "eprintln" or nm == "exit" or nm == "panic" or nm == "assert":
+                return "Unit"
+            var fi = wgFnFind(g, nm)
+            if fi >= 0:
+                return g.fnRet[fi]
+        var fcty = wgTypeOf(g, callee)
+        if wgIsFnTy(fcty):
+            if fcty == "Fn":
+                return "Int"
+            return wgFnRetTy(fcty)
+    return "Int"
+
+// Long left-deep spines fold iteratively in the parser; recursing down
+// them overflowed the compiler stack on this backend too. Deep spines
+// are emitted bottom-up: the accumulated left value stays on the wasm
+// operand stack and one operator is applied per step, preserving
+// evaluation order and short-circuiting. Shallow spines keep the
+// original recursive path.
+// owned=1 means the left value is a temporary produced by the previous
+// spine step, uniquely owned and unaliased. A Str + step may then use
+// #rt_append (geometric in-place growth) instead of #rt_concat: without
+// it a 100,000-term concatenation chain copies quadratically. The first
+// step always uses #rt_concat, because the base may be a variable
+// holding a marked accumulator block that must not be mutated through
+// this read (mirrors x64/ARM64).
+dfn wgBinStep(g: WG, id: Int, lt: Str, owned: Int) -> Str:
+    var op2 = g.ast.nd[id - 1]
+    var rid = g.ast.nc[id - 1]
+    if op2 == T_AND or op2 == T_OR:
+        append(g.code, i64const(0))
+        push(g.code, 82)
+        push(g.code, 4)
+        push(g.code, 126)
+        if op2 == T_AND:
+            wgBoolI64(g, rid)
+            push(g.code, 5)
+            append(g.code, i64const(0))
+        else:
+            append(g.code, i64const(1))
+            push(g.code, 5)
+            wgBoolI64(g, rid)
+        push(g.code, 11)
+        return "Bool"
+    var rty = wgTypeOf(g, rid)
+    if op2 == T_PLUS and (lt == "Str" or rty == "Str"):
+        var p1 = wgTmp(g)
+        var p2 = wgTmp(g)
+        wrLSet(g, p1)
+        wgExpr(g, rid)
+        wrLSet(g, p2)
+        var fi = wgFnFind(g, "#rt_concat")
+        if owned != 0 and lt == "Str":
+            fi = wgFnFind(g, "#rt_append")
+        if fi >= 0:
+            wrLGet(g, p1)
+            wrLGet(g, p2)
+            wgCallDef(g, fi)
+        else:
+            wrStrConcatSlots(g, p1, p2)
+        return "Str"
+    if (op2 == T_EQ or op2 == T_NE) and wgEnFind(g, lt) >= 0 and wgEnFind(g, rty) >= 0:
+        var q1 = wgTmp(g)
+        var q2 = wgTmp(g)
+        wrLSet(g, q1)
+        wgExpr(g, rid)
+        wrLSet(g, q2)
+        wrLGet(g, q1)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLGet(g, q2)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        push(g.code, 81)
+        wrLGet(g, q1)
+        wrWrap(g)
+        wgLoad64(g, 8)
+        wrLGet(g, q2)
+        wrWrap(g)
+        wgLoad64(g, 8)
+        push(g.code, 81)
+        push(g.code, 113)
+        if op2 == T_NE:
+            push(g.code, 69)
+        push(g.code, 173)
+        return "Bool"
+    if lt == "Str" and rty == "Str" and (op2 == T_EQ or op2 == T_NE):
+        var a1 = wgTmp(g)
+        var b1 = wgTmp(g)
+        wrLSet(g, a1)
+        wgExpr(g, rid)
+        wrLSet(g, b1)
+        var fi2 = wgFnFind(g, "#rt_streq")
+        if fi2 >= 0:
+            wrLGet(g, a1)
+            wrLGet(g, b1)
+            wgCallDef(g, fi2)
+        else:
+            wrStrEqSlots(g, a1, b1)
+        if op2 == T_NE:
+            append(g.code, i64const(0))
+            push(g.code, 81)
+            push(g.code, 173)
+        return "Bool"
+    if lt == "Float" or rty == "Float":
+        if op2 == T_PLUS or op2 == T_MINUS or op2 == T_STAR or op2 == T_SLASH:
+            push(g.code, 191)
+            wgExpr(g, rid)
+            push(g.code, 191)
+            if op2 == T_PLUS:
+                push(g.code, 160)
+            if op2 == T_MINUS:
+                push(g.code, 161)
+            if op2 == T_STAR:
+                push(g.code, 162)
+            if op2 == T_SLASH:
+                push(g.code, 163)
+            push(g.code, 189)
+            return "Float"
+        if wgIsCmp(op2) != 0:
+            push(g.code, 191)
+            wgExpr(g, rid)
+            push(g.code, 191)
+            if op2 == T_EQ:
+                push(g.code, 97)
+            if op2 == T_NE:
+                push(g.code, 98)
+            if op2 == T_LT:
+                push(g.code, 99)
+            if op2 == T_GT:
+                push(g.code, 100)
+            if op2 == T_LE:
+                push(g.code, 101)
+            if op2 == T_GE:
+                push(g.code, 102)
+            push(g.code, 173)
+            return "Bool"
+    wgExpr(g, rid)
+    var bop = wgBinOp(op2)
+    if bop != 0:
+        push(g.code, bop)
+        if wgIsCmp(op2) != 0:
+            push(g.code, 173)
+    else:
+        wgErr(g, "wasm: unsupported binary operator", g.ast.nl[id - 1])
+        append(g.code, i64const(0))
+    if wgIsCmp(op2) != 0:
+        return "Bool"
+    return "Int"
+
+dfn wgBinSpine(g: WG, id: Int) -> Int:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+        push(spine, cur)
+        cur = g.ast.nb[cur - 1]
+    wgExpr(g, cur)
+    var lt = wgTypeOf(g, cur)
+    var i = len(spine) - 1
+    var owned = 0
+    // Step temporaries die at the end of each step (the accumulated
+    // value rides the operand stack), so their slots are reused:
+    // without this a 100,000-term chain declares 200,000 locals and
+    // the module fails validation ("local count too large"). A step
+    // that created a shadow cell (@addr) keeps its slots, because the
+    // cell must stay addressable for later reads of that variable.
+    var svLoc = len(g.locName)
+    while i >= 0:
+        var svSh = len(g.shName)
+        lt = wgBinStep(g, spine[i], lt, owned)
+        owned = 1
+        if len(g.shName) == svSh:
+            wgScopeRestore(g, svLoc, svSh)
+        i = i - 1
+    return 1
+
+dfn wgFieldStep(g: WG, id: Int, bt: Str) -> Str:
+    var off = 0
+    if wgIsTupleTy(bt):
+        off = wgParseDigits(g.ast.nx[id - 1]) * 8
+    else:
+        var si = wgStFind(g, bt)
+        if si < 0:
+            wgErr(g, "wasm: unknown struct type " + bt, g.ast.nl[id - 1])
+        else:
+            var fi = wgFieldIndex(g, si, g.ast.nx[id - 1])
+            if fi < 0:
+                wgErr(g, "wasm: unknown field " + g.ast.nx[id - 1], g.ast.nl[id - 1])
+            else:
+                off = fi * 8
+    var p = wgTmp(g)
+    wrLSet(g, p)
+    wrLGet(g, p)
+    wrI64(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    if wgIsTupleTy(bt):
+        return wgTupleElemTy(bt, wgParseDigits(g.ast.nx[id - 1]))
+    var si2 = wgStFind(g, bt)
+    if si2 >= 0:
+        return wgFieldType(g, si2, g.ast.nx[id - 1])
+    return "Int"
+
+dfn wgIndexStep(g: WG, id: Int, bt: Str) -> Str:
+    var arr = wgTmp(g)
+    var idx = wgTmp(g)
+    wrLSet(g, arr)
+    wgExpr(g, g.ast.nb[id - 1])
+    wrLSet(g, idx)
+    if bt == "Str":
+        wrLGet(g, arr)
+        wrI64(g, 4)
+        push(g.code, 124)
+        wrLGet(g, idx)
+        push(g.code, 124)
+        wrWrap(g)
+        wrLoad8(g, 0)
+        wrExtend(g)
+        return "Int"
+    wrArrGetIdx(g, arr, idx)
+    return wgArrElemTy(bt)
+
+dfn wgPostSpine(g: WG, id: Int) -> Int:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and (g.ast.ntag[cur - 1] == N_FIELD or g.ast.ntag[cur - 1] == N_INDEX):
+        push(spine, cur)
+        cur = g.ast.na[cur - 1]
+    var i = len(spine) - 1
+    var bt = ""
+    var bottom = spine[i]
+    if g.ast.ntag[bottom - 1] == N_FIELD and cur != 0 and g.ast.ntag[cur - 1] == N_ID and wgFind(g, g.ast.nx[cur - 1]) < 0 and wgGlobFind(g, g.ast.nx[cur - 1]) < 0 and wgEnFind(g, g.ast.nx[cur - 1]) >= 0:
+        wgExpr(g, bottom)
+        bt = wgTypeOf(g, bottom)
+        i = i - 1
+    else:
+        wgExpr(g, cur)
+        bt = wgTypeOf(g, cur)
+    while i >= 0:
+        var node = spine[i]
+        if g.ast.ntag[node - 1] == N_INDEX:
+            bt = wgIndexStep(g, node, bt)
+        else:
+            bt = wgFieldStep(g, node, bt)
+        i = i - 1
+    return 1
+
+// wgExpr leaves one i64 on the wasm stack.
+dfn wgExpr(g: WG, id: Int) -> Int:
+    var t = g.ast.ntag[id - 1]
+    if t == N_INT:
+        append(g.code, i64const(g.ast.nb[id - 1]))
+        return 1
+    if t == N_BOOL:
+        append(g.code, i64const(g.ast.nd[id - 1]))
+        return 1
+    if t == N_STR:
+        append(g.code, i64const(wrStrLit(g, g.ast.nx[id - 1])))
+        return 1
+    if t == N_FLOAT:
+        append(g.code, i64const(decToBits(g.ast.nx[id - 1])))
+        return 1
+    if t == N_FN:
+        wrClosureMake(g, id)
+        return 1
+    if t == N_ARRAY:
+        wrArrayLiteral(g, id)
+        return 1
+    if t == N_TUPLE:
+        wrTupleLit(g, id)
+        return 1
+    if t == N_INDEX:
+        if wgPostSpineDeep(g, id):
+            return wgPostSpine(g, id)
+        if wgTypeOf(g, g.ast.na[id - 1]) == "Str":
+            wrStrIndex(g, id)
+        else:
+            wrArrayGet(g, id)
+        return 1
+    if t == N_FIELD:
+        if wgPostSpineDeep(g, id):
+            return wgPostSpine(g, id)
+        var fb0 = g.ast.na[id - 1]
+        if g.ast.ntag[fb0 - 1] == N_ID and wgFind(g, g.ast.nx[fb0 - 1]) < 0 and wgGlobFind(g, g.ast.nx[fb0 - 1]) < 0:
+            var fe0 = wgEnFind(g, g.ast.nx[fb0 - 1])
+            if fe0 >= 0:
+                wrEnumAccess(g, id)
+                return 1
+        wrFieldRead(g, id)
+        return 1
+    if t == N_ID:
+        var inm = g.ast.nx[id - 1]
+        var l = wgFind(g, inm)
+        if l < 0:
+            var cid = wgConstFind(g, inm)
+            if cid >= 0:
+                if g.constKind[cid] == 2:
+                    append(g.code, i64const(wrStrLit(g, g.constStr[cid])))
+                else:
+                    append(g.code, i64const(g.constVal[cid]))
+                return 1
+            if wgGlobFind(g, inm) < 0 and wrShadowAny(g, inm) < 0:
+                wgErr(g, "wasm: unknown local " + inm, g.ast.nl[id - 1])
+                append(g.code, i64const(0))
+                return 1
+        wrVarRead(g, inm)
+        return 1
+    if t == N_UNARY:
+        var op = g.ast.nd[id - 1]
+        if op == T_PLUS:
+            wgExpr(g, g.ast.na[id - 1])
+            return 1
+        if op == T_MINUS:
+            if wgTypeOf(g, g.ast.na[id - 1]) == "Float":
+                wgExpr(g, g.ast.na[id - 1])
+                push(g.code, 191)
+                push(g.code, 154)
+                push(g.code, 189)
+                return 1
+            append(g.code, i64const(0))
+            wgExpr(g, g.ast.na[id - 1])
+            push(g.code, 125)    // i64.sub
+            return 1
+        if op == T_NOT:
+            wgExpr(g, g.ast.na[id - 1])
+            push(g.code, 80)     // i64.eqz -> i32
+            push(g.code, 173)    // i64.extend_i32_u
+            return 1
+        if op == T_TILDE:
+            wgExpr(g, g.ast.na[id - 1])
+            append(g.code, i64const(0 - 1))
+            push(g.code, 133)    // i64.xor
+            return 1
+        wgErr(g, "wasm: unsupported unary operator", g.ast.nl[id - 1])
+        append(g.code, i64const(0))
+        return 1
+    if t == N_BIN:
+        if wgBinSpineDeep(g, id):
+            return wgBinSpine(g, id)
+        var op2 = g.ast.nd[id - 1]
+        if op2 == T_AND or op2 == T_OR:
+            wgCond(g, g.ast.nb[id - 1])
+            push(g.code, 4)    // if
+            push(g.code, 126)  // result i64
+            if op2 == T_AND:
+                wgBoolI64(g, g.ast.nc[id - 1])
+                push(g.code, 5)    // else
+                append(g.code, i64const(0))
+            else:
+                append(g.code, i64const(1))
+                push(g.code, 5)    // else
+                wgBoolI64(g, g.ast.nc[id - 1])
+            push(g.code, 11)   // end
+            return 1
+        var lty = wgTypeOf(g, g.ast.nb[id - 1])
+        var rty = wgTypeOf(g, g.ast.nc[id - 1])
+        if op2 == T_PLUS and (lty == "Str" or rty == "Str"):
+            wrStrConcat(g, g.ast.nb[id - 1], g.ast.nc[id - 1])
+            return 1
+        if (op2 == T_EQ or op2 == T_NE) and wgEnFind(g, lty) >= 0 and wgEnFind(g, rty) >= 0:
+            var eneq = 0
+            if op2 == T_NE:
+                eneq = 1
+            wrEnumCompare(g, g.ast.nb[id - 1], g.ast.nc[id - 1], eneq)
+            return 1
+        if lty == "Str" and rty == "Str" and (op2 == T_EQ or op2 == T_NE):
+            wrStrEq(g, g.ast.nb[id - 1], g.ast.nc[id - 1])
+            if op2 == T_NE:
+                append(g.code, i64const(0))
+                push(g.code, 81)    // i64.eq 0 -> i32
+                push(g.code, 173)
+            return 1
+        if lty == "Float" or rty == "Float":
+            if op2 == T_PLUS or op2 == T_MINUS or op2 == T_STAR or op2 == T_SLASH:
+                wgExpr(g, g.ast.nb[id - 1])
+                push(g.code, 191)    // f64.reinterpret_i64
+                wgExpr(g, g.ast.nc[id - 1])
+                push(g.code, 191)
+                if op2 == T_PLUS:
+                    push(g.code, 160)
+                if op2 == T_MINUS:
+                    push(g.code, 161)
+                if op2 == T_STAR:
+                    push(g.code, 162)
+                if op2 == T_SLASH:
+                    push(g.code, 163)
+                push(g.code, 189)    // i64.reinterpret_f64
+                return 1
+            if wgIsCmp(op2) != 0:
+                wgExpr(g, g.ast.nb[id - 1])
+                push(g.code, 191)
+                wgExpr(g, g.ast.nc[id - 1])
+                push(g.code, 191)
+                if op2 == T_EQ:
+                    push(g.code, 97)
+                if op2 == T_NE:
+                    push(g.code, 98)
+                if op2 == T_LT:
+                    push(g.code, 99)
+                if op2 == T_GT:
+                    push(g.code, 100)
+                if op2 == T_LE:
+                    push(g.code, 101)
+                if op2 == T_GE:
+                    push(g.code, 102)
+                push(g.code, 173)
+                return 1
+        wgExpr(g, g.ast.nb[id - 1])
+        wgExpr(g, g.ast.nc[id - 1])
+        var bop = wgBinOp(op2)
+        if bop != 0:
+            push(g.code, bop)
+            if wgIsCmp(op2) != 0:
+                push(g.code, 173)  // comparison i32 -> i64 0/1
+        else:
+            wgErr(g, "wasm: unsupported binary operator", g.ast.nl[id - 1])
+            append(g.code, i64const(0))
+        return 1
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if g.ast.ntag[callee - 1] == N_FIELD:
+            var eb0 = g.ast.na[callee - 1]
+            if g.ast.ntag[eb0 - 1] == N_ID:
+                var enm0 = g.ast.nx[eb0 - 1]
+                var ei0 = wgEnFind(g, enm0)
+                if ei0 >= 0:
+                    var vnm = g.ast.nx[callee - 1]
+                    var vtag = wgVariantTag(g, ei0, vnm)
+                    if vtag < 0:
+                        wgErr(g, "wasm: unknown enum variant " + vnm, g.ast.nl[id - 1])
+                        append(g.code, i64const(0))
+                        return 1
+                    wrEnumCtor(g, ei0, vtag, id)
+                    return 1
+        if g.ast.ntag[callee - 1] == N_ID:
+            var nm0 = g.ast.nx[callee - 1]
+            var st0 = wgStFind(g, nm0)
+            if st0 >= 0:
+                wrStructNew(g, st0, id)
+                return 1
+            if nm0 == "make_array":
+                wrMakeArray(g, id)
+                return 1
+            if nm0 == "push":
+                wrArrayPush(g, id)
+                return 1
+            if nm0 == "arr_extend" and g.ast.nd[callee - 1] == 0:
+                wrArrayExtend(g, id)
+                return 1
+            if nm0 == "pop":
+                wrArrayPop(g, id)
+                return 1
+            if nm0 == "slice":
+                var sl0 = g.ast.nc[id - 1]
+                if sl0 != 0 and wgTypeOf(g, sl0) == "Str":
+                    wrStrSlice(g, id)
+                else:
+                    wrArraySlice(g, id)
+                return 1
+        if g.ast.ntag[callee - 1] != N_ID:
+            var cty0 = wgTypeOf(g, callee)
+            if wgIsFnTy(cty0):
+                var ac0i = 0
+                var aq = g.ast.nc[id - 1]
+                while aq != 0:
+                    ac0i = ac0i + 1
+                    aq = g.ast.nn[aq - 1]
+                wrCallIndirect(g, callee, g.ast.nc[id - 1], ac0i)
+                return 1
+            wgErr(g, "wasm: only direct/closure calls are supported", g.ast.nl[id - 1])
+            append(g.code, i64const(0))
+            return 1
+        var nm = g.ast.nx[callee - 1]
+        if nm == "read_file":
+            wrReadFile(g, id)
+            return 1
+        if nm == "write_file":
+            wrWriteFile(g, id)
+            return 1
+        if nm == "write_bytes":
+            wrWriteBytes(g, id)
+            return 1
+        if nm == "file_exists":
+            wrFileExists(g, id)
+            return 1
+        if nm == "remove_file":
+            wrRemoveFile(g, id)
+            return 1
+        if nm == "rename_file":
+            wrRenameFile(g, id)
+            return 1
+        if nm == "cwd":
+            wrCwd(g)
+            return 1
+        if nm == "str_from_bytes":
+            wrStrFromBytes(g, id)
+            return 1
+        if nm == "str_join":
+            wrStrJoin(g, id)
+            return 1
+        if nm == "str_split":
+            wrStrSplit(g, id)
+            return 1
+        if nm == "str_buf_append":
+            wrStrBuf(g, id, 0)
+            return 1
+        if nm == "str_buf_append_byte":
+            wrStrBuf(g, id, 1)
+            return 1
+        if nm == "str_buf_str":
+            wrStrBuf(g, id, 2)
+            return 1
+        if nm == "str_upper":
+            wrStrCase(g, id, 1)
+            return 1
+        if nm == "str_lower":
+            wrStrCase(g, id, 0)
+            return 1
+        if nm == "args":
+            wrArgsBuiltin(g)
+            return 1
+        if nm == "list_dir":
+            wrListDir(g, id)
+            return 1
+        if nm == "env":
+            wrEnvGet(g, id)
+            return 1
+        if nm == "run_wait" or nm == "run_wait_max":
+            var rwa = g.ast.nc[id - 1]
+            while rwa != 0:
+                wgExpr(g, rwa)
+                push(g.code, 26)
+                rwa = g.ast.nn[rwa - 1]
+            append(g.code, i64const(0 - 1))
+            return 1
+        if nm == "str":
+            var sa = g.ast.nc[id - 1]
+            if sa == 0:
+                wgErr(g, "wasm: str needs one argument", g.ast.nl[id - 1])
+                append(g.code, i64const(0))
+                return 1
+            var sty = wgTypeOf(g, sa)
+            if sty == "Bool":
+                wrBoolToStr(g, sa)
+            elif sty == "Str":
+                // str(s) is the identity on Str: a transfer like any other.
+                wgExpr(g, sa)
+                wrAccClearTransfer(g, sa, sty)
+            elif sty == "Float":
+                wrFloatToStr(g, sa)
+            else:
+                wrIntToStr(g, sa)
+            return 1
+        if nm == "len":
+            var la = g.ast.nc[id - 1]
+            if la != 0:
+                if wgTypeOf(g, la) == "Str":
+                    var lp = wgTmp(g)
+                    wgExpr(g, la)
+                    wrLSet(g, lp)
+                    wrLoadLen64(g, lp)
+                    return 1
+                if wgIsArrTy(wgTypeOf(g, la)):
+                    var lap = wgTmp(g)
+                    wgExpr(g, la)
+                    wrLSet(g, lap)
+                    wrArrLen64(g, lap)
+                    return 1
+            wgErr(g, "wasm: len supports Str/array here", g.ast.nl[id - 1])
+            append(g.code, i64const(0))
+            return 1
+        if nm == "float":
+            var fa = g.ast.nc[id - 1]
+            if fa != 0 and wgTypeOf(g, fa) == "Int":
+                wgExpr(g, fa)
+                push(g.code, 185)   // f64.convert_i64_s
+                push(g.code, 189)   // i64.reinterpret_f64
+                return 1
+            if fa != 0 and wgTypeOf(g, fa) == "Float":
+                wgExpr(g, fa)
+                return 1
+            if fa != 0 and wgTypeOf(g, fa) == "Str":
+                wrStrToFloat(g, fa)
+                return 1
+            wgErr(g, "wasm: float supports Int/Float/Str here", g.ast.nl[id - 1])
+            append(g.code, i64const(0))
+            return 1
+        if nm == "int":
+            var ia = g.ast.nc[id - 1]
+            if ia != 0 and wgTypeOf(g, ia) == "Float":
+                wgExpr(g, ia)
+                push(g.code, 191)   // f64.reinterpret_i64
+                push(g.code, 176)   // i64.trunc_f64_s
+                return 1
+            if ia != 0 and wgTypeOf(g, ia) == "Str":
+                wrStrToInt(g, ia)
+                return 1
+            if ia != 0 and wgTypeOf(g, ia) == "Int":
+                wgExpr(g, ia)
+                return 1
+            if ia != 0 and wgEnFind(g, wgTypeOf(g, ia)) >= 0:
+                var eip = wgTmp(g)
+                wgExpr(g, ia)
+                wrLSet(g, eip)
+                wrLGet(g, eip)
+                wrWrap(g)
+                wgLoad64(g, 0)
+                return 1
+            wgErr(g, "wasm: int supports Int/Float/Str/enum here", g.ast.nl[id - 1])
+            append(g.code, i64const(0))
+            return 1
+        if nm == "equal" or nm == "same":
+            var sameFlag = 0
+            if nm == "same":
+                sameFlag = 1
+            wrEqualCall(g, id, sameFlag)
+            return 1
+        if nm == "ticks":
+            wgErr(g, "wasm: builtin ticks is not implemented yet", g.ast.nl[id - 1])
+            append(g.code, i64const(0))
+            return 1
+        var fi = wgFnFind(g, nm)
+        if fi < 0:
+            var cty1 = wgTypeOf(g, callee)
+            if wgIsFnTy(cty1):
+                var ac1i = 0
+                var aq2 = g.ast.nc[id - 1]
+                while aq2 != 0:
+                    ac1i = ac1i + 1
+                    aq2 = g.ast.nn[aq2 - 1]
+                wrCallIndirect(g, callee, g.ast.nc[id - 1], ac1i)
+                return 1
+            wgErr(g, "wasm: unknown function " + nm, g.ast.nl[id - 1])
+            append(g.code, i64const(0))
+            return 1
+        var ac = 0
+        var a = g.ast.nc[id - 1]
+        while a != 0:
+            wgExpr(g, a)
+            wrAccClearTransfer(g, a, wgTypeOf(g, a))
+            ac = ac + 1
+            a = g.ast.nn[a - 1]
+        if ac != g.fnNpar[fi]:
+            wgErr(g, "wasm: call " + nm + " expects " + str(g.fnNpar[fi]) + " arguments, got " + str(ac), g.ast.nl[id - 1])
+        wgCallDef(g, fi)
+        return 1
+    if t == N_INTRINSIC:
+        wrIntrinsic(g, id)
+        return 1
+    wgErr(g, "wasm: unsupported expression", g.ast.nl[id - 1])
+    append(g.code, i64const(0))
+    return 0

@@ -1,0 +1,8 @@
+let name = "Velo"
+let n = 3
+println(f"hi {name}, {n + 2}!")
+println(f"brace \{ok\}")
+println(f"plain")
+let who = "world"
+println(f"{who}{who}")
+println(f"len={len(name)}")

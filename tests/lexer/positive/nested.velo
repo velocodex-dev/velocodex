@@ -1,0 +1,16 @@
+dfn f(n: Int) -> Int:
+    if n <= 1:
+        return 1
+    while n > 0:
+        n = n - 1
+        if n == 2:
+            continue
+    n + 1
+
+dfn g():
+    region:
+        let s = "scoped"
+        println(s)
+    [unlock-memory-partial]:
+        let p = @alloc(16)
+        @free(p)

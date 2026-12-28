@@ -1,0 +1,14 @@
+// Velocodex self-host: wasm32 instruction emitters used by the code generator.
+import "bytes.velo"
+
+dfn i64const(v: Int) -> [Int]:
+    var o: [Int] = make_array(0, 0)
+    push(o, 66)
+    sleb(v, o)
+    return o
+
+dfn i32const(v: Int) -> [Int]:
+    var o: [Int] = make_array(0, 0)
+    push(o, 65)
+    sleb(v, o)
+    return o

@@ -1,0 +1,10 @@
+// push into a loop-local array: the array dies with the iteration, so the
+// checkpoint stays and every iteration reuses the same address.
+var i = 0
+while i < 3:
+    let acc = make_array(0, 0)
+    push(acc, i)
+    push(acc, i + 1)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(acc))) + " n " + str(len(acc)))
+    i = i + 1

@@ -1,0 +1,462 @@
+// Velocodex self-host: assignment code generation. A name target stores into
+// the local slot; an array-index target evaluates base, index, and value into
+// frame temporaries, bounds-checks the index, and stores through the computed
+// slot; a field target evaluates the base handle into a frame temporary and
+// stores at the field's constant word offset. Recursion into subexpressions comes from expr.velo, which is why this
+// module is imported by the statement walker instead of the other way round.
+
+import "../../../front/tokens.velo"
+import "../../common/reclaim.velo"
+import "../isa.velo"
+import "../isa/arr.velo"
+import "../isa/slot.velo"
+import "arr.velo"
+import "expr.velo"
+import "state.velo"
+import "types.velo"
+import "struct.velo"
+import "../../../front/ast/tags.velo"
+
+// cgAccShape returns the right operand when assignment id has the string
+// accumulation shape `name = name + rhs`, else 0.
+dfn cgAccShape(g: Cg, id: Int, name: Str) -> Int:
+    var rhs = g.ast.nb[id - 1]
+    if rhs == 0 or g.ast.ntag[rhs - 1] != N_BIN or g.ast.nd[rhs - 1] != T_PLUS:
+        return 0
+    var bl = g.ast.nb[rhs - 1]
+    if bl == 0 or g.ast.ntag[bl - 1] != N_ID or g.ast.nx[bl - 1] != name:
+        return 0
+    return g.ast.nc[rhs - 1]
+
+// cgAccEligible runs (and caches) the accumulator uniqueness proof from
+// back/common/reclaim.velo. Threaded programs never take the fast path:
+// another thread could observe or alias the block mid-append, and the
+// checkpoint discipline already treats them as retention-only.
+dfn cgAccEligible(g: Cg, f: Fn, name: Str, isGlobal: Int) -> Bool:
+    if g.threaded != 0:
+        return false
+    var key = ""
+    if isGlobal != 0:
+        key = "glob:" + name
+    else:
+        if f.body == g.ast.ihead:
+            key = "top:" + name
+        else:
+            key = str(f.fidx) + ":" + name
+    var i = 0
+    while i < len(g.accKey):
+        if g.accKey[i] == key:
+            return g.accVal[i] != 0
+        i = i + 1
+    var tmp = @time_ns()
+    var cx = ReclaimCtx(g.ast, 0, g.threaded, f.vn, f.vt, g.glName, g.glType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNpar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, f.vHashHead, f.vHashIdx, f.vHashNext, g.st, g.en)
+    var state = make_array(2, 0)
+    state[1] = 1
+    var ok = false
+    if isGlobal != 0:
+        ok = rcAccScanTop(cx, name, 1, state)
+        state[1] = 0
+        var j = 0
+        while ok and j < len(g.fnName):
+            if g.fnExt[j] == 0:
+                // A parameter with the same name shadows the global for
+                // the whole body; its occurrences cannot denote it.
+                var shadowed = false
+                var pr = g.fnPar[j]
+                while pr != 0:
+                    if g.ast.nx[pr - 1] == name:
+                        shadowed = true
+                    pr = g.ast.nn[pr - 1]
+                if not shadowed:
+                    ok = rcAccScanFn(cx, j, name, 1, state)
+            j = j + 1
+    else:
+        if f.body == g.ast.ihead:
+            ok = rcAccScanTop(cx, name, 0, state)
+        else:
+            ok = rcAccScanFn(cx, f.fidx, name, 0, state)
+    var verdict = 0
+    if ok and state[0] == 1:
+        verdict = 1
+    push(g.accKey, key)
+    push(g.accVal, verdict)
+    g.tmProof = g.tmProof + @time_ns() - tmp
+    return verdict != 0
+
+// cgAccAppend emits the .str_append call: the current value is parked
+// before rhs evaluates (preserving the generic cat's left-then-right
+// order even if rhs reads or, for a global, a call rewrites the
+// variable), then rhs lands in r9 and the parked value in r8.
+dfn cgAccAppend(g: Cg, f: Fn, right: Int, line: Int) -> Bool:
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var rty = cgExpr(g, f, right)
+    f.tmpd = base
+    if rty == "<error>":
+        return false
+    if rty != "Str":
+        cgerr(g, "VLE4901", "codegen: cannot append " + rty + " to Str", line)
+        return false
+    iMovR9Rax(g.code)
+    iLoadRax(g.code, cgTmp(g, f, base))
+    iMovR8Rax(g.code)
+    cgFix(g, 77)
+    return true
+
+dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
+    var tgt = g.ast.na[id - 1]
+    var line = g.ast.nl[id - 1]
+    if g.ast.ntag[tgt - 1] == N_INDEX:
+        cgAssignIndex(g, f, id, tgt)
+        return
+    if g.ast.ntag[tgt - 1] == N_FIELD:
+        cgAssignField(g, f, id, tgt)
+        return
+    if g.ast.ntag[tgt - 1] != N_ID:
+        cgerr(g, "VLE4901", "codegen: assignment target must be a local name, a field, or an array index", line)
+        return
+    var name = g.ast.nx[tgt - 1]
+    var slot = cgFind(f, name)
+    if slot == 0:
+        var gj = cgGlobFind(g, name)
+        if gj >= 0:
+            var gwant = g.glType[gj]
+            if gwant == "Str":
+                var gright = cgAccShape(g, id, name)
+                if gright != 0 and cgAccEligible(g, f, name, 1):
+                    cgDtFix(g, iRipLoadRax(g.code), g.glOff + gj * 8)
+                    if cgAccAppend(g, f, gright, line):
+                        cgDtFix(g, iRipStoreRax(g.code), g.glOff + gj * 8)
+                    return
+            if gwant == "Float":
+                var gfty = cgFloatExpr(g, f, g.ast.nb[id - 1])
+                if gfty == "<error>":
+                    return
+                if gfty != gwant:
+                    cgerr(g, "VLE4901", "codegen: cannot assign " + gfty + " to " + gwant, line)
+                    return
+                cgDtFix(g, iMovsdRipXmm(g.code, 0), g.glOff + gj * 8)
+                return
+            var gty = cgExpr(g, f, g.ast.nb[id - 1])
+            if g.ast.ntag[g.ast.nb[id - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[id - 1] - 1] != name:
+                cgAccClearTransfer(g, f, g.ast.nb[id - 1], gty)
+            if gty == "<error>":
+                return
+            if gty != gwant:
+                cgerr(g, "VLE4901", "codegen: cannot assign " + gty + " to " + gwant, line)
+                return
+            cgDtFix(g, iRipStoreRax(g.code), g.glOff + gj * 8)
+            return
+        cgerr(g, "VLE3301", "codegen: unknown local " + name, line)
+        return
+    var want = cgType(f, name)
+    if f.counting == 1 and slot < len(f.acc):
+        cgAccBump(f, slot)
+    // Accumulate fast path: x = x +/- rhs (or rhs + x) with x a promoted
+    // Int stays in its register — evaluate the other operand and add or
+    // subtract in place instead of parking x through a frame temporary.
+    // The checker has already established both operands are Int.
+    if want == "Int":
+        var preg = cgPromReg(f, slot)
+        if preg != 0:
+            var rhs0 = g.ast.nb[id - 1]
+            if rhs0 != 0 and g.ast.ntag[rhs0 - 1] == N_BIN:
+                var bop = g.ast.nd[rhs0 - 1]
+                var bl = g.ast.nb[rhs0 - 1]
+                var br = g.ast.nc[rhs0 - 1]
+                var selfL = bl != 0 and g.ast.ntag[bl - 1] == N_ID and g.ast.nx[bl - 1] == name
+                var selfR = br != 0 and g.ast.ntag[br - 1] == N_ID and g.ast.nx[br - 1] == name
+                var other = 0
+                if bop == T_PLUS and selfL and not selfR:
+                    other = br
+                if bop == T_PLUS and selfR and not selfL:
+                    other = bl
+                if bop == T_MINUS and selfL and not selfR:
+                    other = br
+                if other != 0:
+                    if g.ast.ntag[other - 1] == N_INT:
+                        var iv = g.ast.nb[other - 1]
+                        if iv >= 0 - 2147483648 and iv <= 2147483647:
+                            cgSrcMark(g, g.ast.nl[other - 1], g.ast.ncol[other - 1])
+                            if bop == T_PLUS:
+                                iAddRegImm(g.code, preg, iv)
+                            else:
+                                iSubRegImm(g.code, preg, iv)
+                            return
+                    var oty = cgExpr(g, f, other)
+                    if oty == "<error>":
+                        return
+                    if bop == T_PLUS:
+                        iAddRegReg(g.code, preg, 0)
+                    else:
+                        iSubRegReg(g.code, preg, 0)
+                    return
+    if want == "Str":
+        var sright = cgAccShape(g, id, name)
+        if sright != 0 and cgAccEligible(g, f, name, 0):
+            cgLoadVar(g, f, slot)
+            if cgAccAppend(g, f, sright, line):
+                cgStoreVar(g, f, slot)
+            return
+    if want == "Float":
+        // Left-spine accumulate: x = x*y + c (any left-deep arithmetic
+        // spine whose leftmost leaf is x itself) combines each right
+        // operand directly into the promoted register, in the original
+        // evaluation order. Right operands must be pure and must not
+        // read x (its value changes as the spine combines); operand
+        // roles dst=x, src=right match the generic path exactly, so
+        // rounding and NaN payload selection are unchanged.
+        var sfr = cgFpromReg(f, slot)
+        if sfr != 0:
+            var sops: [Int] = make_array(0, 0)
+            var srights: [Int] = make_array(0, 0)
+            var scur = g.ast.nb[id - 1]
+            var sok = true
+            while scur != 0 and g.ast.ntag[scur - 1] == N_BIN:
+                var sop = g.ast.nd[scur - 1]
+                if sop != T_PLUS and sop != T_MINUS and sop != T_STAR and sop != T_SLASH:
+                    sok = false
+                    scur = 0
+                else:
+                    push(sops, sop)
+                    push(srights, g.ast.nc[scur - 1])
+                    scur = g.ast.nb[scur - 1]
+            if sok and len(sops) >= 2 and scur != 0 and g.ast.ntag[scur - 1] == N_ID and g.ast.nx[scur - 1] == name:
+                var si = len(sops) - 1
+                while si >= 0 and sok:
+                    if not cgFloatToSafe(g, f, srights[si]) or cgFloatRefsName(g, srights[si], name, 0):
+                        sok = false
+                    si = si - 1
+                if sok:
+                    cgInvalidateGuards(g, slot)
+                    si = len(sops) - 1
+                    while si >= 0:
+                        if not cgFloatRightDirectTo(g, f, sops[si], srights[si], sfr):
+                            if cgFloatExprTo(g, f, srights[si], 0):
+                                iOpSdXmmXmm(g.code, cgFloatOpByte(sops[si]), sfr, 0)
+                        si = si - 1
+                    return
+        // Accumulate fast path: x = x <op> rhs (or rhs +/* x) evaluates
+        // rhs into xmm0 and combines in registers, instead of parking
+        // x through a frame temp (whose FP store-to-load chain is the
+        // expensive part). Operand order is preserved exactly, so NaN
+        // payload selection matches the generic path.
+        var frhs = g.ast.nb[id - 1]
+        if frhs != 0 and g.ast.ntag[frhs - 1] == N_BIN:
+            var fop = g.ast.nd[frhs - 1]
+            if fop == T_PLUS or fop == T_MINUS or fop == T_STAR or fop == T_SLASH:
+                var fbl = g.ast.nb[frhs - 1]
+                var fbr = g.ast.nc[frhs - 1]
+                var fselfL = fbl != 0 and g.ast.ntag[fbl - 1] == N_ID and g.ast.nx[fbl - 1] == name
+                var fselfR = fbr != 0 and g.ast.ntag[fbr - 1] == N_ID and g.ast.nx[fbr - 1] == name
+                var fother = 0
+                var fswap = 0
+                if fselfL and not fselfR:
+                    fother = fbr
+                    fswap = 1
+                if fselfR and not fselfL and (fop == T_PLUS or fop == T_STAR):
+                    fother = fbl
+                if fother != 0 and cgFloatShape(g, f, fother):
+                    var oty = cgFloatExpr(g, f, fother)
+                    if oty == "<error>":
+                        return
+                    cgInvalidateGuards(g, slot)
+                    var afr = cgFpromReg(f, slot)
+                    if fswap != 0 and afr != 0:
+                        // x = x <op> other with x promoted: combine
+                        // directly into the promoted register. The
+                        // destination/source roles are exactly the
+                        // shuffle path's (dst=x, src=other), so IEEE
+                        // rounding and NaN payload selection are
+                        // unchanged; only the two movapd in the
+                        // loop-carried dependency chain disappear.
+                        iOpSdXmmXmm(g.code, cgFloatOpByte(fop), afr, 0)
+                        return
+                    if fswap != 0:
+                        iMovsdXmmXmm(g.code, 1, 0)
+                        iMovsdXmmMem(g.code, 0, cgSlot(slot))
+                        iOpSdXmmXmm(g.code, cgFloatOpByte(fop), 0, 1)
+                    else:
+                        if afr != 0:
+                            iOpSdXmmXmm(g.code, cgFloatOpByte(fop), 0, afr)
+                        else:
+                            iOpSdXmmMem(g.code, cgFloatOpByte(fop), 0, cgSlot(slot))
+                    if afr != 0:
+                        iMovsdXmmXmm(g.code, afr, 0)
+                    else:
+                        iMovsdMemXmm(g.code, cgSlot(slot), 0)
+                    return
+        var fr0 = cgFpromReg(f, slot)
+        if fr0 != 0 and cgFloatToSafe(g, f, g.ast.nb[id - 1]) and not cgFloatRefsName(g, g.ast.nb[id - 1], name, 0) and cgFloatExprTo(g, f, g.ast.nb[id - 1], fr0):
+            cgInvalidateGuards(g, slot)
+            return
+        var fty = cgFloatExpr(g, f, g.ast.nb[id - 1])
+        if fty == "<error>":
+            return
+        if fty != want:
+            cgerr(g, "VLE4901", "codegen: cannot assign " + fty + " to " + want, line)
+            return
+        cgInvalidateGuards(g, slot)
+        var fr = cgFpromReg(f, slot)
+        if fr != 0:
+            iMovsdXmmXmm(g.code, fr, 0)
+        else:
+            iMovsdMemXmm(g.code, cgSlot(slot), 0)
+        return
+    var ty = cgExpr(g, f, g.ast.nb[id - 1])
+    if g.ast.ntag[g.ast.nb[id - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[id - 1] - 1] != name:
+        cgAccClearTransfer(g, f, g.ast.nb[id - 1], ty)
+    if ty == "<error>":
+        return
+    if ty != want:
+        cgerr(g, "VLE4901", "codegen: cannot assign " + ty + " to " + want, line)
+        return
+    cgStoreVar(g, f, slot)
+
+// cgAssignField keeps the base handle in one frame temporary because the value
+// expression may call or allocate; the offset is constant, so only the base has
+// to survive.
+dfn cgAssignField(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
+    var line = g.ast.nl[id - 1]
+    var bt = cgExpr(g, f, g.ast.na[tgt - 1])
+    if bt == "<error>":
+        return
+    var sx = stFind(g.st, bt)
+    if sx < 0:
+        cgerr(g, "VLE3302", "codegen: field assignment requires a struct, got " + bt, line)
+        return
+    var fname = g.ast.nx[tgt - 1]
+    var fi = stField(g.st, sx, fname)
+    if fi < 0:
+        cgerr(g, "VLE3302", "codegen: struct " + bt + " has no field " + fname, line)
+        return
+    var base = f.tmpd
+    f.tmpd = base + 2
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var vt = cgExpr(g, f, g.ast.nb[id - 1])
+    cgAccClearTransfer(g, f, g.ast.nb[id - 1], vt)
+    f.tmpd = base
+    if vt == "<error>":
+        return
+    var want = stFieldTy(g.st, sx, fi)
+    if vt != want:
+        cgerr(g, "VLE4901", "codegen: cannot assign " + vt + " to field " + fname + " of " + bt, line)
+        return
+    iLoadRcx(g.code, cgTmp(g, f, base))
+    cgRawStoreAt(g, fi * 8)
+
+// cgAssignIndex keeps base and index in two frame temporaries because the
+// value expression may call or allocate and would clobber rcx.
+dfn cgAssignIndex(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
+    var line = g.ast.nl[id - 1]
+    // Fast lane (default tier, identifier base and index): evaluate the
+    // value first like the seed, park it once, then reload base/index
+    // straight into the store registers — no base/index temporaries.
+    // Expressions cannot assign locals, so reloading after the value
+    // cannot observe a different handle or index than the generic path.
+    var bid = g.ast.na[tgt - 1]
+    var iid = g.ast.nb[tgt - 1]
+    if bid != 0 and iid != 0 and g.ast.ntag[bid - 1] == N_ID and g.ast.ntag[iid - 1] == N_ID:
+        var bname = g.ast.nx[bid - 1]
+        var iname = g.ast.nx[iid - 1]
+        var bslot = cgFind(f, bname)
+        var islot = cgFind(f, iname)
+        if bslot != 0 and islot != 0:
+            var bt2 = cgType(f, bname)
+            if cgIsArr(bt2) and cgType(f, iname) == "Int":
+                if f.counting == 1:
+                    if bslot < len(f.acc):
+                        cgAccBump(f, bslot)
+                    if islot < len(f.acc):
+                        cgAccBump(f, islot)
+                // Literal Int value: store the imm32 straight through
+                // the slot -- no value evaluation, no frame park. This
+                // is the sieve marking shape (a[multiple] = 0).
+                var vid = g.ast.nb[id - 1]
+                if vid != 0 and g.ast.ntag[vid - 1] == N_INT and cgElemOf(bt2) == "Int" and g.ast.nb[vid - 1] >= 0 - 2147483648 and g.ast.nb[vid - 1] <= 2147483647:
+                    var ireg0 = cgPromReg(f, islot)
+                    if ireg0 != 0:
+                        iMovRegReg(g.code, 1, ireg0)
+                    else:
+                        iLoadRcx(g.code, cgSlot(islot))
+                    cgLoadVar(g, f, bslot)
+                    if not cgGuardCovers(g, f, bid, iid):
+                        cgArrBounds(g)
+                    var breg0 = cgPromReg(f, bslot)
+                    if breg0 != 0:
+                        iMovRegReg(g.code, 2, breg0)
+                    else:
+                        iLoadRdx(g.code, cgSlot(bslot))
+                    iLoadRdxRdx0(g.code)
+                    iArrStoreImmRdxRcx(g.code, g.ast.nb[vid - 1])
+                    return
+                var vt = cgExpr(g, f, g.ast.nb[id - 1])
+                cgAccClearTransfer(g, f, g.ast.nb[id - 1], vt)
+                if vt == "<error>":
+                    return
+                if vt != cgElemOf(bt2):
+                    cgerr(g, "VLE4901", "codegen: cannot assign " + vt + " to an element of " + bt2, line)
+                    return
+                var park = f.tmpd
+                f.tmpd = park + 1
+                if f.tmpd > f.maxtmp:
+                    f.maxtmp = f.tmpd
+                iStoreRax(g.code, cgTmp(g, f, park))
+                var ireg = cgPromReg(f, islot)
+                if ireg != 0:
+                    iMovRegReg(g.code, 1, ireg)
+                else:
+                    iLoadRcx(g.code, cgSlot(islot))
+                cgLoadVar(g, f, bslot)
+                if not cgGuardCovers(g, f, bid, iid):
+                    cgArrBounds(g)
+                iLoadRax(g.code, cgTmp(g, f, park))
+                var breg = cgPromReg(f, bslot)
+                if breg != 0:
+                    iMovRegReg(g.code, 2, breg)
+                else:
+                    iLoadRdx(g.code, cgSlot(bslot))
+                cgArrStoreRdxRcx(g)
+                f.tmpd = park
+                return
+    var bt = cgExpr(g, f, g.ast.na[tgt - 1])
+    if bt == "<error>":
+        return
+    if not cgIsArr(bt):
+        cgerr(g, "VLE4901", "codegen: index assignment requires an array, got " + bt, line)
+        return
+    var base = f.tmpd
+    f.tmpd = base + 3
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var it = cgExpr(g, f, g.ast.nb[tgt - 1])
+    if it == "<error>":
+        f.tmpd = base
+        return
+    if it != "Int":
+        cgerr(g, "VLE4901", "codegen: index must be Int, got " + it, line)
+        f.tmpd = base
+        return
+    iMovRcxRax(g.code)
+    iLoadRax(g.code, cgTmp(g, f, base))
+    if not cgGuardCovers(g, f, g.ast.na[tgt - 1], g.ast.nb[tgt - 1]):
+        cgArrBounds(g)
+    iStoreRcxAt(g.code, cgTmp(g, f, base + 1))
+    var vt = cgExpr(g, f, g.ast.nb[id - 1])
+    cgAccClearTransfer(g, f, g.ast.nb[id - 1], vt)
+    f.tmpd = base
+    if vt == "<error>":
+        return
+    if vt != cgElemOf(bt):
+        cgerr(g, "VLE4901", "codegen: cannot assign " + vt + " to an element of " + bt, line)
+        return
+    iLoadRcx(g.code, cgTmp(g, f, base + 1))
+    iLoadRdx(g.code, cgTmp(g, f, base))
+    cgArrStoreRdxRcx(g)
+

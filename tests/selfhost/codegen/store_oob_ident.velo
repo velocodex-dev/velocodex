@@ -1,0 +1,7 @@
+// An identifier index past the end still traps on the fast lane:
+// nothing is printed and the process exits 70.
+
+var a = make_array(3, 0)
+var i = 99
+a[i] = 1
+println(a[0])

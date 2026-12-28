@@ -1,0 +1,1349 @@
+// Velocodex self-host: code generation state - label/patch tables, call sites,
+// declaration tables, and the per-function scope map. The AST walkers own
+// policy; this module owns the shared buffers and their invariants.
+
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/arr.velo"
+import "../isa/str.velo"
+import "../../common/runtime.velo"
+import "../../common/panloc.velo"
+import "../../common/census.velo"
+import "../../../core/diag.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/parse/cursor.velo"
+import "enum.velo"
+import "struct.velo"
+
+struct Cg:
+    fnAt: [Fn]
+    fi: Int
+    ast: Ast
+    diag: Diag
+    code: Bytes
+    labPos: [Int]
+    pAt: [Int]
+    pLab: [Int]
+    cAt: [Int]
+    cFn: [Int]
+    fnName: [Str]
+    fnNpar: [Int]
+    fnRet: [Str]
+    fnPar: [Int]
+    fnBody: [Int]
+    fnOff: [Int]
+    fnMax: [Int]
+    cnn: [Str]
+    cni: [Int]
+    cns: [Str]
+    textRva: Int
+    putInt: Int
+    putIntRaw: Int
+    fail: Int
+    entry: Int
+    idataRva: Int
+    iatAt: [Int]
+    iatSlot: [Int]
+    ro: Bytes
+    roText: [Str]
+    roOff: [Int]
+    roAt: [Int]
+    roSlot: [Int]
+    fxAt: [Int]
+    fxK: [Int]
+    eqOff: Int
+    putStr: Int
+    panicOff: Int
+    bfOff: Int
+    catOff: Int
+    dtAt: [Int]
+    dtSlot: [Int]
+    arrNew: Int
+    slOff: Int
+    asOff: Int
+    pushOff: Int
+    popOff: Int
+    structNew: Int
+    cmpOff: Int
+    i2sOff: Int
+    b2sOff: Int
+    f2sOff: Int
+    st: Structs
+    en: Enums
+    fnLine: [Int]
+    srcOff: [Int]
+    srcLine: [Int]
+    srcCol: [Int]
+    clScopes: [[Int]]
+    p2sOff: Int
+    s2iOff: Int
+    s2fOff: Int
+    gdIdx: [Int]
+    gdArr: [Int]
+    gdStr: [Int]
+    gdVal: [Int]
+    gdReg: [Int]
+    stKind: [Int]
+    stLine: [Int]
+    stFile: [Str]
+    stFunc: [Str]
+    inHelper: Int
+    curFnName: Str
+    regDepth: Int
+    curLoop: Int
+    stLoop: [Int]
+    stReg: [Int]
+    fnHashHead: [Int]
+    fnHashNext: [Int]
+    cnHashHead: [Int]
+    cnHashNext: [Int]
+    fnEsc: [Int]
+    fnFlow: [Int]
+    cpOkCache: [Int]
+    threaded: Int
+    retHsKey: [Str]
+    retHsMask: [Int]
+    elf: Int
+    fnExt: [Int]
+    fnLib: [Str]
+    fnTag: [Str]
+    taskStubOff: Int
+    schedOff: Int
+    panicRtOff: Int
+    mod: Mod
+    roHashHead: [Int]
+    roHashNext: [Int]
+    lirOn: Int
+    gui: Int
+    // Counters for --explain-memory (actual emitted checkpoints, not proofs)
+    // and the per-site reclaim flag used by --mem=region.
+    nRegion: Int
+    nStmt: Int
+    stProof: [Int]
+    // Number of active, actually emitted checkpoints (frame, loop, region,
+    // statement). Sites record it as their --mem=region proof.
+    cpDepth: Int
+    // --check-mem: poison reclaimed arena bytes so a use-after-reclaim reads
+    // an obvious value (0xA5) instead of stale data. Off by default; the fill
+    // code is emitted only when set.
+    checkMem: Int
+    trace: Int
+    // 1 when the program can allocate array handles so checkpoint save/
+    // restore tracks the per-context handle list (rt/arr.velo). Off for
+    // shell programs that never create an array; threaded programs disable
+    // all rollback checkpoints and keep it off too.
+    arrTrack: Int
+    // Module globals (top-level let/var): name, canonical type. Slot i lives
+    // in .bss at GLOB_OFF + 8*i.
+    glName: [Str]
+    glType: [Str]
+    // Hash index over glName (same 8192-bucket chains as fnHashHead/
+    // cnHashHead): glHashNext is parallel to glName, hooked at registration
+    // in cgDecls. Empty until the first global registers.
+    glHashHead: [Int]
+    glHashNext: [Int]
+    // .bss layout for this program, finalised by cgDecls once the global
+    // and extern counts are known: globals start at glOff (GLOB_OFF unless
+    // the extern slots run past it) and the ELF bump arena starts at
+    // arenaBase (ARENA_BASE unless the globals run past it). Programs with
+    // <= 512 globals and <= 203 externs keep the historical layout exactly.
+    glOff: Int
+    arenaBase: Int
+    // Accumulator-uniqueness verdict cache for the string-growth fast
+    // path, keyed "fidx:name" for locals, "top:name" for entry locals,
+    // "glob:name" for globals; values 1 = eligible, 0 = not.
+    accKey: [Str]
+    accVal: [Int]
+    // Sub-phase timers for --stats=time codegen-detail (nanoseconds,
+    // accumulated in cgProgram/cgEmitFn; never affect emitted code).
+    tmDecls: Int
+    tmDfe: Int
+    tmSum: Int
+    tmRt: Int
+    tmCount: Int
+    tmEmit: Int
+    tmEntry: Int
+    tmResolve: Int
+    // Reclaim/accumulator proof time, a subset of count+emit+entry.
+    tmProof: Int
+    // Next synthetic label id handed out during a counting (sink) pass;
+    // real labels live in labPos and are only allocated when emitting.
+    labNext: Int
+    // Record source marks + allocation census only when a consumer
+    // asked for them (sidecars, --explain-memory, --mem=region,
+    // --stats=memory|alloc); plain builds skip three pushes per mark
+    // and the census append per allocating call site.
+    srcOn: Int
+    // Float promotion map (slot -> xmm8-xmm15) of the function/entry
+    // currently being emitted; spill sites that can switch tasks or
+    // leave the Velocodex ABI consult it. Empty outside user code.
+    curFprom: [Int]
+    // 1 when the program can switch tasks (task/chan/net intrinsics
+    // anywhere, including std wrappers): promoted Floats then spill
+    // around every Velocodex call, because a callee may suspend and
+    // another fiber may overwrite xmm8-xmm15 before it returns.
+    hasTask: Int
+    // Panic source-location table (back/common/panloc.velo) plus the
+    // flat line of the statement/operand currently being emitted.
+    // curLine is maintained even when srcOn is off (one store per mark)
+    // so cgFix can record panic-capable sites in plain builds.
+    pn: PnTab
+    curLine: Int
+    pnFnLine: Int
+
+struct Fn:
+    maxloc: Int
+    nloc: Int
+    tmpd: Int
+    maxtmp: Int
+    depth: Int
+    nvn: Int
+    vn: [Str]
+    vt: [Str]
+    vs: [Int]
+    vd: [Int]
+    loopTop: [Int]
+    loopEnd: [Int]
+    nloop: Int
+    epi: Int
+    ret: Str
+    npar: Int
+    loopDepth: [Int]
+    loopClDepth: [Int]
+    prom: [Int]
+    fprom: [Int]
+    acc: [Int]
+    counting: Int
+    npush: Int
+    fidx: Int
+    fstart: Int
+    body: Int
+    noFrame: Int
+    vcase: [Int]
+    caseChain: [Int]
+    caseId: Int
+    loopCp: [Int]
+    lirAt: [Int]
+    lirOp: [Int]
+    lirSlot: [Int]
+    // Active region checkpoints (innermost last) and the cleanup-scope depth
+    // each region was entered at, so break/continue can unwind exactly the
+    // regions they leave.
+    regCp: [Int]
+    regClDepth: [Int]
+    frameCp: Int
+    // Hash index over vn for cgFind/cgType: 8192-bucket chains of
+    // declaration-event nodes (vHashIdx = vn index, vHashNext = next
+    // node), newest first. Nodes are separate from vn because scope pops
+    // and slot reuse overwrite vn entries; a node is live only while its
+    // index is < nvn and vn[index] still holds the declared name. Without
+    // this, a top-level script with no functions keeps every top-level
+    // let as an entry local and each reference scans them all.
+    vHashHead: [Int]
+    vHashIdx: [Int]
+    vHashNext: [Int]
+    // Persistent slot -> declared type record for promotion decisions.
+    // vn is truncated by cgPopScope, so by decision time only params
+    // and top-level locals remain visible there; nested-loop locals
+    // (the hottest ones) were invisible and never promoted. slotTy
+    // keeps the latest declaration per slot, slotBadF marks slots
+    // ever declared non-Float (mixed reuse bars Float promotion).
+    slotTy: [Str]
+    slotBadF: [Int]
+    // Set by the promotion census (stmt.velo) when it meets a shape it
+    // cannot mirror exactly; cgEmitFn then falls back to the counting
+    // pass for that function. Always 0 outside a census.
+    censusBail: Int
+    // One-entry cgLocalIdx memo: consecutive cgFind/cgType calls for the
+    // same name (assign target, bin operands, census bumps) repeat the
+    // reverse scan / hash walk. vnGen bumps on every declare/pop, so a
+    // memo hit is exact.
+    memoName: Str
+    memoIdx: Int
+    memoGen: Int
+    vnGen: Int
+
+// cgBegin starts a codegen with an empty state; build commands fill the parse
+// tree and diagnostics in once the front end has accepted the program.
+// Buffer capacity hints scale with AST size but keep small floors: the
+// buffers are [Int] (8 bytes per byte slot) and make_array zeroes every
+// element, so a 64K floor cost ~0.4ms of zeroing/page faults on every
+// hello-sized build. Overflow past the hint falls back to push.
+dfn newCg(p: Parse) -> Cg:
+    return Cg(make_array(1, newFn()), 0, p.ast, p.diag, newBytesCap(p.ast.nnode * 6 + 2048), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 4096, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), newBytesCap(p.ast.nnode / 2 + 512), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, newStructs(), newEnums(), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, 0)), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 1, "", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, p.mod, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 4096, 8192, make_array(0, ""), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, make_array(0, 0), 0, newPnTab(), 0, 0)
+
+
+
+dfn newFn() -> Fn:
+    var f = Fn(0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, "Unit", 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0 - 1, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, "", 0 - 1, 0 - 1, 0)
+    return f
+
+// Code reaches the working function through g.fnAt[g.fi], so no stage has to
+// copy a Fn handle; the array starts with one scratch entry.
+dfn cgCallIat(g: Cg, slot: Int) -> Unit:
+    // PE calls through the import table (FF 15 + disp32 patched by the PE
+    // writer); ELF calls a libc-free syscall stub emitted by the ELF writer
+    // (E8 rel32, same fixup lists, patched against the stub offsets).
+    var at = 0
+    if g.elf != 0:
+        at = iCallRel(g.code)
+    else:
+        at = iCallIatRaw(g.code)
+    if g.code.cnt[1] == 0:
+        push(g.iatAt, at)
+        push(g.iatSlot, slot)
+
+dfn cgerr(g: Cg, code: Str, msg: Str, line: Int) -> Unit:
+    if g.fail != 0:
+        return
+    g.fail = 1
+    g.diag.failed = 1
+    g.diag.code = code
+    g.diag.msg = msg
+    g.diag.line = line
+
+// Source marks are recorded per statement and per operand. The sidecar
+// renderer resolves the flat line back to a module, so the codegen never
+// formats paths. A later mark at the same offset with a different column
+// still appends, mirroring the seed: disassembly lookup takes the last
+// record at or before an instruction, so the operand's own mark wins at
+// its first instruction while the statement mark stays for the record.
+dfn cgSrcMark(g: Cg, line: Int, col: Int) -> Unit:
+    col = col & 4294967295
+    if line > 0 and g.code.cnt[1] == 0:
+        g.curLine = line
+    if g.srcOn == 0 or g.code.cnt[1] != 0:
+        return
+    if line <= 0:
+        return
+    if col <= 0:
+        col = 1
+    var off = bcur(g.code)
+    if len(g.srcOff) > 0:
+        var last = len(g.srcOff) - 1
+        if g.srcOff[last] == off and g.srcLine[last] == line and g.srcCol[last] == col:
+            return
+    push(g.srcOff, off)
+    push(g.srcLine, line)
+    push(g.srcCol, col)
+
+// Compiler-generated helpers have no user line; the renderer writes '-'.
+dfn cgSrcGen(g: Cg) -> Unit:
+    var off = bcur(g.code)
+    if len(g.srcOff) > 0:
+        if g.srcOff[len(g.srcOff) - 1] == off:
+            g.srcLine[len(g.srcLine) - 1] = 0
+            g.srcCol[len(g.srcCol) - 1] = 0
+            return
+    push(g.srcOff, off)
+    push(g.srcLine, 0)
+    push(g.srcCol, 0)
+
+dfn cgLab(g: Cg) -> Int:
+    if g.code.cnt[1] != 0:
+        if g.labNext < len(g.labPos):
+            g.labNext = len(g.labPos)
+        var id = g.labNext
+        g.labNext = g.labNext + 1
+        return id
+    push(g.labPos, 0 - 1)
+    return len(g.labPos) - 1
+
+dfn cgSet(g: Cg, id: Int) -> Unit:
+    if id < len(g.labPos):
+        g.labPos[id] = bcur(g.code)
+
+dfn cgLabSet(g: Cg, y: Int) -> Int:
+    var l = cgLab(g)
+    cgSet(g, y)
+    return l
+dfn cgMark(g: Cg) -> Int:
+    var l = cgLab(g)
+    cgSet(g, l)
+    return l
+
+dfn cgEnterFrame(g: Cg, n: Int) -> Unit:
+    iPushRbp(g.code)
+    iMovRbpRsp(g.code)
+    iSubRsp(g.code, n)
+
+dfn cgLeaveFrame(g: Cg) -> Unit:
+    iMovRspRbp(g.code)
+    iPopRbp(g.code)
+    iRet(g.code)
+
+// Stack-overflow guard: r15 holds the lowest rsp a user frame may reach
+// in the current execution context. r15 is callee-saved in both SysV and
+// Win64 (extern code preserves it), the task switch snapshots it per
+// fiber (rt/task.velo +40, spawn plants stackbase+margin), and OS
+// threads each own their registers (the ELF clone trampoline and the
+// PE spawn trampoline in rt/thread.velo plant their limit). Entry
+// plants the main limit (cgStackLimitInit).
+// Every framed user function and the entry check, before pushing rbp,
+// that rsp - (frame + saves + slack) stays at or above r15; the slack
+// covers call-site sub rsp / stack-arg pushes inside the body. The
+// check is lea+cmp+jae (the call is never taken in normal flow) and
+// rax is dead at function entry in the internal ABI. Returns the lea
+// disp32 patch site; the caller patches it once the frame is final.
+// Small frames (maxloc <= 1024, frame <= ~8 KiB + temps) skip the lea
+// and compare rsp directly: the 128 KiB margin below the limit absorbs
+// the frame, call-site pushes and the panic path, and the two-instruction
+// check keeps call-heavy code (fib) within noise of the unguarded cost.
+dfn cgStackCheck(g: Cg, f: Fn, lab: Int, isEntry: Int) -> Int:
+    if f.noFrame != 0 and isEntry == 0:
+        // Frameless (flattened recursion): the whole frame is a return
+        // address plus two saved registers, absorbed by the margin, so
+        // cmp rsp, r15 is the whole check -- no lea materialisation on
+        // the hottest call path in the language.
+        bseq3(g.code, 76, 57, 252)
+        cgPatch(g, iJb(g.code), lab)
+        return 0 - 1
+    if f.maxloc <= 1024 and isEntry == 0 and f.noFrame == 0:
+        // cmp rbp, r15: the caller's frame base lags rsp by one frame
+        // (absorbed by the margin) but avoids forcing rsp materialization
+        // on every call, which measurably slows call-heavy code.
+        bseq3(g.code, 76, 57, 253)
+        cgPatch(g, iJb(g.code), lab)
+        return 0 - 1
+    bseq3(g.code, 72, 141, 132)
+    bbyte(g.code, 36)
+    var at = bcur(g.code)
+    bdword(g.code, 0)
+    bseq3(g.code, 76, 57, 248)
+    cgPatch(g, iJb(g.code), lab)
+    return at
+
+// Out-of-line panic stub for cgStackCheck, emitted after the epilogue
+// so the hot prologue path is cmp + not-taken jb fallthrough.
+dfn cgStackStub(g: Cg, lab: Int) -> Unit:
+    cgSet(g, lab)
+    // Only a function prologue has a meaningful stack-guard line; the
+    // top-level stub must not inherit the last statement's line (that
+    // would give even hello a location table).
+    g.curLine = g.pnFnLine
+    cgFix(g, 78)
+    return
+
+// Page probe for very large frames: a single sub rsp jumping over the
+// guard page faults instead of growing the stack (Windows grows only
+// on a guard-page touch; Linux refuses faults far below rsp). Emitted
+// after the sub when the frame may exceed 16 KiB: touch one byte per
+// page from the top of the frame down to rsp. Returns the lea disp32
+// patch site (frame + pad - 4096), or -1 when no probe was emitted.
+dfn cgStackProbe(g: Cg, f: Fn) -> Int:
+    if 8 * f.maxloc <= 16384:
+        return 0 - 1
+    bseq3(g.code, 72, 141, 132)
+    bbyte(g.code, 36)
+    var at = bcur(g.code)
+    bdword(g.code, 0)
+    var top = bcur(g.code)
+    bseq3(g.code, 128, 56, 0)
+    bbyte(g.code, 72)
+    bbyte(g.code, 45)
+    bdword(g.code, 4096)
+    bseq3(g.code, 72, 57, 224)
+    bseq2(g.code, 119, (top - (bcur(g.code) + 2)) & 255)
+    return at
+
+// Plant the main-thread stack limit in r15 at entry, before any frame.
+// ELF: getrlimit(RLIMIT_STACK) so the guard tracks the real ulimit
+// (clamped to [256 KiB, 256 MiB]); the limit sits 128 KiB above the
+// true stack bottom, leaving room for the panic path and runtime
+// helpers below the deepest user frame. PE: the header reserves
+// 8 MiB (pe/exe.velo), so budget 7 MiB below the entry rsp.
+dfn cgStackLimitInit(g: Cg) -> Unit:
+    if g.elf == 1:
+        iSubRsp(g.code, 32)
+        bbyte(g.code, 184)
+        bdword(g.code, 97)
+        bbyte(g.code, 191)
+        bdword(g.code, 3)
+        bseq3(g.code, 72, 141, 52)
+        bbyte(g.code, 36)
+        bseq2(g.code, 15, 5)
+        bseq3(g.code, 76, 139, 60)
+        bbyte(g.code, 36)
+        bseq3(g.code, 72, 199, 192)
+        bdword(g.code, 268435456)
+        bseq3(g.code, 73, 57, 199)
+        bseq2(g.code, 118, 3)
+        bseq3(g.code, 73, 137, 199)
+        bseq3(g.code, 72, 199, 192)
+        bdword(g.code, 262144)
+        bseq3(g.code, 73, 57, 199)
+        bseq2(g.code, 115, 3)
+        bseq3(g.code, 73, 137, 199)
+        bseq3(g.code, 72, 137, 224)
+        bseq2(g.code, 72, 5)
+        bdword(g.code, 131104)
+        bseq3(g.code, 76, 41, 248)
+        bseq3(g.code, 73, 137, 199)
+        iAddRsp(g.code, 32)
+    else:
+        bseq3(g.code, 76, 141, 188)
+        bbyte(g.code, 36)
+        bdword(g.code, 0 - 7340032)
+    return
+dfn cgPatch(g: Cg, at: Int, id: Int) -> Unit:
+    if g.code.cnt[1] != 0:
+        return
+    push(g.pAt, at)
+    push(g.pLab, id)
+
+// cgDtFix/cgRoFix record a .bss-slot / .rdata fixup pair. The caller has
+// already emitted the instruction (at is its patch offset); during a
+// counting pass the record would be discarded by cgRestore, so skip it.
+dfn cgDtFix(g: Cg, at: Int, slot: Int) -> Unit:
+    if g.code.cnt[1] != 0:
+        return
+    push(g.dtAt, at)
+    push(g.dtSlot, slot)
+
+dfn cgCallFix(g: Cg, at: Int, idx: Int) -> Unit:
+    if g.code.cnt[1] != 0:
+        return
+    push(g.cAt, at)
+    push(g.cFn, idx)
+
+dfn cgRoFix(g: Cg, at: Int, slot: Int) -> Unit:
+    if g.code.cnt[1] != 0:
+        return
+    push(g.roAt, at)
+    push(g.roSlot, slot)
+
+dfn cgJmp(g: Cg, id: Int) -> Unit:
+    cgPatch(g, iJmp(g.code), id)
+
+dfn cgJz(g: Cg, id: Int) -> Unit:
+    cgPatch(g, iJz(g.code), id)
+
+dfn cgJnz(g: Cg, id: Int) -> Unit:
+    cgPatch(g, iJnz(g.code), id)
+
+dfn cgJns(g: Cg, id: Int) -> Unit:
+    cgPatch(g, iJns(g.code), id)
+
+dfn cgJno(g: Cg, id: Int) -> Unit:
+    cgPatch(g, iJno(g.code), id)
+
+// cgAccClearRax clears the growable-string marker and spare capacity on
+// the Str value in rax, but only when the marker is present (the value
+// may be a literal or an ordinary string). rax is preserved; rcx and the
+// flags are clobbered. This is the transfer-point clear that sanctions
+// aliasing a uniqueness-proven accumulator: once the marker is gone, the
+// next append allocates a fresh marked block instead of extending the
+// aliased one in place.
+dfn cgAccClearRax(g: Cg) -> Unit:
+    var lskip = cgLab(g)
+    iLoadRcxRaxNeg24(g.code)
+    iCmpRcxImm32(g.code, RT_STR_GROW_MAGIC)
+    cgPatch(g, iJne(g.code), lskip)
+    iMovQwordRaxNeg24Imm(g.code, 0)
+    iLoadRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    cgSet(g, lskip)
+
+// cgAccClearTransfer emits the marker clear when expression e -- just
+// evaluated into rax with type ty -- is a plain Str variable whose value
+// is about to become observable under another name or owner (stored,
+// passed, pushed, returned). The runtime-conditional clear needs no
+// eligibility proof at the transfer site: only accumulator blocks carry
+// the marker, and clearing any other string is a no-op. Threaded
+// programs never mark blocks, so they emit nothing.
+dfn cgAccClearTransfer(g: Cg, f: Fn, e: Int, ty: Str) -> Unit:
+    if g.threaded != 0 or ty != "Str" or e == 0:
+        return
+    if g.ast.ntag[e - 1] != N_ID:
+        return
+    var name = g.ast.nx[e - 1]
+    if cgFind(f, name) == 0 and cgGlobFind(g, name) < 0:
+        return
+    cgAccClearRax(g)
+
+dfn tkStoreDisp(g: Cg, reg: Int, base: Int, d: Int) -> Unit:
+    // mov [base+d], reg (disp32; base must not be rsp, which needs SIB)
+    var rex = 72
+    if reg >= 8:
+        rex = rex + 4
+    if base >= 8:
+        rex = rex + 1
+    bbyte(g.code, rex)
+    bbyte(g.code, 137)
+    bbyte(g.code, 128 + (reg - (reg / 8) * 8) * 8 + (base - (base / 8) * 8))
+    bdword(g.code, d)
+    return
+
+dfn tkLoadDisp(g: Cg, dst: Int, base: Int, d: Int) -> Unit:
+    // mov dst, [base+d] (disp32; base must not be rsp)
+    var rex = 72
+    if dst >= 8:
+        rex = rex + 4
+    if base >= 8:
+        rex = rex + 1
+    bbyte(g.code, rex)
+    bbyte(g.code, 139)
+    bbyte(g.code, 128 + (dst - (dst / 8) * 8) * 8 + (base - (base / 8) * 8))
+    bdword(g.code, d)
+    return
+
+// Generic field load/store encodings and branched-test helpers used by the
+// runtime emitters. They only centralize instruction order: every helper emits
+// the same bytes as its expanded two-line form.
+dfn cgLoadField(g: Cg, slot: Int, dst: Int, off: Int) -> Unit:
+    iLoadRax(g.code, slot)
+    tkLoadDisp(g, dst, 0, off)
+
+dfn cgTestJz(g: Cg, id: Int) -> Unit:
+    iTestRax(g.code)
+    cgJz(g, id)
+
+dfn cgTestJnz(g: Cg, id: Int) -> Unit:
+    iTestRax(g.code)
+    cgJnz(g, id)
+
+dfn cgTestJns(g: Cg, id: Int) -> Unit:
+    iTestRax(g.code)
+    cgJns(g, id)
+
+dfn cgTestJle(g: Cg, id: Int) -> Unit:
+    iTestRax(g.code)
+    cgPatch(g, iJle(g.code), id)
+
+// cgResolve patches every jump recorded at or after start; the walker calls it
+// once per emitted function, when all of that function's labels are set.
+// cgSetFn records the working Fn so callees that already hold it keep writing
+// into the same slots instead of a stale copy.
+dfn cgResolve(g: Cg, start: Int) -> Unit:
+    var i = start
+    while i < len(g.pAt):
+        patch(g.code, g.pAt[i], g.labPos[g.pLab[i]] - (g.pAt[i] + 4))
+        i = i + 1
+
+// cgFix records a relative call to a runtime helper that is emitted after all
+// user code, so its address is unknown here. The kind byte names the helper and
+// is owned by whichever runtime module patches the site: 1 = string equality,
+// 2 = string print, 3 = bounds trap, 4 = array allocation, 5 = arena trap,
+// 6 = string concatenation, 7 = string slice, 8 = array slice, 9 = string
+// three-way compare, 10 = struct allocation, 11 = array push, 12 = array pop,
+// 13 = Int/Bool to string conversion, 14 = byte array to string conversion,
+// 15-20 = file, process and args helpers, 21 = division by zero trap,
+// 22 = integer overflow trap (INT64_MIN / -1), 30 = arena ensure
+// (PE commit frontier for compaction copies; not an allocation site),
+// 76 = array buffer rollback for checkpoints.
+// Static allocation-site bookkeeping for --stats (selfhost backend):
+// every allocating-helper call site in user code is recorded with its
+// kind and source line. This is a compile-time census only — the
+// selfhost backend has no per-tier runtime counters or .cov_dump, and the
+// report says so. Helper-internal allocations are
+// excluded via inHelper (set around user function/top-level emission).
+dfn cgPnKind(k: Int) -> Bool:
+    return k == 3 or k == 7 or k == 8 or k == 12 or k == 15 or k == 16 or k == 21 or k == 22 or k == 23 or k == 24 or k == 35 or k == 60 or k == 78 or (k >= 61 and k <= 69)
+
+dfn cgFix(g: Cg, k: Int) -> Unit:
+    // Task-switching helpers (spawn/join/yield/sleep_nb/cancel, net io
+    // that can park on io-wait, channels) may resume another fiber
+    // whose promoted Floats share xmm8-xmm15; the fiber context saves
+    // only GP registers, so spill promoted Floats around the call.
+    var spillF = 0
+    if g.inHelper == 0 and len(g.curFprom) > 0:
+        if (k >= 35 and k <= 38) or (k >= 42 and k <= 52) or (k >= 61 and k <= 69) or k == 72 or k == 74:
+            spillF = 1
+            cgFpromSpill(g)
+    var fxat = iCallRel(g.code)
+    if spillF != 0:
+        cgFpromReload(g)
+    if g.code.cnt[1] != 0:
+        return
+    push(g.fxAt, fxat)
+    push(g.fxK, k)
+    // Panic location table: record user-code sites whose helper can
+    // raise a panic (bounds/slice/pop traps, file read/write, divide
+    // and overflow traps, panic/assert, float range, task spawn,
+    // channel ops, stack guard). Pure allocation helpers are excluded
+    // on purpose: an arena/OOM panic then simply has no location,
+    // which keeps the table proportional to trap sites, not allocs.
+    // The return address is bcur here (after any Float spill reload),
+    // exactly what the frame chain will show the panic runtime.
+    if g.inHelper == 0 and cgPnKind(k):
+        pnRecord(g.pn, g.diag, bcur(g.code), g.curLine)
+    // Census kind mapping: fixup kinds are load-bearing for the rt
+    // resolvers (args patches on kind 17, remove_file on kind 20),
+    // while the census name table numbers args() as kind 20. Record
+    // the census kind, not the fixup kind: args() counts as 20 and
+    // remove_file (allocates nothing user-visible) is not counted,
+    // like the other non-allocating io kinds 15/18/19.
+    var ck = k
+    if k == 17:
+        ck = 20
+    if k == 20:
+        ck = 0 - 1
+    if g.srcOn != 0 and g.inHelper == 0 and ck >= 0 and allocKind(ck):
+        var ln = 1
+        var file = g.diag.path
+        if len(g.srcLine) > 0:
+            var flat = g.srcLine[len(g.srcLine) - 1]
+            ln = diagLineAt(g.diag, flat)
+            var fi2 = diagFileIdx(g.diag, flat)
+            if fi2 >= 0 and fi2 < len(g.diag.paths):
+                file = g.diag.paths[fi2]
+        var inLoop = 0
+        if g.curLoop > 0:
+            inLoop = 1
+        var inReg = 0
+        if g.regDepth > 0:
+            inReg = 1
+        // siteAppend already records the proof flag (AllocSite.proof) in
+        // stProof: one entry per site, in lockstep with the other census
+        // arrays. Pushing cpDepth again here doubled the array and made
+        // --mem=region report twice as many unproven sites as exist.
+        siteAppend(g.stKind, g.stLine, g.stFile, g.stFunc, g.stLoop, g.stReg, g.stProof, AllocSite(ck, ln, file, g.curFnName, inLoop, inReg, g.cpDepth))
+
+dfn cgCallFn(g: Cg, idx: Int) -> Unit:
+    if g.hasTask != 0 and g.inHelper == 0:
+        cgFpromSpill(g)
+    var cat = iCallRel(g.code)
+    if g.hasTask != 0 and g.inHelper == 0:
+        cgFpromReload(g)
+    if g.code.cnt[1] != 0:
+        return
+    push(g.cAt, cat)
+    push(g.cFn, idx)
+
+dfn cgResolveCalls(g: Cg) -> Unit:
+    var i = 0
+    while i < len(g.cAt):
+        patch(g.code, g.cAt[i], g.fnOff[g.cFn[i]] - (g.cAt[i] + 4))
+        i = i + 1
+
+// djb2 bucket hash. h stays in [0, 8191] and s[i] is a byte, so the
+// mask is exactly the old % 8192 without a division per character
+// (same shape in every backend/frontend name hash).
+dfn cgNameHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+// Anonymous closures are registered under a synthetic name no source
+// identifier can collide with; the node id is encoded in the name so the
+// prologue can read the checker's capture list.
+dfn cgLamName(id: Int) -> Str:
+    return "<closure#" + str(id) + ">"
+
+dfn cgIsLamName(n: Str) -> Bool:
+    if len(n) < 10:
+        return false
+    return n[0] == 60 and n[1] == 99 and n[2] == 108 and n[3] == 111 and n[4] == 115 and n[5] == 117 and n[6] == 114 and n[7] == 101 and n[8] == 35
+
+dfn cgLamNodeId(n: Str) -> Int:
+    var v = 0
+    var i = 9
+    while i < len(n):
+        var ch = n[i]
+        if ch == 62:
+            break
+        if ch >= 48 and ch <= 57:
+            v = v * 10 + (ch - 48)
+        i = i + 1
+    return v
+
+dfn cgFnFind(g: Cg, name: Str) -> Int:
+    if len(g.fnHashHead) == 0:
+        var i = 0
+        while i < len(g.fnName):
+            if g.fnName[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = g.fnHashHead[cgNameHash(name)]
+    while i >= 0:
+        if g.fnName[i] == name:
+            return i
+        i = g.fnHashNext[i]
+    return 0 - 1
+
+dfn cgGlobFind(g: Cg, name: Str) -> Int:
+    if len(g.glHashHead) == 0:
+        var i = 0
+        while i < len(g.glName):
+            if g.glName[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    // Chains are prepended at registration, so a bucket walks newest-first;
+    // keep the smallest matching index so duplicate global names (which the
+    // checker rejects, but codegen should not silently reinterpret) resolve
+    // to the same first match the old linear scan returned.
+    var best = 0 - 1
+    var i = g.glHashHead[cgNameHash(name)]
+    while i >= 0:
+        if g.glName[i] == name and (best < 0 or i < best):
+            best = i
+        i = g.glHashNext[i]
+    return best
+
+dfn cgConstFind(g: Cg, name: Str) -> Int:
+    if len(g.cnHashHead) == 0:
+        var i = 0
+        while i < len(g.cnn):
+            if g.cnn[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = g.cnHashHead[cgNameHash(name)]
+    while i >= 0:
+        if g.cnn[i] == name:
+            return i
+        i = g.cnHashNext[i]
+    return 0 - 1
+
+// cgConstStr returns the literal behind a string constant, or "" for an Int
+// constant, which has no payload of its own.
+dfn cgSlot(slot: Int) -> Int:
+    return 0 - 8 * slot
+
+dfn cgTmp(g: Cg, f: Fn, d: Int) -> Int:
+    return 0 - 8 * (f.maxloc + 1 + d)
+
+dfn cgFrame(f: Fn) -> Int:
+    var n = 8 * (f.maxloc + f.maxtmp) + 32
+    return ((n + 15) / 16) * 16
+
+// Register promotion (mirrors the seed fast path): a single-word local whose
+// slot is in f.prom lives in a callee-saved register (3=rbx, 12=r12, 13=r13,
+// 14=r14) instead of its frame slot. Every load/store of a named local goes
+// through cgLoadVar/cgStoreVar so the slot and register views never diverge;
+// hidden loop slots (handle/length/index) are never promoted.
+dfn cgPromReg(f: Fn, slot: Int) -> Int:
+    if slot <= 0:
+        return 0
+    if slot >= len(f.prom):
+        return 0
+    return f.prom[slot]
+
+// Float promotion: the eight hottest Float locals live in xmm8-xmm15
+// instead of their frame slots. xmm8-xmm15 are callee-saved in the
+// Velocodex internal ABI: every function/entry that promotes saves
+// them in its prologue and restores them in its epilogue (which also
+// satisfies Win64, where xmm6-xmm15 are callee-saved), and runtime
+// helpers never touch xmm8+ (their SSE work stays in xmm0-xmm7), so a
+// promoted value survives Velocodex calls, closure calls, and helper
+// calls with no spill. The two exits from that ABI spill explicitly:
+// extern/@call_ptr calls on ELF (SysV xmm are all caller-saved) and
+// task-switch helpers (the fiber context saves only GP registers).
+// OS threads need nothing: registers are per-thread.
+dfn cgFpromReg(f: Fn, slot: Int) -> Int:
+    if slot <= 0:
+        return 0
+    if slot >= len(f.fprom):
+        return 0
+    return f.fprom[slot]
+
+dfn cgFpromUsed(f: Fn, r: Int) -> Bool:
+    var i = 0
+    while i < len(f.fprom):
+        if f.fprom[i] == r:
+            return true
+        i = i + 1
+    return false
+
+dfn cgFpromAny(f: Fn) -> Bool:
+    var r = 8
+    while r <= 15:
+        if cgFpromUsed(f, r):
+            return true
+        r = r + 1
+    return false
+
+// Spill/reload every promoted Float of the function being emitted to
+// its (otherwise unused) frame slot, around a call that may clobber
+// xmm8-xmm15. No-op when nothing is promoted.
+dfn cgFpromSpill(g: Cg) -> Unit:
+    var s = 1
+    while s < len(g.curFprom):
+        if g.curFprom[s] != 0:
+            iMovsdMemXmm(g.code, cgSlot(s), g.curFprom[s])
+        s = s + 1
+
+dfn cgFpromReload(g: Cg) -> Unit:
+    var s = 1
+    while s < len(g.curFprom):
+        if g.curFprom[s] != 0:
+            iMovsdXmmMem(g.code, g.curFprom[s], cgSlot(s))
+        s = s + 1
+
+// Win64 integer argument registers rcx, rdx, r8, r9, r10, r11 by index.
+dfn cgParamReg(i: Int) -> Int:
+    if i == 0:
+        return 1
+    if i == 1:
+        return 2
+    if i == 2:
+        return 8
+    if i == 3:
+        return 9
+    if i == 4:
+        return 10
+    return 11
+
+// Every frame access of a named local goes through these two, so they are
+// also where the low-level IR log is written: one record per emitted
+// instruction that a register allocator may rewrite (op 1 = load into rax,
+// op 2 = store from rax), with its byte offset and the frame slot it names.
+// Promoted locals emit a register move instead and need no record.
+dfn cgLirRecord(g: Cg, f: Fn, at: Int, op: Int, slot: Int) -> Unit:
+    if f.counting == 1 or g.lirOn == 0:
+        return
+    push(f.lirAt, at)
+    push(f.lirOp, op)
+    push(f.lirSlot, slot)
+
+dfn cgLoadVar(g: Cg, f: Fn, slot: Int) -> Unit:
+    var fr = cgFpromReg(f, slot)
+    if fr != 0:
+        iMovqGpXmm(g.code, 0, fr)
+        return
+    var r = cgPromReg(f, slot)
+    if r != 0:
+        iMovRaxReg(g.code, r)
+    else:
+        var at = bcur(g.code)
+        iLoadRax(g.code, cgSlot(slot))
+        cgLirRecord(g, f, at, 1, slot)
+
+dfn cgStoreVar(g: Cg, f: Fn, slot: Int) -> Unit:
+    cgInvalidateGuards(g, slot)
+    var fr = cgFpromReg(f, slot)
+    if fr != 0:
+        iMovqXmmGp(g.code, fr, 0)
+        return
+    var r = cgPromReg(f, slot)
+    if r != 0:
+        iMovRegRax(g.code, r)
+    else:
+        var at = bcur(g.code)
+        iStoreRax(g.code, cgSlot(slot))
+        cgLirRecord(g, f, at, 2, slot)
+
+// cgLirCheck re-decodes every recorded site and fails the codegen if the
+// bytes there are no longer the expected mov. It guards the rewriting
+// passes built on the log: a stale offset or a shifted instruction must be
+// a codegen error, never a silently wrong program.
+dfn cgLirCheck(g: Cg, f: Fn) -> Unit:
+    var i = 0
+    while i < len(f.lirAt):
+        var at = f.lirAt[i]
+        var ok = 0
+        if at + 1 < len(g.code.b):
+            if f.lirOp[i] == 1 and g.code.b[at] == 72 and g.code.b[at + 1] == 139:
+                ok = 1
+            if f.lirOp[i] == 2 and g.code.b[at] == 72 and g.code.b[at + 1] == 137:
+                ok = 1
+        if ok == 0:
+            cgerr(g, "VLE4902", "codegen: LIR site " + str(i) + " at " + str(at) + " no longer matches the emitted bytes", 0)
+            return
+        i = i + 1
+
+// Length guards (seed lenGuard parity): a while condition `i < len(x)`
+// with a monotonic counter i proves x[i] in bounds on body entry. The
+// guard stack mirrors the loop nesting; only the innermost guard counts,
+// and stores to a guarded slot, array push/pop, and user calls invalidate.
+dfn cgGuardPush(g: Cg, idxSlot: Int, arrSlot: Int, arrStr: Int, reg: Int) -> Unit:
+    push(g.gdIdx, idxSlot)
+    push(g.gdArr, arrSlot)
+    push(g.gdStr, arrStr)
+    push(g.gdVal, 1)
+    push(g.gdReg, reg)
+
+dfn cgGuardPop(g: Cg) -> Unit:
+    pop(g.gdIdx)
+    pop(g.gdArr)
+    pop(g.gdStr)
+    pop(g.gdVal)
+    pop(g.gdReg)
+
+dfn cgInvalidateGuards(g: Cg, slot: Int) -> Unit:
+    var i = 0
+    while i < len(g.gdIdx):
+        if g.gdIdx[i] == slot or g.gdArr[i] == slot:
+            g.gdVal[i] = 0
+        i = i + 1
+
+dfn cgInvalidateArrayGuards(g: Cg) -> Unit:
+    var i = 0
+    while i < len(g.gdIdx):
+        if g.gdStr[i] == 0:
+            g.gdVal[i] = 0
+        i = i + 1
+
+dfn cgInvalidateAllGuards(g: Cg) -> Unit:
+    var i = 0
+    while i < len(g.gdIdx):
+        g.gdVal[i] = 0
+        i = i + 1
+
+// cgGuardCovers reports whether the innermost loop proves base[idx] in
+// bounds, the same slot-identity test the seed's guardCovers performs.
+dfn cgGuardCovers(g: Cg, f: Fn, baseId: Int, idxId: Int) -> Bool:
+    if len(g.gdIdx) == 0:
+        return false
+    var t = len(g.gdIdx) - 1
+    if g.gdVal[t] == 0:
+        return false
+    if g.ast.ntag[baseId - 1] != N_ID or g.ast.ntag[idxId - 1] != N_ID:
+        return false
+    var bs = cgFind(f, g.ast.nx[baseId - 1])
+    var is2 = cgFind(f, g.ast.nx[idxId - 1])
+    return bs != 0 and is2 != 0 and bs == g.gdArr[t] and is2 == g.gdIdx[t]
+
+// Reference counting for promotion, weighted by loop depth: a local
+// touched twice inside a doubly-nested loop is far hotter than one
+// touched ten times at top level. Unweighted counting left a dot
+// product's accumulator unpromoted (3 references) while promoting
+// the outer total, and the FP store-to-load chain through its frame
+// slot cost 2x. Weight 1 + 8*depth keeps top-level order stable
+// among themselves while loop locals win decisively.
+dfn cgAccBump(f: Fn, slot: Int) -> Unit:
+    if f.counting == 1 and slot >= 0 and slot < len(f.acc):
+        f.acc[slot] = f.acc[slot] + 1 + 8 * f.nloop
+
+dfn cgPromTypeOk(g: Cg, ty: Str) -> Bool:
+    if ty == "Int" or ty == "Bool" or ty == "Str" or ty == "Ptr":
+        return true
+    if len(ty) > 1 and ty[0] == 91 and ty[len(ty) - 1] == 93:
+        return true
+    if stIsStruct(g.st, ty):
+        return true
+    if cgEnIsEnum(g.en, ty):
+        return true
+    return false
+
+// cgDecideProm picks promotion candidates from the counting pass: the four
+// most-referenced promotable locals (ties by ascending slot, like the seed).
+dfn cgDecideProm(g: Cg, f: Fn) -> [Int]:
+    var prom = make_array(f.nloc + 1, 0)
+    var slots = make_array(0, 0)
+    var counts = make_array(0, 0)
+    // Slot -> type inverse map, built once: a per-slot scan of vn made
+    // promotion quadratic in the local count. Forward iteration with
+    // overwrite keeps the latest declaration per slot, matching the old
+    // reverse scan.
+    // Slot types come from the persistent cgDeclare record: vn is
+    // truncated by scope pops, so it no longer names nested locals.
+    // A slot reused by a non-Float declaration at any point can never
+    // hold a Float in xmm: cgLoadVar/cgStoreVar dispatch on the slot
+    // alone, so mixed-type reuse would read bits through the wrong
+    // register file. GP promotion needs no such guard (bits are bits).
+    var slotTy = f.slotTy
+    var slotBadF = f.slotBadF
+    // Single-pass top-4 selection in the old full-sort order (count
+    // descending, slot ascending on ties): sorting every referenced local
+    // made promotion quadratic when a function/entry has many locals.
+    var s = 1
+    while s <= f.nloc:
+        if s < len(f.acc) and f.acc[s] > 0 and s < len(slotTy):
+            var ty = slotTy[s]
+            if cgPromTypeOk(g, ty):
+                var pos = 0
+                while pos < len(slots) and (counts[pos] > f.acc[s] or (counts[pos] == f.acc[s] and slots[pos] < s)):
+                    pos = pos + 1
+                if pos < 4:
+                    push(slots, 0)
+                    push(counts, 0)
+                    var sh = len(slots) - 1
+                    while sh > pos:
+                        slots[sh] = slots[sh - 1]
+                        counts[sh] = counts[sh - 1]
+                        sh = sh - 1
+                    slots[pos] = s
+                    counts[pos] = f.acc[s]
+                    if len(slots) > 4:
+                        pop(slots)
+                        pop(counts)
+        s = s + 1
+    var regs = make_array(4, 0)
+    regs[0] = 3
+    regs[1] = 12
+    regs[2] = 13
+    regs[3] = 14
+    var k = 0
+    while k < 4 and k < len(slots):
+        prom[slots[k]] = regs[k]
+        k = k + 1
+    // Float promotion: same top-N selection over Float slots into
+    // xmm8-xmm15, recorded on f for the emit pass to pick up.
+    var fprom = make_array(f.nloc + 1, 0)
+    var fslots = make_array(0, 0)
+    var fcounts = make_array(0, 0)
+    var fs = 1
+    while fs <= f.nloc:
+        if fs < len(f.acc) and f.acc[fs] > 0 and fs < len(slotTy) and slotTy[fs] == "Float" and slotBadF[fs] == 0:
+            var fpos = 0
+            while fpos < len(fslots) and (fcounts[fpos] > f.acc[fs] or (fcounts[fpos] == f.acc[fs] and fslots[fpos] < fs)):
+                fpos = fpos + 1
+            if fpos < 8:
+                push(fslots, 0)
+                push(fcounts, 0)
+                var fsh = len(fslots) - 1
+                while fsh > fpos:
+                    fslots[fsh] = fslots[fsh - 1]
+                    fcounts[fsh] = fcounts[fsh - 1]
+                    fsh = fsh - 1
+                fslots[fpos] = fs
+                fcounts[fpos] = f.acc[fs]
+                if len(fslots) > 8:
+                    pop(fslots)
+                    pop(fcounts)
+        fs = fs + 1
+    var fk = 0
+    while fk < 8 and fk < len(fslots):
+        fprom[fslots[fk]] = 8 + fk
+        fk = fk + 1
+    f.fprom = fprom
+    return prom
+
+dfn cgPromUsed(f: Fn, r: Int) -> Bool:
+    var i = 0
+    while i < len(f.prom):
+        if f.prom[i] == r:
+            return true
+        i = i + 1
+    return false
+
+// Emission-state snapshot for the two-pass promotion decision: pass 1 emits
+// the function once (counting local references), then every list length and
+// helper-offset scalar is rolled back before the real pass 2. Diagnostics
+// are deliberately not snapshotted: a pass-1 failure is terminal and its
+// first error is the one the build reports.
+struct CgSav:
+    codeN: Int
+    roN: Int
+    labN: Int
+    pAtN: Int
+    pLabN: Int
+    cAtN: Int
+    cFnN: Int
+    iatAtN: Int
+    iatSlotN: Int
+    roTextN: Int
+    roOffN: Int
+    roAtN: Int
+    roSlotN: Int
+    fxAtN: Int
+    fxKN: Int
+    srcOffN: Int
+    srcLineN: Int
+    srcColN: Int
+    dtAtN: Int
+    dtSlotN: Int
+    clN: Int
+    eqOff: Int
+    cmpOff: Int
+    i2sOff: Int
+    b2sOff: Int
+    f2sOff: Int
+    putInt: Int
+    putIntRaw: Int
+    putStr: Int
+    panicOff: Int
+    bfOff: Int
+    catOff: Int
+    arrNew: Int
+    slOff: Int
+    asOff: Int
+    pushOff: Int
+    popOff: Int
+    structNew: Int
+    p2sOff: Int
+    s2iOff: Int
+    s2fOff: Int
+    gdIdxN: Int
+    gdArrN: Int
+    gdStrN: Int
+    gdValN: Int
+    gdRegN: Int
+    stKindN: Int
+    stLineN: Int
+    stFileN: Int
+    stFuncN: Int
+    stLoopN: Int
+    stRegN: Int
+    curLoop: Int
+    regDepth: Int
+    stProofN: Int
+    pnN: Int
+
+dfn cgSavMake(g: Cg) -> CgSav:
+    return CgSav(g.code.cnt[0], g.ro.cnt[0], len(g.labPos), len(g.pAt), len(g.pLab), len(g.cAt), len(g.cFn), len(g.iatAt), len(g.iatSlot), len(g.roText), len(g.roOff), len(g.roAt), len(g.roSlot), len(g.fxAt), len(g.fxK), len(g.srcOff), len(g.srcLine), len(g.srcCol), len(g.dtAt), len(g.dtSlot), len(g.clScopes), g.eqOff, g.cmpOff, g.i2sOff, g.b2sOff, g.f2sOff, g.putInt, g.putIntRaw, g.putStr, g.panicOff, g.bfOff, g.catOff, g.arrNew, g.slOff, g.asOff, g.pushOff, g.popOff, g.structNew, g.p2sOff, g.s2iOff, g.s2fOff, len(g.gdIdx), len(g.gdArr), len(g.gdStr), len(g.gdVal), len(g.gdReg), len(g.stKind), len(g.stLine), len(g.stFile), len(g.stFunc), len(g.stLoop), len(g.stReg), g.curLoop, g.regDepth, len(g.stProof), len(g.pn.offs))
+
+dfn cgTruncN(a: [Int], n: Int) -> Unit:
+    while len(a) > n:
+        pop(a)
+
+dfn cgRestore(g: Cg, s: CgSav) -> Unit:
+    g.code.cnt[1] = 0
+    g.ro.cnt[1] = 0
+    // Buffers are capacity-backed: resetting the logical length is the
+    // whole rollback; stale bytes past it are overwritten by the emit
+    // pass and never read (every consumer bounds by bcur()).
+    g.code.cnt[0] = s.codeN
+    g.ro.cnt[0] = s.roN
+    cgTruncN(g.labPos, s.labN)
+    cgTruncN(g.pAt, s.pAtN)
+    cgTruncN(g.pLab, s.pLabN)
+    cgTruncN(g.cAt, s.cAtN)
+    cgTruncN(g.cFn, s.cFnN)
+    cgTruncN(g.iatAt, s.iatAtN)
+    cgTruncN(g.iatSlot, s.iatSlotN)
+    while len(g.roText) > s.roTextN:
+        pop(g.roText)
+    cgTruncN(g.roOff, s.roOffN)
+    cgTruncN(g.roAt, s.roAtN)
+    cgTruncN(g.roSlot, s.roSlotN)
+    cgTruncN(g.fxAt, s.fxAtN)
+    cgTruncN(g.fxK, s.fxKN)
+    cgTruncN(g.srcOff, s.srcOffN)
+    cgTruncN(g.srcLine, s.srcLineN)
+    cgTruncN(g.srcCol, s.srcColN)
+    cgTruncN(g.dtAt, s.dtAtN)
+    cgTruncN(g.dtSlot, s.dtSlotN)
+    while len(g.clScopes) > s.clN:
+        pop(g.clScopes)
+    g.eqOff = s.eqOff
+    g.cmpOff = s.cmpOff
+    g.i2sOff = s.i2sOff
+    g.b2sOff = s.b2sOff
+    g.f2sOff = s.f2sOff
+    g.putInt = s.putInt
+    g.putIntRaw = s.putIntRaw
+    g.putStr = s.putStr
+    g.panicOff = s.panicOff
+    g.bfOff = s.bfOff
+    g.catOff = s.catOff
+    g.arrNew = s.arrNew
+    g.slOff = s.slOff
+    g.asOff = s.asOff
+    g.pushOff = s.pushOff
+    g.popOff = s.popOff
+    g.structNew = s.structNew
+    g.p2sOff = s.p2sOff
+    g.s2iOff = s.s2iOff
+    g.s2fOff = s.s2fOff
+    cgTruncN(g.gdIdx, s.gdIdxN)
+    cgTruncN(g.gdArr, s.gdArrN)
+    cgTruncN(g.gdStr, s.gdStrN)
+    cgTruncN(g.gdVal, s.gdValN)
+    cgTruncN(g.gdReg, s.gdRegN)
+    cgTruncN(g.stKind, s.stKindN)
+    cgTruncN(g.stLine, s.stLineN)
+    while len(g.stFile) > s.stFileN:
+        pop(g.stFile)
+    while len(g.stFunc) > s.stFuncN:
+        pop(g.stFunc)
+    cgTruncN(g.stLoop, s.stLoopN)
+    cgTruncN(g.stReg, s.stRegN)
+    g.curLoop = s.curLoop
+    g.regDepth = s.regDepth
+    cgTruncN(g.stProof, s.stProofN)
+    cgTruncN(g.pn.offs, s.pnN)
+    cgTruncN(g.pn.locs, s.pnN)
+
+dfn cgDeclare(g: Cg, f: Fn, name: Str, ty: Str) -> Unit:
+    if f.nloc >= 0:
+        while len(f.slotTy) <= f.nloc:
+            push(f.slotTy, "")
+            push(f.slotBadF, 0)
+        f.slotTy[f.nloc] = ty
+        if ty != "Float":
+            f.slotBadF[f.nloc] = 1
+    var vc = 0
+    if len(f.caseChain) > 0:
+        vc = f.caseChain[len(f.caseChain) - 1]
+    if f.nvn < len(f.vn):
+        f.vn[f.nvn] = name
+        f.vt[f.nvn] = ty
+        f.vs[f.nvn] = f.nloc
+        f.vd[f.nvn] = f.depth
+        if f.nvn < len(f.vcase):
+            f.vcase[f.nvn] = vc
+        else:
+            push(f.vcase, vc)
+    else:
+        push(f.vn, name)
+        push(f.vt, ty)
+        push(f.vs, f.nloc)
+        push(f.vd, f.depth)
+        push(f.vcase, vc)
+    // The hash index is built lazily only once a function/entry grows
+    // past 128 visible declarations: below that the reverse scan in
+    // cgLocalIdx finds recent locals in a few steps, while allocating
+    // and filling an 8192-bucket head for every function (two Fn per
+    // function: counting pass + emit pass) cost ~500ms of codegen on
+    // self-compile. A 20k-let entry script crosses the threshold once
+    // and keeps the hash for the remaining declarations.
+    if len(f.vHashHead) > 0:
+        var vh = cgNameHash(name)
+        push(f.vHashIdx, f.nvn)
+        push(f.vHashNext, f.vHashHead[vh])
+        f.vHashHead[vh] = len(f.vHashIdx) - 1
+    elif f.nvn + 1 >= 128:
+        f.vHashHead = make_array(8192, 0 - 1)
+        var bi = 0
+        while bi <= f.nvn:
+            var bh = cgNameHash(f.vn[bi])
+            push(f.vHashIdx, bi)
+            push(f.vHashNext, f.vHashHead[bh])
+            f.vHashHead[bh] = len(f.vHashIdx) - 1
+            bi = bi + 1
+    f.nvn = f.nvn + 1
+    f.vnGen = f.vnGen + 1
+
+// cgLocalIdx returns the vn index of the innermost visible declaration of
+// name, or -1: the newest live hash node for the name, which is exactly
+// what the old reverse scan of vn[0..<nvn] returned. Nodes left behind by
+// scope pops (index >= nvn) or slot reuse (vn[index] renamed) are skipped.
+dfn cgLocalIdx(f: Fn, name: Str) -> Int:
+    if f.memoGen == f.vnGen and f.memoName == name:
+        return f.memoIdx
+    var found = 0 - 1
+    if len(f.vHashHead) == 0:
+        var i = f.nvn - 1
+        while i >= 0 and found < 0:
+            if f.vn[i] == name:
+                found = i
+            i = i - 1
+    else:
+        var node = f.vHashHead[cgNameHash(name)]
+        while node >= 0 and found < 0:
+            var idx = f.vHashIdx[node]
+            if idx < f.nvn and f.vn[idx] == name:
+                found = idx
+            node = f.vHashNext[node]
+    f.memoName = name
+    f.memoIdx = found
+    f.memoGen = f.vnGen
+    return found
+
+dfn cgFind(f: Fn, name: Str) -> Int:
+    var i = cgLocalIdx(f, name)
+    if i < 0:
+        return 0
+    return f.vs[i]
+
+dfn cgType(f: Fn, name: Str) -> Str:
+    var i = cgLocalIdx(f, name)
+    if i < 0:
+        return "<error>"
+    return f.vt[i]
+
+dfn cgPopScope(f: Fn) -> Unit:
+    var popped = 0
+    while f.nvn > 0 and f.vd[f.nvn - 1] == f.depth:
+        f.nvn = f.nvn - 1
+        popped = 1
+    if popped != 0:
+        f.vnGen = f.vnGen + 1

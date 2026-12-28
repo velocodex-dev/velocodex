@@ -1,0 +1,12 @@
+// Prefixed integer literals: 0x/0X hex, 0b binary, 0o octal, underscores
+// as separators in a prefixed literal, and a leading zero staying decimal
+// (010 is ten, not octal eight — only the 0o prefix introduces octal).
+
+println(0x1F)
+println(0XFF)
+println(0b1010)
+println(0o777)
+println(1000000)
+println(010)
+println(0x10 + 0b1)
+exit(0)

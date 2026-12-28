@@ -1,0 +1,7 @@
+// Tuple binding inside a loop: both names are fresh and iteration-local.
+var i = 0
+while i < 3:
+    let (a, b) = ("a" + str(i), [i])
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(a))) + " addr " + str(@pbits(@addr(b))))
+    i = i + 1

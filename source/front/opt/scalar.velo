@@ -1,0 +1,662 @@
+// Velocodex self-host: scalar conversion lowering pass (Fase 2).
+//
+// Explicit conversion builtins for the extended scalar names lower into
+// existing Int/Float builtins plus masking, so every backend benefits without
+// a new codegen path:
+//   uint8/byte  -> int(x) & 255
+//   uint16      -> int(x) & 65535
+//   uint32/char -> int(x) & 4294967295
+//   int8        -> ((int(x) & 255) ^ 128) - 128
+//   int16       -> ((int(x) & 65535) ^ 32768) - 32768
+//   int32       -> ((int(x) & 4294967295) ^ 2147483648) - 2147483648
+//   int64/uint/uint64 -> int(x)
+//   float32/f32 -> float(x)
+//
+// Only a direct one-argument call resolves here; malformed arity is left for
+// the checker so the user gets the normal unknown/arity diagnostic.
+
+import "../../core/str.velo"
+import "../../core/types.velo"
+import "../ast/arena.velo"
+import "../ast/tags.velo"
+import "../tokens.velo"
+
+// scalarConvKind returns 0 when name is not a conversion builtin, else:
+// 1 uint8, 2 uint16, 3 uint32, 4 int8, 5 int16, 6 int32, 7 int, 8 float.
+dfn scalarConvKind(name: Str) -> Int:
+    if name == "uint8" or name == "byte":
+        return 1
+    if name == "uint16":
+        return 2
+    if name == "uint32" or name == "char":
+        return 3
+    if name == "int8":
+        return 4
+    if name == "int16":
+        return 5
+    if name == "int32":
+        return 6
+    if name == "int64" or name == "uint" or name == "uint64":
+        return 7
+    if name == "float32" or name == "f32":
+        return 8
+    return 0
+
+dfn scalarIntNode(a: Ast, v: Int, line: Int, col: Int) -> Int:
+    var n = nnode(a, N_INT, line, col)
+    a.nb[n - 1] = v
+    a.nx[n - 1] = str(v)
+    return n
+
+dfn scalarBinNode(a: Ast, op: Int, l: Int, r: Int, line: Int, col: Int) -> Int:
+    var n = nnode(a, N_BIN, line, col)
+    a.nb[n - 1] = l
+    a.nc[n - 1] = r
+    a.nd[n - 1] = op
+    return n
+
+// scalarCallBase builds base(x) for the canonical builtin name base.
+dfn scalarCallBase(a: Ast, base: Str, arg: Int, line: Int, col: Int) -> Int:
+    var callee = nnode(a, N_ID, line, col)
+    a.nx[callee - 1] = base
+    var call = nnode(a, N_CALL, line, col)
+    a.na[call - 1] = callee
+    a.nc[call - 1] = arg
+    a.nd[call - 1] = arg
+    return call
+
+// scalarTryRewrite rewrites one N_CALL node in place. Returns 1 when changed.
+dfn scalarTryRewrite(a: Ast, id: Int) -> Int:
+    if a.ntag[id - 1] != N_CALL:
+        return 0
+    var callee = a.na[id - 1]
+    if callee == 0:
+        return 0
+    if a.ntag[callee - 1] != N_ID:
+        return 0
+    var name = a.nx[callee - 1]
+    var kind = scalarConvKind(name)
+    if kind == 0:
+        return 0
+    var head = a.nc[id - 1]
+    var tail = a.nd[id - 1]
+    if head == 0 or head != tail:
+        return 0
+    var arg = head
+    var line = a.nl[id - 1]
+    var col = a.ncol[id - 1] & 4294967295
+    if kind == 8:
+        var fc = scalarCallBase(a, "float", arg, line, col)
+        a.ntag[id - 1] = a.ntag[fc - 1]
+        a.na[id - 1] = a.na[fc - 1]
+        a.nb[id - 1] = a.nb[fc - 1]
+        a.nc[id - 1] = a.nc[fc - 1]
+        a.nd[id - 1] = a.nd[fc - 1]
+        return 1
+    var ic = scalarCallBase(a, "int", arg, line, col)
+    if kind == 7:
+        a.ntag[id - 1] = a.ntag[ic - 1]
+        a.na[id - 1] = a.na[ic - 1]
+        a.nb[id - 1] = a.nb[ic - 1]
+        a.nc[id - 1] = a.nc[ic - 1]
+        a.nd[id - 1] = a.nd[ic - 1]
+        return 1
+    var mask = 255
+    var signFill = 128
+    if kind == 2 or kind == 5:
+        mask = 65535
+        signFill = 32768
+    if kind == 3 or kind == 6:
+        mask = 4294967295
+        signFill = 2147483648
+    var mk = scalarIntNode(a, mask, line, col)
+    if kind == 1 or kind == 2 or kind == 3:
+        // unsigned: int(x) & mask
+        a.ntag[id - 1] = N_BIN
+        a.na[id - 1] = 0
+        a.nb[id - 1] = ic
+        a.nc[id - 1] = mk
+        a.nd[id - 1] = T_AMP
+        return 1
+    // signed: ((int(x) & mask) ^ signFill) - signFill
+    var masked = scalarBinNode(a, T_AMP, ic, mk, line, col)
+    var sf = scalarIntNode(a, signFill, line, col)
+    var xored = scalarBinNode(a, T_CARET, masked, sf, line, col)
+    var sf2 = scalarIntNode(a, signFill, line, col)
+    a.ntag[id - 1] = N_BIN
+    a.na[id - 1] = 0
+    a.nb[id - 1] = xored
+    a.nc[id - 1] = sf2
+    a.nd[id - 1] = T_MINUS
+    return 1
+
+dfn scalarCanonTy(t: Str) -> Str:
+    if len(t) == 0:
+        return t
+    var a = scalarAlias(t)
+    if a != t:
+        return a
+    if isArr(t):
+        return "[" + scalarCanonTy(elemOf(t)) + "]"
+    if isFnTy(t):
+        var ps = fnTyParams(t)
+        var out = make_array(0, "")
+        var i = 0
+        while i < len(ps):
+            push(out, scalarCanonTy(ps[i]))
+            i = i + 1
+        return fnTyBuild(out, scalarCanonTy(fnTyRet(t)))
+    if isTuple(t):
+        var tp = tupleTyParts(t)
+        var o2 = "("
+        var j = 0
+        while j < len(tp):
+            if j > 0:
+                o2 = o2 + ", "
+            o2 = o2 + scalarCanonTy(tp[j])
+            j = j + 1
+        return o2 + ")"
+    return t
+
+// scalarTyKind maps an extended type spelling to its conversion kind.
+dfn scalarTyKind(t: Str) -> Int:
+    if t == "uint8" or t == "UInt8" or t == "Byte" or t == "byte":
+        return 1
+    if t == "uint16" or t == "UInt16":
+        return 2
+    if t == "uint32" or t == "UInt32" or t == "Char" or t == "char":
+        return 3
+    if t == "int8" or t == "Int8":
+        return 4
+    if t == "int16" or t == "Int16":
+        return 5
+    if t == "int32" or t == "Int32":
+        return 6
+    if t == "float32" or t == "Float32" or t == "f32":
+        return 8
+    if t == "uint" or t == "UInt" or t == "uint64" or t == "UInt64":
+        return 9
+    return 0
+
+dfn scalarWrap(a: Ast, expr: Int, kind: Int, line: Int, col: Int) -> Int:
+    if kind == 0 or kind == 9 or expr == 0:
+        return expr
+    var callee = nnode(a, N_ID, line, col)
+    var nm = "int8"
+    if kind == 1:
+        nm = "uint8"
+    if kind == 2:
+        nm = "uint16"
+    if kind == 3:
+        nm = "uint32"
+    if kind == 5:
+        nm = "int16"
+    if kind == 6:
+        nm = "int32"
+    if kind == 8:
+        nm = "float32"
+    a.nx[callee - 1] = nm
+    var call = nnode(a, N_CALL, line, col)
+    a.na[call - 1] = callee
+    a.nc[call - 1] = expr
+    a.nd[call - 1] = expr
+    return call
+
+dfn scalarVarKind(names: [Str], kinds: [Int], name: Str) -> Int:
+    var i = len(names) - 1
+    while i >= 0:
+        if names[i] == name:
+            return kinds[i]
+        i = i - 1
+    return 0
+
+// Scoped scalar-kind map for the statement/expression rewrite pass. A flat
+// name table leaked a binding from one function into another function that
+// reused the same variable name with a different extended type.
+struct ScNames:
+    names: [Str]
+    kinds: [Int]
+    marks: [Int]
+
+dfn scNew() -> ScNames:
+    return ScNames(make_array(0, ""), make_array(0, 0), make_array(0, 0))
+
+dfn scPush(sc: ScNames) -> Unit:
+    push(sc.marks, len(sc.names))
+
+dfn scPop(sc: ScNames) -> Unit:
+    if len(sc.marks) == 0:
+        return
+    var m = pop(sc.marks)
+    while len(sc.names) > m:
+        pop(sc.names)
+        pop(sc.kinds)
+
+dfn scAdd(sc: ScNames, name: Str, kind: Int) -> Unit:
+    if kind == 0:
+        return
+    push(sc.names, name)
+    push(sc.kinds, kind)
+
+dfn scFind(sc: ScNames, name: Str) -> Int:
+    return scalarVarKind(sc.names, sc.kinds, name)
+
+dfn scalarIsChild(tag: Int, f: Int) -> Bool:
+    if f == 1:
+        if tag == N_INT or tag == N_ARRAY or tag == N_TUPLE:
+            return false
+    if f == 2:
+        if tag == N_BLOCK:
+            return false
+    return true
+
+dfn scalarWrapReturns(a: Ast, node: Int, kind: Int, depth: Int) -> Unit:
+    if node == 0 or depth > 64:
+        return
+    if node < 1 or node > a.nnode:
+        return
+    var tag = a.ntag[node - 1]
+    if tag == N_FN:
+        return
+    if tag == N_RETURN:
+        if a.na[node - 1] != 0:
+            a.na[node - 1] = scalarWrap(a, a.na[node - 1], kind, a.nl[node - 1], a.ncol[node - 1])
+        return
+    if scalarIsChild(tag, 0):
+        scalarWrapReturns(a, a.na[node - 1], kind, depth + 1)
+    if scalarIsChild(tag, 1):
+        scalarWrapReturns(a, a.nb[node - 1], kind, depth + 1)
+    if scalarIsChild(tag, 2):
+        scalarWrapReturns(a, a.nc[node - 1], kind, depth + 1)
+    scalarWrapReturns(a, a.nn[node - 1], kind, depth + 1)
+
+dfn scalarPrependStmt(a: Ast, body: Int, stmt: Int) -> Unit:
+    if body == 0 or a.ntag[body - 1] != N_BLOCK:
+        return
+    var oldHead = a.na[body - 1]
+    a.nn[stmt - 1] = oldHead
+    a.na[body - 1] = stmt
+    a.nc[body - 1] = a.nc[body - 1] + 1
+
+dfn scalarWrapParamEntry(a: Ast, body: Int, pnode: Int, kind: Int) -> Unit:
+    var line = a.nl[pnode - 1]
+    var col = a.ncol[pnode - 1] & 4294967295
+    var lhs = nnode(a, N_ID, line, col)
+    a.nx[lhs - 1] = a.nx[pnode - 1]
+    var rhs = scalarWrap(a, lhs, kind, line, col)
+    var st = nnode(a, N_ASSIGN, line, col)
+    a.na[st - 1] = lhs
+    a.nb[st - 1] = rhs
+    scalarPrependStmt(a, body, st)
+
+dfn scalarNodeVarKind(a: Ast, id: Int, names: [Str], kinds: [Int]) -> Int:
+    if id == 0:
+        return 0
+    if a.ntag[id - 1] != N_ID:
+        return 0
+    return scalarVarKind(names, kinds, a.nx[id - 1])
+
+dfn scalarMinNode(a: Ast, line: Int, col: Int) -> Int:
+    var one = scalarIntNode(a, 1, line, col)
+    var sh = scalarIntNode(a, 63, line, col)
+    return scalarBinNode(a, T_SHL, one, sh, line, col)
+
+dfn scalarRewriteUnsignedBin(a: Ast, id: Int, names: [Str], kinds: [Int]) -> Unit:
+    if a.ntag[id - 1] != N_BIN:
+        return
+    var op = a.nd[id - 1]
+    var left = a.nb[id - 1]
+    var right = a.nc[id - 1]
+    var lk = scalarNodeVarKind(a, left, names, kinds)
+    var rk = scalarNodeVarKind(a, right, names, kinds)
+    if lk != 9 and rk != 9:
+        return
+    var line = a.nl[id - 1]
+    var col = a.ncol[id - 1] & 4294967295
+    if op == T_SLASH or op == T_PCT:
+        var nm = "udiv"
+        if op == T_PCT:
+            nm = "umod"
+        a.nn[left - 1] = right
+        a.nn[right - 1] = 0
+        a.ntag[id - 1] = N_INTRINSIC
+        a.nx[id - 1] = nm
+        a.na[id - 1] = left
+        a.nb[id - 1] = right
+        a.nc[id - 1] = 0
+        a.nd[id - 1] = 0
+        return
+    if op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+        var min1 = scalarMinNode(a, line, col)
+        var xl = scalarBinNode(a, T_CARET, left, min1, line, col)
+        var min2 = scalarMinNode(a, line, col)
+        var xr = scalarBinNode(a, T_CARET, right, min2, line, col)
+        a.nb[id - 1] = xl
+        a.nc[id - 1] = xr
+
+dfn scalarConvName(kind: Int) -> Str:
+    if kind == 1:
+        return "uint8"
+    if kind == 2:
+        return "uint16"
+    if kind == 3:
+        return "uint32"
+    if kind == 4:
+        return "int8"
+    if kind == 5:
+        return "int16"
+    if kind == 6:
+        return "int32"
+    if kind == 8:
+        return "float32"
+    return "int"
+
+dfn scalarFnFind(fnNames: [Str], name: Str) -> Int:
+    var i = 0
+    while i < len(fnNames):
+        if fnNames[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn scWalkCases(a: Ast, sc: ScNames, head: Int) -> Unit:
+    var c = head
+    while c != 0:
+        var nxt = a.nn[c - 1]
+        scPush(sc)
+        var body = a.nb[c - 1]
+        if body != 0:
+            if a.ntag[body - 1] == N_BLOCK:
+                scWalkBlock(a, sc, body)
+            else:
+                scWalkStmt(a, sc, body)
+        scPop(sc)
+        c = nxt
+
+dfn scWalkBlock(a: Ast, sc: ScNames, bid: Int) -> Unit:
+    if bid == 0 or a.ntag[bid - 1] != N_BLOCK:
+        return
+    scPush(sc)
+    var s = a.na[bid - 1]
+    var n = a.nc[bid - 1]
+    var i = 0
+    while s != 0 and i < n:
+        var nxt = a.nn[s - 1]
+        scWalkStmt(a, sc, s)
+        s = nxt
+        i = i + 1
+    scPop(sc)
+
+dfn scWalkExpr(a: Ast, sc: ScNames, id: Int) -> Unit:
+    if id <= 0 or id > a.nnode:
+        return
+    // Deep left-deep spine: walk bottom-up iteratively (post-order
+    // rewrite per node, exactly as recursion did) instead of recursing
+    // down the spine and overflowing the compiler stack.
+    var depth = 0
+    var probe = id
+    while probe > 0 and probe <= a.nnode and a.ntag[probe - 1] == N_BIN and depth <= 64:
+        depth = depth + 1
+        probe = a.nb[probe - 1]
+    if depth > 64:
+        var spine: [Int] = make_array(0, 0)
+        var cur = id
+        while cur > 0 and cur <= a.nnode and a.ntag[cur - 1] == N_BIN:
+            push(spine, cur)
+            cur = a.nb[cur - 1]
+        scWalkExpr(a, sc, cur)
+        var i = len(spine) - 1
+        while i >= 0:
+            scWalkExpr(a, sc, a.nc[spine[i] - 1])
+            scalarRewriteUnsignedBin(a, spine[i], sc.names, sc.kinds)
+            i = i - 1
+        return
+    var pdepth = 0
+    var pprobe = id
+    while pprobe > 0 and pprobe <= a.nnode and (a.ntag[pprobe - 1] == N_FIELD or a.ntag[pprobe - 1] == N_INDEX or a.ntag[pprobe - 1] == N_UNARY or a.ntag[pprobe - 1] == N_AEL) and pdepth <= 64:
+        pdepth = pdepth + 1
+        pprobe = a.na[pprobe - 1]
+    if pdepth > 64:
+        var spine2: [Int] = make_array(0, 0)
+        var cur2 = id
+        while cur2 > 0 and cur2 <= a.nnode and (a.ntag[cur2 - 1] == N_FIELD or a.ntag[cur2 - 1] == N_INDEX or a.ntag[cur2 - 1] == N_UNARY or a.ntag[cur2 - 1] == N_AEL):
+            push(spine2, cur2)
+            cur2 = a.na[cur2 - 1]
+        scWalkExpr(a, sc, cur2)
+        var i2 = len(spine2) - 1
+        while i2 >= 0:
+            if a.ntag[spine2[i2] - 1] == N_INDEX:
+                scWalkExpr(a, sc, a.nb[spine2[i2] - 1])
+            i2 = i2 - 1
+        return
+    var tag = a.ntag[id - 1]
+    if tag == N_FN:
+        scPush(sc)
+        var p = a.na[id - 1]
+        while p != 0:
+            scAdd(sc, a.nx[p - 1], scalarTyKind(a.nt[p - 1]))
+            p = a.nn[p - 1]
+        scWalkBlock(a, sc, a.nc[id - 1])
+        scPop(sc)
+        return
+    if tag == N_BIN:
+        scWalkExpr(a, sc, a.nb[id - 1])
+        scWalkExpr(a, sc, a.nc[id - 1])
+        scalarRewriteUnsignedBin(a, id, sc.names, sc.kinds)
+        return
+    if tag == N_CALL:
+        scWalkExpr(a, sc, a.na[id - 1])
+        var arg = a.nc[id - 1]
+        while arg != 0:
+            var nxt = a.nn[arg - 1]
+            scWalkExpr(a, sc, arg)
+            arg = nxt
+        return
+    if tag == N_INTRINSIC:
+        var iarg = a.na[id - 1]
+        while iarg != 0:
+            var inxt = a.nn[iarg - 1]
+            scWalkExpr(a, sc, iarg)
+            iarg = inxt
+        return
+    if tag == N_INDEX:
+        scWalkExpr(a, sc, a.na[id - 1])
+        scWalkExpr(a, sc, a.nb[id - 1])
+        return
+    if tag == N_FIELD or tag == N_UNARY or tag == N_AEL:
+        scWalkExpr(a, sc, a.na[id - 1])
+        return
+    if tag == N_ARRAY or tag == N_TUPLE:
+        var el = a.na[id - 1]
+        while el != 0:
+            scWalkExpr(a, sc, a.na[el - 1])
+            el = a.nb[el - 1]
+        return
+    if tag == N_MATCH:
+        scWalkExpr(a, sc, a.na[id - 1])
+        scWalkCases(a, sc, a.nb[id - 1])
+        return
+    return
+
+dfn scWalkStmt(a: Ast, sc: ScNames, id: Int) -> Unit:
+    if id <= 0 or id > a.nnode:
+        return
+    var tag = a.ntag[id - 1]
+    if tag == N_BLOCK:
+        scWalkBlock(a, sc, id)
+        return
+    if tag == N_LET or tag == N_VAR:
+        var init = a.nb[id - 1]
+        if init != 0:
+            scWalkExpr(a, sc, init)
+        if a.na[id - 1] != 1:
+            scAdd(sc, a.nx[id - 1], scalarTyKind(a.nt[id - 1]))
+        return
+    if tag == N_ASSIGN:
+        var lhs = a.na[id - 1]
+        var rhs = a.nb[id - 1]
+        scWalkExpr(a, sc, lhs)
+        if rhs != 0:
+            scWalkExpr(a, sc, rhs)
+        if lhs != 0 and a.ntag[lhs - 1] == N_ID:
+            var k = scFind(sc, a.nx[lhs - 1])
+            if k != 0 and rhs != 0:
+                a.nb[id - 1] = scalarWrap(a, rhs, k, a.nl[id - 1], a.ncol[id - 1])
+        return
+    if tag == N_IF:
+        scWalkExpr(a, sc, a.na[id - 1])
+        scWalkBlock(a, sc, a.nb[id - 1])
+        var e = a.nc[id - 1]
+        if e != 0:
+            if a.ntag[e - 1] == N_BLOCK:
+                scWalkBlock(a, sc, e)
+            else:
+                scWalkStmt(a, sc, e)
+        return
+    if tag == N_WHILE:
+        scWalkExpr(a, sc, a.na[id - 1])
+        scWalkBlock(a, sc, a.nb[id - 1])
+        return
+    if tag == N_FOR:
+        scWalkExpr(a, sc, a.nb[id - 1])
+        scPush(sc)
+        scWalkBlock(a, sc, a.nc[id - 1])
+        scPop(sc)
+        return
+    if tag == N_MATCH:
+        scWalkExpr(a, sc, a.na[id - 1])
+        scWalkCases(a, sc, a.nb[id - 1])
+        return
+    if tag == N_REGION or tag == N_MANUAL:
+        scWalkBlock(a, sc, a.na[id - 1])
+        return
+    if tag == N_EXPR or tag == N_DISCARD or tag == N_CLEANUP or tag == N_RETURN:
+        scWalkExpr(a, sc, a.na[id - 1])
+        return
+    return
+
+dfn scalarNeeds(a: Ast, n: Int) -> Bool:
+    var i = 1
+    while i <= n:
+        if len(a.nt[i - 1]) > 0:
+            if scalarTyKind(a.nt[i - 1]) != 0:
+                return true
+        if a.ntag[i - 1] == N_CALL:
+            var c = a.na[i - 1]
+            if c > 0 and a.ntag[c - 1] == N_ID:
+                if scalarConvKind(a.nx[c - 1]) != 0:
+                    return true
+        i = i + 1
+    return false
+
+dfn scalarRun(a: Ast) -> Int:
+    if a.scal[0] == 0:
+        return 0
+    var n0 = a.nnode
+    var fnNames: [Str] = make_array(0, "")
+    var fnRetKinds: [Int] = make_array(0, 0)
+    var fnParams: [[Int]] = make_array(0, make_array(0, 0))
+    var fi = 1
+    while fi <= n0:
+        if a.ntag[fi - 1] == N_FN:
+            push(fnNames, a.nx[fi - 1])
+            push(fnRetKinds, scalarTyKind(a.nt[fi - 1]))
+            var pks: [Int] = make_array(0, 0)
+            var pscan = a.na[fi - 1]
+            while pscan != 0:
+                push(pks, scalarTyKind(a.nt[pscan - 1]))
+                pscan = a.nn[pscan - 1]
+            push(fnParams, pks)
+            var body = a.nc[fi - 1]
+            if body != 0:
+                var rk = scalarTyKind(a.nt[fi - 1])
+                if rk != 0:
+                    scalarWrapReturns(a, body, rk, 0)
+                var pn = a.na[fi - 1]
+                while pn != 0:
+                    var pk = scalarTyKind(a.nt[pn - 1])
+                    if pk != 0:
+                        scalarWrapParamEntry(a, body, pn, pk)
+                    pn = a.nn[pn - 1]
+        fi = fi + 1
+    // Scoped rewrite for assignment narrowing/extension and unsigned
+    // arithmetic/comparison. It runs before type canonicalization so the
+    // declaration annotations still carry their extended scalar spelling.
+    var sc = scNew()
+    var sit = a.ihead
+    while sit != 0:
+        var st = a.ntag[sit - 1]
+        if st == N_FN:
+            scPush(sc)
+            var sp = a.na[sit - 1]
+            while sp != 0:
+                scAdd(sc, a.nx[sp - 1], scalarTyKind(a.nt[sp - 1]))
+                sp = a.nn[sp - 1]
+            scWalkBlock(a, sc, a.nc[sit - 1])
+            scPop(sc)
+        else:
+            if st != N_STRUCT and st != N_ENUM and st != N_CONST and st != N_EXTERN:
+                scWalkStmt(a, sc, sit)
+        sit = a.nn[sit - 1]
+    var i = 1
+    while i <= n0:
+        var ty = a.nt[i - 1]
+        var kind = scalarTyKind(ty)
+        var tag = a.ntag[i - 1]
+        if len(ty) > 0:
+            a.nt[i - 1] = scalarCanonTy(ty)
+        if tag == N_LET or tag == N_VAR or tag == N_PARAM:
+            if (tag == N_LET or tag == N_VAR) and kind != 0 and a.na[i - 1] != 1:
+                var init = a.nb[i - 1]
+                if init != 0:
+                    a.nb[i - 1] = scalarWrap(a, init, kind, a.nl[i - 1], a.ncol[i - 1])
+        i = i + 1
+    // Call-site wrapping for user and extern functions.
+    i = 1
+    while i <= n0:
+        if a.ntag[i - 1] == N_CALL:
+            var cd = a.na[i - 1]
+            if cd != 0 and a.ntag[cd - 1] == N_ID:
+                var fidx = scalarFnFind(fnNames, a.nx[cd - 1])
+                if fidx >= 0:
+                    var sib = a.nn[i - 1]
+                    var pks2 = fnParams[fidx]
+                    var arg = a.nc[i - 1]
+                    var last = 0
+                    var ai = 0
+                    while arg != 0:
+                        var nxt = a.nn[arg - 1]
+                        var cur = arg
+                        if ai < len(pks2) and pks2[ai] != 0:
+                            var w = scalarWrap(a, arg, pks2[ai], a.nl[i - 1], a.ncol[i - 1])
+                            a.nn[w - 1] = nxt
+                            cur = w
+                        if last == 0:
+                            a.nc[i - 1] = cur
+                        else:
+                            a.nn[last - 1] = cur
+                        last = cur
+                        arg = nxt
+                        ai = ai + 1
+                    a.nd[i - 1] = last
+                    var rkind = fnRetKinds[fidx]
+                    if rkind != 0:
+                        var inner = nnode(a, N_CALL, a.nl[i - 1], a.ncol[i - 1])
+                        a.na[inner - 1] = cd
+                        a.nc[inner - 1] = a.nc[i - 1]
+                        a.nd[inner - 1] = a.nd[i - 1]
+                        var cn = nnode(a, N_ID, a.nl[i - 1], a.ncol[i - 1])
+                        a.nx[cn - 1] = scalarConvName(rkind)
+                        a.na[i - 1] = cn
+                        a.nc[i - 1] = inner
+                        a.nd[i - 1] = inner
+                        a.nn[i - 1] = sib
+        i = i + 1
+    var changed = 0
+    var n1 = a.nnode
+    i = 1
+    while i <= n1:
+        if a.ntag[i - 1] == N_CALL:
+            changed = changed + scalarTryRewrite(a, i)
+        i = i + 1
+    return changed

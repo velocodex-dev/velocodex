@@ -1,0 +1,14 @@
+dfn piece(x: Int) -> Str:
+    var t = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + str(x)
+    return t
+
+dfn drive(x: Int) -> Int:
+    var u = piece(x)
+    return len(u)
+
+var s = 0
+var i = 0
+while i < 8000000:
+    s = s + drive(i)
+    i = i + 1
+println(s)

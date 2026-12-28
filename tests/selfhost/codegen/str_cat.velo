@@ -1,0 +1,28 @@
+// Concatenation borrows both operands and returns a fresh arena block, so a
+// chain nests, a loop reallocates every iteration, and the result behaves like
+// any other Str: len, indexing, equality, and println all accept it.
+
+dfn greet(a: Str, b: Str) -> Str:
+    return a + " " + b
+
+let hello = "hello"
+let name = "world"
+println(hello + ", " + name)
+println(greet("good", "morning"))
+println("" + "x" + "")
+println(len(hello + name))
+println((hello + "!")[0])
+let words = ["al", "pha"]
+println(words[0] + words[1])
+let acc = ""
+var i = 0
+while i < 4:
+    acc = acc + "ab"
+    i = i + 1
+println(acc)
+println(len(acc))
+if hello + "!" == "hello!":
+    println("equal")
+if acc != "abababab":
+    println("differs")
+exit(0)

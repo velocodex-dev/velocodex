@@ -1,0 +1,11 @@
+// Linker fixture: the same public name in two modules is legal when each is
+// imported through an alias and only ever accessed qualified.
+
+dfn f(x: Int) -> Int:
+    return x + 1
+
+struct Box:
+    value: Int
+
+dfn box(v: Int) -> Box:
+    return Box(v)

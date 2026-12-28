@@ -1,0 +1,12 @@
+// Array element buffers are reclaimed with the loop checkpoint: the data
+// pointer in the handle (x64 H+0, ARM64 H+16) must repeat each iteration.
+var i = 0
+while i < 3:
+    let a = [i, i, i, i]
+    [unlock-memory-partial]:
+        let h = @pbits(@addr(a))
+        let at0 = @load_u64(@pfrombits(h))
+        let at16 = @load_u64(@pfrombits(h + 16))
+        println("addr " + str(at0))
+        println("addr " + str(at16))
+    i = i + 1

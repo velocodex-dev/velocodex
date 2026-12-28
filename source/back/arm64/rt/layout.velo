@@ -1,0 +1,80 @@
+// linux_arm64 runtime layout constants shared by cg/state.velo and the
+// rt/*.velo runtime emitters (task struct, task cells, channel block).
+// Protocol values come from back/common/runtime.velo; the rest are ARM64
+// ABI/struct offsets. Imports the leaf constants module only (no cycle).
+
+import "../../common/runtime.velo"
+
+const TK_NCELL = 16
+const TKC_CUR = 0
+const TKC_QHEAD = 1
+const TKC_QTAIL = 2
+const TKC_REAP = 3
+const TKC_NWAIT = 4
+const TKC_TIMER = 5
+const TKC_MAIN = 6
+const TKC_IOHEAD = 7
+const TKC_IOBUF = 8
+const TKC_INITSP = 9
+
+// Task struct layout (mmap 8192 per task; the switch save area comes
+// first because the inline switch in rtTkSched loads/stores it raw).
+// Each task also owns a 64 MiB PROT_NONE heap reservation; the nine
+// per-task heap/buffer slots live at TK_OFF_HEAP (see agTkSlots).
+const TK_OFF_STATE = 104
+const TK_OFF_JOINER = 112
+const TK_OFF_DEADLINE = 120
+const TK_OFF_TNEXT = 128
+const TK_OFF_QNEXT = 136
+const TK_OFF_REAPN = 144
+const TK_OFF_CANCEL = 152
+const TK_OFF_STACKB = 160
+const TK_OFF_STACKSZ = 168
+const TK_OFF_PANMSG = 176
+const TK_OFF_PANLEN = 184
+const TK_OFF_SELWAKE = 192
+const TK_OFF_ENTRY = 200
+const TK_OFF_IONEXT = 208
+const TK_OFF_ARGP = 224
+// Saved d8-d15 (Float promotion registers) at +256..+312: the switch
+// stores/loads them with the GP context so a promoted Float local
+// survives a yield exactly like a callee-saved GP local. Fresh task
+// structs are mmap-zeroed, so a new task starts with d8-d15 = 0.0 bits,
+// which no live value can observe (every promoted local is written
+// before it is read, and prologues save before use).
+const TK_OFF_FPREGS = 256
+const TK_OFF_HEAP = 4096
+const TK_SZ = 8192
+const TK_ARENA_SZ = RT_TASK_ARENA
+const TK_ST_IOREAD = RT_ST_IOREAD
+const TK_ST_IOWRITE = RT_ST_IOWRITE
+const TK_STACK_SZ = RT_TASK_STACK
+
+// Runtime globals slots after heapIdx (0..8 are bump/commit/lock/buffer
+// cursors): the array-buffer free-list head and the checkpoint buffer-list
+// head used by the ADR-016 growth-buffer reclaimer.
+const H_SLOT_BUF_FREE = 9
+const H_SLOT_BUF_HEAD = 10
+const H_SLOT_BUF_SEQ = 11
+// Exact-size manual-memory bins (<=127 B) start at H_SLOT_BIN_BASE.
+const H_SLOT_BIN_BASE = 12
+const H_SLOT_BIN_COUNT = 128
+// The per-task heap state swapped by rtTkSched: ascending cursor/base/
+// limit/commit, descending buffer cursor/commit/free/head/seq.
+const TK_ST_RUN = 0
+const TK_ST_INIT = 1
+const TK_ST_SLEEP = RT_ST_SLEEP
+const TK_ST_DONE = RT_ST_DONE
+const TK_ST_CANC = RT_ST_CANC
+
+// Channel block layout (one mmap: block page + buffer; Fase E,
+// mirrors the x64 rt/task.velo layout):
+//   +0 cap +8 count +16 head +24 tail +32 closed +40 buf
+//   +48 slotFull +56 slotVal (cap==0 rendezvous)
+//   +64 sendQHead +72 sendQTail +80 recvQHead +88 recvQTail
+//   +96 nodeBumpOff; +104 waiter pool: 32 nodes x 16B {task, next}
+const CH_CAP = RT_CH_CAP
+const CH_BUF = RT_CH_BUF
+
+const TK_ST_PAN = RT_ST_PAN
+const TK_ST_WAIT = RT_ST_WAIT

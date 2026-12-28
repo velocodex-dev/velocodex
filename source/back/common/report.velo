@@ -1,0 +1,129 @@
+// Velocodex self-host: --stats and --explain-memory reports.
+//
+// Both backends fill the same seven census arrays and the same verdict
+// strings, so the formatting lives here instead of being copied into
+// main.velo twice.
+
+import "census.velo"
+
+// BuildReport is the backend-neutral census/explain snapshot. Backends fill
+// the array references and counters cheaply after codegen; explain verdicts are
+// only computed when the caller actually asked for --explain-memory.
+struct BuildReport:
+    fnName: [Str]
+    kinds: [Int]
+    lines: [Int]
+    files: [Str]
+    funcs: [Str]
+    proofs: [Int]
+    cpOk: [Int]
+    verdicts: [Str]
+    nStmt: Int
+    nRegion: Int
+    frames: Int
+    loops: Int
+
+dfn reportNew() -> BuildReport:
+    return BuildReport(make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), 0, 0, 0, 0)
+
+dfn reportBuildMemory(r: BuildReport) -> Unit:
+    reportMemory(len(r.fnName), r.kinds)
+
+dfn reportBuildAlloc(r: BuildReport) -> Unit:
+    reportAllocSites(r.kinds, r.lines, r.files, r.funcs)
+
+dfn reportBuildUnproven(r: BuildReport) -> Int:
+    return reportUnproven(r.proofs)
+
+dfn reportBuildExplain(json: Int, r: BuildReport) -> Unit:
+    reportExplain(json, r.fnName, r.verdicts, len(r.kinds), r.frames, r.loops, r.nStmt, r.nRegion)
+
+dfn reportKindCounts(kinds: [Int]) -> [Int]:
+    var uniq: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(kinds):
+        var k = kinds[i]
+        var seen = false
+        var j = 0
+        while j < len(uniq):
+            if uniq[j] == k:
+                seen = true
+            j = j + 1
+        if not seen:
+            push(uniq, k)
+        i = i + 1
+    var a = 1
+    while a < len(uniq):
+        var b = a
+        while b > 0 and uniq[b] < uniq[b - 1]:
+            var tmp = uniq[b]
+            uniq[b] = uniq[b - 1]
+            uniq[b - 1] = tmp
+            b = b - 1
+        a = a + 1
+    return uniq
+
+dfn reportKindCount(kinds: [Int], k: Int) -> Int:
+    var cnt = 0
+    var i = 0
+    while i < len(kinds):
+        if kinds[i] == k:
+            cnt = cnt + 1
+        i = i + 1
+    return cnt
+
+dfn reportMemory(fnCount: Int, kinds: [Int]) -> Unit:
+    println("memory: funcs=" + str(fnCount) + " sites=" + str(len(kinds)) + " tier=arena (static)")
+    println("alloc-sites: total=" + str(len(kinds)))
+    var uniq = reportKindCounts(kinds)
+    var i = 0
+    while i < len(uniq):
+        println("kind " + allocKindName(uniq[i]) + "=" + str(reportKindCount(kinds, uniq[i])))
+        i = i + 1
+
+dfn reportAllocSites(kinds: [Int], lines: [Int], files: [Str], funcs: [Str]) -> Unit:
+    println("alloc-sites: total=" + str(len(kinds)) + " tier=arena")
+    var i = 0
+    while i < len(kinds):
+        println("site " + str(i) + " kind=" + allocKindName(kinds[i]) + " " + files[i] + ":" + str(lines[i]) + " " + funcs[i])
+        i = i + 1
+
+// reportUnproven counts allocation sites without an enclosing reclaim
+// checkpoint (the --mem=region verdict).
+dfn reportUnproven(proofs: [Int]) -> Int:
+    var bad = 0
+    var i = 0
+    while i < len(proofs):
+        if proofs[i] == 0:
+            bad = bad + 1
+        i = i + 1
+    return bad
+
+dfn reportExplain(json: Int, fnName: [Str], verdicts: [Str], sites: Int, frames: Int, loops: Int, stmts: Int, regions: Int) -> Unit:
+    if json != 0:
+        var fj = "{\"kind\":\"summary\",\"sites\":" + str(sites) + ",\"frames\":" + str(frames) + ",\"loops\":" + str(loops) + ",\"stmts\":" + str(stmts) + ",\"regions\":" + str(regions) + ",\"funcs\":["
+        var fi = 0
+        while fi < len(fnName):
+            if fi > 0:
+                fj = fj + ","
+            fj = fj + "{\"name\":\"" + fnName[fi] + "\",\"verdict\":\"" + verdicts[fi] + "\"}"
+            fi = fi + 1
+        fj = fj + "]}"
+        println(fj)
+        return
+    println("explain: sites=" + str(sites) + " frames=" + str(frames) + " loops=" + str(loops) + " stmts=" + str(stmts) + " regions=" + str(regions))
+    var i = 0
+    while i < len(fnName):
+        println("dfn " + fnName[i] + ": " + verdicts[i])
+        i = i + 1
+
+// msText renders a nanosecond count as milliseconds with one decimal.
+dfn msText(ns: Int) -> Str:
+    return str(ns / 1000000) + "." + str((ns / 100000) % 10)
+
+// timeReport prints the per-phase wall clock of one build (--stats=time).
+// read covers the source file, parse covers every imported module (they are
+// read, lexed, and parsed on demand), codegen the backend, image the PE/ELF
+// writer, and sidecar the map/src/bytes/asm outputs.
+dfn timeReport(t0: Int, t1: Int, t2: Int, t3: Int, t4: Int, t5: Int, t6: Int, t7: Int) -> Unit:
+    println("time: read=" + msText(t1 - t0) + " lex=" + msText(t2 - t1) + " parse=" + msText(t3 - t2) + " check=" + msText(t4 - t3) + " codegen=" + msText(t5 - t4) + " image=" + msText(t6 - t5) + " sidecar=" + msText(t7 - t6) + " total=" + msText(t7 - t0) + " (ms)")

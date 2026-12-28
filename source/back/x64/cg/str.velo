@@ -1,0 +1,278 @@
+// Velocodex self-host: managed string code generation — static literals in
+// .rdata, length, byte indexing, content equality and ordering, printing,
+// concatenation, and slicing. A string value is an 8-byte handle, so it moves
+// through parameters, locals, and returns exactly like an Int. Concatenation and slice both allocate
+// through the shared arena and return a fresh handle, so neither needs a special
+// representation; only the slice bounds checks live in their runtime helper.
+
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/str.velo"
+import "rodata.velo"
+import "state.velo"
+import "../../../front/tokens.velo"
+
+dfn cgStrExpr(g: Cg, id: Int) -> Str:
+    cgLeaRax(g, cgLit(g, g.ast.nx[id - 1]))
+    return "Str"
+
+// cgStrEqCall compares the strings in rax and rcx by content; op is T_EQ or
+// T_NE. The helper returns 1/0 in eax.
+dfn cgStrEqCall(g: Cg, op: Int) -> Unit:
+    cgFix(g, 1)
+    if op == T_NE:
+        bseq3(g.code, 131, 240, 1)
+
+// cgStrCmpCall records a .str_cmp call site. The operands are already in rax
+// (left) and rcx (right); the helper returns -1, 0, or 1 in eax, and the caller
+// turns that into the operator's condition code.
+dfn cgStrCmpCall(g: Cg) -> Unit:
+    cgFix(g, 9)
+
+// cgStrCmpResult turns the helper's -1/0/1 in eax into the operator's Bool. The
+// signed condition codes are the same ones the Int comparison path uses.
+dfn cgStrCmpResult(g: Cg, cc: Int) -> Unit:
+    iCmpEaxZero(g.code)
+    iSetcc(g.code, cc)
+
+// cgStrPrint writes the string in rax to the handle selector h and appends a
+// newline, which is what println and eprintln mean. The edx flag tells the
+// helper to add it; print and eprint pass zero instead.
+dfn cgStrPrint(g: Cg, h: Int) -> Unit:
+    iMovRcx(g.code, h)
+    iMovEdxOne(g.code)
+    cgFix(g, 2)
+
+// cgStrOut picks the newline flag: print and eprint write the bare payload while
+// println and eprintln ask the same helper for the trailing newline.
+dfn cgStrOut(g: Cg, h: Int, raw: Int) -> Unit:
+    if raw != 0:
+        cgStrWrite(g, h)
+    else:
+        cgStrPrint(g, h)
+
+// cgStrWrite writes the string in rax to the handle selector h with no
+// trailing newline, which is what print and eprint mean.
+dfn cgStrWrite(g: Cg, h: Int) -> Unit:
+    iMovRcx(g.code, h)
+    iXorEdx(g.code)
+    cgFix(g, 2)
+
+// cgStrCatCall concatenates the strings in r8 and r9 into a fresh arena block
+// and leaves the new handle in rax. The caller loads the operands because the
+// expression walker already holds them there.
+dfn cgStrCatCall(g: Cg) -> Unit:
+    cgFix(g, 6)
+
+dfn cgStrLenOp(g: Cg) -> Unit:
+    iStrLen(g.code)
+
+// cgStrIndexOp loads one unsigned byte of the string in rax at the index in
+// rcx. An index at or past the length traps through .bounds_fail with exit
+// code 70, the same failure the seed runtime reports.
+dfn cgStrIndexOp(g: Cg) -> Unit:
+    var lok = cgLab(g)
+    iCmpStrLen(g.code)
+    cgPatch(g, iJb(g.code), lok)
+    cgFix(g, 3)
+    cgSet(g, lok)
+    iStrByte(g.code)
+
+// Guarded twin of cgStrIndexOp: the enclosing `i < len(s)` loop already
+// proved the index in bounds, so only the byte load remains.
+dfn cgStrIndexOpNB(g: Cg) -> Unit:
+    iStrByte(g.code)
+
+// cgStrSliceCall records a .str_slice call site: r8 carries the subject, rcx
+// the start, and rdx the exclusive end, the ABI the helper implements.
+dfn cgStrSliceCall(g: Cg) -> Unit:
+    cgFix(g, 7)
+
+// cgIntToStrCall records a .int_to_str call site. The integer is already in
+// rax; the helper formats it into the arena and returns a managed Str in rax.
+dfn cgIntToStrCall(g: Cg) -> Unit:
+    cgFix(g, 13)
+
+// cgFloatToStrCall records a .float_to_str call site. The IEEE-754 bits are in
+// rax; the helper formats them into a managed Str and returns it in rax.
+dfn cgFloatToStrCall(g: Cg) -> Unit:
+    cgFix(g, 24)
+
+// cgPtrToStrCall records a .ptr_to_str call site. The pointer is already in
+// rax; the helper formats it as "0x" plus sixteen hex digits.
+dfn cgPtrToStrCall(g: Cg) -> Unit:
+    cgFix(g, 25)
+
+// cgBytesToStrCall records a .bytes_to_str call site. The [Int] array handle is
+// already in r8; the helper copies one low byte per element into a fresh Str.
+dfn cgBytesToStrCall(g: Cg) -> Unit:
+    cgFix(g, 14)
+
+// cgStrJoinCall records a .str_join call site: r8 carries the [Str] parts
+// handle, r9 the separator, and the helper allocates the exact total once
+// and bulk-copies every part into it.
+dfn cgStrJoinCall(g: Cg) -> Unit:
+    cgFix(g, 79)
+
+// cgStrCaseCall records a .str_case call site: r8 carries the subject and
+// edx selects upper (1) or lower (0); the helper copies with the ASCII
+// case transform applied word-at-a-time.
+dfn cgStrCaseCall(g: Cg) -> Unit:
+    cgFix(g, 80)
+
+// cgStrBufCall records a .str_buf call site: r8 carries the packed [Int]
+// buffer handle, r9 the appended text (append only), and edx selects
+// append (0) or materialise (2); see emitStrBuf for the buffer format.
+dfn cgStrBufCall(g: Cg, mode: Int) -> Unit:
+    iMovRdx(g.code, mode)
+    if mode == 0:
+        cgFix(g, 82)
+    else:
+        cgFix(g, 83)
+
+// cgBufCopy copies rcx bytes rsi -> rdi, advancing rdi by rcx (the
+// .str_join copy: head/tail qword overlap for 8..15 bytes, movups
+// chunks above that, byte loop below). Clobbers rax, rcx, rsi, xmm0.
+dfn cgBufCopy(g: Cg) -> Unit:
+    var small = cgLab(g)
+    var big = cgLab(g)
+    var bigLoop = cgLab(g)
+    var done = cgLab(g)
+    iCmpRcxImm(g.code, 8)
+    cgPatch(g, iJb(g.code), small)
+    iCmpRcxImm(g.code, 16)
+    cgPatch(g, iJae(g.code), big)
+    bseq3(g.code, 72, 139, 6)          // mov rax, [rsi]
+    bseq3(g.code, 72, 137, 7)          // mov [rdi], rax
+    bseq3(g.code, 72, 139, 68)
+    bseq2(g.code, 14, 248)             // mov rax, [rsi+rcx-8]
+    bseq3(g.code, 72, 137, 68)
+    bseq2(g.code, 15, 248)             // mov [rdi+rcx-8], rax
+    bseq3(g.code, 72, 1, 207)          // add rdi, rcx
+    cgJmp(g, done)
+    cgSet(g, big)
+    cgSet(g, bigLoop)
+    bseq3(g.code, 15, 16, 6)           // movups xmm0, [rsi]
+    bseq3(g.code, 15, 17, 7)           // movups [rdi], xmm0
+    bseq3(g.code, 72, 131, 198)
+    bbyte(g.code, 16)                   // add rsi, 16
+    bseq3(g.code, 72, 131, 199)
+    bbyte(g.code, 16)                   // add rdi, 16
+    bseq3(g.code, 72, 131, 233)
+    bbyte(g.code, 16)                   // sub rcx, 16
+    iCmpRcxImm(g.code, 16)
+    cgPatch(g, iJae(g.code), bigLoop)
+    bseq3(g.code, 15, 16, 68)
+    bseq2(g.code, 14, 240)             // movups xmm0, [rsi+rcx-16]
+    bseq3(g.code, 15, 17, 68)
+    bseq2(g.code, 15, 240)             // movups [rdi+rcx-16], xmm0
+    bseq3(g.code, 72, 1, 207)          // add rdi, rcx
+    cgJmp(g, done)
+    cgSet(g, small)
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), done)
+    var byteLoop = cgLab(g)
+    cgSet(g, byteLoop)
+    bseq2(g.code, 138, 6)              // mov al, [rsi]
+    bseq2(g.code, 136, 7)              // mov [rdi], al
+    bseq3(g.code, 72, 255, 198)        // inc rsi
+    iIncRdi(g.code)
+    iDecRcx(g.code)
+    cgPatch(g, iJnz(g.code), byteLoop)
+    cgSet(g, done)
+
+// cgStrBufAppend emits str_buf_append with an inline fast path: r8
+// carries the packed buffer, r9 the text. When the buffer is
+// initialised and its capacity covers the new length, the bytes copy
+// in place here (no call, no frame); otherwise the .str_buf helper
+// grows/initialises it. rax returns the buffer handle either way.
+// Clobbers rax, rcx, rdx, rsi, rdi, r10, r11, xmm0 (all caller-saved
+// scratch in the internal ABI; promoted locals live elsewhere).
+dfn cgStrBufAppend(g: Cg) -> Unit:
+    var slow = cgLab(g)
+    var done = cgLab(g)
+    bseq3(g.code, 77, 139, 80)
+    bbyte(g.code, 240)                  // mov r10, [r8-16] (array length)
+    bseq3(g.code, 77, 133, 210)         // test r10, r10
+    cgPatch(g, iJz(g.code), slow)
+    bseq3(g.code, 77, 139, 24)          // mov r11, [r8] (data)
+    bseq3(g.code, 73, 139, 11)          // mov rcx, [r11] (byte length n)
+    bseq3(g.code, 73, 139, 81)
+    bbyte(g.code, 240)                  // mov rdx, [r9-16] (text length)
+    bseq3(g.code, 76, 141, 20)
+    bbyte(g.code, 17)                   // lea r10, [rcx+rdx] (new n)
+    bseq3(g.code, 73, 141, 66)
+    bbyte(g.code, 7)                    // lea rax, [r10+7]
+    bseq3(g.code, 72, 193, 232)
+    bbyte(g.code, 3)                    // shr rax, 3
+    iIncRax(g.code)                     // need = 1 + ceil(newn/8)
+    bseq3(g.code, 73, 59, 64)
+    bbyte(g.code, 248)                  // cmp rax, [r8-8] (capacity)
+    cgPatch(g, iJa(g.code), slow)
+    bseq3(g.code, 73, 137, 64)
+    bbyte(g.code, 240)                  // mov [r8-16], rax (length = need)
+    bseq3(g.code, 73, 141, 124)
+    bseq2(g.code, 11, 8)                // lea rdi, [r11+rcx+8]
+    bseq3(g.code, 76, 137, 206)         // mov rsi, r9
+    bseq3(g.code, 72, 137, 209)         // mov rcx, rdx
+    cgBufCopy(g)
+    bseq3(g.code, 77, 137, 19)          // mov [r11], r10 (buf[0] = new n)
+    bseq3(g.code, 76, 137, 192)         // mov rax, r8
+    cgJmp(g, done)
+    cgSet(g, slow)
+    iXorEdx(g.code)
+    cgFix(g, 82)
+    cgSet(g, done)
+
+// cgStrBufAppendByte is cgStrBufAppend for one byte: r8 carries the
+// packed buffer, r9 the byte value (low byte stored). The inline fast
+// path stores the byte and bumps the length; the .str_buf helper
+// (mode 1) grows/initialises. rax returns the buffer handle.
+dfn cgStrBufAppendByte(g: Cg) -> Unit:
+    var slow = cgLab(g)
+    var done = cgLab(g)
+    bseq3(g.code, 77, 139, 80)
+    bbyte(g.code, 240)                  // mov r10, [r8-16] (array length)
+    bseq3(g.code, 77, 133, 210)         // test r10, r10
+    cgPatch(g, iJz(g.code), slow)
+    bseq3(g.code, 77, 139, 24)          // mov r11, [r8] (data)
+    bseq3(g.code, 73, 139, 11)          // mov rcx, [r11] (byte length n)
+    bseq3(g.code, 72, 141, 65)
+    bbyte(g.code, 8)                    // lea rax, [rcx+8]
+    bseq3(g.code, 72, 193, 232)
+    bbyte(g.code, 3)                    // shr rax, 3
+    iIncRax(g.code)                     // need = 1 + ceil((n+1)/8)
+    bseq3(g.code, 73, 59, 64)
+    bbyte(g.code, 248)                  // cmp rax, [r8-8] (capacity)
+    cgPatch(g, iJa(g.code), slow)
+    bseq3(g.code, 73, 137, 64)
+    bbyte(g.code, 240)                  // mov [r8-16], rax (length = need)
+    bseq3(g.code, 69, 136, 76)
+    bseq2(g.code, 11, 8)                // mov [r11+rcx+8], r9b
+    iIncRcx(g.code)
+    bseq3(g.code, 73, 137, 11)          // mov [r11], rcx (buf[0] = n+1)
+    bseq3(g.code, 76, 137, 192)         // mov rax, r8
+    cgJmp(g, done)
+    cgSet(g, slow)
+    iMovRdx(g.code, 1)
+    cgFix(g, 84)
+    cgSet(g, done)
+
+// cgBoolToStr maps 0/1 in rax to the static literals "false"/"true". It needs
+// no runtime helper or allocation, so a Bool-only conversion adds only two
+// branches and two .rdata strings.
+// cgStrSplitCall records a .str_split call site: r8 carries the subject,
+// r9 the separator; the helper returns a fresh [Str] in rax.
+dfn cgStrSplitCall(g: Cg) -> Unit:
+    cgFix(g, 81)
+
+dfn cgBoolToStr(g: Cg) -> Unit:
+    var yes = cgLab(g)
+    var done = cgLab(g)
+    iTestRax(g.code)
+    cgJnz(g, yes)
+    cgLeaRax(g, cgLit(g, "false"))
+    cgJmp(g, done)
+    cgSet(g, yes)
+    cgLeaRax(g, cgLit(g, "true"))
+    cgSet(g, done)

@@ -1,0 +1,6 @@
+// A read past the end traps with the seed's index failure: nothing is printed
+// and the process exits 70.
+
+let a = [1, 2, 3]
+println(a[3])
+exit(0)

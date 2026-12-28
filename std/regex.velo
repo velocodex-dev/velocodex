@@ -1,0 +1,435 @@
+// Velocodex standard library: regular expressions (spec section 10, std:regex).
+//
+// A byte-oriented Thompson NFA (Pike VM): matching is linear in the input
+// for a fixed pattern, with no backtracking and no catastrophic blowup.
+//
+// Supported syntax:
+//   literal   a byte, or \. \* \\ \/ ... (any escaped punctuation)
+//   .         any byte except newline
+//   class     [a-z0-9_], [^abc], \d \D \w \W \s \S (inside or outside)
+//   anchors   ^ (start of text), $ (end of text)
+//   grouping  ( ... ), alternation a|b
+//   repeat    *  +  ?  {n}  {n,}  {n,m}
+//
+//   if regex_match("^[a-z]+@[a-z]+\\.[a-z]{2,3}$", addr):
+//       println("looks like an address")
+//   var body = regex_replace("[0-9]+", line, "#")
+
+// --- matching instructions ---
+const RE_CHAR = 1
+const RE_ANY = 2
+const RE_CLASS = 3
+const RE_SPLIT = 4
+const RE_JMP = 5
+const RE_MATCH = 6
+const RE_BOL = 7
+const RE_EOL = 8
+
+const RE_MAX_PROG = 4000
+
+// ReProg is the compiled program plus the parser state. Every field is an
+// array so mutations propagate through the recursive compile functions.
+struct ReProg:
+    op: [Int]
+    arg: [Int]
+    arg2: [Int]
+    cls: [Str]
+    pos: [Int]
+    err: [Int]
+    pat: Str
+
+dfn re_new(pat: Str) -> ReProg:
+    return ReProg(make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(1, 0), make_array(1, 0), pat)
+
+dfn re_peek(g: ReProg) -> Int:
+    if g.pos[0] >= len(g.pat):
+        return 0 - 1
+    return g.pat[g.pos[0]]
+
+dfn re_emit(g: ReProg, op: Int, a: Int, b: Int) -> Int:
+    if len(g.op) >= RE_MAX_PROG:
+        g.err[0] = 1
+    push(g.op, op)
+    push(g.arg, a)
+    push(g.arg2, b)
+    return len(g.op) - 1
+
+// --- class membership ---
+
+// re_class_has tests a byte against a class spec: ranges "a-z", a leading
+// '^' negates, "-" is literal first or last.
+dfn re_class_has(spec: Str, ch: Int) -> Bool:
+    var neg = false
+    var at = 0
+    if len(spec) > 0 and spec[0] == 94:
+        neg = true
+        at = 1
+    var hit = false
+    while at < len(spec):
+        var lo = spec[at]
+        var hi = lo
+        if at + 2 < len(spec) and spec[at + 1] == 45:
+            hi = spec[at + 2]
+            at = at + 2
+        if ch >= lo and ch <= hi:
+            hit = true
+        at = at + 1
+    if neg:
+        return not hit
+    return hit
+
+// --- compilation ---
+
+dfn re_alt(g: ReProg) -> Unit:
+    var splitAt = re_emit(g, RE_SPLIT, 0, 0)
+    g.arg[splitAt] = splitAt + 1
+    g.arg2[splitAt] = splitAt + 1
+    re_seq(g)
+    if re_peek(g) == 124:
+        g.pos[0] = g.pos[0] + 1
+        var jmpAt = re_emit(g, RE_JMP, 0, 0)
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = len(g.op)
+        re_alt(g)
+        g.arg[jmpAt] = len(g.op)
+
+dfn re_seq(g: ReProg) -> Unit:
+    while true:
+        var c = re_peek(g)
+        if c == 0 - 1 or c == 124 or c == 41:
+            return
+        re_piece(g)
+
+// re_atom compiles one atom; returns nothing but advances pos.
+dfn re_atom(g: ReProg) -> Unit:
+    var c = re_peek(g)
+    if c == 40:
+        g.pos[0] = g.pos[0] + 1
+        re_alt(g)
+        if re_peek(g) == 41:
+            g.pos[0] = g.pos[0] + 1
+        else:
+            g.err[0] = 1
+        return
+    if c == 91:
+        re_class(g)
+        return
+    if c == 46:
+        g.pos[0] = g.pos[0] + 1
+        re_emit(g, RE_ANY, 0, 0)
+        return
+    if c == 94:
+        g.pos[0] = g.pos[0] + 1
+        re_emit(g, RE_BOL, 0, 0)
+        return
+    if c == 36:
+        g.pos[0] = g.pos[0] + 1
+        re_emit(g, RE_EOL, 0, 0)
+        return
+    if c == 92:
+        g.pos[0] = g.pos[0] + 1
+        re_escape(g)
+        return
+    g.pos[0] = g.pos[0] + 1
+    re_emit(g, RE_CHAR, c, 0)
+
+// re_escape compiles the atom after a backslash.
+dfn re_escape(g: ReProg) -> Unit:
+    var c = re_peek(g)
+    if c == 0 - 1:
+        g.err[0] = 1
+        return
+    g.pos[0] = g.pos[0] + 1
+    if c == 100 or c == 68 or c == 119 or c == 87 or c == 115 or c == 83:
+        push(g.cls, re_escape_spec(c))
+        re_emit(g, RE_CLASS, len(g.cls) - 1, 0)
+        return
+    re_emit(g, RE_CHAR, c, 0)
+
+dfn re_escape_spec(c: Int) -> Str:
+    if c == 100:
+        return "0-9"
+    if c == 68:
+        return "^0-9"
+    if c == 119:
+        return "a-zA-Z0-9_"
+    if c == 87:
+        return "^a-zA-Z0-9_"
+    if c == 115:
+        return " \t\r\n" + str_from_bytes([12, 11])
+    return "^ \t\r\n" + str_from_bytes([12, 11])
+
+// re_class compiles [...] starting at '['.
+dfn re_class(g: ReProg) -> Unit:
+    g.pos[0] = g.pos[0] + 1
+    var spec: [Int] = make_array(0, 0)
+    if re_peek(g) == 94:
+        push(spec, 94)
+        g.pos[0] = g.pos[0] + 1
+    var first = true
+    while true:
+        var c = re_peek(g)
+        if c == 0 - 1:
+            g.err[0] = 1
+            return
+        if c == 93 and not first:
+            g.pos[0] = g.pos[0] + 1
+            push(g.cls, str_from_bytes(spec))
+            re_emit(g, RE_CLASS, len(g.cls) - 1, 0)
+            return
+        first = false
+        g.pos[0] = g.pos[0] + 1
+        if c == 92 and re_peek(g) != 0 - 1:
+            var e = re_peek(g)
+            g.pos[0] = g.pos[0] + 1
+            if e == 100 or e == 68 or e == 119 or e == 87 or e == 115 or e == 83:
+                var es = re_escape_spec(e)
+                var k = 0
+                while k < len(es):
+                    push(spec, es[k])
+                    k = k + 1
+            else:
+                push(spec, e)
+        else:
+            push(spec, c)
+
+// re_piece compiles an atom and applies one quantifier.
+dfn re_piece(g: ReProg) -> Unit:
+    var atomStart = g.pos[0]
+    var splitAt = re_emit(g, RE_SPLIT, 0, 0)
+    g.arg[splitAt] = splitAt + 1
+    g.arg2[splitAt] = splitAt + 1
+    re_atom(g)
+    var c = re_peek(g)
+    if c == 42:                       // *
+        g.pos[0] = g.pos[0] + 1
+        var j = re_emit(g, RE_JMP, splitAt, 0)
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = len(g.op)
+        return
+    if c == 43:                       // +
+        g.pos[0] = g.pos[0] + 1
+        var sp = re_emit(g, RE_SPLIT, splitAt + 1, 0)
+        g.arg2[sp] = len(g.op)
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = splitAt + 1
+        return
+    if c == 63:                       // ?
+        g.pos[0] = g.pos[0] + 1
+        g.arg[splitAt] = splitAt + 1
+        g.arg2[splitAt] = len(g.op)
+        return
+    if c == 123:                     // {n} {n,} {n,m}
+        re_repeat(g, atomStart, splitAt)
+
+// re_repeat expands bounded repetition by re-parsing the atom.
+dfn re_repeat(g: ReProg, atomStart: Int, splitAt: Int) -> Unit:
+    g.arg[splitAt] = splitAt + 1
+    g.arg2[splitAt] = splitAt + 1
+    g.pos[0] = g.pos[0] + 1
+    var n = 0
+    var hasN = false
+    while re_peek(g) >= 48 and re_peek(g) <= 57:
+        n = n * 10 + (re_peek(g) - 48)
+        hasN = true
+        g.pos[0] = g.pos[0] + 1
+    var m = n
+    var unbounded = false
+    if re_peek(g) == 44:
+        g.pos[0] = g.pos[0] + 1
+        if re_peek(g) >= 48 and re_peek(g) <= 57:
+            m = 0
+            while re_peek(g) >= 48 and re_peek(g) <= 57:
+                m = m * 10 + (re_peek(g) - 48)
+                g.pos[0] = g.pos[0] + 1
+        else:
+            unbounded = true
+    if re_peek(g) == 125:
+        g.pos[0] = g.pos[0] + 1
+    else:
+        g.err[0] = 1
+        return
+    if not hasN and not unbounded:
+        g.err[0] = 1
+        return
+    if m > 64 or n > 64:
+        g.err[0] = 1
+        return
+    var after = g.pos[0]
+    // the first copy is already compiled; add the remaining mandatory ones
+    var i = 1
+    while i < n:
+        g.pos[0] = atomStart
+        re_atom(g)
+        i = i + 1
+    if unbounded:
+        var s2 = re_emit(g, RE_SPLIT, 0, 0)
+        g.pos[0] = atomStart
+        re_atom(g)
+        var j2 = re_emit(g, RE_JMP, s2, 0)
+        g.arg[s2] = s2 + 1
+        g.arg2[s2] = len(g.op)
+        g.pos[0] = after
+        return
+    // optional copies, outermost split patched to the end
+    var splits: [Int] = make_array(0, 0)
+    var o = n
+    while o < m:
+        var sp2 = re_emit(g, RE_SPLIT, 0, 0)
+        push(splits, sp2)
+        g.pos[0] = atomStart
+        re_atom(g)
+        o = o + 1
+    var q = 0
+    while q < len(splits):
+        g.arg[splits[q]] = splits[q] + 1
+        g.arg2[splits[q]] = len(g.op)
+        q = q + 1
+    g.pos[0] = after
+
+// --- the Pike VM ---
+
+// re_add follows epsilon transitions from pc, appending consuming states to
+// list in priority order.
+dfn re_add(g: ReProg, list: [Int], seen: [Int], gen: Int, pc0: Int, pos: Int, slen: Int) -> Unit:
+    var stack: [Int] = make_array(0, 0)
+    push(stack, pc0)
+    while len(stack) > 0:
+        var pc = stack[len(stack) - 1]
+        stack = slice(stack, 0, len(stack) - 1)
+        var ok = true
+        if pc < 0 or pc >= len(g.op):
+            ok = false
+        if ok and seen[pc] == gen:
+            ok = false
+        if ok:
+            seen[pc] = gen
+            var op = g.op[pc]
+            if op == RE_JMP:
+                push(stack, g.arg[pc])
+            else:
+                if op == RE_SPLIT:
+                    push(stack, g.arg2[pc])
+                    push(stack, g.arg[pc])
+                else:
+                    if op == RE_BOL:
+                        if pos == 0:
+                            push(stack, pc + 1)
+                    else:
+                        if op == RE_EOL:
+                            if pos == slen:
+                                push(stack, pc + 1)
+                        else:
+                            push(list, pc)
+
+// re_run matches the compiled pattern against s starting exactly at start
+// and returns the end of the match (-1 when there is none). Greedy
+// quantifiers give the longest match at the highest priority.
+dfn re_run(g: ReProg, s: Str, start: Int) -> Int:
+    var seen = make_array(len(g.op), 0 - 1)
+    var cl: [Int] = make_array(0, 0)
+    var gen = 0
+    re_add(g, cl, seen, gen, 0, start, len(s))
+    var matched = 0 - 1
+    var pos = start
+    while len(cl) > 0:
+        gen = gen + 1
+        var nl: [Int] = make_array(0, 0)
+        var j = 0
+        while j < len(cl):
+            var pc = cl[j]
+            var op = g.op[pc]
+            if op == RE_MATCH:
+                matched = pos
+                j = len(cl)
+            else:
+                if pos < len(s):
+                    var ch = s[pos]
+                    if op == RE_CHAR:
+                        if g.arg[pc] == ch:
+                            re_add(g, nl, seen, gen, pc + 1, pos + 1, len(s))
+                    if op == RE_ANY:
+                        if ch != 10:
+                            re_add(g, nl, seen, gen, pc + 1, pos + 1, len(s))
+                    if op == RE_CLASS:
+                        if re_class_has(g.cls[g.arg[pc]], ch):
+                            re_add(g, nl, seen, gen, pc + 1, pos + 1, len(s))
+            j = j + 1
+        cl = nl
+        pos = pos + 1
+    return matched
+
+// re_compile builds the program for pat.
+dfn re_compile(pat: Str) -> ReProg:
+    var g = re_new(pat)
+    re_alt(g)
+    if re_peek(g) != 0 - 1:
+        g.err[0] = 1
+    re_emit(g, RE_MATCH, 0, 0)
+    return g
+
+// regex_match reports whether pat matches anywhere in s.
+dfn regex_match(pat: Str, s: Str) -> Bool:
+    var g = re_compile(pat)
+    if g.err[0] != 0:
+        return false
+    var i = 0
+    while i <= len(s):
+        if re_run(g, s, i) >= 0:
+            return true
+        i = i + 1
+    return false
+
+// regex_find returns [start, end] of the leftmost match, or [].
+dfn regex_find(pat: Str, s: Str) -> [Int]:
+    var g = re_compile(pat)
+    if g.err[0] != 0:
+        return make_array(0, 0)
+    var i = 0
+    while i <= len(s):
+        var e = re_run(g, s, i)
+        if e >= 0:
+            return [i, e]
+        i = i + 1
+    return make_array(0, 0)
+
+// regex_find_all returns every non-overlapping match as flat start,end pairs.
+dfn regex_find_all(pat: Str, s: Str) -> [Int]:
+    var g = re_compile(pat)
+    var out: [Int] = make_array(0, 0)
+    if g.err[0] != 0:
+        return out
+    var i = 0
+    while i <= len(s):
+        var e = re_run(g, s, i)
+        if e >= 0:
+            push(out, i)
+            push(out, e)
+            if e == i:
+                i = i + 1
+            else:
+                i = e
+        else:
+            i = i + 1
+    return out
+
+// regex_replace replaces every match with repl (no backreferences).
+dfn regex_replace(pat: Str, s: Str, repl: Str) -> Str:
+    var g = re_compile(pat)
+    if g.err[0] != 0:
+        return s
+    var out = ""
+    var i = 0
+    var last = 0
+    while i <= len(s):
+        var e = re_run(g, s, i)
+        if e >= 0:
+            out = out + slice(s, last, i) + repl
+            last = e
+            if e == i:
+                i = i + 1
+            else:
+                i = e
+        else:
+            i = i + 1
+    return out + slice(s, last, len(s))

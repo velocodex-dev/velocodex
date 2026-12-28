@@ -1,0 +1,3 @@
+// Enum tables moved to back/common/tables.velo; this file keeps the
+// historical import name so existing modules keep working.
+import "../../common/tables.velo"

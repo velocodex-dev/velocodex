@@ -1,0 +1,70 @@
+dfn make(n: Int) -> Str:
+    let s = "v" + str(n)
+    return s
+println(make(1))
+println(make(2))
+var keep = make_array(0, make_array(0, 0))
+var j = 0
+while j < 3:
+    let w = [j]
+    push(keep, w)
+    j = j + 1
+println(len(keep))
+println(str(keep[0][0]) + " " + str(keep[1][0]) + " " + str(keep[2][0]))
+var i = 0
+while i < 4:
+    let q = [i, i + 1]
+    println(q[0] + q[1])
+    i = i + 1
+region:
+    let u = [7, 8]
+    println(len(u) + u[1])
+region:
+    let v = [9]
+    println(v[0])
+let big = make_array(10000, 4)
+println(len(big))
+println(big[9999])
+var t = 0
+var k = 0
+while k < 200:
+    let z = [k, k + 1]
+    t = t + len(z)
+    k = k + 1
+println(t)
+
+struct Pair:
+    a: Str
+    b: Str
+
+dfn mkpair(n: Int) -> Pair:
+    let a = "a" + str(n)
+    let b = "b" + str(n)
+    return Pair(a, b)
+
+let x = mkpair(7)
+println(x.a + "/" + x.b)
+let y = mkpair(8)
+println(y.a + "/" + y.b)
+
+enum E:
+    A(Int)
+    B(Str)
+
+dfn mke(n: Int) -> E:
+    if n % 2 == 0:
+        return E.A(n)
+    return E.B("s" + str(n))
+
+let e0 = mke(0)
+let e1 = mke(1)
+match e0:
+    case E.A(v):
+        println("e0 A " + str(v))
+    case E.B(s):
+        println("e0 B " + s)
+match e1:
+    case E.A(v):
+        println("e1 A " + str(v))
+    case E.B(s):
+        println("e1 B " + s)

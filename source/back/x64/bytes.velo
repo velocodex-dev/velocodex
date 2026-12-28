@@ -1,0 +1,107 @@
+// Velocodex self-host: little-endian byte buffer for the machine-code emitter.
+// The PE image writer consumes the resulting [Int] bytes unchanged.
+
+struct Bytes:
+    b: [Int]
+    // cnt is a shared two-cell state: cnt[0] is the logical length
+    // (== len(b) whenever cnt[1] == 0) and cnt[1] is the sink flag.
+    // It must live in an array because Bytes values are copied when
+    // passed to the isa emitters; only the array handles are shared.
+    // During a codegen counting pass cnt[1] == 1: bytes are counted
+    // but never stored, because the whole pass is discarded by
+    // cgRestore and only local-reference counts survive it. bcur()
+    // stays exact, so label positions and fixup offsets computed in
+    // the counting pass match the emission pass byte for byte.
+    cnt: [Int]
+
+dfn newBytes() -> Bytes:
+    return Bytes(make_array(0, 0), make_array(2, 0))
+
+// newBytesCap preallocates capacity for cap bytes: bbyte then stores by
+// index instead of push, whose geometric realloc copies (and page faults
+// on each fresh buffer) cost roughly twice the indexed store at compiler
+// scale. len(b) is capacity, not length -- length is cnt[0] via bcur().
+// Overflow past cap falls back to push, so cap is a hint, never a limit.
+dfn newBytesCap(cap: Int) -> Bytes:
+    return Bytes(make_array(cap, 0), make_array(2, 0))
+
+dfn bcur(x: Bytes) -> Int:
+    return x.cnt[0]
+
+dfn bbyte(x: Bytes, v: Int) -> Unit:
+    if x.cnt[1] != 0:
+        x.cnt[0] = x.cnt[0] + 1
+        return
+    if x.cnt[0] < len(x.b):
+        x.b[x.cnt[0]] = v & 255
+    else:
+        push(x.b, v & 255)
+    x.cnt[0] = x.cnt[0] + 1
+
+dfn bdword(x: Bytes, v: Int) -> Unit:
+    bbyte(x, v)
+    bbyte(x, v >> 8)
+    bbyte(x, v >> 16)
+    bbyte(x, v >> 24)
+
+dfn bqword(x: Bytes, v: Int) -> Unit:
+    bdword(x, v)
+    bdword(x, v >> 32)
+
+// bseq2 and bseq3 append short fixed instruction sequences; the assembler
+// primitives in isa.velo build every longer pattern from them.
+dfn bseq2(x: Bytes, a: Int, b: Int) -> Unit:
+    bbyte(x, a)
+    bbyte(x, b)
+
+dfn bseq3(x: Bytes, a: Int, b: Int, c: Int) -> Unit:
+    bbyte(x, a)
+    bbyte(x, b)
+    bbyte(x, c)
+
+// imgCopy bulk-copies n byte elements src[soff..soff+n) into
+// dst[doff..doff+n) for the image writers (ELF/PE/ARM64), replacing the
+// per-element loops that copied the whole .text/.rodata one byte at a
+// time. Sixteen elements per iteration amortises the loop and bounds
+// overhead (measured ~10.2 -> ~6.9 ms at self-compile scale, 3.1M
+// elements); the tail loop keeps the exact element order, so an
+// out-of-range copy still panics on the same element as the plain loop.
+// dst and src must not overlap (every caller copies between distinct
+// buffers). A raw @memcpy over the element buffers is NOT safe here:
+// the array handle layout differs per host (x64 data pointer at
+// [handle], ARM64 inline data at handle+16, wasm @addr yields a shadow
+// cell) and @platform() cannot tell ARM64 Linux from x64 Linux, so the
+// chunked element copy is the portable bulk form.
+dfn imgCopy(dst: [Int], doff: Int, src: [Int], soff: Int, n: Int) -> Unit:
+    var ci = 0
+    var n16 = n & (0 - 16)
+    while ci < n16:
+        dst[doff + ci] = src[soff + ci]
+        dst[doff + ci + 1] = src[soff + ci + 1]
+        dst[doff + ci + 2] = src[soff + ci + 2]
+        dst[doff + ci + 3] = src[soff + ci + 3]
+        dst[doff + ci + 4] = src[soff + ci + 4]
+        dst[doff + ci + 5] = src[soff + ci + 5]
+        dst[doff + ci + 6] = src[soff + ci + 6]
+        dst[doff + ci + 7] = src[soff + ci + 7]
+        dst[doff + ci + 8] = src[soff + ci + 8]
+        dst[doff + ci + 9] = src[soff + ci + 9]
+        dst[doff + ci + 10] = src[soff + ci + 10]
+        dst[doff + ci + 11] = src[soff + ci + 11]
+        dst[doff + ci + 12] = src[soff + ci + 12]
+        dst[doff + ci + 13] = src[soff + ci + 13]
+        dst[doff + ci + 14] = src[soff + ci + 14]
+        dst[doff + ci + 15] = src[soff + ci + 15]
+        ci = ci + 16
+    while ci < n:
+        dst[doff + ci] = src[soff + ci]
+        ci = ci + 1
+
+// patch writes a 32-bit field after the instruction stream has been emitted.
+dfn patch(x: Bytes, at: Int, v: Int) -> Unit:
+    if x.cnt[1] != 0:
+        return
+    x.b[at] = v & 255
+    x.b[at + 1] = (v >> 8) & 255
+    x.b[at + 2] = (v >> 16) & 255
+    x.b[at + 3] = (v >> 24) & 255

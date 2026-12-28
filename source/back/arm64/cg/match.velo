@@ -1,0 +1,7 @@
+// linux_arm64 match lowering adapter for the portable match builder.
+
+import "../../common/valir.velo"
+import "state.velo"
+
+dfn agMatch(g: AGCg, f: AGFn, id: Int) -> Unit:
+    valMatch(agChanOps(g), agValOps(g, f), g.ast, id)

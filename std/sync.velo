@@ -1,0 +1,133 @@
+// Velocodex standard library: higher-level synchronization (std:sync) on
+// top of the atomics/fence intrinsics (@atomic_add, @cas, @fence,
+// @store_u64, @alloc). It shares std:thread's concurrency contract:
+// cross-thread state lives on the system heap, and managed graphs do not
+// cross threads yet. No callbacks: Velo has no function values, so Once
+// exposes a try/winner protocol instead of once_do.
+
+struct WaitGroup:
+    count: Ptr
+
+struct Once:
+    state: Ptr
+
+struct RwLock:
+    readers: Ptr
+    writers: Ptr
+
+dfn waitgroup_new() -> WaitGroup:
+    var p = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(p, 0)
+    return WaitGroup(p)
+
+dfn waitgroup_add(w: WaitGroup, delta: Int) -> Unit:
+    [unlock-memory-partial]:
+        @atomic_add(w.count, delta)
+    return
+
+dfn waitgroup_done(w: WaitGroup) -> Unit:
+    [unlock-memory-partial]:
+        @atomic_add(w.count, 0 - 1)
+    return
+
+// waitgroup_wait spins until the counter reaches zero.
+dfn waitgroup_wait(w: WaitGroup) -> Unit:
+    var spinning = 1
+    while spinning == 1:
+        var v = 0
+        [unlock-memory-partial]:
+            v = @atomic_add(w.count, 0)
+        if v <= 0:
+            spinning = 0
+        else:
+            @fence()
+    return
+
+dfn once_new() -> Once:
+    var p = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(p, 0)
+    return Once(p)
+
+// once_try returns true for exactly one caller; the winner runs the work
+// and then calls once_end, everyone else polls once_done.
+dfn once_try(o: Once) -> Bool:
+    var won = false
+    [unlock-memory-partial]:
+        won = @cas(o.state, 0, 1)
+    return won
+
+dfn once_end(o: Once) -> Unit:
+    [unlock-memory-partial]:
+        @fence()
+        @store_u64(o.state, 2)
+        @fence()
+    return
+
+dfn once_done(o: Once) -> Bool:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @atomic_add(o.state, 0)
+    return v == 2
+
+dfn rwlock_new() -> RwLock:
+    var r = @alloc(8)
+    var w = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(r, 0)
+        @store_u64(w, 0)
+    return RwLock(r, w)
+
+dfn rwlock_rlock(l: RwLock) -> Unit:
+    var spinning = 1
+    while spinning == 1:
+        var wv = 0
+        [unlock-memory-partial]:
+            wv = @atomic_add(l.writers, 0)
+        if wv == 0:
+            [unlock-memory-partial]:
+                @atomic_add(l.readers, 1)
+            [unlock-memory-partial]:
+                wv = @atomic_add(l.writers, 0)
+            if wv == 0:
+                spinning = 0
+            else:
+                [unlock-memory-partial]:
+                    @atomic_add(l.readers, 0 - 1)
+        if spinning == 1:
+            @fence()
+    return
+
+dfn rwlock_runlock(l: RwLock) -> Unit:
+    [unlock-memory-partial]:
+        @atomic_add(l.readers, 0 - 1)
+    return
+
+dfn rwlock_wlock(l: RwLock) -> Unit:
+    var spinning = 1
+    while spinning == 1:
+        var got = false
+        [unlock-memory-partial]:
+            got = @cas(l.writers, 0, 1)
+        if got:
+            spinning = 0
+        else:
+            @fence()
+    var waiting = 1
+    while waiting == 1:
+        var rv = 0
+        [unlock-memory-partial]:
+            rv = @atomic_add(l.readers, 0)
+        if rv == 0:
+            waiting = 0
+        else:
+            @fence()
+    return
+
+dfn rwlock_wunlock(l: RwLock) -> Unit:
+    [unlock-memory-partial]:
+        @fence()
+        @store_u64(l.writers, 0)
+        @fence()
+    return

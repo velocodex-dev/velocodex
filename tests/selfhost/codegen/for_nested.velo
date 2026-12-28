@@ -1,0 +1,7 @@
+let rows = [1, 2]
+let cols = [10, 20, 30]
+for r in rows:
+    for c in cols:
+        println(r * 100 + c)
+for w in ["ab", "cd"]:
+    println(w + "!")

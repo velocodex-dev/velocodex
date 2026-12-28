@@ -1,0 +1,1095 @@
+// linux_arm64 codegen driver helpers: function/top-level emission, frame
+// setup, panic stubs, fixup resolution, helper stripping, and DFE.
+
+import "state.velo"
+import "types.velo"
+import "../../common/dfe.velo"
+import "../../x64/bytes.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../isa.velo"
+
+dfn agNewFn(ret: Str, isTop: Int, epiLab: Int) -> AGFn:
+    return AGFn(ret, isTop, epiLab, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0 - 1, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0))
+
+// agSubFrame emits the frame-reserve sequence with a patchable 64-bit
+// immediate in x9 (kind 8): movz/movk x9, sub sp via x10 (SUB shifted-reg
+// cannot name SP, so sp flows through add-imm moves). Fixed 7 words, so
+// frames of any size work (previously capped at 4080 by SUB imm12).
+dfn agSubFrame(g: AGCg) -> Unit:
+    bdword(g.code, 0xD2800009)
+    bdword(g.code, 0xF2A00009)
+    bdword(g.code, 0xF2C00009)
+    bdword(g.code, 0xF2E00009)
+    aAddImm(g.code, 10, 31, 0)
+    aSubReg(g.code, 10, 10, 9)
+    aAddImm(g.code, 31, 10, 0)
+
+dfn agFrame(g: AGCg, f: AGFn) -> Int:
+    var fr = (f.maxloc * 8 + 15) & -16
+    if f.subAt >= 0:
+        agPat(g, f.subAt, 0, 8, fr, 0)
+    if f.chkAt >= 0:
+        agPat(g, f.chkAt, 0, 8, fr + 16 + 1024, 0)
+    return fr
+
+// Stack-overflow guard (mirrors x64 r15): x28 holds the lowest sp a
+// user frame may reach in the current execution context. x28 is
+// callee-saved in AAPCS64 (extern code preserves it), the task switch
+// snapshots it per fiber (struct +72, spawn plants stackbase+32 KiB),
+// and OS threads own their registers (thread child plants its limit).
+// Runtime helpers must not clobber x28. The check runs before the
+// fp/lr push: sp - (frame + 16 + slack) must stay at or above x28;
+// the slack covers call-site pushes inside the body. x9/x10 scratch,
+// argument registers untouched. The imm64 is patched by agFrame.
+dfn agStackCheck(g: AGCg, f: AGFn) -> Unit:
+    f.chkAt = bcur(g.code)
+    bdword(g.code, 0xD2800009)
+    bdword(g.code, 0xF2A00009)
+    bdword(g.code, 0xF2C00009)
+    bdword(g.code, 0xF2E00009)
+    aAddImm(g.code, 10, 31, 0)
+    aSubReg(g.code, 10, 10, 9)
+    aCmpReg(g.code, 10, 28)
+    var lok = agLab(g)
+    agEmitBcond(g, g.code, 2, lok)
+    agEmitBl(g, g.code, g.rtPanicStack)
+    agSet(g, lok)
+    return
+
+// Plant the main-thread stack limit in x28 at entry (sp is still the
+// initial stack pointer): prlimit64(RLIMIT_STACK) so the guard tracks
+// the real ulimit, clamped to [256 KiB, 256 MiB], limit 128 KiB above
+// the true stack bottom for the panic path and runtime helpers.
+dfn agStackLimitInit(g: AGCg) -> Unit:
+    var x = g.code
+    // Record the initial stack pointer before anything moves sp: the
+    // process runtime derives envp from it ([sp]=argc, argv, NULL, envp)
+    // so spawned children inherit the environment like PE CreateProcessA.
+    agAddrGlob(g, 9, g.heapIdx - TK_NCELL + TKC_INITSP)
+    aAddImm(x, 10, 31, 0)
+    aStrImm(x, 10, 9, 0)
+    aSubImm(x, 31, 31, 16)
+    aMovImm(x, 0, 0)
+    aMovImm(x, 1, 3)
+    aMovImm(x, 2, 0)
+    aAddImm(x, 3, 31, 0)
+    aMovImm(x, 8, 261)
+    aSvc(x)
+    aLdrImm(x, 28, 31, 0)
+    aAddImm(x, 31, 31, 16)
+    aMovImm(x, 9, 268435456)
+    aCmpReg(x, 28, 9)
+    var lok1 = agLab(g)
+    agEmitBcond(g, x, 9, lok1)
+    aMovReg(x, 28, 9)
+    agSet(g, lok1)
+    aMovImm(x, 9, 262144)
+    aCmpReg(x, 28, 9)
+    var lok2 = agLab(g)
+    agEmitBcond(g, x, 2, lok2)
+    aMovReg(x, 28, 9)
+    agSet(g, lok2)
+    aMovImm(x, 10, 131072)
+    aAddImm(x, 9, 31, 0)
+    aAddReg(x, 9, 9, 10)
+    aSubReg(x, 28, 9, 28)
+    return
+
+// ---- inline compaction of managed returns -------------------------------
+
+// agTmpSlot reserves a hidden frame slot for the compaction emitters. Slots
+// are allocated during code generation; agFrame() runs after the body and
+// compaction code so the patched frame covers every temp.
+dfn agTmpSlot(f: AGFn) -> Int:
+    f.nloc = f.nloc + 1
+    if f.nloc > f.maxloc:
+        f.maxloc = f.nloc
+    return f.nloc
+
+dfn agCpConstSlot(g: AGCg, f: AGFn, val: Int) -> Int:
+    var s = agTmpSlot(f)
+    aMovImm(g.code, 0, val)
+    agStSlot(g, 0, s)
+    return s
+
+// agCpCopyTo copies size bytes from src to a fresh block from rtBump and
+// returns the destination in x0. Going through rtBump keeps the heap limit
+// check and lazy mprotect commits: a direct heapIdx bump crossed into an
+// uncommitted page when a compaction copy landed at a page boundary.
+dfn agCpCopyTo(g: AGCg, f: AGFn, srcSlot: Int, sizeSlot: Int, dstSlot: Int) -> Unit:
+    agLdSlot(g, 0, sizeSlot)
+    agEmitBl(g, g.code, g.rtBump)
+    agStSlot(g, 0, dstSlot)
+    agLdSlot(g, 1, srcSlot)
+    agLdSlot(g, 2, sizeSlot)
+    agLdSlot(g, 11, dstSlot)
+    var ltop = agLab(g)
+    var ldone = agLabSet(g, ltop)
+    agEmitCbz(g, g.code, 2, ldone)
+    aLdrbImm(g.code, 4, 1, 0)
+    aStrbImm(g.code, 4, 11, 0)
+    aAddImm(g.code, 1, 1, 1)
+    aAddImm(g.code, 11, 11, 1)
+    aSubImm(g.code, 2, 2, 1)
+    agEmitB(g, g.code, ltop)
+    agSet(g, ldone)
+    agLdSlot(g, 0, dstSlot)
+
+dfn agCpLoadWord(g: AGCg, f: AGFn, baseSlot: Int, off: Int, rd: Int) -> Unit:
+    agLdSlot(g, 9, baseSlot)
+    if off <= 4080:
+        aLdrImm(g.code, rd, 9, off)
+    else:
+        aMovImm(g.code, 10, off)
+        aAddReg(g.code, 9, 9, 10)
+        aLdrImm(g.code, rd, 9, 0)
+
+dfn agCpStoreWord(g: AGCg, f: AGFn, baseSlot: Int, off: Int, rs: Int) -> Unit:
+    agLdSlot(g, 9, baseSlot)
+    if off <= 4080:
+        aStrImm(g.code, rs, 9, off)
+    else:
+        aMovImm(g.code, 10, off)
+        aAddReg(g.code, 9, 9, 10)
+        aStrImm(g.code, rs, 9, 0)
+
+dfn agCompactStr(g: AGCg, f: AGFn, h: Int) -> Unit:
+    // Str block: [hdr:8][len:8][bytes...] with the handle at the len
+    // word. Copy hdr+len+9 bytes rounded to 8 (at least one NUL byte
+    // past the payload) so every allocator's trailing byte is
+    // preserved while the abandoned padding stays reclaimable. The
+    // copy's header is zeroed: a compacted return is a transfer, so
+    // the growable marker never survives compaction (mirrors x64).
+    agLdSlot(g, 9, h)
+    aLdrImm(g.code, 0, 9, 0)
+    aAddImm(g.code, 0, 0, 24)
+    aMovImm(g.code, 9, -8)
+    aAndReg(g.code, 0, 0, 9)
+    var sizeSlot = agTmpSlot(f)
+    agStSlot(g, 0, sizeSlot)
+    var srcSlot = agTmpSlot(f)
+    agLdSlot(g, 0, h)
+    aSubImm(g.code, 0, 0, 8)
+    agStSlot(g, 0, srcSlot)
+    var dstSlot = agTmpSlot(f)
+    agCpCopyTo(g, f, srcSlot, sizeSlot, dstSlot)
+    aStrImm(g.code, 31, 0, 0)
+    aAddImm(g.code, 0, 0, 8)
+
+dfn agCompactRecord(g: AGCg, f: AGFn, h: Int, frSlot: Int, fields: [Str], et: Str, isArray: Int) -> Unit:
+    // ARM64 record box: [len:8][cap:8][data:8]. Array element blocks are in
+    // the checkpoint-tracked rtBumpBuf allocator (48-byte block header);
+    // struct/tuple/enum/closure record data blocks
+    // remain in the arena before the box and are copied down. The data block
+    // is copied first in down mode so a box copy can never overwrite an
+    // unread data source.
+    var sz24 = agCpConstSlot(g, f, 24)
+    var dSlot = agTmpSlot(f)
+    var capSlot = agTmpSlot(f)
+    var ndSlot = agTmpSlot(f)
+    var newBoxSlot = agTmpSlot(f)
+    var dszSlot = agTmpSlot(f)
+    agCpLoadWord(g, f, h, 16, 0)
+    agStSlot(g, 0, dSlot)
+    agCpLoadWord(g, f, h, 8, 0)
+    agStSlot(g, 0, capSlot)
+    agLdSlot(g, 0, dSlot)
+    agStSlot(g, 0, ndSlot)
+    var lNoData = agLab(g)
+    agLdSlot(g, 0, capSlot)
+    agEmitCbz(g, g.code, 0, lNoData)
+    agLdSlot(g, 0, dSlot)
+    agEmitCbz(g, g.code, 0, lNoData)
+    agLdSlot(g, 10, frSlot)
+    aCmpReg(g.code, 0, 10)
+    agEmitBcond(g, g.code, 11, lNoData)
+    agLdSlot(g, 9, h)
+    aCmpReg(g.code, 0, 9)
+    agEmitBcond(g, g.code, 10, lNoData)
+    agLdSlot(g, 0, capSlot)
+    aLslImm(g.code, 0, 0, 3)
+    agStSlot(g, 0, dszSlot)
+    agCpCopyTo(g, f, dSlot, dszSlot, ndSlot)
+    agSet(g, lNoData)
+    agCpCopyTo(g, f, h, sz24, newBoxSlot)
+    agLdSlot(g, 0, ndSlot)
+    agLdSlot(g, 9, newBoxSlot)
+    aStrImm(g.code, 0, 9, 16)
+    if isArray != 0:
+        // Array element blocks live in the buffer allocator; point the owner
+        // at the compacted box and mark it promoted for this frame's restore.
+        aLdrImm(g.code, 10, 9, 16)
+        var lNoOwn = agLab(g)
+        agEmitCbz(g, g.code, 10, lNoOwn)
+        aSubImm(g.code, 11, 10, 24)
+        aAddImm(g.code, 12, 9, 1)
+        aStrImm(g.code, 12, 11, 0)
+        agSet(g, lNoOwn)
+    if isArray != 0:
+        if agManagedTy(g, et):
+            var lenSlot = agTmpSlot(f)
+            var idxSlot = agTmpSlot(f)
+            agCpLoadWord(g, f, newBoxSlot, 0, 0)
+            agStSlot(g, 0, lenSlot)
+            aMovImm(g.code, 0, 0)
+            agStSlot(g, 0, idxSlot)
+            var ltop = agLab(g)
+            var lend = agLabSet(g, ltop)
+            agLdSlot(g, 0, idxSlot)
+            agLdSlot(g, 9, lenSlot)
+            aCmpReg(g.code, 0, 9)
+            agEmitBcond(g, g.code, 10, lend)
+            agLdSlot(g, 10, idxSlot)
+            aLslImm(g.code, 10, 10, 3)
+            agLdSlot(g, 9, ndSlot)
+            aAddReg(g.code, 9, 9, 10)
+            aLdrImm(g.code, 0, 9, 0)
+            agCompactValue(g, f, et, frSlot)
+            agLdSlot(g, 10, idxSlot)
+            aLslImm(g.code, 10, 10, 3)
+            agLdSlot(g, 9, ndSlot)
+            aAddReg(g.code, 9, 9, 10)
+            aStrImm(g.code, 0, 9, 0)
+            agLdSlot(g, 0, idxSlot)
+            aAddImm(g.code, 0, 0, 1)
+            agStSlot(g, 0, idxSlot)
+            agEmitB(g, g.code, ltop)
+            agSet(g, lend)
+    else:
+        var fi = 0
+        while fi < len(fields):
+            if agManagedTy(g, fields[fi]):
+                var off = fi * 8
+                agCpLoadWord(g, f, ndSlot, off, 0)
+                agCompactValue(g, f, fields[fi], frSlot)
+                agCpStoreWord(g, f, ndSlot, off, 0)
+            fi = fi + 1
+    agLdSlot(g, 0, newBoxSlot)
+
+dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int) -> Unit:
+    // Relocate x0 when it is an arena handle at or above this frame's
+    // checkpoint. Non-fresh handles (parameters, rodata literals, older
+    // allocations) pass through untouched.
+    if not agManagedTy(g, ty):
+        return
+    var hSlot = agTmpSlot(f)
+    agStSlot(g, 0, hSlot)
+    var lkeep = agLab(g)
+    var ldone = agLab(g)
+    agEmitCbz(g, g.code, 0, lkeep)
+    agLdSlot(g, 10, frSlot)
+    // A watermark of 0 means the heap did not exist at frame entry, so
+    // every arena handle is fresh and must compact/promote; skipping
+    // compaction here left returned array buffers unpromoted for the
+    // frame rollback to free (the skip-args entry exposed this).
+    aCmpReg(g.code, 0, 10)
+    agEmitBcond(g, g.code, 11, lkeep)
+    if ty == "Str":
+        agCompactStr(g, f, hSlot)
+    else:
+        if agIsArr(ty):
+            agCompactRecord(g, f, hSlot, frSlot, make_array(0, ""), agElemType(ty), 1)
+        else:
+            if isTuple(ty):
+                var tfields = make_array(0, "")
+                var ti = 0
+                while ti < len(tupleTyParts(ty)):
+                    push(tfields, tupleTyParts(ty)[ti])
+                    ti = ti + 1
+                agCompactRecord(g, f, hSlot, frSlot, tfields, "", 0)
+            else:
+                var sx = stFind(g.st, ty)
+                if sx >= 0:
+                    var sfields = make_array(0, "")
+                    var si = 0
+                    while si < g.st.sc[sx]:
+                        push(sfields, stFieldTy(g.st, sx, si))
+                        si = si + 1
+                    agCompactRecord(g, f, hSlot, frSlot, sfields, "", 0)
+                else:
+                    agLdSlot(g, 0, hSlot)
+    agEmitB(g, g.code, ldone)
+    agSet(g, lkeep)
+    agLdSlot(g, 0, hSlot)
+    agSet(g, ldone)
+
+dfn agScalarOnlyTy(g: AGCg, ty: Str) -> Bool:
+    if agManagedTy(g, ty):
+        return false
+    if agArenaPtrTy(g, ty, 0):
+        return false
+    return true
+
+// agDownOk mirrors the x64 down-copy gate: only leaf values that own no
+// nested arena handles may be copied to the frame watermark. Composites
+// with managed fields use the safe up-copy (valid result, frame retained).
+dfn agDownOk(g: AGCg, ty: Str) -> Bool:
+    if ty == "Str":
+        return true
+    if agIsArr(ty):
+        var et = agElemType(ty)
+        if et == "Int" or et == "Bool" or et == "Float":
+            return true
+        return false
+    if isTuple(ty):
+        var ti = 0
+        while ti < len(tupleTyParts(ty)):
+            if not agScalarOnlyTy(g, tupleTyParts(ty)[ti]):
+                return false
+            ti = ti + 1
+        return true
+    var sx = stFind(g.st, ty)
+    if sx >= 0:
+        var si = 0
+        while si < g.st.sc[sx]:
+            if not agScalarOnlyTy(g, stFieldTy(g.st, sx, si)):
+                return false
+            si = si + 1
+        return true
+    return false
+
+// Per-function panic trampolines: kind1/kind2 branches reach only +-1MB
+// (imm19), but the rtPanic* helpers sit at the end of a >1MB text once
+// every backend fn is emitted, so user-code panic branches overflow
+// silently. Each fn/top gets local stubs (plain B, imm26) to the real
+// helpers; short branches target the stubs instead.
+dfn agPanicLabs(g: AGCg, f: AGFn) -> Unit:
+    f.pnDiv = agLab(g)
+    f.pnIdx = agLab(g)
+    f.pnPop = agLab(g)
+    f.pnOom = agLab(g)
+    f.pnNull = agLab(g)
+    f.pnFree = agLab(g)
+
+dfn agPanicStubs(g: AGCg, f: AGFn) -> Unit:
+    agSet(g, f.pnDiv)
+    agEmitB(g, g.code, g.rtPanicDiv)
+    agSet(g, f.pnIdx)
+    agEmitB(g, g.code, g.rtPanicIdx)
+    agSet(g, f.pnPop)
+    agEmitB(g, g.code, g.rtPanicPop)
+    agSet(g, f.pnOom)
+    agEmitB(g, g.code, g.rtPanicOom)
+    agSet(g, f.pnNull)
+    agEmitB(g, g.code, g.rtPanicNull)
+    agSet(g, f.pnFree)
+    agEmitB(g, g.code, g.rtPanicFree)
+    // Per-site trampolines: bl (not b) so the panic stub's saved x30
+    // is the return address recorded here with the check's own line.
+    var pi = 0
+    while pi < len(f.pnStubLab):
+        agSet(g, f.pnStubLab[pi])
+        var at = aBl(g.code)
+        agPat(g, at, f.pnStubTgt[pi], 0, 0, 0)
+        pnRecord(g.pn, g.diag, at + 4, f.pnStubLine[pi])
+        pi = pi + 1
+
+dfn agEmitFn(g: AGCg, idx: Int) -> Unit:
+    if g.fail != 0:
+        return
+    g.curFn = idx
+    g.pnFnLine = g.ast.nl[g.fnBody[idx] - 1]
+    push(g.srcOff, bcur(g.code))
+    push(g.srcLine, g.pnFnLine)
+    push(g.srcCol, 1)
+    var f = agNewFn(g.fnRet[idx], 0, agLab(g))
+    agPanicLabs(g, f)
+    var lamNode = 0
+    if agIsLamName(g.fnName[idx]):
+        lamNode = agLamNodeId(g.fnName[idx])
+    // Float promotion decision (pre-scan; see types.velo). The live
+    // slot->register mapping is shared with AGCg for agLdSlot/agStSlot.
+    var pscan = agPromScanFn(g, idx, lamNode)
+    f.promName = agPromPick(pscan)
+    f.gpromName = agPromPickGp(pscan)
+    if len(f.gpromName) > 0:
+        g.anyGpProm = 1
+    g.promSlot = f.promSlot
+    g.promReg = f.promReg
+    g.gpromSlot = f.gpromSlot
+    g.gpromReg = f.gpromReg
+    agSet(g, g.fnLab[idx])
+    agStackCheck(g, f)
+    agPushFrame(g)
+    f.subAt = bcur(g.code)
+    agSubFrame(g)
+    // Reserve the promoted-register save area first so its slot numbers
+    // are stable, then save the caller's d8.. before captures/params
+    // (which may themselves be promoted) overwrite them.
+    var pk = 0
+    while pk < len(f.promName):
+        push(f.promSave, agDeclare(g, f, "", "Int"))
+        pk = pk + 1
+    var gk = 0
+    while gk < len(f.gpromName):
+        push(f.gpromSave, agDeclare(g, f, "", "Int"))
+        gk = gk + 1
+    agPromSave(g, f)
+    if lamNode > 0:
+        // Closure body: x0 carries the hidden record handle. Store it and
+        // load each captured value from data[i+1] into a local slot before
+        // binding the declared parameters at shifted ABI positions.
+        var envSlot = agDeclare(g, f, "@env", "Ptr")
+        agStSlot(g, 0, envSlot)
+        var capE = g.ast.nd[lamNode - 1]
+        var capI = 0
+        while capE != 0:
+            var capIdx = capE - 1
+            var capSlot = agDeclare(g, f, g.ast.capName[capIdx], g.ast.capTy[capIdx])
+            agLdSlot(g, 0, envSlot)
+            agRawLoadTop(g, (capI + 1) * 8)
+            agStSlot(g, 0, capSlot)
+            capI = capI + 1
+            capE = g.ast.capNext[capIdx]
+    var pr = g.fnPar[idx]
+    var ai = 0
+    while pr != 0:
+        var pt2 = g.ast.nt[pr - 1]
+        if pt2 == "":
+            pt2 = "Int"
+        var slot = agDeclare(g, f, g.ast.nx[pr - 1], pt2)
+        var abi = ai
+        if lamNode > 0:
+            abi = ai + 1
+        // The ninth argument onward arrives on the stack, pushed sixteen bytes
+        // per slot above the saved fp/lr: [x29+16] is the ninth argument,
+        // [x29+32] the tenth, and so on (the caller's aPush16 slots).
+        if abi < 8:
+            agStSlot(g, abi, slot)
+        else:
+            var stOff = 16 + 16 * (abi - 8)
+            if stOff <= 32760:
+                aLdrImm(g.code, 0, 29, stOff)
+            else:
+                aMovImm(g.code, 9, stOff)
+                aAddReg(g.code, 9, 29, 9)
+                aLdrImm(g.code, 0, 9, 0)
+            agStSlot(g, 0, slot)
+        ai = ai + 1
+        pr = g.ast.nn[pr - 1]
+    var frSlot = 0
+    var frRetTy = ""
+    if agFrameOk(g, idx):
+        frSlot = agCpSlot(g, f)
+        if agManagedTy(g, g.fnRet[idx]):
+            frRetTy = g.fnRet[idx]
+        agCpSave(g, frSlot)
+        // Match x64's --mem=region proof: only a scalar-returning frame
+        // fully rewinds; compacted managed returns keep their result.
+        if frRetTy == "":
+            f.frameCp = 1
+    agBlock(g, f, g.fnBody[idx])
+    agSet(g, f.epiLab)
+    if frSlot > 0:
+        if frRetTy != "":
+            if agDownOk(g, frRetTy):
+                // Skip the watermark store when the saved cursor is 0
+                // (heap initialized inside this frame; see agCpRestore).
+                agLdSlot(g, 9, frSlot)
+                var lNoDown = agLab(g)
+                agEmitCbz(g, g.code, 9, lNoDown)
+                agAddrGlob(g, 10, g.heapIdx)
+                aStrImm(g.code, 9, 10, 0)
+                agSet(g, lNoDown)
+            agCompactValue(g, f, frRetTy, frSlot)
+            agAddrGlob(g, 9, g.heapIdx)
+            aLdrImm(g.code, 9, 9, 0)
+            agStSlot(g, 9, frSlot)
+        agCpRestore(g, frSlot)
+    agPromRestore(g, f)
+    agFrame(g, f)
+    agLeaveFrame(g)
+    agPanicStubs(g, f)
+    g.promSlot = make_array(0, 0)
+    g.promReg = make_array(0, 0)
+    g.gpromSlot = make_array(0, 0)
+    g.gpromReg = make_array(0, 0)
+
+dfn agEmitArgsBuild(g: AGCg) -> Unit:
+    // Build args() from the Linux initial stack ([sp]=argc, argv at sp+8):
+    // user arguments argv[1..argc) become fresh Str objects in a [Str]
+    // handle stored in globals slot heapIdx+1. Runs before any frame or
+    // push touches the stack, so [sp] still points at argc.
+    aLdrImm(g.code, 19, 31, 0)
+    aSubImm(g.code, 19, 19, 1)
+    aCmpImm(g.code, 19, 0)
+    var larc = agLab(g)
+    agEmitBcond(g, g.code, 10, larc)
+    aMovImm(g.code, 19, 0)
+    agSet(g, larc)
+    aMovReg(g.code, 0, 19)
+    aMovImm(g.code, 1, 0)
+    agEmitBl(g, g.code, g.rtMakeArr)
+    aMovReg(g.code, 20, 0)
+    aLdrImm(g.code, 22, 20, 16)
+    aMovImm(g.code, 21, 0)
+    var lalp = agLab(g)
+    var lald = agLabSet(g, lalp)
+    aCmpReg(g.code, 21, 19)
+    agEmitBcond(g, g.code, 10, lald)
+    aLslImm(g.code, 0, 21, 3)
+    aAddImm(g.code, 0, 0, 16)
+    aAddImm(g.code, 9, 31, 0)
+    aAddReg(g.code, 9, 9, 0)
+    aMovReg(g.code, 0, 9)
+    aLdrImm(g.code, 0, 0, 0)
+    aMovReg(g.code, 24, 0)
+    aMovReg(g.code, 2, 0)
+    aMovImm(g.code, 1, 0)
+    var lscn = agLab(g)
+    var lscd = agLabSet(g, lscn)
+    aLdrbImm(g.code, 3, 2, 0)
+    agEmitCbz(g, g.code, 3, lscd)
+    aAddImm(g.code, 2, 2, 1)
+    aAddImm(g.code, 1, 1, 1)
+    agEmitB(g, g.code, lscn)
+    agSet(g, lscd)
+    aMovReg(g.code, 25, 1)
+    aAddImm(g.code, 0, 1, 15)
+    aMovImm(g.code, 3, -8)
+    aAndReg(g.code, 0, 0, 3)
+    aAddImm(g.code, 0, 0, 16)
+    agEmitBl(g, g.code, g.rtBump)
+    aMovReg(g.code, 23, 0)
+    aStrImm(g.code, 31, 23, 0)
+    aAddImm(g.code, 23, 23, 8)
+    aStrImm(g.code, 25, 23, 0)
+    aMovReg(g.code, 2, 24)
+    aMovReg(g.code, 26, 23)
+    aAddImm(g.code, 26, 26, 8)
+    aMovReg(g.code, 27, 25)
+    var lcpy = agLab(g)
+    var lcpyd = agLabSet(g, lcpy)
+    agEmitCbz(g, g.code, 27, lcpyd)
+    aLdrbImm(g.code, 5, 2, 0)
+    aStrbImm(g.code, 5, 26, 0)
+    aAddImm(g.code, 2, 2, 1)
+    aAddImm(g.code, 26, 26, 1)
+    aSubImm(g.code, 27, 27, 1)
+    agEmitB(g, g.code, lcpy)
+    agSet(g, lcpyd)
+    aLslImm(g.code, 0, 21, 3)
+    aAddReg(g.code, 0, 22, 0)
+    aStrImm(g.code, 23, 0, 0)
+    aAddImm(g.code, 21, 21, 1)
+    agEmitB(g, g.code, lalp)
+    agSet(g, lald)
+    agAddrGlob(g, 0, g.heapIdx + 1)
+    aStrImm(g.code, 20, 0, 0)
+
+dfn agEmitTop(g: AGCg) -> Unit:
+    if g.fail != 0:
+        return
+    g.curFn = 0 - 1
+    g.pnFnLine = 0
+    push(g.srcOff, bcur(g.code))
+    push(g.srcLine, 0)
+    push(g.srcCol, 0)
+    var f = agNewFn("Unit", 1, 0)
+    agPanicLabs(g, f)
+    // Top level promotes Float locals too (nested-block declarations);
+    // it never returns, so there is no save/restore, and callees that
+    // use d8-d15 save/restore them themselves.
+    var pscan = agPromScanTop(g)
+    f.promName = agPromPick(pscan)
+    f.gpromName = agPromPickGp(pscan)
+    if len(f.gpromName) > 0:
+        g.anyGpProm = 1
+    g.promSlot = f.promSlot
+    g.promReg = f.promReg
+    g.gpromSlot = f.gpromSlot
+    g.gpromReg = f.gpromReg
+    agSet(g, g.startLab)
+    agStackLimitInit(g)
+    if g.usesArgs != 0:
+        agEmitArgsBuild(g)
+    agStackCheck(g, f)
+    aAddImm(g.code, 29, 31, 0)
+    f.subAt = bcur(g.code)
+    agSubFrame(g)
+    push(g.clScopes, make_array(0, 0))
+    var id = g.ast.ihead
+    while id != 0:
+        var tag = g.ast.ntag[id - 1]
+        if tag != N_FN and tag != N_CONST and tag != N_STRUCT and tag != N_ENUM and tag != N_EXTERN:
+            agStmt(g, f, id)
+            if g.fail != 0:
+                return
+        id = g.ast.nn[id - 1]
+    agCleanupsFrom(g, f, len(g.clScopes) - 1)
+    pop(g.clScopes)
+    agFrame(g, f)
+    aMovImm(g.code, 0, 0)
+    agEmitB(g, g.code, g.rtExit)
+    agPanicStubs(g, f)
+    g.promSlot = make_array(0, 0)
+    g.promReg = make_array(0, 0)
+    g.gpromSlot = make_array(0, 0)
+    g.gpromReg = make_array(0, 0)
+
+dfn agU32At(g: AGCg, at: Int) -> Int:
+    return g.code.b[at] | (g.code.b[at + 1] << 8) | (g.code.b[at + 2] << 16) | (g.code.b[at + 3] << 24)
+
+dfn agPutU32(g: AGCg, at: Int, w: Int) -> Unit:
+    g.code.b[at] = w & 255
+    g.code.b[at + 1] = (w >> 8) & 255
+    g.code.b[at + 2] = (w >> 16) & 255
+    g.code.b[at + 3] = (w >> 24) & 255
+
+dfn agAlignUp(v: Int, a: Int) -> Int:
+    return (v + a - 1) & (0 - a)
+
+// agExtCount counts the extern (FFI) functions registered for this program.
+dfn agExtCount(g: AGCg) -> Int:
+    var n = 0
+    var i = 0
+    while i < len(g.fnExt):
+        if g.fnExt[i] > 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+// agInterpPath picks the aarch64 dynamic loader path: the --interp override
+// first, then the musl/glibc loader present on the build host, glibc default.
+dfn agInterpPath(ovr: Str) -> Str:
+    if len(ovr) > 0:
+        return ovr
+    if file_exists("/lib/ld-musl-aarch64.so.1"):
+        return "/lib/ld-musl-aarch64.so.1"
+    if file_exists("/lib/ld-linux-aarch64.so.1"):
+        return "/lib/ld-linux-aarch64.so.1"
+    return "/lib/ld-linux-aarch64.so.1"
+
+dfn agStrHas(s: Str, sub: Str) -> Bool:
+    var i = 0
+    while i + len(sub) <= len(s):
+        if slice(s, i, i + len(sub)) == sub:
+            return true
+        i = i + 1
+    return false
+
+// agAstUsesDyn reports whether the program calls @dlopen or @dlsym (the
+// bridge wrapper path), forcing a dynamic ELF even without extern blocks.
+dfn agAstUsesDyn(a: Ast) -> Int:
+    var i = 1
+    while i <= a.nnode:
+        if a.ntag[i - 1] == N_INTRINSIC:
+            var nm = a.nx[i - 1]
+            if nm == "dlopen" or nm == "dlsym":
+                return 1
+        i = i + 1
+    return 0
+
+// agDynLibList lists the DT_NEEDED libraries in emission order: the extern
+// block libraries (deduped) followed by the libc/libdl provider for
+// dlopen/dlsym, chosen by whether the interp path names musl.
+dfn agDynLibList(g: AGCg) -> [Str]:
+    var libs = make_array(0, "")
+    var i = 0
+    while i < len(g.fnExt):
+        if g.fnExt[i] > 0:
+            var ln = g.fnLib[i]
+            var have = false
+            var j = 0
+            while j < len(libs):
+                if libs[j] == ln:
+                    have = true
+                j = j + 1
+            if not have:
+                push(libs, ln)
+        i = i + 1
+    if agAstUsesDyn(g.ast) != 0:
+        var interp = agInterpPath(g.interp)
+        if agStrHas(interp, "musl"):
+            push(libs, "libc.musl-aarch64.so.1")
+        else:
+            push(libs, "libc.so.6")
+            push(libs, "libdl.so.2")
+    return libs
+
+// agDynMeta lays out the dynamic-linking payload emitted after .rodata for
+// extern FFI and dlopen/dlsym: [dynMode, payloadLen, dstrOff, hashOff,
+// symOff, relaOff, dynOff, interpRel, dstrLen, extCount, hasDyn, nsymTot].
+// Offsets are relative to the payload base; agWriteElf adds the file offset.
+// Both agResolve and the image writer call this so the globals VA and the
+// relocation offsets agree.
+dfn agDynMeta(g: AGCg) -> [Int]:
+    var meta = make_array(12, 0)
+    var extCount = agExtCount(g)
+    var hasDyn = agAstUsesDyn(g.ast)
+    if extCount == 0 and hasDyn == 0:
+        return meta
+    var nsymTot = extCount + hasDyn * 2
+    var symLenTot = 0
+    var i = 0
+    while i < len(g.fnExt):
+        if g.fnExt[i] > 0:
+            symLenTot = symLenTot + len(g.fnName[i]) + 1
+        i = i + 1
+    if hasDyn != 0:
+        symLenTot = symLenTot + 6 + 1 + 5 + 1
+    var libs = agDynLibList(g)
+    var dstrLen = 1
+    i = 0
+    while i < len(libs):
+        dstrLen = dstrLen + len(libs[i]) + 1
+        i = i + 1
+    dstrLen = dstrLen + symLenTot
+    var nsym = 1 + nsymTot
+    var hashSize = 8 + 64 + 4 * nsym
+    var symSize = 24 * nsym
+    var relaSize = 24 * nsymTot
+    var nDyn = len(libs) + 11
+    var dynSize = 16 * nDyn
+    var dstrOff = 0
+    var hashOff = agAlignUp(dstrLen, 8)
+    var symOff = agAlignUp(hashOff + hashSize, 8)
+    var relaOff = agAlignUp(symOff + symSize, 8)
+    var dynOff = agAlignUp(relaOff + relaSize, 8)
+    var interpRel = agAlignUp(dynOff + dynSize, 8)
+    var interp = agInterpPath(g.interp)
+    var total = interpRel + len(interp) + 1
+    meta[0] = 1
+    meta[1] = total
+    meta[2] = dstrOff
+    meta[3] = hashOff
+    meta[4] = symOff
+    meta[5] = relaOff
+    meta[6] = dynOff
+    meta[7] = interpRel
+    meta[8] = dstrLen
+    meta[9] = extCount
+    meta[10] = hasDyn
+    meta[11] = nsymTot
+    return meta
+
+// agTextRva is the file offset (and RVA) where .text starts: right
+// after the ELF header and program headers (2 static, 4 dynamic),
+// in the same first page, like the x64 ELF writer. The old layout
+// wasted the whole first page, making hello 12288 B where x64 is
+// 4096 B.
+dfn agTextRva(g: AGCg) -> Int:
+    if agDynMeta(g)[0] > 0:
+        return 288
+    return 176
+
+dfn agResolve(g: AGCg) -> Unit:
+    var dynMeta = agDynMeta(g)
+    var hdrSize = 176
+    if dynMeta[0] > 0:
+        hdrSize = 288
+    var codeVa = 4194304 + hdrSize
+    var roVa = codeVa + agAlignUp(bcur(g.code), 8)
+    var seg1Size = hdrSize + agAlignUp(bcur(g.code), 8) + bcur(g.ro)
+    if dynMeta[0] > 0:
+        seg1Size = agAlignUp(seg1Size, 8) + dynMeta[1]
+    var seg2Off = agAlignUp(seg1Size, 4096)
+    var globVa = 4194304 + seg2Off
+    var i = 0
+    while i < len(g.patAt):
+        var at = g.patAt[i]
+        var kind = g.patKind[i]
+        var w = agU32At(g, at)
+        if kind == 0:
+            var tgt = g.labPos[g.patLab[i] - 1]
+            var imm = (tgt - at) >> 2
+            agPutU32(g, at, (w & 0xFC000000) | (imm & 67108863))
+        if kind == 1:
+            var tgt1 = g.labPos[g.patLab[i] - 1]
+            var imm1 = (tgt1 - at) >> 2
+            if imm1 < -262144 or imm1 > 262143:
+                agErr(g, "codegen: ARM64 Bcond branch overflow at code offset " + str(at) + " (target " + str(tgt1) + ")", 0)
+            agPutU32(g, at, (w & 0xFF00001F) | ((imm1 & 524287) << 5))
+        if kind == 2:
+            var tgt2 = g.labPos[g.patLab[i] - 1]
+            var imm2 = (tgt2 - at) >> 2
+            if imm2 < -262144 or imm2 > 262143:
+                agErr(g, "codegen: ARM64 CBZ branch overflow at code offset " + str(at) + " (target " + str(tgt2) + ")", 0)
+            agPutU32(g, at, (w & 0xFF00001F) | ((imm2 & 524287) << 5))
+        if kind == 3 or kind == 4 or kind == 5:
+            var tv = roVa + g.patVal[i]
+            if kind == 4:
+                tv = globVa + g.patVal[i] * 8
+            if kind == 5:
+                tv = codeVa + g.labPos[g.patLab[i] - 1]
+            var insnVa = codeVa + at
+            var diff = (tv - (insnVa & -4096)) >> 12
+            var d21 = diff & 2097151
+            agPutU32(g, at, (w & 0x9F00001F) | ((d21 & 3) << 29) | (((d21 >> 2) & 524287) << 5))
+            var aw = agU32At(g, g.patVal2[i])
+            agPutU32(g, g.patVal2[i], (aw & -4190209) | ((tv & 4095) << 10))
+        if kind == 9:
+            // FP constant pool: adrp xN,page + ldr [xN,#pageoff]; the
+            // pool offset is 8-aligned so the scaled ldr imm is exact.
+            var tv9 = roVa + g.patVal[i]
+            var insnVa9 = codeVa + at
+            var diff9 = (tv9 - (insnVa9 & -4096)) >> 12
+            var d219 = diff9 & 2097151
+            agPutU32(g, at, (w & 0x9F00001F) | ((d219 & 3) << 29) | (((d219 >> 2) & 524287) << 5))
+            var lw = agU32At(g, g.patVal2[i])
+            agPutU32(g, g.patVal2[i], (lw & -4190209) | (((tv9 & 4095) >> 3) << 10))
+        if kind == 7:
+            agPutU32(g, at, (w & -4190209) | (g.patVal[i] << 10))
+        if kind == 8:
+            var fr8 = g.patVal[i]
+            agPutU32(g, at, 0xD2800009 | ((fr8 & 65535) << 5))
+            agPutU32(g, at + 4, 0xF2A00009 | (((fr8 >> 16) & 65535) << 5))
+            agPutU32(g, at + 8, 0xF2C00009 | (((fr8 >> 32) & 65535) << 5))
+            agPutU32(g, at + 12, 0xF2E00009 | (((fr8 >> 48) & 65535) << 5))
+        i = i + 1
+
+dfn agHelperLabels(g: AGCg) -> [Int]:
+    var ls = make_array(0, 0)
+    push(ls, g.rtExit)
+    push(ls, g.rtWrite)
+    push(ls, g.rtPrintInt)
+    push(ls, g.rtPutc)
+    push(ls, g.rtStrEq)
+    push(ls, g.rtStrCmp)
+    push(ls, g.rtPanicDiv)
+    push(ls, g.rtBump)
+    push(ls, g.rtBumpBuf)
+    push(ls, g.rtCat)
+    push(ls, g.rtStrInt)
+    push(ls, g.rtBoolStr)
+    push(ls, g.rtMakeArr)
+    push(ls, g.rtPush)
+    push(ls, g.rtExtend)
+    push(ls, g.rtBufFree)
+    push(ls, g.rtBufGrow)
+    push(ls, g.rtPop)
+    push(ls, g.rtArrGet)
+    push(ls, g.rtArrSet)
+    push(ls, g.rtPanicIdx)
+    push(ls, g.rtPanicPop)
+    push(ls, g.rtPanicOom)
+    push(ls, g.rtPanicNull)
+    push(ls, g.rtPanicFree)
+    push(ls, g.rtPanicStack)
+    push(ls, g.rtStrSlice)
+    push(ls, g.rtArrSlice)
+    push(ls, g.rtReadFile)
+    push(ls, g.rtWriteFile)
+    push(ls, g.rtFileExists)
+    push(ls, g.rtRemoveFile)
+    push(ls, g.rtRenameFile)
+    push(ls, g.rtBytesToStr)
+    push(ls, g.rtStrJoin)
+    push(ls, g.rtStrCase)
+    push(ls, g.rtStrSplit)
+    push(ls, g.rtStrBuf)
+    push(ls, g.rtPanicRead)
+    push(ls, g.rtPanicWrite)
+    push(ls, g.rtFloatToStr)
+    push(ls, g.rtRunWait)
+    push(ls, g.rtPipe)
+    push(ls, g.rtSpawn)
+    push(ls, g.rtProcWait)
+    push(ls, g.rtThreadSpawn)
+    push(ls, g.rtThreadJoin)
+    push(ls, g.rtTkSpawn)
+    push(ls, g.rtTkJoin)
+    push(ls, g.rtTkYield)
+    push(ls, g.rtTkCancel)
+    push(ls, g.rtTkSleep)
+    push(ls, g.rtTkSched)
+    push(ls, g.rtTkFinish)
+    push(ls, g.rtTkStub)
+    push(ls, g.rtTkCurInit)
+    push(ls, g.rtTkEnq)
+    push(ls, g.rtPanicRt)
+    push(ls, g.rtPanicUser)
+    push(ls, g.rtPanicLoc)
+    push(ls, g.rtChNew)
+    push(ls, g.rtChSend)
+    push(ls, g.rtChRecv)
+    push(ls, g.rtChTrySend)
+    push(ls, g.rtChTryRecv)
+    push(ls, g.rtChClose)
+    push(ls, g.rtChIsClosed)
+    push(ls, g.rtChSel2)
+    push(ls, g.rtChSel3)
+    push(ls, g.rtNetListen)
+    push(ls, g.rtNetAccept)
+    push(ls, g.rtNetRead)
+    push(ls, g.rtNetWrite)
+    push(ls, g.rtNetConnect)
+    push(ls, g.rtNetClose)
+    push(ls, g.rtTkIoWait)
+    push(ls, g.rtNetConnStart)
+    push(ls, g.rtNetRaiseLim)
+    push(ls, g.rtNetPoll)
+    push(ls, g.rtNetConnectTo)
+    push(ls, g.rtNetSetopt)
+    push(ls, g.rtNetUdp)
+    return ls
+
+// Index into ord (helpers sorted by labPos) whose byte range contains pos,
+// or -1 when pos lies in user code before the helper region.
+dfn agHelperOf(g: AGCg, ord: [Int], hpos: [Int], codeLen: Int, pos: Int) -> Int:
+    var k = 0
+    while k < len(ord):
+        var s = hpos[ord[k]]
+        var e = codeLen
+        if k + 1 < len(ord):
+            e = hpos[ord[k + 1]]
+        if pos >= s and pos < e:
+            return k
+        k = k + 1
+    return -1
+
+// 1 when the last instruction in [s, e) ends control flow (RET or B), so
+// execution cannot fall through into the next helper's entry.
+dfn agEndsBranch(g: AGCg, s: Int, e: Int) -> Int:
+    if e - s < 4:
+        return 1
+    var w = g.code.b[e - 4] | (g.code.b[e - 3] << 8) | (g.code.b[e - 2] << 16) | (g.code.b[e - 1] << 24)
+    if (w & 0xFFFFFC1F) == 0xD65F0000:
+        return 1
+    if (w & 0xFC000000) == 0x14000000:
+        return 1
+    return 0
+
+dfn agRemovedBefore(g: AGCg, ord: [Int], hpos: [Int], live: [Int], codeLen: Int, pos: Int) -> Int:
+    var tot = 0
+    var k = 0
+    while k < len(ord):
+        if live[ord[k]] == 0:
+            var s = hpos[ord[k]]
+            var e = codeLen
+            if k + 1 < len(ord):
+                e = hpos[ord[k + 1]]
+            if e <= pos:
+                tot = tot + (e - s)
+        k = k + 1
+    return tot
+
+// Dead-strip of runtime helpers: agEmitRt emits every helper; here the
+// helpers reachable from patch sites in user code (transitively through
+// helper-to-helper patches, plus fallthrough successors) are kept and
+// the rest compacted out. Label positions and patch offsets are remapped
+// before agResolve, so resolution sees final positions only.
+dfn agStripHelpers(g: AGCg) -> Unit:
+    var codeLen = bcur(g.code)
+    var labs = agHelperLabels(g)
+    var nh = len(labs)
+    var hpos = make_array(nh, 0)
+    var i = 0
+    while i < nh:
+        hpos[i] = g.labPos[labs[i] - 1]
+        i = i + 1
+    var ord = make_array(0, 0)
+    i = 0
+    while i < nh:
+        if hpos[i] >= 0:
+            push(ord, i)
+        i = i + 1
+    var a2 = 1
+    while a2 < len(ord):
+        var key = ord[a2]
+        var b2 = a2 - 1
+        while b2 >= 0 and hpos[ord[b2]] > hpos[key]:
+            ord[b2 + 1] = ord[b2]
+            b2 = b2 - 1
+        ord[b2 + 1] = key
+        a2 = a2 + 1
+    if len(ord) == 0:
+        return
+    var live = make_array(nh, 0)
+    var rs = hpos[ord[0]]
+    if rs >= 4 and agEndsBranch(g, 0, rs) == 0:
+        live[ord[0]] = 1
+    var changed = 1
+    while changed == 1:
+        changed = 0
+        var pi = 0
+        while pi < len(g.patAt):
+            var kind = g.patKind[pi]
+            if kind == 0 or kind == 1 or kind == 2 or kind == 5:
+                var lab = g.patLab[pi]
+                if lab >= 1:
+                    var tpos = g.labPos[lab - 1]
+                    if tpos >= 0:
+                        var th = agHelperOf(g, ord, hpos, codeLen, tpos)
+                        if th >= 0:
+                            var srcH = agHelperOf(g, ord, hpos, codeLen, g.patAt[pi])
+                            if srcH < 0 or live[ord[srcH]] == 1:
+                                if live[ord[th]] == 0:
+                                    live[ord[th]] = 1
+                                    changed = 1
+            pi = pi + 1
+        var k = 0
+        while k < len(ord):
+            if live[ord[k]] == 1 and k + 1 < len(ord):
+                var s = hpos[ord[k]]
+                var e = hpos[ord[k + 1]]
+                if agEndsBranch(g, s, e) == 0:
+                    if live[ord[k + 1]] == 0:
+                        live[ord[k + 1]] = 1
+                        changed = 1
+            k = k + 1
+    var ndead = 0
+    var kk = 0
+    while kk < len(ord):
+        if live[ord[kk]] == 0:
+            ndead = ndead + 1
+        kk = kk + 1
+    if ndead == 0:
+        return
+    var nc = newBytes()
+    var p = 0
+    while p < rs:
+        bbyte(nc, g.code.b[p])
+        p = p + 1
+    kk = 0
+    while kk < len(ord):
+        if live[ord[kk]] == 1:
+            var s2 = hpos[ord[kk]]
+            var e2 = codeLen
+            if kk + 1 < len(ord):
+                e2 = hpos[ord[kk + 1]]
+            p = s2
+            while p < e2:
+                bbyte(nc, g.code.b[p])
+                p = p + 1
+        kk = kk + 1
+    g.code = nc
+    var li = 0
+    while li < len(g.labPos):
+        var lp = g.labPos[li]
+        if lp >= 0:
+            g.labPos[li] = lp - agRemovedBefore(g, ord, hpos, live, codeLen, lp)
+        li = li + 1
+    var nAt = make_array(0, 0)
+    var nLab = make_array(0, 0)
+    var nKind = make_array(0, 0)
+    var nVal = make_array(0, 0)
+    var nVal2 = make_array(0, 0)
+    var pi2 = 0
+    while pi2 < len(g.patAt):
+        var at = g.patAt[pi2]
+        var srcH2 = agHelperOf(g, ord, hpos, codeLen, at)
+        var dead = 0
+        if srcH2 >= 0 and live[ord[srcH2]] == 0:
+            dead = 1
+        if dead == 0:
+            push(nAt, at - agRemovedBefore(g, ord, hpos, live, codeLen, at))
+            push(nLab, g.patLab[pi2])
+            push(nKind, g.patKind[pi2])
+            push(nVal, g.patVal[pi2])
+            var v2 = g.patVal2[pi2]
+            var pk = g.patKind[pi2]
+            if pk == 3 or pk == 4 or pk == 5:
+                v2 = v2 - agRemovedBefore(g, ord, hpos, live, codeLen, v2)
+            push(nVal2, v2)
+        pi2 = pi2 + 1
+    g.patAt = nAt
+    g.patLab = nLab
+    g.patKind = nKind
+    g.patVal = nVal
+    g.patVal2 = nVal2
+
+dfn agDFEReach(g: AGCg) -> [Int]:
+    return dfeReach(g.ast, g.fnName, g.fnBody)

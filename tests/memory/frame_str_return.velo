@@ -1,0 +1,9 @@
+// Frame reclaim + compaction: a locally built Str is returned, so the block
+// must be relocated before the frame rewinds and its content must survive.
+// (No address check: the compacted result is intentionally kept, so the next
+// call starts after it.)
+dfn make(n: Int) -> Str:
+    let s = "v" + str(n)
+    return s
+println(make(1))
+println(make(2))

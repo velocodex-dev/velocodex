@@ -1,0 +1,856 @@
+// Velocodex self-host: the inline pass for expression-bodied functions.
+//
+// A function whose body is exactly one `return <expr>` is inlined at its
+// call sites when that is provably safe:
+//   - the call site is in the same file as the declaration (an aliased import
+//     hides the name at the call site, so a cross-file inline could bypass a
+//     visibility error),
+//   - the body does not call the function itself (no direct recursion),
+//   - the body is small (INL_MAX nodes), so code size stays bounded,
+//   - the body names only its parameters: a private name from another module
+//     would not resolve at the call site,
+//   - every parameter is used at most once, or its argument is a simple
+//     value (literal or identifier) that cannot be duplicated with effects,
+//   - when an argument may have side effects, the parameters are used at
+//     most once each and in parameter order, so evaluation order is kept.
+// The pass runs after parsing and before checking, so the checker and every
+// backend see the final AST and no re-check is needed. Every copied node is
+// a fresh arena node; the AST is read-only from then on.
+//
+// Small Unit functions called as a statement are also inlined (block
+// inlining): the call becomes a block binding each parameter once, in
+// argument order, followed by the body with parameters and locals renamed
+// to call-unique names. A top-level guard `if cond: return` becomes
+// `if cond: {} else: <rest>` and a trailing return is dropped; any other
+// return shape, and bodies with loops, match, region/manual blocks,
+// closures, or value returns, are rejected outright. (A one-shot loop
+// wrapper was tried first: loop reclaim checkpoints rewound the inlined
+// body's growth allocations and made appends quadratic.) Copied nodes keep the
+// declaration file's line numbers, so private-name visibility inside the
+// body is judged exactly as before; a private callee from another file is
+// still rejected so inlining never bypasses that diagnostic. Free names in
+// the body could be captured by a caller local of the same spelling, and an
+// unqualified callee could be a shadowing local, so both are rejected when
+// the call file declares such a local anywhere (conservative, fail-closed).
+
+// Files where an expansion actually landed in the last inlRun. The
+// check cache consults this: inline decisions depend on a whole-program
+// budget and on other modules' bodies, so a touched module is always
+// rechecked and never gets a check record.
+var _inlTouched: [Int] = make_array(0, 0)
+
+dfn inlTouchedFile(fi: Int) -> Bool:
+    if fi < 0 or fi >= len(_inlTouched):
+        return false
+    return _inlTouched[fi] != 0
+
+const INL_MAX = 40
+// The cap is on the body as it stands at the call site, after nested
+// inlining has already expanded helpers into it: sb_append is ~35 nodes
+// as written but 163 after _sb_flush inlines into it, and a 48 cap
+// rejected exactly the hot std wrappers block inlining exists for. The
+// 8,000-node total budget still bounds whole-program expansion.
+const INL_BLK_MAX = 192
+const INL_DEPTH = 24
+
+struct Inl:
+    ast: Ast
+    diag: Diag
+    cnt: [Int]
+    names: [Str]
+    decls: [Int]
+    exprs: [Int]
+    params: [[Str]]
+    head: [Int]
+    next: [Int]
+    bnames: [Str]
+    bdecls: [Int]
+    bbodies: [Int]
+    bparams: [[Str]]
+    bptypes: [[Str]]
+    lnames: [Str]
+    lfiles: [Int]
+    bhead: [Int]
+    bnext: [Int]
+    lhead: [Int]
+    lnext: [Int]
+    budget: [Int]
+
+dfn inlRun(a: Ast, d: Diag) -> Int:
+    _inlTouched = make_array(len(d.paths), 0)
+    var inl = Inl(a, d, make_array(1, a.nnode), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, "")), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, "")), make_array(0, make_array(0, "")), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(1, 8000))
+    var it = a.ihead
+    while it != 0:
+        inlCollect(inl, it)
+        it = a.nn[it - 1]
+    if len(inl.names) == 0 and len(inl.bnames) == 0:
+        return inl.cnt[0]
+    // Local declaration spellings per file, for the block-inline capture
+    // and shadow guards. Only block inlining consults them, so a program
+    // with no block candidate (the common case: value functions) skips
+    // the whole-arena locals scan and its hash index entirely; the
+    // expression-inline path never reads lnames/lhead.
+    if len(inl.bnames) > 0:
+        var ntagL = a.ntag
+        var naL = a.na
+        var nxL = a.nx
+        var nlL = a.nl
+        var li = 1
+        while li <= a.nnode:
+            var lt = ntagL[li - 1]
+            if lt == N_PARAM or (lt == N_LET and naL[li - 1] != 1):
+                push(inl.lnames, nxL[li - 1])
+                push(inl.lfiles, diagFileIdx(d, nlL[li - 1]))
+            li = li + 1
+        inl.bhead = make_array(inlCap(len(inl.bnames)), 0 - 1)
+        inl.bnext = make_array(len(inl.bnames), 0)
+        var bi = 0
+        while bi < len(inl.bnames):
+            var bb = inlHash(inl.bnames[bi]) & (len(inl.bhead) - 1)
+            inl.bnext[bi] = inl.bhead[bb]
+            inl.bhead[bb] = bi
+            bi = bi + 1
+        inl.lhead = make_array(8192, 0 - 1)
+        inl.lnext = make_array(len(inl.lnames), 0)
+        var lhi = 0
+        while lhi < len(inl.lnames):
+            var lb = inlHash(inl.lnames[lhi])
+            inl.lnext[lhi] = inl.lhead[lb]
+            inl.lhead[lb] = lhi
+            lhi = lhi + 1
+    // Hash index over inlinable names: the call scan touches every N_CALL
+    // node, and a linear name scan per call is O(calls x inlinable).
+    // Chains are newest-first, matching the old scan's last-match wins.
+    if len(inl.names) > 0:
+        inl.head = make_array(inlCap(len(inl.names)), 0 - 1)
+        inl.next = make_array(len(inl.names), 0)
+        var hi = 0
+        while hi < len(inl.names):
+            var hb = inlHash(inl.names[hi]) & (len(inl.head) - 1)
+            inl.next[hi] = inl.head[hb]
+            inl.head[hb] = hi
+            hi = hi + 1
+    var n0 = a.nnode
+    var ntag = a.ntag
+    var nl = a.nl
+    var hasExpr = len(inl.names) > 0
+    var hasBlock = len(inl.bnames) > 0
+    // Last touched-file answer: expansions cluster in one file, so the
+    // binary search over module starts is mostly redundant.
+    var cfi = 0 - 1
+    var i = 1
+    while i <= n0:
+        var cntBefore = inl.cnt[0]
+        var tg = ntag[i - 1]
+        if hasExpr and tg == N_CALL:
+            inlTryCall(inl, i)
+        // Re-read the tag: an expression inline above rewrites the call
+        // slot in place, and the block check must see the new tag.
+        if hasBlock and ntag[i - 1] == N_EXPR:
+            inlTryBlock(inl, i)
+        if inl.cnt[0] != cntBefore:
+            var line = nl[i - 1]
+            var tfi = cfi
+            if tfi < 0 or tfi >= len(d.starts) or d.starts[tfi] > line or (tfi + 1 < len(d.starts) and line >= d.starts[tfi + 1]):
+                tfi = diagFileIdx(d, line)
+                cfi = tfi
+            if tfi >= 0 and tfi < len(_inlTouched):
+                _inlTouched[tfi] = 1
+        i = i + 1
+    return inl.cnt[0]
+
+// inlCollect records one item when it is an expression-bodied function.
+dfn inlCap(n: Int) -> Int:
+    var cap = 16
+    while cap < n * 4 and cap < 8192:
+        cap = cap * 2
+    return cap
+
+dfn inlHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+dfn inlCollect(inl: Inl, it: Int) -> Unit:
+    var a = inl.ast
+    if a.ntag[it - 1] != N_FN:
+        return
+    var body = a.nc[it - 1]
+    if body == 0 or a.ntag[body - 1] != N_BLOCK:
+        return
+    if a.nc[body - 1] != 1:
+        inlCollectBlock(inl, it, body)
+        return
+    var st = a.na[body - 1]
+    if st == 0 or a.ntag[st - 1] != N_RETURN:
+        inlCollectBlock(inl, it, body)
+        return
+    var ex = a.na[st - 1]
+    if ex == 0:
+        inlCollectBlock(inl, it, body)
+        return
+    if inlSize(a, ex, 0) > INL_MAX:
+        return
+    if inlDeep(a, ex):
+        return
+    var ps: [Str] = make_array(0, "")
+    var p = a.na[it - 1]
+    while p != 0:
+        push(ps, a.nx[p - 1])
+        p = a.nn[p - 1]
+    push(inl.names, a.nx[it - 1])
+    push(inl.decls, it)
+    push(inl.exprs, ex)
+    push(inl.params, ps)
+
+// inlIsChild reports whether field f (0 na, 1 nb, 2 nc) of a node with this
+// tag is a child node id. Several kinds reuse a field for a plain value:
+// N_INT stores its value in nb, N_ARRAY/N_TUPLE their element count, and
+// N_BLOCK its statement count in nc. Those must be copied as data and never
+// walked as nodes.
+dfn inlIsChild(tag: Int, f: Int) -> Bool:
+    if f == 1:
+        if tag == N_INT or tag == N_ARRAY or tag == N_TUPLE:
+            return false
+    if f == 2:
+        if tag == N_BLOCK:
+            return false
+    return true
+
+// inlSize counts the expression nodes of a subtree.
+dfn inlSize(a: Ast, e: Int, depth: Int) -> Int:
+    if e == 0 or depth > INL_DEPTH:
+        return 0
+    var n = 1
+    if inlIsChild(a.ntag[e - 1], 0):
+        n = n + inlSize(a, a.na[e - 1], depth + 1)
+    if inlIsChild(a.ntag[e - 1], 1):
+        n = n + inlSize(a, a.nb[e - 1], depth + 1)
+    if inlIsChild(a.ntag[e - 1], 2):
+        n = n + inlSize(a, a.nc[e - 1], depth + 1)
+    n = n + inlSize(a, a.nn[e - 1], depth + 1)
+    return n
+
+// inlDeep reports whether a subtree is deeper than the copy walkers'
+// INL_DEPTH cap. Those walkers truncate silently past the cap, so a
+// deep body or argument (a long left-deep chain) must not be inlined
+// at all: copying it would drop the tail of the chain and produce a
+// wrong program. Depth is measured iteratively over the same child
+// fields the copy walkers follow.
+dfn inlDeep(a: Ast, e: Int) -> Bool:
+    var stack: [Int] = make_array(0, 0)
+    var depths: [Int] = make_array(0, 0)
+    var top = 0
+    push(stack, e)
+    push(depths, 0)
+    top = 1
+    while top > 0:
+        top = top - 1
+        var cur = stack[top]
+        var d = depths[top]
+        if cur == 0:
+            continue
+        if d > INL_DEPTH:
+            return true
+        var tag = a.ntag[cur - 1]
+        var kids = [a.nn[cur - 1], 0, 0, 0]
+        if inlIsChild(tag, 0):
+            kids[1] = a.na[cur - 1]
+        if inlIsChild(tag, 1):
+            kids[2] = a.nb[cur - 1]
+        if inlIsChild(tag, 2):
+            kids[3] = a.nc[cur - 1]
+        var ki = 0
+        while ki < 4:
+            if top < len(stack):
+                stack[top] = kids[ki]
+                depths[top] = d + 1
+            else:
+                push(stack, kids[ki])
+                push(depths, d + 1)
+            top = top + 1
+            ki = ki + 1
+    return false
+
+// inlTryCall rewrites call node c when its callee is an inlinable function.
+dfn inlTryCall(inl: Inl, c: Int) -> Unit:
+    var a = inl.ast
+    var callee = a.na[c - 1]
+    if callee == 0 or a.ntag[callee - 1] != N_ID:
+        return
+    var nm = a.nx[callee - 1]
+    var fi = 0 - 1
+    var i = inl.head[inlHash(nm) & (len(inl.head) - 1)]
+    while i >= 0 and fi < 0:
+        if inl.names[i] == nm:
+            fi = i
+        i = inl.next[i]
+    if fi < 0:
+        return
+    if not inlSameFile(inl, inl.decls[fi], c):
+        return
+    var args: [Int] = make_array(0, 0)
+    var h = a.nc[c - 1]
+    while h != 0:
+        push(args, h)
+        h = a.nn[h - 1]
+    var ps = inl.params[fi]
+    if len(args) != len(ps):
+        return
+    var body = inl.exprs[fi]
+    i = 0
+    while i < len(args):
+        if inlDeep(a, args[i]):
+            return
+        i = i + 1
+    if inlCalls(a, body, nm, 0):
+        return
+    if not inlFreeOk(a, body, ps, 0):
+        return
+    var allSimple = true
+    i = 0
+    while i < len(args):
+        if not inlSimple(a, args[i]):
+            allSimple = false
+        i = i + 1
+    i = 0
+    var order: [Int] = make_array(0, 0)
+    while i < len(ps):
+        var u = inlUses(a, body, ps[i], 0)
+        if u > 1 and not allSimple:
+            return
+        if u > 0:
+            push(order, i)
+        i = i + 1
+    if not allSimple:
+        // parameters must be used at most once each and in parameter order
+        if not inlOrderOk(a, body, ps, order):
+            return
+    var root = inlCopy(inl, body, ps, args, 0)
+    if root == 0:
+        return
+    // move the copy into the call slot, keeping the call's own sibling link
+    a.ntag[c - 1] = a.ntag[root - 1]
+    a.nx[c - 1] = a.nx[root - 1]
+    a.nt[c - 1] = a.nt[root - 1]
+    a.ncol[c - 1] = (a.ncol[c - 1] & (0 - 25769803777)) | (a.ncol[root - 1] & 25769803776)
+    a.nd[c - 1] = a.nd[root - 1]
+    a.na[c - 1] = a.na[root - 1]
+    a.nb[c - 1] = a.nb[root - 1]
+    a.nc[c - 1] = a.nc[root - 1]
+
+// inlSameFile reports whether two nodes belong to the same source file: node
+// lines are flat across the loaded files and the diagnostic table maps them
+// back to a file index.
+dfn inlSameFile(inl: Inl, x: Int, y: Int) -> Bool:
+    var a = inl.ast
+    return diagFileIdx(inl.diag, a.nl[x - 1]) == diagFileIdx(inl.diag, a.nl[y - 1])
+
+// inlCalls reports whether the subtree calls function nm.
+dfn inlCalls(a: Ast, e: Int, nm: Str, depth: Int) -> Bool:
+    if e == 0 or depth > INL_DEPTH:
+        return false
+    if a.ntag[e - 1] == N_CALL:
+        var callee = a.na[e - 1]
+        if callee != 0 and a.ntag[callee - 1] == N_ID and a.nx[callee - 1] == nm:
+            return true
+    if inlCalls(a, a.na[e - 1], nm, depth + 1):
+        return true
+    if inlIsChild(a.ntag[e - 1], 1) and inlCalls(a, a.nb[e - 1], nm, depth + 1):
+        return true
+    if inlIsChild(a.ntag[e - 1], 2) and inlCalls(a, a.nc[e - 1], nm, depth + 1):
+        return true
+    return inlCalls(a, a.nn[e - 1], nm, depth + 1)
+
+// inlUses counts references to parameter name in the subtree.
+dfn inlUses(a: Ast, e: Int, nm: Str, depth: Int) -> Int:
+    if e == 0 or depth > INL_DEPTH:
+        return 0
+    var n = 0
+    if a.ntag[e - 1] == N_ID and a.nx[e - 1] == nm:
+        n = n + 1
+    n = n + inlUses(a, a.na[e - 1], nm, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 1):
+        n = n + inlUses(a, a.nb[e - 1], nm, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 2):
+        n = n + inlUses(a, a.nc[e - 1], nm, depth + 1)
+    n = n + inlUses(a, a.nn[e - 1], nm, depth + 1)
+    return n
+
+// inlSimple reports whether evaluating e cannot run user code with effects.
+dfn inlSimple(a: Ast, e: Int) -> Bool:
+    if e == 0:
+        return true
+    var t = a.ntag[e - 1]
+    return t == N_INT or t == N_FLOAT or t == N_STR or t == N_BOOL or t == N_ID
+
+// inlOrderOk checks that the parameters listed in order are first used in
+// exactly that order, walking the body in evaluation order.
+dfn inlOrderOk(a: Ast, body: Int, ps: [Str], order: [Int]) -> Bool:
+    var seen: [Int] = make_array(0, 0)
+    inlSeen(a, body, ps, seen, 0)
+    var i = 0
+    while i < len(order):
+        if i >= len(seen) or seen[i] != order[i]:
+            return false
+        i = i + 1
+    return len(seen) == len(order)
+
+dfn inlSeen(a: Ast, e: Int, ps: [Str], seen: [Int], depth: Int) -> Unit:
+    if e == 0 or depth > INL_DEPTH:
+        return
+    if a.ntag[e - 1] == N_ID:
+        var i = 0
+        while i < len(ps):
+            if ps[i] == a.nx[e - 1] and not rcHasInt(seen, i):
+                push(seen, i)
+            i = i + 1
+    inlSeen(a, a.na[e - 1], ps, seen, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 1):
+        inlSeen(a, a.nb[e - 1], ps, seen, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 2):
+        inlSeen(a, a.nc[e - 1], ps, seen, depth + 1)
+    inlSeen(a, a.nn[e - 1], ps, seen, depth + 1)
+
+// inlCopy clones e into fresh nodes, replacing parameter references with a
+// copy of the matching argument. Arguments are copied with an empty parameter
+// list (they belong to the caller's scope, where a callee parameter name may
+// mean something else) and without their root sibling link (an argument node
+// is a member of the caller's argument list, and that chain must not leak
+// into the inlined expression).
+dfn inlCopy(inl: Inl, e: Int, ps: [Str], args: [Int], depth: Int) -> Int:
+    var a = inl.ast
+    if e == 0 or depth > INL_DEPTH:
+        return 0
+    if a.ntag[e - 1] == N_ID:
+        var i = 0
+        while i < len(ps):
+            if ps[i] == a.nx[e - 1]:
+                var sub = inlCopyArg(inl, args[i], 0)
+                // The parameter may sit inside a list: its sibling chain is
+                // part of the copied expression and must be rebuilt after the
+                // substituted node, or the following elements are lost.
+                if sub != 0:
+                    a.nn[sub - 1] = inlCopy(inl, a.nn[e - 1], ps, args, depth + 1)
+                return sub
+            i = i + 1
+    var n = inlNode(inl, a.ntag[e - 1], a.nl[e - 1], a.ncol[e - 1])
+    a.nx[n - 1] = a.nx[e - 1]
+    a.nt[n - 1] = a.nt[e - 1]
+    a.ncol[n - 1] = (a.ncol[n - 1] & (0 - 25769803777)) | (a.ncol[e - 1] & 25769803776)
+    a.nd[n - 1] = a.nd[e - 1]
+    a.na[n - 1] = inlCopy(inl, a.na[e - 1], ps, args, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 1):
+        a.nb[n - 1] = inlCopy(inl, a.nb[e - 1], ps, args, depth + 1)
+    else:
+        a.nb[n - 1] = a.nb[e - 1]
+    if inlIsChild(a.ntag[e - 1], 2):
+        a.nc[n - 1] = inlCopy(inl, a.nc[e - 1], ps, args, depth + 1)
+    else:
+        a.nc[n - 1] = a.nc[e - 1]
+    a.nn[n - 1] = inlCopy(inl, a.nn[e - 1], ps, args, depth + 1)
+    return n
+
+dfn inlCopyArg(inl: Inl, e: Int, depth: Int) -> Int:
+    var a = inl.ast
+    if e == 0 or depth > INL_DEPTH:
+        return 0
+    var empty: [Str] = make_array(0, "")
+    var noargs: [Int] = make_array(0, 0)
+    var n = inlNode(inl, a.ntag[e - 1], a.nl[e - 1], a.ncol[e - 1])
+    a.nx[n - 1] = a.nx[e - 1]
+    a.nt[n - 1] = a.nt[e - 1]
+    a.ncol[n - 1] = (a.ncol[n - 1] & (0 - 25769803777)) | (a.ncol[e - 1] & 25769803776)
+    a.nd[n - 1] = a.nd[e - 1]
+    a.na[n - 1] = inlCopy(inl, a.na[e - 1], empty, noargs, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 1):
+        a.nb[n - 1] = inlCopy(inl, a.nb[e - 1], empty, noargs, depth + 1)
+    else:
+        a.nb[n - 1] = a.nb[e - 1]
+    if inlIsChild(a.ntag[e - 1], 2):
+        a.nc[n - 1] = inlCopy(inl, a.nc[e - 1], empty, noargs, depth + 1)
+    else:
+        a.nc[n - 1] = a.nc[e - 1]
+    return n
+
+// inlFreeOk reports whether every identifier in the subtree is a parameter:
+// inlining a body that names a private function from another module would
+// leave an unresolvable name at the call site.
+dfn inlFreeOk(a: Ast, e: Int, ps: [Str], depth: Int) -> Bool:
+    if e == 0 or depth > INL_DEPTH:
+        return true
+    if a.ntag[e - 1] == N_ID and not rcHasStr(ps, a.nx[e - 1]):
+        return false
+    if not inlFreeOk(a, a.na[e - 1], ps, depth + 1):
+        return false
+    if inlIsChild(a.ntag[e - 1], 1) and not inlFreeOk(a, a.nb[e - 1], ps, depth + 1):
+        return false
+    if inlIsChild(a.ntag[e - 1], 2) and not inlFreeOk(a, a.nc[e - 1], ps, depth + 1):
+        return false
+    return inlFreeOk(a, a.nn[e - 1], ps, depth + 1)
+
+dfn rcHasInt(xs: [Int], v: Int) -> Bool:
+    var i = 0
+    while i < len(xs):
+        if xs[i] == v:
+            return true
+        i = i + 1
+    return false
+
+dfn rcHasStr(xs: [Str], v: Str) -> Bool:
+    var i = 0
+    while i < len(xs):
+        if xs[i] == v:
+            return true
+        i = i + 1
+    return false
+
+// inlNode appends one node with a counter shared across the whole expansion:
+// the Ast struct is passed by value, so its own nnode field would stay stale
+// in every copy and hand out the same id again.
+dfn inlNode(inl: Inl, tag: Int, line: Int, col: Int) -> Int:
+    var aa = inl.ast
+    aa.nnode = inl.cnt[0]
+    var n = nnode(aa, tag, line, col)
+    inl.cnt[0] = n
+    return n
+
+// ---- Block inlining of small Unit functions called as a statement ----
+
+dfn inlCollectBlock(inl: Inl, it: Int, body: Int) -> Unit:
+    var a = inl.ast
+    if a.nt[it - 1] != "Unit":
+        return
+    // Walks start at the first statement: the body block's own nn link is
+    // the next top-level item, not part of the body.
+    if inlSize(a, a.na[body - 1], 0) > INL_BLK_MAX:
+        return
+    if inlDeep(a, a.na[body - 1]):
+        return
+    var ps: [Str] = make_array(0, "")
+    var pts: [Str] = make_array(0, "")
+    var p = a.na[it - 1]
+    while p != 0:
+        push(ps, a.nx[p - 1])
+        push(pts, a.nt[p - 1])
+        p = a.nn[p - 1]
+    if len(ps) > 4:
+        return
+    if not inlBlkShapeOk(a, a.na[body - 1], a.nx[it - 1], 0):
+        return
+    if not inlBlkRetOk(a, body):
+        return
+    push(inl.bnames, a.nx[it - 1])
+    push(inl.bdecls, it)
+    push(inl.bbodies, body)
+    push(inl.bparams, ps)
+    push(inl.bptypes, pts)
+
+// inlBlkShapeOk rejects bodies whose meaning would change inside the
+// one-shot wrapper: loops and match (break/return targeting), region and
+// manual blocks (node-range flags), closures, tuple bindings, value
+// returns, intrinsics, and direct recursion.
+dfn inlBlkShapeOk(a: Ast, e: Int, self: Str, depth: Int) -> Bool:
+    if e == 0 or depth > INL_DEPTH:
+        return true
+    var t = a.ntag[e - 1]
+    if t == N_WHILE or t == N_FOR or t == N_MATCH or t == N_REGION or t == N_MANUAL or t == N_CLEANUP or t == N_BREAK or t == N_CONTINUE or t == N_FN or t == N_DISCARD:
+        return false
+    // nflag (module unlock-memory bit) is copied verbatim per node, so
+    // manual-memory semantics of the body survive the move.
+    if t == N_RETURN and a.na[e - 1] != 0:
+        return false
+    if t == N_LET and a.na[e - 1] == 1:
+        return false
+    if t == N_CALL:
+        var callee = a.na[e - 1]
+        if callee != 0 and a.ntag[callee - 1] == N_ID:
+            var cn = a.nx[callee - 1]
+            if cn == self:
+                return false
+            if len(cn) > 0 and cn[0] == 64:
+                return false
+    if not inlBlkShapeOk(a, a.na[e - 1], self, depth + 1):
+        return false
+    if inlIsChild(t, 1) and not inlBlkShapeOk(a, a.nb[e - 1], self, depth + 1):
+        return false
+    if inlIsChild(t, 2) and t != N_LET and not inlBlkShapeOk(a, a.nc[e - 1], self, depth + 1):
+        return false
+    return inlBlkShapeOk(a, a.nn[e - 1], self, depth + 1)
+
+// inlBlkNames collects the body's local declaration spellings.
+dfn inlBlkLocals(a: Ast, e: Int, out: [Str], depth: Int) -> Unit:
+    if e == 0 or depth > INL_DEPTH:
+        return
+    if a.ntag[e - 1] == N_LET and not rcHasStr(out, a.nx[e - 1]):
+        push(out, a.nx[e - 1])
+    inlBlkLocals(a, a.na[e - 1], out, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 1):
+        inlBlkLocals(a, a.nb[e - 1], out, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 2) and a.ntag[e - 1] != N_LET:
+        inlBlkLocals(a, a.nc[e - 1], out, depth + 1)
+    inlBlkLocals(a, a.nn[e - 1], out, depth + 1)
+
+// inlBlkFree collects identifier spellings the body does not bind itself:
+// globals, functions, builtins, and type constructors.
+dfn inlBlkFree(a: Ast, e: Int, bound: [Str], out: [Str], depth: Int) -> Unit:
+    if e == 0 or depth > INL_DEPTH:
+        return
+    if a.ntag[e - 1] == N_ID and not rcHasStr(bound, a.nx[e - 1]) and not rcHasStr(out, a.nx[e - 1]):
+        push(out, a.nx[e - 1])
+    inlBlkFree(a, a.na[e - 1], bound, out, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 1):
+        inlBlkFree(a, a.nb[e - 1], bound, out, depth + 1)
+    if inlIsChild(a.ntag[e - 1], 2) and a.ntag[e - 1] != N_LET:
+        inlBlkFree(a, a.nc[e - 1], bound, out, depth + 1)
+    inlBlkFree(a, a.nn[e - 1], bound, out, depth + 1)
+
+dfn inlLocalIn(inl: Inl, file: Int, name: Str) -> Bool:
+    var i = inl.lhead[inlHash(name)]
+    while i >= 0:
+        if inl.lfiles[i] == file and inl.lnames[i] == name:
+            return true
+        i = inl.lnext[i]
+    return false
+
+dfn inlPrivateName(n: Str) -> Bool:
+    var s = n
+    if len(s) > 4 and s[0] == 95 and s[1] == 118:
+        var i = 2
+        while i < len(s) and s[i] >= 48 and s[i] <= 57:
+            i = i + 1
+        if i + 1 < len(s) and s[i] == 95 and s[i + 1] == 95:
+            s = slice(s, i + 2, len(s))
+    return len(s) > 1 and s[0] == 95
+
+dfn inlTryBlock(inl: Inl, stmt: Int) -> Unit:
+    var a = inl.ast
+    var call = a.na[stmt - 1]
+    if call == 0 or a.ntag[call - 1] != N_CALL:
+        return
+    var callee = a.na[call - 1]
+    if callee == 0 or a.ntag[callee - 1] != N_ID:
+        return
+    var nm = a.nx[callee - 1]
+    var decl = a.nd[callee - 1]
+    var fi = 0 - 1
+    var i = inl.bhead[inlHash(nm) & (len(inl.bhead) - 1)]
+    while i >= 0 and fi < 0:
+        if decl > 0:
+            if inl.bdecls[i] == decl:
+                fi = i
+        else:
+            if inl.bnames[i] == nm:
+                fi = i
+        i = inl.bnext[i]
+    if fi < 0:
+        return
+    var callFile = diagFileIdx(inl.diag, a.nl[stmt - 1])
+    var declFile = diagFileIdx(inl.diag, a.nl[inl.bdecls[fi] - 1])
+    if declFile != callFile and inlPrivateName(nm):
+        return
+    if decl == 0 and inlLocalIn(inl, callFile, nm):
+        return
+    var args: [Int] = make_array(0, 0)
+    var h = a.nc[call - 1]
+    while h != 0:
+        push(args, h)
+        h = a.nn[h - 1]
+    var ps = inl.bparams[fi]
+    if len(args) != len(ps):
+        return
+    i = 0
+    while i < len(args):
+        if inlDeep(a, args[i]):
+            return
+        i = i + 1
+    var body = inl.bbodies[fi]
+    // The body may itself have grown by nested inlining since collection;
+    // cap the copy size and the total expansion so deep helper chains in
+    // large programs cannot blow up the arena.
+    var bsize = inlSize(a, a.na[body - 1], 0)
+    if bsize > INL_BLK_MAX or bsize > inl.budget[0]:
+        return
+    inl.budget[0] = inl.budget[0] - bsize
+    var bound: [Str] = make_array(0, "")
+    i = 0
+    while i < len(ps):
+        push(bound, ps[i])
+        i = i + 1
+    inlBlkLocals(a, a.na[body - 1], bound, 0)
+    var free: [Str] = make_array(0, "")
+    inlBlkFree(a, a.na[body - 1], bound, free, 0)
+    i = 0
+    while i < len(free):
+        if inlLocalIn(inl, callFile, free[i]):
+            return
+        i = i + 1
+    // Rename map: parameters and locals to call-unique spellings.
+    var from: [Str] = make_array(0, "")
+    var to: [Str] = make_array(0, "")
+    i = 0
+    while i < len(bound):
+        push(from, bound[i])
+        push(to, "__inl" + str(stmt) + "_" + bound[i])
+        i = i + 1
+    // Parameter bindings, evaluated once in argument order.
+    var head = 0
+    var tail = 0
+    var cnt = 0
+    i = 0
+    while i < len(ps):
+        // Binding line is the declaration's: the parameter type spelling
+        // resolves in the declaring module, not the caller's (an aliased
+        // import hides it there). Argument nodes keep their own lines.
+        var bn = inlNode(inl, N_LET, a.nl[inl.bdecls[fi] - 1], a.ncol[stmt - 1])
+        a.nd[bn - 1] = 1
+        a.nx[bn - 1] = to[i]
+        a.nt[bn - 1] = inl.bptypes[fi][i]
+        a.nb[bn - 1] = inlCopyArg(inl, args[i], 0)
+        if head == 0:
+            head = bn
+        else:
+            a.nn[tail - 1] = bn
+        tail = bn
+        cnt = cnt + 1
+        i = i + 1
+    var copied = inlCopyBlk(inl, body, from, to, 0)
+    if copied == 0:
+        return
+    var inner = inlBlkEraseReturns(inl, a.na[copied - 1])
+    if inner != 0:
+        if head == 0:
+            head = inner
+        else:
+            a.nn[tail - 1] = inner
+        var t2 = inner
+        cnt = cnt + 1
+        while a.nn[t2 - 1] != 0:
+            t2 = a.nn[t2 - 1]
+            cnt = cnt + 1
+        tail = t2
+    var blk = inlNode(inl, N_BLOCK, a.nl[stmt - 1], a.ncol[stmt - 1])
+    a.na[blk - 1] = head
+    a.nb[blk - 1] = tail
+    a.nc[blk - 1] = cnt
+    var root = blk
+    a.ntag[stmt - 1] = a.ntag[root - 1]
+    a.nx[stmt - 1] = a.nx[root - 1]
+    a.nt[stmt - 1] = a.nt[root - 1]
+    a.ncol[stmt - 1] = (a.ncol[stmt - 1] & (0 - 25769803777)) | (a.ncol[root - 1] & 25769803776)
+    a.nd[stmt - 1] = a.nd[root - 1]
+    a.na[stmt - 1] = a.na[root - 1]
+    a.nb[stmt - 1] = a.nb[root - 1]
+    a.nc[stmt - 1] = a.nc[root - 1]
+
+// inlCopyBlk clones a statement subtree, renaming bound spellings.
+// Returns are copied as-is; inlBlkEraseReturns erases the allowed shapes
+// at the top level afterwards.
+dfn inlCopyBlk(inl: Inl, e: Int, from: [Str], to: [Str], depth: Int) -> Int:
+    var a = inl.ast
+    if e == 0 or depth > INL_DEPTH:
+        return 0
+    var t = a.ntag[e - 1]
+    var n = inlNode(inl, t, a.nl[e - 1], a.ncol[e - 1])
+    a.nx[n - 1] = a.nx[e - 1]
+    a.nt[n - 1] = a.nt[e - 1]
+    a.ncol[n - 1] = (a.ncol[n - 1] & (0 - 25769803777)) | (a.ncol[e - 1] & 25769803776)
+    a.nd[n - 1] = a.nd[e - 1]
+    if t == N_ID or t == N_LET:
+        var i = 0
+        while i < len(from):
+            if from[i] == a.nx[e - 1]:
+                a.nx[n - 1] = to[i]
+            i = i + 1
+    a.na[n - 1] = inlCopyBlk(inl, a.na[e - 1], from, to, depth + 1)
+    if inlIsChild(t, 1):
+        a.nb[n - 1] = inlCopyBlk(inl, a.nb[e - 1], from, to, depth + 1)
+    else:
+        a.nb[n - 1] = a.nb[e - 1]
+    if inlIsChild(t, 2) and t != N_LET:
+        a.nc[n - 1] = inlCopyBlk(inl, a.nc[e - 1], from, to, depth + 1)
+    else:
+        // N_BLOCK nc is a statement count; N_LET nc is the name column.
+        a.nc[n - 1] = a.nc[e - 1]
+    a.nn[n - 1] = inlCopyBlk(inl, a.nn[e - 1], from, to, depth + 1)
+    return n
+
+// inlBlkRetOk allows only returns the transform can erase: a trailing
+// top-level return, and top-level guards `if cond: return` with no else.
+// Count returns through statement structure only: following nn links of
+// arbitrary nodes double-counts (a block's nn can alias the statement
+// chain that contains it).
+dfn inlBlkCountRet(a: Ast, e: Int, depth: Int) -> Int:
+    if e == 0 or depth > INL_DEPTH:
+        return 0
+    var n = 0
+    var s = e
+    while s != 0:
+        var t = a.ntag[s - 1]
+        if t == N_RETURN:
+            n = n + 1
+        if t == N_IF:
+            var thenBlk = a.nb[s - 1]
+            if thenBlk != 0:
+                n = n + inlBlkCountRet(a, a.na[thenBlk - 1], depth + 1)
+            var elseBlk = a.nc[s - 1]
+            if elseBlk != 0:
+                if a.ntag[elseBlk - 1] == N_BLOCK:
+                    n = n + inlBlkCountRet(a, a.na[elseBlk - 1], depth + 1)
+                else:
+                    n = n + inlBlkCountRet(a, elseBlk, depth + 1)
+        s = a.nn[s - 1]
+    return n
+
+dfn inlBlkIsGuard(a: Ast, s: Int) -> Bool:
+    if a.ntag[s - 1] != N_IF or a.nc[s - 1] != 0:
+        return false
+    var thenBlk = a.nb[s - 1]
+    if thenBlk == 0 or a.ntag[thenBlk - 1] != N_BLOCK or a.nc[thenBlk - 1] != 1:
+        return false
+    var st = a.na[thenBlk - 1]
+    return st != 0 and a.ntag[st - 1] == N_RETURN
+
+dfn inlBlkRetOk(a: Ast, body: Int) -> Bool:
+    var total = inlBlkCountRet(a, a.na[body - 1], 0)
+    var allowed = 0
+    var s = a.na[body - 1]
+    while s != 0:
+        if inlBlkIsGuard(a, s):
+            allowed = allowed + 1
+        if a.ntag[s - 1] == N_RETURN and a.nn[s - 1] == 0:
+            allowed = allowed + 1
+        s = a.nn[s - 1]
+    return total == allowed
+
+// inlBlkEraseReturns rewrites a copied top-level statement chain: guards
+// become if/else around the rest, a trailing return is dropped. Returns
+// the new chain head; the caller recomputes the tail.
+dfn inlBlkEraseReturns(inl: Inl, s: Int) -> Int:
+    var a = inl.ast
+    if s == 0:
+        return 0
+    if a.ntag[s - 1] == N_RETURN:
+        return 0
+    if inlBlkIsGuard(a, s):
+        var rest = inlBlkEraseReturns(inl, a.nn[s - 1])
+        a.nn[s - 1] = 0
+        var empty = inlNode(inl, N_BLOCK, a.nl[s - 1], a.ncol[s - 1])
+        a.nb[s - 1] = empty
+        var elseBlk = inlNode(inl, N_BLOCK, a.nl[s - 1], a.ncol[s - 1])
+        a.na[elseBlk - 1] = rest
+        var t = rest
+        var cnt = 0
+        while t != 0:
+            cnt = cnt + 1
+            if a.nn[t - 1] == 0:
+                a.nb[elseBlk - 1] = t
+            t = a.nn[t - 1]
+        a.nc[elseBlk - 1] = cnt
+        a.nc[s - 1] = elseBlk
+        return s
+    a.nn[s - 1] = inlBlkEraseReturns(inl, a.nn[s - 1])
+    return s

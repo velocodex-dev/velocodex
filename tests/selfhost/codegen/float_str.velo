@@ -1,0 +1,11 @@
+// float(Str): decimal prefix parse (whitespace, sign, digits, '.' fraction).
+println(float("1.5"))
+println(float("-2.25"))
+println(float("  3.125xyz"))
+println(float("7"))
+println(float("abc"))
+println(float(""))
+println(float(".5"))
+println(float("2."))
+println(float("0.1"))
+println(int(float("42.9")))

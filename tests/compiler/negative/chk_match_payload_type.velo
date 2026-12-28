@@ -1,0 +1,3 @@
+enum E:
+    V(Int)
+let e = E.V("s")

@@ -1,0 +1,13 @@
+// Frame reclaim must be refused when the body stores a fresh value into a
+// caller container: addresses grow across calls and the stashed strings stay
+// readable.
+dfn stash(dst: [Str], n: Int) -> Int:
+    let s = "s" + str(n)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(s))))
+    push(dst, s)
+    return n
+var keep = make_array(0, "")
+let a = stash(keep, 1)
+let b = stash(keep, 2)
+println(str(len(keep)) + " " + keep[0] + keep[1])

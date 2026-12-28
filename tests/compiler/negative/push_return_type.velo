@@ -1,0 +1,2 @@
+dfn f(m: [Str]) -> Unit:
+    return push(m, "x")

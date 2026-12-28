@@ -1,0 +1,5 @@
+// unlock-memory
+// The directive alone is not enough either: without -unlock-safety the raw
+// access outside [unlock-memory-partial] is rejected.
+var p = @alloc(8)
+println(str(@load_u64(p)))

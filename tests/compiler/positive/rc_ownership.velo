@@ -1,0 +1,48 @@
+struct Row:
+    name: Str
+    n: Int
+
+enum Item:
+    Text(Str)
+    None
+
+dfn tag(n: Int) -> Str:
+    let s = f"t{n}"
+    return s
+
+dfn suffix(s: Str) -> Str:
+    return s + "!"
+
+dfn describe(it: Item) -> Str:
+    match it:
+        case Item.Text(t):
+            return t
+        case Item.None:
+            return "none"
+    return ""
+
+let a = tag(7)
+println(a)
+let b = suffix(a)
+println(a)
+println(b)
+let r = Row(f"row{2}", 5)
+println(r.name)
+println(r.n)
+let t = (f"p{1}", "q")
+println(t.0)
+println(t.1)
+println(describe(Item.Text(f"m{3}")))
+println(describe(Item.None))
+let arr = make_array(0, "")
+var i = 0
+while i < 4:
+    if i == 1:
+        i = i + 1
+        continue
+    push(arr, f"e{i}")
+    i = i + 1
+println(len(arr))
+println(arr[0])
+println(arr[1])
+println(arr[2])

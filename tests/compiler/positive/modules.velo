@@ -1,0 +1,4 @@
+import "modules/lib" as m
+import "modules/util" as u
+println(m.add(2, 3))
+println(u.twice(4))

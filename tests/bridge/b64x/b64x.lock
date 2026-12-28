@@ -1,0 +1,6 @@
+# velo bridge lock v1
+abi=velo-c-1
+crate=b64x
+version=0.1.0
+manifest_fnv1a32=95290078
+library_fnv1a32=ea52f6d8

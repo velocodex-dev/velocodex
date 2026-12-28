@@ -1,0 +1,16 @@
+// Velocodex self-host: deterministic .velosrc sidecar. Statement marks come from
+// the x64 backend; the record format lives in back/common/sidecar.velo.
+import "../../core/diag.velo"
+import "../../core/hex.velo"
+import "../../core/str.velo"
+import "../common/sidecar.velo"
+import "../x64/cg/state.velo"
+import "layout.velo"
+
+dfn renderSrc(g: Cg, textSize: Int) -> Str:
+    var marks = make_array(0, SideSrc(0, 0, 0))
+    var i = 0
+    while i < len(g.srcOff):
+        push(marks, SideSrc(g.srcOff[i], g.srcLine[i], g.srcCol[i]))
+        i = i + 1
+    return sideSrc(TEXT_RVA, textSize, marks, g.diag)

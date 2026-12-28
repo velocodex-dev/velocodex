@@ -1,0 +1,8 @@
+dfn firstNeg(n: Int) -> Int:
+    for i in 0..n:
+        if i * i > 10:
+            return i
+    return 0 - 1
+
+println(firstNeg(2))
+println(firstNeg(9))

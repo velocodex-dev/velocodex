@@ -1,0 +1,6 @@
+dfn f() -> Int:
+    var i = 0
+    while true:
+        return "s"
+    return 0
+println(f())

@@ -1,0 +1,7 @@
+import "../../../source/front/project/tar.velo"
+
+println(str(tarSafeRel("a/b")))
+println(str(tarSafeRel("..")))
+println(str(tarSafeRel("a/../b")))
+println(str(tarSafeRel("/abs")))
+println(str(tarSafeRel("C:/x")))

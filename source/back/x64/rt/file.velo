@@ -1,0 +1,918 @@
+// Velocodex self-host: file runtime helpers. .write_file and .read_file are
+// emitted only when a call site needs them, and both use the ANSI CreateFileA
+// path the seed uses so a managed Str payload needs no UTF-16 conversion.
+
+import "../../common/runtime.velo"
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/arr.velo"
+import "../isa/slot.velo"
+import "../isa/str.velo"
+import "../cg/state.velo"
+import "arena.velo"
+import "../../pe/layout.velo"
+
+// emitFileRt patches every kind-15/16 call site. It runs before emitArenaRt
+// because .read_file allocates its content buffer through kind 5.
+dfn emitFileRt(g: Cg) -> Unit:
+    if len(g.fxAt) == 0:
+        return
+    var needW = 0
+    var needR = 0
+    var needE = 0
+    var needFw = 0
+    var needFr = 0
+    var needHw = 0
+    var needHr = 0
+    var needLd = 0
+    var needCwd = 0
+    var needExe = 0
+    var needEnv = 0
+    var needRn = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 15:
+            needW = 1
+        if g.fxK[i] == 16:
+            needR = 1
+        if g.fxK[i] == 18:
+            needE = 1
+        if g.fxK[i] == 26:
+            needFw = 1
+        if g.fxK[i] == 27:
+            needFr = 1
+        if g.fxK[i] == 28:
+            needHw = 1
+        if g.fxK[i] == 29:
+            needHr = 1
+        if g.fxK[i] == 55:
+            needLd = 1
+        if g.fxK[i] == 56:
+            needCwd = 1
+        if g.fxK[i] == 57:
+            needEnv = 1
+        if g.fxK[i] == 71:
+            needExe = 1
+        if g.fxK[i] == 75:
+            needRn = 1
+        i = i + 1
+    if needW == 0 and needR == 0 and needE == 0 and needFw == 0 and needFr == 0 and needHw == 0 and needHr == 0 and needLd == 0 and needCwd == 0 and needEnv == 0 and needExe == 0 and needRn == 0:
+        return
+    var start = len(g.pAt)
+    var writeOff = 0
+    var readOff = 0
+    var existsOff = 0
+    var fwOff = 0
+    var frOff = 0
+    var hwOff = 0
+    var hrOff = 0
+    var ldOff = 0
+    var cwdOff = 0
+    var envOff = 0
+    var exeOff = 0
+    var rnOff = 0
+    if needW == 1:
+        writeOff = bcur(g.code)
+        emitWriteFile(g)
+    if needR == 1:
+        readOff = bcur(g.code)
+        emitReadFile(g)
+    if needE == 1:
+        existsOff = bcur(g.code)
+        emitFileExists(g)
+    if needFw == 1:
+        fwOff = bcur(g.code)
+        emitFdIO(g, IAT_WRITE)
+    if needFr == 1:
+        frOff = bcur(g.code)
+        emitFdIO(g, IAT_READ)
+    if needHw == 1:
+        hwOff = bcur(g.code)
+        emitFdIOH(g, IAT_WRITE)
+    if needHr == 1:
+        hrOff = bcur(g.code)
+        emitFdIOH(g, IAT_READ)
+    if needLd == 1:
+        ldOff = bcur(g.code)
+        emitListDir(g)
+    if needCwd == 1:
+        cwdOff = bcur(g.code)
+        emitCwd(g)
+    if needEnv == 1:
+        envOff = bcur(g.code)
+        emitEnv(g)
+    if needExe == 1:
+        exeOff = bcur(g.code)
+        emitExePath(g)
+    if needRn == 1:
+        rnOff = bcur(g.code)
+        emitRenameFile(g)
+    i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 15:
+            patch(g.code, g.fxAt[i], writeOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 16:
+            patch(g.code, g.fxAt[i], readOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 18:
+            patch(g.code, g.fxAt[i], existsOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 26:
+            patch(g.code, g.fxAt[i], fwOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 27:
+            patch(g.code, g.fxAt[i], frOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 28:
+            patch(g.code, g.fxAt[i], hwOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 29:
+            patch(g.code, g.fxAt[i], hrOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 55:
+            patch(g.code, g.fxAt[i], ldOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 56:
+            patch(g.code, g.fxAt[i], cwdOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 57:
+            patch(g.code, g.fxAt[i], envOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 71:
+            patch(g.code, g.fxAt[i], exeOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 75:
+            patch(g.code, g.fxAt[i], rnOff - (g.fxAt[i] + 4))
+        i = i + 1
+    cgResolve(g, start)
+
+// Small encodings the directory helper needs: rbp-relative lea into three
+// registers, byte compares against [rax]/[rax+disp]/[rsi+rcx], and inc rcx.
+dfn iLeaRaxRbpD(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 141, 133)
+    bdword(x, d)
+
+dfn iLeaRdxRbpD(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 141, 149)
+    bdword(x, d)
+
+dfn iLeaRsiRbpD(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 141, 181)
+    bdword(x, d)
+
+dfn iCmpByteRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 128, 56)
+    bbyte(x, v)
+
+dfn iCmpByteRaxDispImm(x: Bytes, disp: Int, v: Int) -> Unit:
+    bseq2(x, 128, 120)
+    bbyte(x, disp)
+    bbyte(x, v)
+
+dfn iCmpByteRsiRcxZero(x: Bytes) -> Unit:
+    bseq3(x, 128, 60, 14)
+    bbyte(x, 0)
+
+// .list_dir enumerates directory entries for the pattern in rax (a
+// directory plus wildcard, e.g. "dir\\*") and returns a managed [Str]
+// handle in rax, with "." and ".." skipped. Each name is copied into a
+// fresh arena Str (length from the NUL scan, header at -16/-8) before
+// array_push, so the result owns its strings. The target decides the OS
+// path: Win32 FindFirst/Next on PE (frame: pattern -8, find handle -16,
+// result array -24, name length -32, name payload -40; WIN32_FIND_DATAA
+// 320 B at -384, cFileName at +44 -> [rbp-340]), raw syscalls on ELF.
+dfn emitListDir(g: Cg) -> Unit:
+    if g.elf != 0:
+        emitListDirElf(g)
+        return
+    var noFiles = cgLab(g)
+    var loop = cgLab(g)
+    var next = cgLab(g)
+    var copy = cgLab(g)
+    var scan = cgLab(g)
+    var scanDone = cgLab(g)
+    cgEnterFrame(g, 448)
+    iStoreRbpRax(g.code, 0 - 8)
+    iMovRcxRax(g.code)
+    iLeaRdxRbpD(g.code, 0 - 384)
+    cgCallIat(g, IAT_FINDFIRST)
+    iCmpRaxNeg1(g.code)
+    cgPatch(g, iJz(g.code), noFiles)
+    iStoreRbpRax(g.code, 0 - 16)
+    iXorEcxEcx(g.code)
+    iXorEdxEdx(g.code)
+    cgFix(g, 4)
+    iStoreRbpRax(g.code, 0 - 24)
+    // The shared loop reads the entry name through one slot: the PE stub
+    // parks the FindData name here once, the ELF code re-parks each record.
+    iLeaRaxRbpD(g.code, 0 - 340)
+    iStoreRbpRax(g.code, 0 - 104)
+    cgSet(g, loop)
+    iLoadRbpRax(g.code, 0 - 104)
+    iCmpByteRaxImm(g.code, 46)
+    cgPatch(g, iJne(g.code), copy)
+    iCmpByteRaxDispImm(g.code, 1, 0)
+    cgPatch(g, iJe(g.code), next)
+    iCmpByteRaxDispImm(g.code, 1, 46)
+    cgPatch(g, iJne(g.code), copy)
+    iCmpByteRaxDispImm(g.code, 2, 0)
+    cgPatch(g, iJe(g.code), next)
+    cgSet(g, copy)
+    iXorEcxEcx(g.code)
+    iLeaRsiRbpD(g.code, 0 - 340)
+    cgSet(g, scan)
+    iCmpByteRsiRcxZero(g.code)
+    cgPatch(g, iJe(g.code), scanDone)
+    bseq2(g.code, 255, 193)
+    var bj = iJmp(g.code)
+    cgPatch(g, bj, scan)
+    cgSet(g, scanDone)
+    iStoreRbpRcx(g.code, 0 - 32)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 40)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 32)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLeaRsiRbpD(g.code, 0 - 340)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRcx(g.code, 0 - 24)
+    iLoadRbpRax(g.code, 0 - 40)
+    cgFix(g, 11)
+    cgSet(g, next)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iLeaRdxRbpD(g.code, 0 - 384)
+    cgCallIat(g, IAT_FINDNEXT)
+    iTestEax(g.code)
+    cgJnz(g, loop)
+    iLoadRbpRcx(g.code, 0 - 16)
+    cgCallIat(g, IAT_FINDCLOSE)
+    iLoadRbpRax(g.code, 0 - 24)
+    cgLeaveFrame(g)
+    cgSet(g, noFiles)
+    iXorEcxEcx(g.code)
+    iXorEdxEdx(g.code)
+    cgFix(g, 4)
+    cgLeaveFrame(g)
+
+// .list_dir for ELF targets: raw openat/getdents64/close, no Win32
+// emulation. Frame: pattern -8, fd -16, arr -24, name len -32, payload -40,
+// pos -64, end -72, reclen -80, record -96; the 512-byte getdents buffer
+// sits at [rbp-640 .. rbp-128] and doubles as the writable copy of the
+// directory prefix (the pattern literal is read-only). The walk is a single
+// pass: getdents64 advances the descriptor offset, so each chunk is parsed
+// once and every record is appended before the next chunk is read.
+dfn emitListDirElf(g: Cg) -> Unit:
+    var lCopyPath = cgLab(g)
+    var lNotStar = cgLab(g)
+    var lPathDone = cgLab(g)
+    var lNoStar = cgLab(g)
+    var lNoTrim = cgLab(g)
+    var lTrim = cgLab(g)
+    var lOpenOk = cgLab(g)
+    var lRead = cgLab(g)
+    var lParse = cgLab(g)
+    var lAdvance = cgLab(g)
+    var lNotDot = cgLab(g)
+    var lScan = cgLab(g)
+    var lScanDone = cgLab(g)
+    var lNoFiles = cgLab(g)
+    cgEnterFrame(g, 640)
+    iStoreRbpRax(g.code, 0 - 8)
+    iMovRsiRax(g.code)
+    iLeaRdiRbpD(g.code, 0 - 640)
+    iXorEcxEcx(g.code)
+    movR9Minus1(g.code)
+    cgSet(g, lCopyPath)
+    iCmpByteRsiRcxZero(g.code)
+    cgPatch(g, iJe(g.code), lPathDone)
+    iMovAlRsiRcx(g.code)
+    iCmpAlImm(g.code, 42)
+    cgPatch(g, iJne(g.code), lNotStar)
+    iMovR9Rcx(g.code)
+    cgSet(g, lNotStar)
+    iMovRdiRcxAl(g.code)
+    iIncRcx(g.code)
+    cgJmp(g, lCopyPath)
+    cgSet(g, lPathDone)
+    iCmpR9Minus1(g.code)
+    cgPatch(g, iJe(g.code), lNoStar)
+    iMovRcxR9(g.code)
+    cgSet(g, lNoStar)
+    iTestRcxRcx(g.code)
+    cgPatch(g, iJz(g.code), lNoTrim)
+    // Keep a lone "/" root prefix: trimming it to empty made openat("") fail.
+    iCmpRcxImm(g.code, 1)
+    cgPatch(g, iJe(g.code), lNoTrim)
+    iMovAlRdiRcxPrev1(g.code)
+    iCmpAlImm(g.code, 47)
+    cgPatch(g, iJe(g.code), lTrim)
+    iCmpAlImm(g.code, 92)
+    cgPatch(g, iJne(g.code), lNoTrim)
+    cgSet(g, lTrim)
+    iDecRcx(g.code)
+    cgSet(g, lNoTrim)
+    iMovByteRdiRcxZero(g.code)
+    // openat(AT_FDCWD, buf, O_RDONLY|O_DIRECTORY, 0)
+    iMovRsiRdi(g.code)
+    iMovRdiMinus100(g.code)
+    iMovEdxImm(g.code, 65536)
+    iXorR10d(g.code)
+    iMovRaxSys(g.code, 257)
+    iSyscall(g.code)
+    cgTestJns(g, lOpenOk)
+    iXorEcxEcx(g.code)
+    iXorEdxEdx(g.code)
+    cgFix(g, 4)
+    cgLeaveFrame(g)
+    cgSet(g, lOpenOk)
+    iStoreRbpRax(g.code, 0 - 16)
+    iXorEcxEcx(g.code)
+    iXorEdxEdx(g.code)
+    cgFix(g, 4)
+    iStoreRbpRax(g.code, 0 - 24)
+    cgSet(g, lRead)
+    iLoadRbpRdi(g.code, 0 - 16)
+    iMovRsiRsp(g.code)
+    iMovRdxImm(g.code, 512)
+    iMovRaxSys(g.code, 217)
+    iSyscall(g.code)
+    cgTestJle(g, lNoFiles)
+    iStoreRbpRax(g.code, 0 - 72)
+    iXorEaxEax(g.code)
+    iStoreRbpRax(g.code, 0 - 64)
+    cgSet(g, lParse)
+    iLoadRbpRax(g.code, 0 - 64)
+    iLoadRbpRcx(g.code, 0 - 72)
+    iCmp(g.code)
+    cgPatch(g, iJae(g.code), lRead)
+    iMovRdiRsp(g.code)
+    iAddRdiRax(g.code)
+    iMovRaxRdi(g.code)
+    iStoreRbpRax(g.code, 0 - 88)
+    iMovzxEdxWordRdi16(g.code)
+    iStoreRbpRdx(g.code, 0 - 80)
+    iStoreRbpRdi(g.code, 0 - 96)
+    iAddRdiImm(g.code, 19)
+    // Skip "." and ".." here: the ELF path has its own record loop and never
+    // reaches the shared dot check in the PE loop.
+    iMovRaxRdi(g.code)
+    iCmpByteRaxImm(g.code, 46)
+    cgPatch(g, iJne(g.code), lNotDot)
+    iCmpByteRaxDispImm(g.code, 1, 0)
+    cgPatch(g, iJe(g.code), lAdvance)
+    iCmpByteRaxDispImm(g.code, 1, 46)
+    cgPatch(g, iJne(g.code), lNotDot)
+    iCmpByteRaxDispImm(g.code, 2, 0)
+    cgPatch(g, iJe(g.code), lAdvance)
+    cgSet(g, lNotDot)
+    iStoreRbpRax(g.code, 0 - 104)
+    iXorEcxEcx(g.code)
+    cgSet(g, lScan)
+    iCmpByteRdiRcxZero(g.code)
+    cgPatch(g, iJe(g.code), lScanDone)
+    iIncRcx(g.code)
+    cgJmp(g, lScan)
+    cgSet(g, lScanDone)
+    iStoreRbpRcx(g.code, 0 - 32)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 40)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 32)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iLoadRbpRdi(g.code, 0 - 96)
+    iAddRdiImm(g.code, 19)
+    iMovRsiRdi(g.code)
+    iLoadRbpRdi(g.code, 0 - 40)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRcx(g.code, 0 - 24)
+    iLoadRbpRax(g.code, 0 - 40)
+    cgFix(g, 11)
+    cgSet(g, lAdvance)
+    iLoadRbpRax(g.code, 0 - 64)
+    iLoadRbpRcx(g.code, 0 - 80)
+    iAddRaxRcx(g.code)
+    iStoreRbpRax(g.code, 0 - 64)
+    cgJmp(g, lParse)
+    cgSet(g, lNoFiles)
+    iLoadRbpRdi(g.code, 0 - 16)
+    iMovRaxSys(g.code, 3)
+    iSyscall(g.code)
+    iLoadRbpRax(g.code, 0 - 24)
+    cgLeaveFrame(g)
+
+// Encodings used only by the ELF .list_dir above.
+dfn movR9Minus1(x: Bytes) -> Unit:
+    bseq3(x, 73, 199, 193)
+    bdword(x, 0 - 1)
+
+dfn iCmpR9Minus1(x: Bytes) -> Unit:
+    bseq3(x, 73, 131, 249)
+    bbyte(x, 255)
+
+dfn iMovRcxR9(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 201)
+
+dfn iMovAlRsiRcx(x: Bytes) -> Unit:
+    bseq3(x, 138, 4, 14)
+
+dfn iMovRdiRcxAl(x: Bytes) -> Unit:
+    bseq3(x, 136, 4, 15)
+
+dfn iMovAlRdiRcxPrev1(x: Bytes) -> Unit:
+    bseq3(x, 138, 68, 15)
+    bbyte(x, 255)
+
+dfn iMovByteRdiRcxZero(x: Bytes) -> Unit:
+    bseq3(x, 198, 4, 15)
+    bbyte(x, 0)
+
+dfn iMovRsiRdi(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 254)
+
+dfn iMovRdiMinus100(x: Bytes) -> Unit:
+    bseq3(x, 72, 199, 199)
+    bdword(x, 0 - 100)
+
+dfn iXorR10d(x: Bytes) -> Unit:
+    bseq3(x, 69, 49, 210)
+
+dfn iMovRaxSys(x: Bytes, nr: Int) -> Unit:
+    bseq3(x, 72, 199, 192)
+    bdword(x, nr)
+
+dfn iSyscall(x: Bytes) -> Unit:
+    bseq2(x, 15, 5)
+
+dfn iMovRdxImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 199, 194)
+    bdword(x, v)
+
+dfn iMovRdiRsp(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 231)
+
+dfn iLeaRdiRbpD(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 141, 189)
+    bdword(x, d)
+
+dfn iMovRsiRsp(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 230)
+
+dfn iAddRdiRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 1, 199)
+
+dfn iMovzxEdxWordRdi16(x: Bytes) -> Unit:
+    bseq3(x, 15, 183, 87)
+    bbyte(x, 16)
+
+dfn iAddRdiImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 131, 199)
+    bbyte(x, v)
+
+dfn iAddRaxRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 1, 200)
+
+dfn iCmpByteRdiRcxZero(x: Bytes) -> Unit:
+    bseq3(x, 128, 60, 15)
+    bbyte(x, 0)
+
+// .write_file truncates or creates the path, writes the content, and exits 70
+// on any Win32 failure. rcx = path payload, rdx = content payload. The frame
+// keeps the path at -8, content at -16, file handle at -24, byte count at -32,
+// and the WriteFile result at -40; stack arguments live in the caller shadow
+// space at [rsp+32], [rsp+40], and [rsp+48].
+dfn emitWriteFile(g: Cg) -> Unit:
+    var fail = cgLab(g)
+    var closeFail = cgLab(g)
+    var ok = cgLab(g)
+    cgEnterFrame(g, 160)
+    iStoreRbpRcx(g.code, 0 - 8)
+    iStoreRbpRdx(g.code, 0 - 16)
+    iMovRaxRdx(g.code)
+    iStrLen(g.code)
+    iMovRdxRax(g.code)
+    iShr32(g.code)
+    cgTestJz(g, ok)
+    cgJmp(g, fail)
+    cgSet(g, ok)
+    iStoreRbpRdx(g.code, 0 - 32)
+    iLoadRbpRcx(g.code, 0 - 8)
+    iMovEdxImm(g.code, 1073741824)
+    iXorR8d(g.code)
+    iXorR9d(g.code)
+    iStoreRspImm(g.code, 32, 2)
+    iStoreRspImm(g.code, 40, 128)
+    iStoreRspImm(g.code, 48, 0)
+    cgCallIat(g, IAT_CREATE)
+    iCmpRaxNeg1(g.code)
+    cgPatch(g, iJz(g.code), fail)
+    iStoreRbpRax(g.code, 0 - 24)
+    iMovRcxRax(g.code)
+    iLoadRbpRdx(g.code, 0 - 16)
+    iLoadR8dRbp(g.code, 0 - 32)
+    iLeaR9Rbp(g.code, 0 - 40)
+    iStoreRspImm(g.code, 32, 0)
+    cgCallIat(g, IAT_WRITE)
+    iTestEax(g.code)
+    cgPatch(g, iJz(g.code), closeFail)
+    iLoadRbpRcx(g.code, 0 - 24)
+    cgCallIat(g, IAT_CLOSE)
+    iXorEaxEax(g.code)
+    cgLeaveFrame(g)
+    cgSet(g, closeFail)
+    iLoadRbpRcx(g.code, 0 - 24)
+    cgCallIat(g, IAT_CLOSE)
+    cgSet(g, fail)
+    emitPanicMsg(g, RT_PANIC_WRITE_FILE)
+
+// .file_exists probes the path payload in rax and returns Bool in rax. A
+// successful open proves the path exists; the handle is closed immediately.
+dfn emitFileExists(g: Cg) -> Unit:
+    var missing = cgLab(g)
+    cgEnterFrame(g, 128)
+    iMovRcxRax(g.code)
+    iMovEdxImm(g.code, 0 - 2147483648)
+    iMovR8d(g.code, 3)
+    iXorR9d(g.code)
+    iStoreRspImm(g.code, 32, 3)
+    iStoreRspImm(g.code, 40, 128)
+    iStoreRspImm(g.code, 48, 0)
+    cgCallIat(g, IAT_CREATE)
+    iCmpRaxNeg1(g.code)
+    cgPatch(g, iJz(g.code), missing)
+    iMovRcxRax(g.code)
+    cgCallIat(g, IAT_CLOSE)
+    iMovRax(g.code, 1)
+    cgLeaveFrame(g)
+    cgSet(g, missing)
+    iXorEaxEax(g.code)
+    cgLeaveFrame(g)
+
+// .read_file takes the path payload in rax and returns a managed Str payload.
+// The frame keeps the path at -8, handle at -16, file size at -24, requested
+// bytes at -32, payload at -40, and actual bytes read at -48. Files of 4 GiB or
+// more are rejected before the allocation, and both failure paths close the
+// handle before reporting through the same panic as the seed.
+dfn emitReadFile(g: Cg) -> Unit:
+    var fail = cgLab(g)
+    var closeFail = cgLab(g)
+    cgEnterFrame(g, 160)
+    iStoreRbpRax(g.code, 0 - 8)
+    iMovRcxRax(g.code)
+    iMovEdxImm(g.code, 0 - 2147483648)
+    iMovR8d(g.code, 3)
+    iXorR9d(g.code)
+    iStoreRspImm(g.code, 32, 3)
+    iStoreRspImm(g.code, 40, 128)
+    iStoreRspImm(g.code, 48, 0)
+    cgCallIat(g, IAT_CREATE)
+    iCmpRaxNeg1(g.code)
+    cgPatch(g, iJz(g.code), fail)
+    iStoreRbpRax(g.code, 0 - 16)
+    iMovRcxRax(g.code)
+    iLeaRdxRbp24(g.code)
+    cgCallIat(g, IAT_FILESIZE)
+    iTestEax(g.code)
+    cgPatch(g, iJz(g.code), closeFail)
+    iLoadRbpRax(g.code, 0 - 24)
+    iMovRdxRax(g.code)
+    iShr32(g.code)
+    cgTestJnz(g, closeFail)
+    iStoreRbpRdx(g.code, 0 - 32)
+    iLoadRbpRcx(g.code, 0 - 32)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 40)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iMovRdxRax(g.code)
+    iLoadR8dRbp(g.code, 0 - 32)
+    iLeaR9Rbp(g.code, 0 - 48)
+    iStoreRspImm(g.code, 32, 0)
+    iXorEaxEax(g.code)
+    iStoreRbpRax(g.code, 0 - 48)
+    cgCallIat(g, IAT_READ)
+    iTestEax(g.code)
+    cgPatch(g, iJz(g.code), closeFail)
+    iLoadRbpRcx(g.code, 0 - 16)
+    cgCallIat(g, IAT_CLOSE)
+    iLoadRbpRax(g.code, 0 - 40)
+    cgArenaMeta(g)
+    iLoadRbpRdx(g.code, 0 - 48)
+    iStoreRdxRaxNeg16(g.code)
+    iMovRcxRdx(g.code)
+    iIncRcx(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRcx(g.code, 0 - 48)
+    iLeaR10RdiRcx(g.code)
+    iStoreByteR10(g.code, 0)
+    cgLeaveFrame(g)
+    cgSet(g, closeFail)
+    iLoadRbpRcx(g.code, 0 - 16)
+    cgCallIat(g, IAT_CLOSE)
+    cgSet(g, fail)
+    emitPanicMsg(g, RT_PANIC_READ_FILE)
+
+// .fd_write/.fd_read move raw bytes for @write/@read: rcx is the standard
+// handle selector (-11/-12/-10), rdx the buffer, r8 the byte count. The
+// result in rax is the transferred count, or -1 when the Win32 call fails.
+dfn emitFdIO(g: Cg, slot: Int) -> Unit:
+    var fail = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 48)
+    iStoreRbpRdx(g.code, 0 - 8)
+    iStoreRbpR8(g.code, 0 - 24)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_GETSTD)
+    iAddRsp(g.code, 32)
+    iMovRcxRax(g.code)
+    iLoadRbpRdx(g.code, 0 - 8)
+    iLoadR8dRbp(g.code, 0 - 24)
+    iLeaR9Rbp(g.code, 0 - 40)
+    iSubRsp(g.code, 48)
+    iRsp32Zero(g.code)
+    cgCallIat(g, slot)
+    iAddRsp(g.code, 48)
+    cgTestJz(g, fail)
+    iLoadEaxRbp(g.code, 0 - 40)
+    cgJmp(g, done)
+    cgSet(g, fail)
+    iMovRax(g.code, 0 - 1)
+    cgSet(g, done)
+    cgLeaveFrame(g)
+
+// .fd_write_h/.fd_read_h are emitFdIO without the GetStdHandle step: rcx
+// already carries a table handle from @open. Same rdx/r8 inputs and the
+// same count-or--1 result.
+dfn emitFdIOH(g: Cg, slot: Int) -> Unit:
+    var fail = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 48)
+    iStoreRbpRdx(g.code, 0 - 8)
+    iStoreRbpR8(g.code, 0 - 24)
+    iLeaR9Rbp(g.code, 0 - 40)
+    iSubRsp(g.code, 48)
+    iRsp32Zero(g.code)
+    cgCallIat(g, slot)
+    iAddRsp(g.code, 48)
+    cgTestJz(g, fail)
+    iLoadEaxRbp(g.code, 0 - 40)
+    cgJmp(g, done)
+    cgSet(g, fail)
+    iMovRax(g.code, 0 - 1)
+    cgSet(g, done)
+    cgLeaveFrame(g)
+
+// .rename_file moves rcx (source path) to rdx (destination path) and returns
+// Bool in rax: PE calls MoveFileExA with MOVEFILE_REPLACE_EXISTING so a
+// rename over an existing file behaves like POSIX rename; ELF calls rename(2)
+// (syscall 82) directly.
+dfn emitRenameFile(g: Cg) -> Unit:
+    cgEnterFrame(g, 32)
+    if g.elf != 0:
+        iMovRdiRcx(g.code)
+        iMovRsiRdx(g.code)
+        iMovRaxImm32(g.code, 82)
+        iSyscall(g.code)
+        iTestRax(g.code)
+        iSetcc(g.code, 4)
+    else:
+        iMovR8dOne(g.code)
+        cgCallIat(g, IAT_MOVEFILE)
+        iTestEax(g.code)
+        iSetcc(g.code, 5)
+    cgLeaveFrame(g)
+
+dfn iMovRdiRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 207)
+
+// .cwd returns the current working directory as a managed Str ("" on
+// failure). PE asks GetCurrentDirectoryA, ELF calls getcwd(2) - syscall 79 on
+// x86-64. The result is copied from the stack buffer into an arena Str.
+dfn emitCwd(g: Cg) -> Unit:
+    var scan = cgLab(g)
+    var scanDone = cgLab(g)
+    cgEnterFrame(g, 4256)
+    // A failing call must still yield "": pre-terminate the buffer.
+    iLeaRdiRbpD(g.code, 0 - 4224)
+    iStoreByteRdiZero(g.code)
+    if g.elf != 0:
+        iLeaRdiRbpD(g.code, 0 - 4224)
+        iMovRsiImm(g.code, 4096)
+        iMovRaxImm32(g.code, 79)
+        iSyscall(g.code)
+    else:
+        iMovEcxImm(g.code, 4096)
+        iLeaRdxRbpD(g.code, 0 - 4224)
+        cgCallIat(g, IAT_GETCWD)
+        // GetCurrentDirectoryA may return a length >= 512: clamp.
+        iLeaRdiRbpD(g.code, 0 - 129)
+        iStoreByteRdiZero(g.code)
+    iXorEcxEcx(g.code)
+    iLeaRsiRbpD(g.code, 0 - 4224)
+    cgSet(g, scan)
+    iCmpByteRsiRcxZero(g.code)
+    cgPatch(g, iJe(g.code), scanDone)
+    iIncRcx(g.code)
+    cgJmp(g, scan)
+    cgSet(g, scanDone)
+    iStoreRbpRcx(g.code, 0 - 32)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 40)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 32)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLeaRsiRbpD(g.code, 0 - 4224)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 40)
+    cgLeaveFrame(g)
+
+// emitExePath builds the Str for @exe_path: the path of the running image.
+// PE asks GetModuleFileNameA(NULL, buf, n), ELF calls readlink(2) on
+// /proc/self/exe (syscall 89 on x86_64). The tail (scan the length, allocate a
+// Str, copy) is shared with emitCwd.
+dfn emitExePath(g: Cg) -> Unit:
+    var scan = cgLab(g)
+    var scanDone = cgLab(g)
+    var lenOk = cgLab(g)
+    var lenClamp = cgLab(g)
+    cgEnterFrame(g, 4256)
+    iLeaRdiRbpD(g.code, 0 - 4224)
+    iStoreByteRdiZero(g.code)
+    if g.elf != 0:
+        var pathOff = cgLit(g, "/proc/self/exe")
+        bseq3(g.code, 72, 141, 61)
+        push(g.roAt, bcur(g.code))
+        push(g.roSlot, pathOff)
+        bdword(g.code, 0)
+        iLeaRsiRbpD(g.code, 0 - 4224)
+        iMovEdxImm(g.code, 4095)
+        iMovRaxImm32(g.code, 89)
+        iSyscall(g.code)
+        // readlink does not append a NUL: clamp its result and terminate
+        // the buffer ourselves so the shared scan stops at the real length.
+        cgTestJns(g, lenOk)
+        iXorEaxEax(g.code)
+        cgSet(g, lenOk)
+        iCmpRaxImm(g.code, 4095)
+        cgPatch(g, iJbe(g.code), lenClamp)
+        iMovRaxImm32(g.code, 4095)
+        cgSet(g, lenClamp)
+        iLeaRdiRbpD(g.code, 0 - 4224)
+        iAddRdiRax(g.code)
+        iStoreByteRdiZero(g.code)
+    else:
+        iXorEcxEcx(g.code)
+        iLeaRdxRbpD(g.code, 0 - 4224)
+        iMovRegImm64(g.code, 8, 4096)
+        cgCallIat(g, IAT_GETMOD)
+    iXorEcxEcx(g.code)
+    iLeaRsiRbpD(g.code, 0 - 4224)
+    cgSet(g, scan)
+    iCmpByteRsiRcxZero(g.code)
+    cgPatch(g, iJe(g.code), scanDone)
+    iIncRcx(g.code)
+    cgJmp(g, scan)
+    cgSet(g, scanDone)
+    iStoreRbpRcx(g.code, 0 - 32)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 40)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 32)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLeaRsiRbpD(g.code, 0 - 4224)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 40)
+    cgLeaveFrame(g)
+
+// .env looks up an environment variable (rax = managed Str name) and returns
+// its value as a managed Str, "" when unset. PE calls
+// GetEnvironmentVariableA; ELF walks envp on the initial stack (argc at [sp],
+// argv, NULL, envp...) reached through the saved sp cell, matching NAME=
+// byte by byte.
+dfn emitEnv(g: Cg) -> Unit:
+    var lWalk = cgLab(g)
+    var lCmp = cgLab(g)
+    var lMatch = cgLab(g)
+    var lNext = cgLab(g)
+    var lNotFound = cgLab(g)
+    var lTail = cgLab(g)
+    var lScan = cgLab(g)
+    var lScanDone = cgLab(g)
+    var lPeOk = cgLab(g)
+    iPushRbp(g.code)
+    iMovRbpRsp(g.code)
+    // 4256, not 4224: the 4 KiB buffer sits at rbp-4224 and is also the
+    // GetEnvironmentVariableA output. Win64 requires 32 bytes of shadow space
+    // above rsp at the call, and the callee may spill into it; with a 4224
+    // frame that shadow space overlapped the buffer, so the API's saved
+    // nonvolatile registers were overwritten by the environment value itself
+    // (r14 came back as bytes of "D:\...\tmp"). Keeping 32 bytes between rsp
+    // and the buffer separates them.
+    iSubRsp(g.code, 4256)
+    iStoreRbpRax(g.code, 0 - 8)
+    if g.elf != 0:
+        var evAt = iRipLoadRax(g.code)
+        push(g.dtAt, evAt)
+        push(g.dtSlot, ELFK_STACK)
+        bseq2(g.code, 72, 139)      // mov rcx, [rax]  (argc)
+        bbyte(g.code, 8)
+        bseq2(g.code, 76, 141)      // lea r9, [rax + rcx*8 + 16]  (envp)
+        bbyte(g.code, 76)
+        bbyte(g.code, 200)
+        bbyte(g.code, 16)
+        cgSet(g, lWalk)
+        bseq2(g.code, 73, 139)      // mov rax, [r9]
+        bbyte(g.code, 1)
+        cgTestJz(g, lNotFound)
+        bseq3(g.code, 72, 137, 198)  // mov rsi, rax  (entry string)
+        iLoadRbpRdx(g.code, 0 - 8)
+        iLoadRbpRcx(g.code, 0 - 8)
+        bseq3(g.code, 72, 139, 73)  // mov rcx, [rcx-16]  (name length)
+        bbyte(g.code, 240)
+        iXorR8d(g.code)
+        cgSet(g, lCmp)
+        bseq3(g.code, 73, 57, 200)  // cmp r8, rcx
+        cgPatch(g, iJae(g.code), lMatch)
+        bseq2(g.code, 66, 138)      // mov al, [rsi+r8]
+        bseq2(g.code, 4, 6)
+        bseq2(g.code, 66, 58)       // cmp al, [rdx+r8]
+        bseq2(g.code, 4, 2)
+        cgPatch(g, iJne(g.code), lNext)
+        bseq2(g.code, 73, 255)      // inc r8
+        bbyte(g.code, 192)
+        cgJmp(g, lCmp)
+        cgSet(g, lMatch)
+        bseq2(g.code, 138, 4)       // mov al, [rsi+rcx]
+        bbyte(g.code, 14)
+        iCmpAlImm(g.code, 61)
+        cgPatch(g, iJne(g.code), lNext)
+        bseq2(g.code, 72, 141)      // lea rax, [rsi+rcx]
+        bseq2(g.code, 4, 14)
+        bseq2(g.code, 72, 255)      // inc rax
+        bbyte(g.code, 192)
+        iStoreRbpRax(g.code, 0 - 48)
+        cgJmp(g, lTail)
+        cgSet(g, lNext)
+        bseq2(g.code, 73, 131)      // add r9, 8
+        bseq2(g.code, 193, 8)
+        cgJmp(g, lWalk)
+        cgSet(g, lNotFound)
+        iLeaRaxRbpD(g.code, 0 - 4224)
+        iStoreRbpRax(g.code, 0 - 48)
+        iMovByteRaxZero(g.code)
+        cgJmp(g, lTail)
+    else:
+        iMovRcxRax(g.code)
+        iLeaRdxRbpD(g.code, 0 - 4224)
+        iMovR8dImm(g.code, 4096)
+        cgCallIat(g, IAT_GETENV)
+        iCmpRaxImm(g.code, 4095)
+        cgPatch(g, iJbe(g.code), lPeOk)
+        iXorEaxEax(g.code)
+        cgSet(g, lPeOk)
+        // A missing variable leaves the buffer untouched: terminate at the
+        // returned length so a stale value from an earlier call is never read.
+        iLeaRdiRbpD(g.code, 0 - 4224)
+        iAddRdiRax(g.code)
+        iStoreByteRdiZero(g.code)
+        iLeaRaxRbpD(g.code, 0 - 4224)
+        iStoreRbpRax(g.code, 0 - 48)
+    cgSet(g, lTail)
+    iLoadRbpRsi(g.code, 0 - 48)
+    iXorEcxEcx(g.code)
+    cgSet(g, lScan)
+    iCmpByteRsiRcxZero(g.code)
+    cgPatch(g, iJe(g.code), lScanDone)
+    iIncRcx(g.code)
+    cgJmp(g, lScan)
+    cgSet(g, lScanDone)
+    iStoreRbpRcx(g.code, 0 - 32)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 40)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 32)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRsi(g.code, 0 - 48)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 40)
+    cgLeaveFrame(g)
+
+dfn iMovRsiImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 199, 198)
+    bdword(x, v)
+
+dfn iMovEcxImm(x: Bytes, v: Int) -> Unit:
+    bbyte(x, 185)
+    bdword(x, v)
+
+dfn iMovByteRaxZero(x: Bytes) -> Unit:
+    bseq3(x, 198, 0, 0)

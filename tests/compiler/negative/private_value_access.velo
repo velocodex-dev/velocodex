@@ -1,0 +1,6 @@
+import "../positive/modules/lib" as m
+
+dfn apply(f: dfn() -> Int) -> Int:
+    return f()
+
+println(apply(m._hidden))

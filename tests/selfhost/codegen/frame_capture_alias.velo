@@ -1,0 +1,33 @@
+dfn sink(a: [Str]) -> Int:
+    var t = "gggggggggggggggggggggggggggggggggggggggg" + "!"
+    push(a, t)
+    return len(t)
+
+dfn caller() -> Int:
+    var arr = make_array(0, "")
+    var n = sink(arr)
+    var junk = "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+    println(arr[0])
+    println(n + len(junk))
+    return 0
+
+dfn sink2(a: [Str]) -> Int:
+    var t = "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii" + "?"
+    push(a, t)
+    return 0
+
+dfn drive2(b: [Str]) -> Int:
+    var c = b
+    sink2(c)
+    var junk = "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj"
+    return len(b) + len(junk)
+
+dfn top() -> Int:
+    var arr = make_array(0, "")
+    var n = drive2(arr)
+    println(arr[0])
+    println(n)
+    return 0
+
+println(caller())
+println(top())

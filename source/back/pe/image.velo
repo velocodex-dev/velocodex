@@ -1,0 +1,105 @@
+// Velocodex self-host: PE32+ image layout. The stub writer is the first
+// emitter; a full code generator plugs in at the same seam.
+
+import "write.velo"
+
+dfn emitExitStub(path: Str) -> Unit:
+    var image = make_array(1536, 0)
+    var code = make_array(20, 0)
+    var peOff = 64
+    var optOff = 88
+    var secOff = 328
+    var textRaw = 512
+    var textRVA = 4096
+    var idataRaw = 1024
+    var idataRVA = 8192
+    var idataSize = 101
+    var iltOff = 40
+    var iatOff = 56
+    var hintOff = 72
+    var dllOff = 88
+    var imageSize = 12288
+    var iatRVA = idataRVA + iatOff
+    // DOS header: MZ plus the PE header offset.
+    image[0] = 77
+    image[1] = 90
+    put32(image, 60, peOff)
+    // PE signature and COFF header (AMD64, two sections, 240-byte optional).
+    image[peOff] = 80
+    image[peOff + 1] = 69
+    put16(image, peOff + 4, 34404)
+    put16(image, peOff + 6, 2)
+    put16(image, peOff + 20, 240)
+    put16(image, peOff + 22, 34)
+    // Optional header (PE32+).
+    put16(image, optOff, 523)
+    image[optOff + 2] = 14
+    put32(image, optOff + 4, 512)
+    put32(image, optOff + 8, 512)
+    put32(image, optOff + 16, textRVA)
+    put32(image, optOff + 20, textRVA)
+    put64(image, optOff + 24, 5368709120)
+    put32(image, optOff + 32, 4096)
+    put32(image, optOff + 36, 512)
+    put16(image, optOff + 40, 6)
+    put16(image, optOff + 48, 6)
+    put32(image, optOff + 56, imageSize)
+    put32(image, optOff + 60, 512)
+    put16(image, optOff + 68, 3)
+    put16(image, optOff + 70, 256)
+    put64(image, optOff + 72, 8388608)
+    put64(image, optOff + 80, 1048576)
+    put64(image, optOff + 88, 1048576)
+    put64(image, optOff + 96, 4096)
+    put32(image, optOff + 108, 16)
+    put32(image, optOff + 120, idataRVA)
+    put32(image, optOff + 124, 40)
+    put32(image, optOff + 208, iatRVA)
+    put32(image, optOff + 212, 16)
+    // Section table.
+    var s = secOff
+    putStr(image, s, ".text")
+    put32(image, s + 8, 20)
+    put32(image, s + 12, textRVA)
+    put32(image, s + 16, 512)
+    put32(image, s + 20, textRaw)
+    put32(image, s + 36, 1610612768)
+    var s2 = secOff + 40
+    putStr(image, s2, ".idata")
+    put32(image, s2 + 8, idataSize)
+    put32(image, s2 + 12, idataRVA)
+    put32(image, s2 + 16, 512)
+    put32(image, s2 + 20, idataRaw)
+    put32(image, s2 + 36, 3221225536)
+    // _start: sub rsp, 0x28; mov ecx, 42; call [rip+iat]; add rsp, 0x28; ret
+    code[0] = 72
+    code[1] = 131
+    code[2] = 236
+    code[3] = 40
+    code[4] = 185
+    code[5] = 42
+    code[9] = 255
+    code[10] = 21
+    put32(code, 11, iatRVA - (textRVA + 15))
+    code[15] = 72
+    code[16] = 131
+    code[17] = 196
+    code[18] = 40
+    code[19] = 195
+    var ci = 0
+    while ci < 20:
+        image[textRaw + ci] = code[ci]
+        ci = ci + 1
+    // Import directory: one descriptor, an ILT/IAT pair, and the names.
+    var d = idataRaw
+    put32(image, d, idataRVA + iltOff)
+    put32(image, d + 12, idataRVA + dllOff)
+    put32(image, d + 16, iatRVA)
+    put64(image, d + iltOff, idataRVA + hintOff)
+    put64(image, d + iatOff, idataRVA + hintOff)
+    put16(image, d + hintOff, 0)
+    var h = putStr(image, d + hintOff + 2, "ExitProcess")
+    image[h] = 0
+    var dn = putStr(image, d + dllOff, "kernel32.dll")
+    image[dn] = 0
+    write_bytes(path, image)

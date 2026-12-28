@@ -1,0 +1,13 @@
+var x: Int8 = 127
+println(x)
+x = x + 2
+println(x)
+var u: UInt8 = 300
+println(u)
+u = 511
+println(u)
+var s: Int16 = 32767
+s = s + 1
+println(s)
+let f: Float32 = 3.9
+println(int(f))

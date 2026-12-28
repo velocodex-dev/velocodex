@@ -1,0 +1,7 @@
+println(1.0 == 1.0)
+println(1.0 != 1.0)
+println(0.5 < 1.0)
+println(1.0 <= 1.0)
+println(2.0 > 1.0)
+println(2.0 >= 2.0)
+println(-0.0 == 0.0)

@@ -1,0 +1,6 @@
+dfn label(n: Int) -> Str:
+    match n:
+        case x:
+            return "v=" + str(x)
+
+println(label(9))

@@ -1,0 +1,312 @@
+// Velocodex self-host: explicit-register moves and helper frame slots. The
+// generated expression code keeps every intermediate in a frame slot and moves
+// values only through rax/rcx/rdx/r8-r11, so the encodings below exist for the
+// runtime helpers, which park operands in named registers and in [rbp-d] slots.
+// They live here instead of ../isa.velo so the integer core stays a table of
+// arithmetic and control-flow encodings.
+
+import "../bytes.velo"
+
+dfn iMovRaxRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 200)
+
+dfn iMovRaxR8(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 192)
+
+dfn iMovRaxR9(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 200)
+
+dfn iMovR8Rax(x: Bytes) -> Unit:
+    bseq3(x, 73, 137, 192)
+
+dfn iMovR9Rcx(x: Bytes) -> Unit:
+    bseq3(x, 73, 137, 201)
+
+dfn iMovRdiRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 199)
+
+dfn iMovRbxRsp(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 227)
+
+dfn iMovRsiRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 198)
+
+dfn iMovRspRbx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 220)
+
+// add rax, imm8: intrinsic size adjustments are small constants.
+dfn iAddRaxImm8(x: Bytes, n: Int) -> Unit:
+    bseq2(x, 72, 131)
+    bseq2(x, 192, n)
+
+// mov [rax], cl (store_u8)
+dfn iStoreClRax0(x: Bytes) -> Unit:
+    bseq3(x, 136, 72, 0)
+
+// movzx rax, byte [rax] (load_u8)
+dfn iLoadAlRax0(x: Bytes) -> Unit:
+    bseq2(x, 72, 15)
+    bseq2(x, 182, 0)
+
+// movzx rax, word [rax] (load_u16)
+dfn iLoadU16Rax0(x: Bytes) -> Unit:
+    bseq2(x, 72, 15)
+    bseq2(x, 183, 0)
+
+// mov eax, [rax] (load_u32, zero-extends)
+dfn iLoadEaxRax0(x: Bytes) -> Unit:
+    bseq2(x, 139, 0)
+
+// mov [rax], cx (store_u16)
+dfn iStoreCxRax0(x: Bytes) -> Unit:
+    bbyte(x, 102)
+    bseq3(x, 137, 72, 0)
+
+// mov [rax], ecx (store_u32)
+dfn iStoreEcxRax0(x: Bytes) -> Unit:
+    bseq3(x, 137, 72, 0)
+
+// rep stosb (memset): DF is clear by the Win64 ABI and generated code
+// never sets it, exactly as for iRepMovsb.
+dfn iRepStosb(x: Bytes) -> Unit:
+    bseq2(x, 243, 170)
+
+dfn iDecRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 255, 201)
+
+dfn iIncRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 255, 193)
+
+// inc r64 for a promoted loop counter living in its register.
+dfn iIncReg(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 255)
+    bbyte(x, 192 + (r & 7))
+
+dfn iDecRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 255, 200)
+
+dfn iIncRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 255, 192)
+
+// inc qword [rbp+d], used by the array-loop index. The /0 ModRM form reuses
+// iSlotDisp so a frame past -128 does not truncate to a disp8.
+dfn iIncQwordRbp(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 255)
+    iSlotDisp(x, 69, d)
+
+// Frame slots: [rbp + d]. The modrm byte passed here has mod=01, so a
+// displacement that does not fit in one signed byte switches to mod=10 and a
+// 32-bit displacement. Large frames lower temporaries past -128, and truncating
+// those to disp8 silently aliases caller stack memory.
+dfn iSlotDisp(x: Bytes, modrm: Int, d: Int) -> Unit:
+    if d < 0 - 128 or d > 127:
+        bbyte(x, modrm + 64)
+        bdword(x, d)
+        return
+    bbyte(x, modrm)
+    bbyte(x, d)
+
+dfn iStoreRbpRax(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 137)
+    iSlotDisp(x, 69, d)
+
+dfn iLoadRbpRax(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 139)
+    iSlotDisp(x, 69, d)
+
+// mov eax, [rbp+d]: a 32-bit load zero-extends, which is what a Win32 OUT
+// parameter needs. GetExitCodeProcess writes four bytes, so an 8-byte load
+// would keep whatever the frame slot held above them.
+dfn iLoadRbpEax(x: Bytes, d: Int) -> Unit:
+    bbyte(x, 139)
+    iSlotDisp(x, 69, d)
+
+// movsxd rax, eax: turn an unsigned 32-bit result back into the signed value
+// the runtime reports, so a crash code matches the seed byte for byte.
+dfn iSignExtendEax(x: Bytes) -> Unit:
+    bseq3(x, 72, 99, 192)
+
+dfn iStoreRbpRcx(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 137)
+    iSlotDisp(x, 77, d)
+
+dfn iLoadRbpRcx(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 139)
+    iSlotDisp(x, 77, d)
+
+dfn iLoadR8Rbp(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 76, 139)
+    iSlotDisp(x, 69, d)
+
+dfn iStoreRbpR8(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 76, 137)
+    iSlotDisp(x, 69, d)
+
+dfn iStoreRbpR9(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 76, 137)
+    iSlotDisp(x, 77, d)
+
+dfn iLoadRbpRsi(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 139)
+    iSlotDisp(x, 117, d)
+
+// The array helpers keep their old length, capacity, and data pointer in rdx,
+// r10, and r11 across the two heap imports, so these displacement forms round
+// out the register set the integer core already had.
+dfn iStoreRbpRdx(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 137)
+    iSlotDisp(x, 85, d)
+
+dfn iLoadRbpRdx(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 139)
+    iSlotDisp(x, 85, d)
+
+// mov r8d, [rbp+d]: WriteFile wants the byte count in r8d.
+dfn iLoadR8dRbp(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 68, 139)
+    iSlotDisp(x, 69, d)
+
+// mov eax, [rbp+d]: the 4-byte transferred count after WriteFile/ReadFile.
+dfn iLoadEaxRbp(x: Bytes, d: Int) -> Unit:
+    bbyte(x, 139)
+    iSlotDisp(x, 69, d)
+
+dfn iLoadRbpR10(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 76, 139)
+    iSlotDisp(x, 85, d)
+
+dfn iStoreRbpR10(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 76, 137)
+    iSlotDisp(x, 85, d)
+
+dfn iLoadRbpR11(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 76, 139)
+    iSlotDisp(x, 93, d)
+
+dfn iStoreRbpR11(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 76, 137)
+    iSlotDisp(x, 93, d)
+
+// mov cl, r8b (shift count for shr rcx, cl)
+dfn iMovClR8b(x: Bytes) -> Unit:
+    bseq3(x, 68, 136, 193)
+
+// shr rcx, cl
+dfn iShrRcxCl(x: Bytes) -> Unit:
+    bseq3(x, 72, 211, 233)
+
+// and ecx, imm8
+dfn iAndEcxImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 131, 225, v)
+
+// add rcx, imm8
+dfn iAddRcxImm8(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 131, 193)
+    bbyte(x, v)
+
+// mov rcx, r11
+dfn iMovRcxR11(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 217)
+
+// inc r11
+dfn iMovR8dImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 65, 184)
+    bdword(x, v)
+
+// mov byte [r10], cl
+dfn iStoreByteR10Cl(x: Bytes) -> Unit:
+    bseq3(x, 65, 136, 10)
+
+// sub r8d, imm8
+dfn iSubR8dImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 65, 131, 232)
+    bbyte(x, v)
+
+// cmp r8d, imm8
+dfn iCmpR8dImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 65, 131, 248)
+    bbyte(x, v)
+
+// mov rdi, [rax] / mov rsi, [rsi]: dereference the stable handle when a helper
+// needs the element buffer instead of the handle itself.
+dfn iLoadRdiRax0(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 56)
+
+dfn iLoadRsiRsi0(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 54)
+
+// iRipLeaR10 materialises a .bss address in r10: lea r10, [rip + disp32].
+// The displacement is patched by the PE writer like the arena sites.
+dfn iRipLeaR10(x: Bytes) -> Int:
+    bseq3(x, 76, 141, 21)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// mov rcx, [r10+rdx*8]: one fd-table slot load (index in rdx).
+dfn iMovRcxR10Idx(x: Bytes) -> Unit:
+    bseq3(x, 73, 139, 12)
+    bbyte(x, 210)
+
+// mov [r10+rdx*8], rax: one fd-table slot store.
+dfn iStoreRaxR10Idx(x: Bytes) -> Unit:
+    bseq3(x, 73, 137, 4)
+    bbyte(x, 210)
+
+// mov qword [r10+rdx*8], 0: clear one fd-table slot.
+dfn iStoreZeroR10Idx(x: Bytes) -> Unit:
+    bseq3(x, 73, 199, 4)
+    bbyte(x, 210)
+    bdword(x, 0)
+
+// call r10: the @call_ptr indirect call.
+dfn iCallR10(x: Bytes) -> Unit:
+    bseq3(x, 65, 255, 210)
+
+// mov r10d, imm32.
+dfn iMovR10Imm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 65, 186)
+    bdword(x, v)
+
+// cmp r8, imm8 / cmp rdx, imm8 / sub rax, imm8 / inc rdx.
+dfn iCmpR8Imm8(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 73, 131, 248)
+    bbyte(x, v)
+
+dfn iCmpRdxImm8(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 131, 250)
+    bbyte(x, v)
+
+dfn iSubRaxImm8(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 131, 232)
+    bbyte(x, v)
+
+dfn iSubRdxImm8(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 131, 234)
+    bbyte(x, v)
+
+dfn iIncRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 255, 194)
+
+// mov r9, rax.
+dfn iMovR9Rax(x: Bytes) -> Unit:
+    bseq3(x, 73, 137, 193)
+
+// mov [rsp+disp8], r10: stack argument 5 of CreateFileA in @open.
+dfn iStoreRspR10(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 137, 84)
+    bbyte(x, 36)
+    bbyte(x, d)
+
+// movq xmm2/xmm3, rax: Float arguments three and four of @call_ptr.
+dfn iMovqXmm2Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 208)
+
+dfn iMovqXmm3Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 216)

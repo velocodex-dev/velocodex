@@ -1,0 +1,36 @@
+dfn label(n: Int) -> Str:
+    return "n=" + str(n)
+
+dfn echo(s: Str) -> Str:
+    return str(s)
+
+dfn classify(n: Int) -> Str:
+    if n < 0:
+        return "neg"
+    return "nonneg"
+
+println(str(0))
+println(str(7))
+println(str(-7))
+println(str(250))
+println(str(0 - 250))
+println(str(9223372036854775807))
+println(str(0 - 9223372036854775807 - 1))
+println(str(str(5)))
+println(label(42))
+println(label(0 - 5))
+println(echo("plain"))
+println(echo(str(99)))
+println(str(true))
+println(str(false))
+println(str(1 == 1))
+println(str(1 == 2))
+println(str(classify(0 - 1)))
+println(classify(3) + ":" + str(3))
+
+var n = 120
+var s = str(n)
+println(s)
+println(str(len(s)))
+println(str(s[0]))
+println(str(n * 2 + 3))

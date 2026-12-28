@@ -1,0 +1,45 @@
+enum Color:
+    Red
+    Green
+    Blue
+
+struct Paint:
+    c: Color
+    n: Int
+
+dfn next(c: Color) -> Color:
+    if c == Color.Red:
+        return Color.Green
+    if c == Color.Green:
+        return Color.Blue
+    return Color.Red
+
+dfn label(c: Color) -> Str:
+    if c == Color.Red:
+        return "r"
+    if c == Color.Green:
+        return "g"
+    return "b"
+
+var p = Paint(Color.Red, 1)
+println(int(p.c))
+println(p.n)
+
+var i = 0
+while i < 3:
+    p.c = next(p.c)
+    println(int(p.c))
+    i = i + 1
+
+var xs: [Color] = [Color.Blue, Color.Green]
+i = 0
+while i < len(xs):
+    println(int(xs[i]))
+    i = i + 1
+
+let ys = [Color.Red, Color.Blue]
+println(int(ys[1]))
+println(int(slice(ys, 0, 1)[0]))
+
+println(label(Color.Green))
+println("v" + str(next(Color.Blue)))

@@ -1,0 +1,18 @@
+import "std:json" as j
+
+let doc = j.parse("{\"name\":\"ada\",\"age\":36,\"tags\":[\"math\",null],\"score\":1.5,\"admin\":false,\"nested\":{\"x\":[1,2,3]}}")
+println(j.kind(doc))
+println(j.as_str(j.obj_get(doc, "name")))
+println(j.as_int(j.obj_get(doc, "age")))
+println(j.as_float(j.obj_get(doc, "score")))
+println(j.arr_len(j.obj_get(doc, "tags")))
+println(j.kind(j.arr_at(j.obj_get(doc, "tags"), 1)))
+println(j.as_int(j.arr_at(j.obj_get(j.obj_get(doc, "nested"), "x"), 2)))
+println(j.kind(j.obj_get(doc, "missing")))
+println(j.stringify(doc))
+println(j.stringify(j.parse("[1, 2.5, \"a\\nb\", true, null]")))
+println(j.as_str(j.parse("\"caf\\u00e9 \\ud83d\\ude00\"")))
+println(j.as_int(j.parse("-42")))
+println(j.as_bool(j.parse("true")))
+println(j.stringify(j.parse("  { \"a\" : [ ] , \"b\" : { } } ")))
+println(j.as_float(j.parse("-1.25e2")))

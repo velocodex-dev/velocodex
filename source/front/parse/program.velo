@@ -1,0 +1,798 @@
+// Velocodex self-host: top-level declarations (fn, struct, const) and the
+// parse() entry point.
+
+import "../../core/diag.velo"
+import "../../core/str.velo"
+import "../ast/arena.velo"
+import "../ast/tags.velo"
+import "../lex/scan.velo"
+import "../load/mod.velo"
+import "../load/stdfacade.velo"
+import "../load/link.velo"
+import "../load/astcache.velo"
+import "../project/project.velo"
+import "cursor.velo"
+import "expr.velo"
+import "stmt.velo"
+import "../tokens.velo"
+
+// pconstLookup resolves a constant name used inside another constant's
+// initializer. Only constants declared earlier in the walk are visible.
+dfn pconstLookup(p: Parse, name: Str, line: Int) -> [Str]:
+ var it = p.ast.ihead
+ while it != 0:
+  if p.ast.ntag[it - 1] == N_CONST and p.ast.nx[it - 1] == name:
+   if p.ast.nd[it - 1] == T_INT:
+    return ["Int", str(p.ast.nb[it - 1]), ""]
+   return ["Str", "", p.ast.nt[it - 1]]
+  it = p.ast.nn[it - 1]
+ pfailLine(p, "VLE2001", "unknown constant " + name + " in constant expression", line)
+ return ["Int", "0", ""]
+
+// pfoldConst folds a constant initializer expression to [kind, intText,
+// strVal] where kind is "Int" or "Str". Supported: literals, references to
+// earlier constants, unary minus, and + - * / % << >> & | ^ on Ints (plus
+// string concatenation). Anything else is a parse-time VLE2001.
+dfn pfoldCombine(p: Parse, op: Int, lv: [Str], rv: [Str], line: Int) -> [Str]:
+ if op == T_PLUS and lv[0] == "Str" and rv[0] == "Str":
+  return ["Str", "", lv[2] + rv[2]]
+ if lv[0] != "Int" or rv[0] != "Int":
+  pfailLine(p, "VLE2001", "constant expression: operands must be Int (or Str for +)", line)
+ var a = pint(lv[1])
+ var b = pint(rv[1])
+ if op == T_PLUS:
+  return ["Int", str(a + b), ""]
+ if op == T_MINUS:
+  return ["Int", str(a - b), ""]
+ if op == T_STAR:
+  return ["Int", str(a * b), ""]
+ if op == T_SLASH:
+  if b == 0:
+   pfailLine(p, "VLE4008", "division by zero in constant expression", line)
+  return ["Int", str(a / b), ""]
+ if op == T_PCT:
+  if b == 0:
+   pfailLine(p, "VLE4008", "division by zero in constant expression", line)
+  return ["Int", str(a % b), ""]
+ if op == T_SHL:
+  return ["Int", str(a << b), ""]
+ if op == T_SHR:
+  return ["Int", str(a >> b), ""]
+ if op == T_AMP:
+  return ["Int", str(a & b), ""]
+ if op == T_PIPE:
+  return ["Int", str(a | b), ""]
+ if op == T_CARET:
+  return ["Int", str(a ^ b), ""]
+ pfailLine(p, "VLE2001", "constant expression: unsupported operator", line)
+ return ["Int", "0", ""]
+
+dfn pfoldConst(p: Parse, id: Int, line: Int) -> [Str]:
+ var t = p.ast.ntag[id - 1]
+ if t == N_INT:
+  return ["Int", str(p.ast.nb[id - 1]), ""]
+ if t == N_STR:
+  return ["Str", "", p.ast.nx[id - 1]]
+ if t == N_ID:
+  return pconstLookup(p, p.ast.nx[id - 1], line)
+ if t == N_UNARY:
+  var op = p.ast.nd[id - 1]
+  var inner = pfoldConst(p, p.ast.na[id - 1], line)
+  if op == T_MINUS and inner[0] == "Int":
+   return ["Int", str(0 - pint(inner[1])), ""]
+  pfailLine(p, "VLE2001", "constant expression: unsupported unary operator", line)
+ if t == N_BIN:
+  // A long left-deep constant chain (const K = 1 + 1 + ... x100000)
+  // folds iteratively bottom-up; recursing down the spine segfaulted
+  // near 14,945 terms. Shallow chains keep the recursive path.
+  var depth = 0
+  var probe = id
+  while probe != 0 and p.ast.ntag[probe - 1] == N_BIN and depth <= 64:
+   depth = depth + 1
+   probe = p.ast.nb[probe - 1]
+  if depth > 64:
+   var spine: [Int] = make_array(0, 0)
+   var cur = id
+   while cur != 0 and p.ast.ntag[cur - 1] == N_BIN:
+    push(spine, cur)
+    cur = p.ast.nb[cur - 1]
+   var acc = pfoldConst(p, cur, line)
+   var strAcc = acc[2]
+   var i = len(spine) - 1
+   while i >= 0:
+    var rv = pfoldConst(p, p.ast.nc[spine[i] - 1], line)
+    if p.ast.nd[spine[i] - 1] == T_PLUS and acc[0] == "Str" and rv[0] == "Str":
+     strAcc = strAcc + rv[2]
+    else:
+     if acc[0] == "Str":
+      acc = ["Str", "", strAcc]
+     acc = pfoldCombine(p, p.ast.nd[spine[i] - 1], acc, rv, line)
+     strAcc = acc[2]
+    i = i - 1
+   if acc[0] == "Str":
+    return ["Str", "", strAcc]
+   return acc
+  var lv = pfoldConst(p, p.ast.nb[id - 1], line)
+  var rv2 = pfoldConst(p, p.ast.nc[id - 1], line)
+  return pfoldCombine(p, p.ast.nd[id - 1], lv, rv2, line)
+ pfailLine(p, "VLE2001", "not a constant expression (constant must be Int or Str)", line)
+ return ["Int", "0", ""]
+
+// ptop parses one top-level item, honoring an optional leading `pub`
+// modifier. The flag is recorded on the declaration node (packed ncol bit 32) and
+// only fn/struct/enum/const may carry it; everything else is VLE2001.
+dfn ptop(p: Parse) -> Int:
+ var isPub = 0
+ if p.cur == T_PUB:
+  padv(p)
+  isPub = 1
+ var it = ptopInner(p)
+ if isPub != 0:
+  if it <= 0 or it > p.ast.nnode:
+   pfail(p, "VLE2001", "pub must precede a declaration")
+  var tg = p.ast.ntag[it - 1]
+  if tg != N_FN and tg != N_STRUCT and tg != N_ENUM and tg != N_CONST:
+   pfailLine(p, "VLE2001", "pub applies only to top-level dfn, struct, enum, or const declarations", p.ast.nl[it - 1])
+  p.ast.ncol[it - 1] = p.ast.ncol[it - 1] | 4294967296
+ return it
+
+dfn ptopInner(p: Parse) -> Int:
+ var k = p.cur
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ if k == T_CONST:
+  padv(p)
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected constant name")
+  var name = p.lex.tv[p.lex.pos]
+  padv(p)
+  var cann = ""
+  if paccept(p, T_COLON):
+   cann = ptype(p)
+  pexpect(p, T_ASSIGN, "constant requires a value")
+  var cexpr = pexpr(p)
+  if p.ast.ntag[cexpr - 1] == N_ARRAY:
+   // const array: registered for substitution; the declaration itself is a
+   // placeholder so the top-level item stays well formed
+   push(p.constNames, name)
+   push(p.constNodes, cexpr)
+   astcConstPathNote(p.diag.path)
+   var ne = nnode(p.ast, N_CONST, line, col)
+   p.ast.nx[ne - 1] = name
+   p.ast.nd[ne - 1] = T_INT
+   p.ast.nb[ne - 1] = 0
+   return ne
+  var folded = pfoldConst(p, cexpr, line)
+  var n = nnode(p.ast, N_CONST, line, col)
+  p.ast.nx[n - 1] = name
+  if folded[0] == "Int":
+   p.ast.nd[n - 1] = T_INT
+   p.ast.nb[n - 1] = pint(folded[1])
+   if len(cann) > 0 and cann != "Int":
+    pfailLine(p, "VLE2001", "constant " + name + " is Int but annotated " + cann, line)
+  else:
+   p.ast.nd[n - 1] = T_STR
+   p.ast.nt[n - 1] = folded[2]
+   if len(cann) > 0 and cann != "Str":
+    pfailLine(p, "VLE2001", "constant " + name + " is Str but annotated " + cann, line)
+  return n
+ if k == T_EXTERN:
+  padv(p)
+  if p.cur != T_STR:
+   pfail(p, "VLE2001", "expected library string after extern")
+  var lib = p.lex.tv[p.lex.pos]
+  padv(p)
+  var etag = "c"
+  if p.cur == T_ID:
+   if p.lex.tv[p.lex.pos] == "c" or p.lex.tv[p.lex.pos] == "rust":
+    etag = p.lex.tv[p.lex.pos]
+    padv(p)
+  pheaderColon(p)
+  pexpectCode(p, T_NL, "VLE2002", "expected newline after extern library")
+  pskip(p)
+  pexpect(p, T_INDENT, "expected extern declarations")
+  pskip(p)
+  var h = 0
+  var t = 0
+  while p.cur != T_DEDENT and p.cur != T_EOF:
+   if p.cur != T_FN:
+     pfail(p, "VLE2001", "expected dfn declaration in extern block")
+   padv(p)
+   if p.cur != T_ID:
+    pfail(p, "VLE2001", "expected function name")
+   var name = p.lex.tv[p.lex.pos]
+   var fl = p.lex.tl[p.lex.pos]
+   var fcol = p.lex.tc[p.lex.pos]
+   padv(p)
+   pexpect(p, T_LPAREN, "expected ( after function name")
+   var ph = 0
+   var ptl = 0
+   if p.cur != T_RPAREN:
+    while true:
+     if p.cur != T_ID:
+      pfail(p, "VLE2001", "expected parameter name")
+     var pn = p.lex.tv[p.lex.pos]
+     padv(p)
+     pexpect(p, T_COLON, "expected : after parameter name")
+     var pty = ptype(p)
+     var q = nnode(p.ast, N_PARAM, line, col)
+     p.ast.nx[q - 1] = pn
+     p.ast.nt[q - 1] = pty
+     if ph == 0:
+      ph = q
+     else:
+      p.ast.nn[ptl - 1] = q
+     ptl = q
+     if not paccept(p, T_COMMA):
+      break
+     if p.cur == T_RPAREN:
+      break
+   pexpect(p, T_RPAREN, "expected ) after parameters")
+   var rt = "Unit"
+   if paccept(p, T_ARROW):
+    rt = ptype(p)
+   var f = nnode(p.ast, N_FN, fl, fcol)
+   p.ast.nx[f - 1] = name
+   p.ast.nt[f - 1] = rt
+   p.ast.na[f - 1] = ph
+   p.ast.nb[f - 1] = ptl
+   p.ast.nc[f - 1] = 0
+   if h == 0:
+    h = f
+   else:
+    p.ast.nn[t - 1] = f
+   t = f
+   pexpect(p, T_NL, "expected newline after extern dfn")
+   pskip(p)
+  if p.cur == T_DEDENT:
+   padv(p)
+  var n = nnode(p.ast, N_EXTERN, line, col)
+  p.ast.nx[n - 1] = lib
+  p.ast.nt[n - 1] = etag
+  p.ast.na[n - 1] = h
+  p.ast.nb[n - 1] = t
+  return n
+ if k == T_STRUCT:
+  padv(p)
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected struct name")
+  var name = p.lex.tv[p.lex.pos]
+  padv(p)
+  pheaderColon(p)
+  pexpectCode(p, T_NL, "VLE2002", "expected newline after struct name")
+  pskip(p)
+  pexpect(p, T_INDENT, "expected struct fields")
+  pskip(p)
+  var h = 0
+  var t = 0
+  while p.cur != T_DEDENT and p.cur != T_EOF:
+   if p.cur != T_ID:
+    pfail(p, "VLE2001", "expected field name")
+   var fname = p.lex.tv[p.lex.pos]
+   var fl = p.lex.tl[p.lex.pos]
+   var fcol = p.lex.tc[p.lex.pos]
+   padv(p)
+   pexpect(p, T_COLON, "expected : after field name")
+   var ft = ptype(p)
+   var f = nnode(p.ast, N_FIELD_DECL, fl, fcol)
+   p.ast.nx[f - 1] = fname
+   p.ast.nt[f - 1] = ft
+   if h == 0:
+    h = f
+   else:
+    p.ast.nn[t - 1] = f
+   t = f
+   pexpect(p, T_NL, "expected newline after field")
+   pskip(p)
+  if p.cur == T_DEDENT:
+   padv(p)
+  var n = nnode(p.ast, N_STRUCT, line, col)
+  p.ast.nx[n - 1] = name
+  p.ast.na[n - 1] = h
+  p.ast.nb[n - 1] = t
+  return n
+ if k == T_ENUM:
+  padv(p)
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected enum name")
+  var name = p.lex.tv[p.lex.pos]
+  padv(p)
+  pheaderColon(p)
+  pexpect(p, T_NL, "expected newline after enum name")
+  pskip(p)
+  pexpect(p, T_INDENT, "expected enum variants")
+  pskip(p)
+  var h = 0
+  var t = 0
+  var cnt = 0
+  while p.cur != T_DEDENT and p.cur != T_EOF:
+   pskip(p)
+   if not pname(p):
+    pfail(p, "VLE2001", "expected variant name")
+   var vn = p.lex.tv[p.lex.pos]
+   var vl = p.lex.tl[p.lex.pos]
+   var vcol = p.lex.tc[p.lex.pos]
+   padv(p)
+   var v = nnode(p.ast, N_ID, vl, vcol)
+   p.ast.nx[v - 1] = vn
+   // A variant payload is one type in parentheses; the tag stays an N_ID so
+   // unit enums keep working unchanged, and nt carries the payload type.
+   if p.cur == T_LPAREN:
+    padv(p)
+    p.ast.nt[v - 1] = ptype(p)
+    pexpect(p, T_RPAREN, "expected ) after variant payload")
+   if h == 0:
+    h = v
+   else:
+    p.ast.nn[t - 1] = v
+   t = v
+   cnt = cnt + 1
+   pexpect(p, T_NL, "expected newline after variant")
+   pskip(p)
+  if p.cur == T_DEDENT:
+   padv(p)
+  if cnt == 0:
+   pfailLine(p, "VLE2001", "enum " + name + " needs at least one variant", line)
+  var n = nnode(p.ast, N_ENUM, line, col)
+  p.ast.nx[n - 1] = name
+  p.ast.na[n - 1] = h
+  p.ast.nb[n - 1] = t
+  return n
+ if k == T_FN:
+  padv(p)
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected function name")
+  var name = p.lex.tv[p.lex.pos]
+  padv(p)
+  pexpect(p, T_LPAREN, "expected ( after function name")
+  var h = 0
+  var t = 0
+  if p.cur != T_RPAREN:
+   while true:
+    if p.cur != T_ID:
+     pfail(p, "VLE2001", "expected parameter name")
+    var pn = p.lex.tv[p.lex.pos]
+    padv(p)
+    pexpect(p, T_COLON, "expected : after parameter name")
+    var pt = ptype(p)
+    var q = nnode(p.ast, N_PARAM, line, col)
+    p.ast.nx[q - 1] = pn
+    p.ast.nt[q - 1] = pt
+    if h == 0:
+     h = q
+    else:
+     p.ast.nn[t - 1] = q
+    t = q
+    if not paccept(p, T_COMMA):
+     break
+    if p.cur == T_RPAREN:
+     break
+  pexpect(p, T_RPAREN, "expected ) after parameters")
+  var rt = "Unit"
+  if paccept(p, T_ARROW):
+   rt = ptype(p)
+  var body = 0
+  if paccept(p, T_ASSIGN):
+   var rexpr = pexpr(p)
+   var rstmt = nnode(p.ast, N_RETURN, line, col)
+   p.ast.na[rstmt - 1] = rexpr
+   body = nnode(p.ast, N_BLOCK, line, col)
+   p.ast.na[body - 1] = rstmt
+   p.ast.nb[body - 1] = rstmt
+   p.ast.nc[body - 1] = 1
+   pexpect(p, T_NL, "expected newline after function body expression")
+  else:
+   pheaderColon(p)
+   pexpect(p, T_NL, "expected newline before function body")
+   body = pblockBody(p)
+  var n = nnode(p.ast, N_FN, line, col)
+  p.ast.nx[n - 1] = name
+  p.ast.nt[n - 1] = rt
+  p.ast.na[n - 1] = h
+  p.ast.nb[n - 1] = t
+  p.ast.nc[n - 1] = body
+  return n
+ return pstmt(p)
+
+dfn pitem(p: Parse, it: Int) -> Unit:
+ if p.ast.ihead == 0:
+  p.ast.ihead = it
+ else:
+  p.ast.nn[p.ast.itail - 1] = it
+ p.ast.itail = it
+ p.ast.nitem = p.ast.nitem + 1
+
+// modLoad parses an imported file into the same AST arena, depth-first, before
+// the importing file continues. Declarations therefore keep dependency order and
+// the checker/codegen never need to know that a file boundary exists.
+// modResolve maps an import spec to the file modLoad will read: plain
+// specs resolve beside the importer; std:<name> resolves to
+// std/<name>.velo under the working directory first, then beside the
+// importer. pimport notes the import under this same path so the
+// linker's plain/aliased visibility tables agree with the loader.
+dfn modResolve(p: Parse, spec: Str, line: Int) -> Str:
+ var path = ""
+ if len(spec) >= 4:
+  if slice(spec, 0, 4) == "pkg:":
+   var pp = pkgResolveImport(spec, p.dir)
+   if len(pp) == 0:
+    var perr = pkgImportError(p.dir)
+    if len(perr) > 0:
+     pfailLine(p, "VLE6002", perr, line)
+    pfailLine(p, "VLE6001", "import " + spec + ": dependency not declared in velo.toml", line)
+   path = pp
+  if slice(spec, 0, 4) == "std:":
+   var nm = slice(spec, 4, len(spec))
+   var cand = modNorm("std/" + nm + ".velo")
+   if file_exists(cand):
+    path = cand
+   var lvl = 0
+   var prefix = ""
+   while len(path) == 0 and lvl < 4:
+    prefix = prefix + "../"
+    cand = modJoin(p.dir, prefix + "std/" + nm + ".velo")
+    if file_exists(cand):
+     path = cand
+    lvl = lvl + 1
+   if len(path) == 0:
+    path = modJoin(p.dir, "std/" + nm + ".velo")
+   if not file_exists(path):
+    if len(stdEmbForPath(p.mod, path)) == 0:
+     pfailLine(p, "VLE6001", "import " + spec + ": standard library module not found", line)
+    // Embedded std modules get the canonical std/<name>.velo path,
+    // independent of the importer's directory. The importer-relative
+    // fallback spelling made the same embedded module load twice under
+    // two paths (facade's std:fs vs std:rand's, facade's std:sys vs
+    // bridge/probe's), duplicating its declarations and shifting every
+    // later linker file index -- so a compiler built from embedded std
+    // differed from one built from disk std.
+    path = modNorm("std/" + nm + ".velo")
+ if len(path) == 0:
+  path = modSpecPath(p.dir, spec)
+ return path
+
+dfn modLoad(p: Parse, path: Str, line: Int) -> Unit:
+ if modBusy(p.mod, path):
+  pfailLine(p, "VLE6001", "import cycle: " + modChain(p.mod) + " -> " + path, line)
+ if modSeen(p.mod, path):
+  return
+ var td0 = @time_ns()
+ var src = ""
+ if file_exists(path):
+  src = read_file(path)
+  var embName = stdEmbNameOfPath(path)
+  if len(embName) > 0:
+   stdEmbRegister(p.mod, embName, src)
+  if len(path) >= 14 and slice(path, len(path) - 14, len(path)) == "stdfacade.velo":
+   p.mod.embFacade = 1
+ else:
+  src = stdEmbForPath(p.mod, path)
+  if len(src) == 0:
+   pfailLine(p, "VLE6001", "cannot read imported module: " + path, line)
+ p.mod.tmRead = p.mod.tmRead + @time_ns() - td0
+ var th0 = @time_ns()
+ var srcHash = ""
+ if p.mod.hashOn != 0 or astcOn():
+  srcHash = modHash8(src)
+  modHashSetVal(p.mod, path, srcHash)
+ p.mod.tmHash = p.mod.tmHash + @time_ns() - th0
+ var prev = p.diag.path
+ p.diag.path = path
+ // Reserve this module's slice of the flat line space before lexing, so even a
+ // lexical error can be attributed without a per-node file field.
+ var start = p.diag.next
+ var nlines = lineCount(src)
+ p.diag.next = start + nlines
+ push(p.diag.starts, start)
+ push(p.diag.paths, path)
+ var fileIdx = len(p.diag.paths) - 1
+ var ustart = p.ast.nnode
+ push(p.mod.stack, path)
+ if astcOn():
+  astcFramePush(fileIdx, path, srcHash, start, nlines)
+ // AST slice cache: when the import header scans strictly, load the
+ // imports first (same resolve/note/load order as pimport), then either
+ // append the cached slice or parse only this module's own items with
+ // import loading skipped. Any doubt takes the ordinary path below.
+ var scanned = false
+ if astcOn():
+  scanned = astcScanImports(src)
+ if scanned:
+  // Copy the scan result before loading: nested module loads rescan
+  // into the same globals.
+  var scSpec = make_array(0, "")
+  var scAlias = make_array(0, "")
+  var scLine = make_array(0, 0)
+  var si = 0
+  while si < astcScanCount():
+   push(scSpec, astcScanSpec(si))
+   push(scAlias, astcScanAlias(si))
+   push(scLine, astcScanLine(si))
+   si = si + 1
+  var sub0 = Parse(p.lex, p.ast, p.diag, p.mod, modDir(path), fileIdx, p.constNames, p.constNodes, p.depth, 0, p.cur, p.cline, p.ccol)
+  var ii = 0
+  while ii < len(scSpec):
+   var tr0 = @time_ns()
+   var rpath = modResolve(sub0, scSpec[ii], scLine[ii] + start - 1)
+   p.mod.tmResolve = p.mod.tmResolve + @time_ns() - tr0
+   modNoteImport(sub0, rpath, scAlias[ii], scLine[ii] + start - 1)
+   modLoad(sub0, rpath, scLine[ii] + start - 1)
+   ii = ii + 1
+  astcBeginItems(sub0)
+  var loaded = astcTryLoad(sub0)
+  if loaded and astcComplete(sub0):
+   pop(p.mod.stack)
+   push(p.mod.uranges, ustart)
+   push(p.mod.uranges, p.ast.nnode)
+   push(p.mod.uranges, modUnlockFlag(p, src, modDir(path)))
+   modNoteSeen(p.mod, path)
+   p.mod.nfile = p.mod.nfile + 1
+   p.diag.path = prev
+   return
+  if loaded:
+   astcRollback(sub0)
+  var tl1 = @time_ns()
+  var lx1 = lex(src, p.diag, start - 1)
+  p.mod.tmLex = p.mod.tmLex + @time_ns() - tl1
+  if p.diag.failed != 0 and p.diag.quiet == 0:
+   die(p.diag)
+  var sub1 = Parse(lx1, p.ast, p.diag, p.mod, modDir(path), fileIdx, p.constNames, p.constNodes, p.depth, 0, lexKindAt(lx1, 0), lexLineAt(lx1, 0), lexColAt(lx1, 0))
+  astcSetSkipImp(1)
+  pfile(sub1)
+  astcSetSkipImp(0)
+  astcComplete(sub1)
+  pop(p.mod.stack)
+  push(p.mod.uranges, ustart)
+  push(p.mod.uranges, p.ast.nnode)
+  push(p.mod.uranges, modUnlockFlag(p, src, modDir(path)))
+  modNoteSeen(p.mod, path)
+  p.mod.nfile = p.mod.nfile + 1
+  p.diag.path = prev
+  return
+ var tl0 = @time_ns()
+ var lx = lex(src, p.diag, start - 1)
+ p.mod.tmLex = p.mod.tmLex + @time_ns() - tl0
+ if p.diag.failed != 0 and p.diag.quiet == 0:
+  die(p.diag)
+ var sub = Parse(lx, p.ast, p.diag, p.mod, modDir(path), fileIdx, p.constNames, p.constNodes, p.depth, 0, lexKindAt(lx, 0), lexLineAt(lx, 0), lexColAt(lx, 0))
+ pfile(sub)
+ if astcOn():
+  astcComplete(sub)
+ pop(p.mod.stack)
+ push(p.mod.uranges, ustart)
+ push(p.mod.uranges, p.ast.nnode)
+ push(p.mod.uranges, modUnlockFlag(p, src, modDir(path)))
+ modNoteSeen(p.mod, path)
+ p.mod.nfile = p.mod.nfile + 1
+ p.diag.path = prev
+
+dfn modNoteImport(p: Parse, path: Str, alias: Str, line: Int) -> Unit:
+ var f = p.curf
+ if p.mod.nimp < len(p.mod.impp):
+  p.mod.impp[p.mod.nimp] = path
+  p.mod.impa[p.mod.nimp] = alias
+  p.mod.impf[p.mod.nimp] = f
+  p.mod.ilines[p.mod.nimp] = line
+ else:
+  push(p.mod.impp, path)
+  push(p.mod.impa, alias)
+  push(p.mod.impf, f)
+  push(p.mod.ilines, line)
+ p.mod.nimp = p.mod.nimp + 1
+ // Mirror into the slice cache's per-file import index (no-op when the
+ // cache is off). parse() resets both tables together, so the index
+ // cannot drift from the import table within one parse.
+ astcNoteImport(f, path, alias)
+
+dfn pimport(p: Parse) -> Unit:
+ var line = p.cline
+ padv(p)
+ if p.cur != T_STR:
+  pfailLine(p, "VLE2001", "expected a module path string after import", line)
+ var spec = p.lex.tv[p.lex.pos]
+ padv(p)
+ var alias = ""
+ if p.cur == T_ID:
+  if p.lex.tv[p.lex.pos] == "as":
+   padv(p)
+   if p.cur != T_ID:
+    pfailLine(p, "VLE2001", "expected a module alias after as", line)
+   alias = p.lex.tv[p.lex.pos]
+   padv(p)
+ pexpect(p, T_NL, "expected newline after import")
+ if astcSkipImp():
+  // The scanner path already resolved, noted, and loaded this import;
+  // only the tokens are consumed here.
+  return
+ if len(spec) == 0:
+  pfailLine(p, "VLE2001", "empty import path", line)
+ var tr1 = @time_ns()
+ var rpath = modResolve(p, spec, line)
+ p.mod.tmResolve = p.mod.tmResolve + @time_ns() - tr1
+ modNoteImport(p, rpath, alias, line)
+ modLoad(p, rpath, line)
+
+dfn pfile(p: Parse) -> Unit:
+ p.lex.pos = 0
+ pSync(p)
+ pskip(p)
+ var seen = false
+ while p.cur != T_EOF:
+  if p.cur == T_INDENT:
+   pfail(p, "VLE2009", "unexpected top-level indentation")
+  if p.cur == T_IMPORT:
+   if seen:
+    pfailLine(p, "VLE2007", "imports must precede declarations and statements", p.cline)
+   pimport(p)
+  else:
+   if not seen:
+    astcBeginItems(p)
+   seen = true
+   var it = ptop(p)
+   pitem(p, it)
+   pEndStmt(p, it)
+  pskip(p)
+ astcBeginItems(p)
+
+// srcUnlocked reports whether the module opts into manual memory mode with
+// an `[unlock-memory]` header (or the older `// unlock-memory` comment) as
+// its first line.
+dfn srcUnlocked(src: Str) -> Bool:
+    var lim = len(src)
+    var i = 0
+    while i < len(src):
+        if src[i] == 10:
+            lim = i
+            break
+        i = i + 1
+    var lo = 0
+    while lo < lim and (src[lo] == 32 or src[lo] == 9 or src[lo] == 13):
+        lo = lo + 1
+    var hi = lim
+    while hi > lo and (src[hi - 1] == 32 or src[hi - 1] == 9 or src[hi - 1] == 13):
+        hi = hi - 1
+    var first = slice(src, lo, hi)
+    if first == "// unlock-memory":
+        return true
+    return first == "[unlock-memory]"
+
+// modUnlockFlag returns the unlock verdict stamped onto a module's node range.
+// 0 = locked. 1 = a [unlock-memory] header, which the checker still gates on
+// -unlock-memory. 3 = header plus a [unlock-memory] section in the owning
+// package's velo.toml: bit 2 marks the package opt-in so the CLI flag is
+// optional, and the info notice prints once per parse run. Bit 1 is the
+// manual-access bit the backends key their magic/null checks on.
+dfn modUnlockFlag(p: Parse, src: Str, dir: Str) -> Int:
+    if not srcUnlocked(src):
+        return 0
+    if pkgUnlockMemory(dir):
+        if p.mod.unlockNoted == 0:
+            p.mod.unlockNoted = 1
+            eprintln("velocodex: info: this package build using unlock-memory")
+        return 3
+    return 1
+
+// stampUnlockRanges writes each recorded module range's unlock flag
+// onto its nodes' nflag words. Ranges were recorded innermost-first
+// (imports complete before their importers), so applying them in
+// reverse lets the outermost module stamp first and every nested
+// module overwrite its own slice with its own verdict.
+dfn stampUnlockRanges(a: Ast, m: Mod) -> Unit:
+    // Every node starts with flag bits 0 (parser and slice codec both), so
+    // when no module opted into unlock-memory the range stamps would
+    // only rewrite zeros over the whole arena; partial blocks below
+    // still stamp. Any nonzero verdict takes the full path unchanged,
+    // including zero ranges nested inside a nonzero outer range.
+    var anyUnlock = false
+    var u = 2
+    while u < len(m.uranges):
+        if m.uranges[u] != 0:
+            anyUnlock = true
+        u = u + 3
+    var t = len(m.uranges) - 3
+    while anyUnlock and t >= 0:
+        var s0 = m.uranges[t]
+        var e0 = m.uranges[t + 1]
+        var u0 = m.uranges[t + 2]
+        var i = s0 + 1
+        while i <= e0:
+            a.ncol[i - 1] = (a.ncol[i - 1] & (0 - 25769803777)) | ((u0 & 3) << 33)
+            i = i + 1
+        t = t - 3
+    // Partial blocks stamp last so they win over the module verdict: they are
+    // nested inside it and always mean "manual memory here".
+    var q = len(m.pranges) - 2
+    while q >= 0:
+        var s1 = m.pranges[q]
+        var e1 = m.pranges[q + 1]
+        var i1 = s1
+        while i1 <= e1:
+            a.ncol[i1 - 1] = a.ncol[i1 - 1] | 8589934592
+            i1 = i1 + 1
+        q = q - 2
+
+dfn parse(p: Parse) -> Unit:
+ p.ast.nitem = 0
+ p.ast.ihead = 0
+ p.ast.itail = 0
+ p.diag.failed = 0
+ // Callers configure build-wide switches on p.mod before parse (hashOn
+ // for incremental builds, unlockCli); replacing the Mod wholesale
+ // silently dropped them, so module hashes were never recorded during
+ // load and graphFromParse re-read and re-hashed every file instead.
+ var keepHashOn = p.mod.hashOn
+ var keepUnlockCli = p.mod.unlockCli
+ p.mod = newMod()
+ p.mod.hashOn = keepHashOn
+ p.mod.unlockCli = keepUnlockCli
+ astcReset()
+ var rootLines = lineCount(p.lex.src)
+ p.diag.next = rootLines + 1
+ push(p.diag.starts, 1)
+ push(p.diag.paths, p.diag.path)
+ var rootHash = ""
+ if p.mod.hashOn != 0 or astcOn():
+  rootHash = modHash8(p.lex.src)
+  modHashSetVal(p.mod, p.diag.path, rootHash)
+ push(p.mod.stack, modNorm(p.diag.path))
+ if astcOn():
+  astcFramePush(0, p.diag.path, rootHash, 1, rootLines)
+ var rootScanned = false
+ if astcOn():
+  rootScanned = astcScanImports(p.lex.src)
+ if rootScanned:
+  var rscSpec = make_array(0, "")
+  var rscAlias = make_array(0, "")
+  var rscLine = make_array(0, 0)
+  var rsi = 0
+  while rsi < astcScanCount():
+   push(rscSpec, astcScanSpec(rsi))
+   push(rscAlias, astcScanAlias(rsi))
+   push(rscLine, astcScanLine(rsi))
+   rsi = rsi + 1
+  var ri = 0
+  while ri < len(rscSpec):
+   var rtr = @time_ns()
+   var rrpath = modResolve(p, rscSpec[ri], rscLine[ri])
+   p.mod.tmResolve = p.mod.tmResolve + @time_ns() - rtr
+   modNoteImport(p, rrpath, rscAlias[ri], rscLine[ri])
+   modLoad(p, rrpath, rscLine[ri])
+   ri = ri + 1
+  astcBeginItems(p)
+  var rootLoaded = astcTryLoad(p)
+  if rootLoaded and astcComplete(p):
+   pop(p.mod.stack)
+   push(p.mod.uranges, 0)
+   push(p.mod.uranges, p.ast.nnode)
+   push(p.mod.uranges, modUnlockFlag(p, p.lex.src, p.dir))
+   var rts0 = @time_ns()
+   stampUnlockRanges(p.ast, p.mod)
+   p.mod.tmStamp = p.mod.tmStamp + @time_ns() - rts0
+   modNoteSeen(p.mod, modNorm(p.diag.path))
+   p.mod.nfile = p.mod.nfile + 1
+   var rtk0 = @time_ns()
+   link(p)
+   p.mod.tmLink = p.mod.tmLink + @time_ns() - rtk0
+   return
+  if rootLoaded:
+   astcRollback(p)
+  astcSetSkipImp(1)
+  pfile(p)
+  astcSetSkipImp(0)
+  astcComplete(p)
+ else:
+  pfile(p)
+  if astcOn():
+   astcComplete(p)
+ pop(p.mod.stack)
+ push(p.mod.uranges, 0)
+ push(p.mod.uranges, p.ast.nnode)
+ push(p.mod.uranges, modUnlockFlag(p, p.lex.src, p.dir))
+ var ts0 = @time_ns()
+ stampUnlockRanges(p.ast, p.mod)
+ p.mod.tmStamp = p.mod.tmStamp + @time_ns() - ts0
+ modNoteSeen(p.mod, modNorm(p.diag.path))
+ p.mod.nfile = p.mod.nfile + 1
+ var tk0 = @time_ns()
+ link(p)
+ p.mod.tmLink = p.mod.tmLink + @time_ns() - tk0

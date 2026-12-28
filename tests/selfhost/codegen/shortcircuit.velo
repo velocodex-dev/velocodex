@@ -1,0 +1,17 @@
+dfn a() -> Bool:
+    println(1)
+    return false
+
+dfn b() -> Bool:
+    println(2)
+    return true
+
+if a() and b():
+    println(3)
+else:
+    println(4)
+if b() or a():
+    println(5)
+else:
+    println(6)
+exit(0)

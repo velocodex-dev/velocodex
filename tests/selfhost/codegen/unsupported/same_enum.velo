@@ -1,0 +1,4 @@
+enum C:
+    Red
+    Blue
+println(same(C.Red, C.Red))

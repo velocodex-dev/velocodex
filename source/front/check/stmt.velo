@@ -1,0 +1,534 @@
+// Velocodex self-host: statement checking — declarations, assignment, control
+// flow, and function bodies.
+
+import "../../core/str.velo"
+import "../ast/tags.velo"
+import "../load/astcache.velo"
+import "../tokens.velo"
+import "expr.velo"
+import "manual.velo"
+import "state.velo"
+import "types.velo"
+
+// --stats=time sub-phase clocks (ns): declaration registration,
+// function-body checking, and top-level statement checking.
+var _chkTmReg: Int = 0
+var _chkTmFns: Int = 0
+var _chkTmTop: Int = 0
+
+dfn chkTmReg() -> Int:
+    return _chkTmReg
+
+dfn chkTmFns() -> Int:
+    return _chkTmFns
+
+dfn chkTmTop() -> Int:
+    return _chkTmTop
+
+dfn checkBlock(k: Chk, id: Int) -> Unit:
+    if id == 0:
+        return
+    if nodeTag(k, id) != N_BLOCK:
+        checkStmt(k, id)
+        return
+    pushScope(k)
+    var s = k.ast.na[id - 1]
+    var n = k.ast.nc[id - 1]
+    var i = 0
+    while i < n:
+        if s == 0:
+            popScope(k)
+            return
+        checkStmt(k, s)
+        s = k.ast.nn[s - 1]
+        i = i + 1
+    popScope(k)
+
+dfn checkAssign(k: Chk, id: Int) -> Unit:
+    var line = nodeLine(k, id)
+    var left = k.ast.na[id - 1]
+    var lt = nodeTag(k, left)
+    if lt == N_INDEX:
+        var bt = checkExpr(k, k.ast.na[left - 1])
+        var ix = checkExpr(k, k.ast.nb[left - 1])
+        if not isArr(bt):
+            cerr(k, "VLE4001", "index assignment requires an array", nodeLine(k, left))
+        if ix != "Int":
+            cerr(k, "VLE4001", "array index must be Int", nodeLine(k, left))
+        var rt = checkExpr(k, k.ast.nb[id - 1])
+        if isArr(bt):
+            if rt != elemOf(bt):
+                cerr(k, "VLE4001", "array element type mismatch: expected " + elemOf(bt) + ", got " + rt, line)
+        return
+    if lt == N_FIELD:
+        var bt2 = checkExpr(k, k.ast.na[left - 1])
+        if syFind(k, bt2) < 0:
+            cerr(k, "VLE3302", "field assignment requires a struct", nodeLine(k, left))
+            checkExpr(k, k.ast.nb[id - 1])
+            return
+        var fname = k.ast.nx[left - 1]
+        var ft = fieldType(k, bt2, fname)
+        if len(ft) == 0:
+            cerr(k, "VLE3302", "struct " + bt2 + " has no field " + fname, nodeLine(k, left))
+            checkExpr(k, k.ast.nb[id - 1])
+            return
+        var rt2 = checkExpr(k, k.ast.nb[id - 1])
+        if rt2 != ft:
+            cerr(k, "VLE4001", "field " + fname + " must be " + ft + ", got " + rt2, line)
+        return
+    if lt != N_ID:
+        cerr(k, "VLE4901", "only name, field, or array-index assignment is implemented in the stage-0 compiler yet", line)
+        checkExpr(k, k.ast.nb[id - 1])
+        return
+    var name = k.ast.nx[left - 1]
+    var vi = varFind(k, name)
+    if vi < 0:
+        var gi = globFind(k, name)
+        if gi >= 0:
+            var rt4 = checkExpr(k, k.ast.nb[id - 1])
+            if rt4 != k.sym.gt[gi]:
+                cerr(k, "VLE4001", "type mismatch: cannot assign " + rt4 + " to " + k.sym.gt[gi], line)
+            return
+    if vi < 0:
+        cerr(k, "VLE3301", "unknown name " + name, nodeLine(k, left))
+    if vi >= 0 and len(k.lamStop) > 0:
+        if vi < k.lamStop[len(k.lamStop) - 1]:
+            cerr(k, "VLE4001", "cannot assign to captured variable " + name + " (closures capture by value)", line)
+            checkExpr(k, k.ast.nb[id - 1])
+            return
+    var rt3 = checkExpr(k, k.ast.nb[id - 1])
+    if vi >= 0:
+        if rt3 != k.vars.vty[vi]:
+            cerr(k, "VLE4001", "type mismatch: cannot assign " + rt3 + " to " + k.vars.vty[vi], line)
+
+dfn checkStmt(k: Chk, id: Int) -> Unit:
+    var t = nodeTag(k, id)
+    var line = nodeLine(k, id)
+    if t == N_BLOCK:
+        checkBlock(k, id)
+        return
+    if t == N_LET:
+        if k.ast.na[id - 1] == 1:
+            var bv = checkExpr(k, k.ast.nb[id - 1])
+            var bnames = splitComma(k.ast.nx[id - 1])
+            if not isTuple(bv):
+                if bv != "<error>":
+                    cerr(k, "VLE4001", "tuple binding requires a tuple initializer", line)
+                return
+            var bparts = tupleTyParts(bv)
+            if len(bnames) != len(bparts):
+                cerr(k, "VLE4001", "tuple binding arity mismatch", line)
+                return
+            var bi = 0
+            while bi < len(bnames):
+                varDecl(k, bnames[bi], bparts[bi], line)
+                astcChkEvTopBind(bnames[bi], bparts[bi], line)
+                bi = bi + 1
+            return
+        var name = k.ast.nx[id - 1]
+        var ty = ""
+        if len(k.ast.nt[id - 1]) > 0:
+            ty = checkType(k, k.ast.nt[id - 1], line)
+        // A declaration without an initializer parses to a zero literal.
+        // Its shape only has a type once the annotation supplies one, so the
+        // annotation decides instead of the generic literal checker.
+        var init = k.ast.nb[id - 1]
+        var vt = ""
+        if len(ty) > 0 and k.ast.ntag[init - 1] == N_ARRAY and k.ast.nb[init - 1] == 0 and isArr(ty):
+            vt = ty
+        else:
+            if len(ty) > 0 and k.ast.ntag[init - 1] == N_TUPLE and k.ast.nb[init - 1] == 0 and ty == "Unit":
+                vt = "Unit"
+            else:
+                if len(ty) > 0 and k.ast.ntag[init - 1] == N_INT and k.ast.nb[init - 1] == 0 and ty == "Ptr":
+                    vt = "Ptr"
+                else:
+                    vt = checkExpr(k, init)
+        if len(ty) == 0:
+            ty = vt
+        else:
+            if vt != ty:
+                cerr(k, "VLE4001", "type mismatch: " + name + " is " + ty + ", initializer is " + vt, line)
+        varDecl(k, name, ty, line)
+        return
+    if t == N_ASSIGN:
+        checkAssign(k, id)
+        return
+    if t == N_EXPR:
+        checkExpr(k, k.ast.na[id - 1])
+        return
+    if t == N_IF:
+        var ct = checkExpr(k, k.ast.na[id - 1])
+        if ct != "Bool":
+            cerr(k, "VLE4001", "if condition must be Bool, got " + ct, line)
+        checkBlock(k, k.ast.nb[id - 1])
+        var e = k.ast.nc[id - 1]
+        if e != 0:
+            if nodeTag(k, e) == N_BLOCK:
+                checkBlock(k, e)
+            else:
+                checkStmt(k, e)
+        return
+    if t == N_WHILE:
+        var wt = checkExpr(k, k.ast.na[id - 1])
+        if wt != "Bool":
+            cerr(k, "VLE4001", "while condition must be Bool, got " + wt, line)
+        k.loopd = k.loopd + 1
+        checkBlock(k, k.ast.nb[id - 1])
+        k.loopd = k.loopd - 1
+        return
+    if t == N_FOR:
+        var it = checkExpr(k, k.ast.nb[id - 1])
+        if isRangeIt(k, k.ast.nb[id - 1]):
+            pushScope(k)
+            varDecl(k, k.ast.nx[id - 1], "Int", line)
+            k.loopd = k.loopd + 1
+            checkBlock(k, k.ast.nc[id - 1])
+            k.loopd = k.loopd - 1
+            popScope(k)
+            return
+        if not isArr(it) and it != "Str":
+            if it != "<error>":
+                cerr(k, "VLE4001", "for-in requires an array, Str, or Int range, got " + it, line)
+            return
+        pushScope(k)
+        var ety = elemOf(it)
+        if it == "Str":
+            ety = "Int"
+        varDecl(k, k.ast.nx[id - 1], ety, line)
+        k.loopd = k.loopd + 1
+        checkBlock(k, k.ast.nc[id - 1])
+        k.loopd = k.loopd - 1
+        popScope(k)
+        return
+    if t == N_MATCH:
+        checkMatch(k, id)
+        return
+    if t == N_RETURN:
+        if k.infn == 0:
+            cerr(k, "VLE3102", "return is not allowed at top level", line)
+            return
+        var et = "Unit"
+        var ex = k.ast.na[id - 1]
+        if ex != 0:
+            et = checkExpr(k, ex)
+        if et != k.fret:
+            cerr(k, "VLE4001", "return type mismatch: expected " + k.fret + ", got " + et, line)
+        return
+    if t == N_BREAK:
+        if k.loopd == 0:
+            cerr(k, "VLE3103", "break outside loop", line)
+        return
+    if t == N_CONTINUE:
+        if k.loopd == 0:
+            cerr(k, "VLE3103", "continue outside loop", line)
+        return
+    if t == N_REGION:
+        // A region is a scoped block (names declared inside do not leak); the
+        // backends emit a reclaim checkpoint for it when the body proof closes,
+        // otherwise it behaves as a plain block with retention.
+        checkBlock(k, k.ast.na[id - 1])
+        return
+    if t == N_MANUAL:
+        // Spec 5.9: the block is checked normally; the manual-memory intrinsics
+        // are allowed inside via inManual and checked by checkIntrinsic.
+        k.inManual = k.inManual + 1
+        checkBlock(k, k.ast.na[id - 1])
+        k.inManual = k.inManual - 1
+        return
+    if t == N_CLEANUP:
+        // Spec 5.8: the action expression is checked now and emitted by
+        // codegen at every exit from this scope.
+        checkExpr(k, k.ast.na[id - 1])
+        return
+    if t == N_DISCARD:
+        checkExpr(k, k.ast.na[id - 1])
+        return
+    cerr(k, "VLE4901", "statement is not implemented in the stage-0 checker yet", line)
+
+// checkMatch walks the cases in order and enforces coverage: enum variants and
+// both Bool literals must be covered unless there is `case _`; Int and Str
+// subjects always require `case _`. Payload binding names are scoped per case.
+dfn checkMatch(k: Chk, id: Int) -> Unit:
+    var line = nodeLine(k, id)
+    var st = checkExpr(k, k.ast.na[id - 1])
+    if st != "Int" and st != "Bool" and st != "Str" and enFind(k, st) < 0:
+        if st != "<error>":
+            cerr(k, "VLE4001", "match currently supports Int, Bool, Str, or enum subjects", line)
+    // Coverage of the subject's finite cases: one flag per enum variant, and
+    // the two Bool literals. Int/Str have no proof and still require `_`.
+    var subjEi = enFind(k, st)
+    var cover = make_array(0, 0)
+    if subjEi >= 0:
+        cover = make_array(k.sym.envn[subjEi], 0)
+    var sawTrue = 0
+    var sawFalse = 0
+    var wild = false
+    var c = k.ast.nb[id - 1]
+    while c != 0:
+        // A case is its own scope: a payload binding belongs to this case only,
+        // so the next case may reuse the name with a different type.
+        pushScope(k)
+        var pat = k.ast.na[c - 1]
+        var pt = nodeTag(k, pat)
+        var pl = nodeLine(k, pat)
+        if pt == PAT_NAME:
+            wild = true
+            if k.ast.nx[pat - 1] != "_":
+                varDecl(k, k.ast.nx[pat - 1], st, pl)
+        if pt == PAT_LIT:
+            var kd = k.ast.nd[pat - 1]
+            if st == "Int":
+                if kd != 0:
+                    cerr(k, "VLE4001", "Int match case requires an Int literal", pl)
+            if st == "Bool":
+                if kd != 2:
+                    cerr(k, "VLE4001", "Bool match case requires true or false", pl)
+                if k.ast.nb[pat - 1] == 1:
+                    sawTrue = 1
+                else:
+                    sawFalse = 1
+            if st == "Str":
+                if kd != 1:
+                    cerr(k, "VLE4001", "Str match case requires a string literal", pl)
+            if st != "Int" and st != "Bool" and st != "Str":
+                cerr(k, "VLE4001", "literal case does not match subject type", pl)
+        if pt == PAT_RANGE:
+            if k.ast.nb[pat - 1] > k.ast.na[pat - 1]:
+                cerr(k, "VLE2005", "range pattern is empty", pl)
+            if st != "Int":
+                cerr(k, "VLE4001", "range case requires an Int subject", pl)
+        if pt == PAT_QUAL:
+            if subjEi < 0:
+                cerr(k, "VLE4001", "qualified case requires an enum subject", pl)
+            else:
+                var en = k.ast.nx[pat - 1]
+                var vn = k.ast.nt[pat - 1]
+                if en != st:
+                    cerr(k, "VLE4001", "case variant must belong to " + st, pl)
+                var vo = enumOrd(k, subjEi, vn)
+                if vo < 0:
+                    cerr(k, "VLE3302", "enum " + st + " has no variant " + vn, pl)
+                else:
+                    if vo < len(cover):
+                        cover[vo] = 1
+                var pty = enumPayTy(k, subjEi, vo)
+                var bind = k.ast.nd[c - 1]
+                if bind == 0 and pty != "":
+                    cerr(k, "VLE4001", "variant " + st + "." + vn + " carries a " + pty + " payload; bind it with (" + vn + " name)", pl)
+                if bind != 0:
+                    if pty == "":
+                        if vo >= 0:
+                            cerr(k, "VLE4001", "variant " + st + "." + vn + " takes no payload", pl)
+                    else:
+                        varDecl(k, k.ast.nx[bind - 1], pty, nodeLine(k, bind))
+        checkBlock(k, k.ast.nb[c - 1])
+        popScope(k)
+        c = k.ast.nn[c - 1]
+    // Every reachable case must be covered: a match that falls off its end runs
+    // no body at all, which used to happen silently for Bool and enums.
+    if not wild:
+        if st == "Int" or st == "Str":
+            cerr(k, "VLE4001", "match over " + st + " requires a case _", line)
+        if st == "Bool":
+            if sawTrue == 0 or sawFalse == 0:
+                cerr(k, "VLE4001", "match over Bool must cover both true and false (or add case _)", line)
+        if subjEi >= 0:
+            var mi = 0
+            while mi < len(cover):
+                if cover[mi] == 0:
+                    cerr(k, "VLE4001", "match over " + st + " does not cover " + k.sym.env[k.sym.eno[subjEi] + mi] + " (add that case or case _)", line)
+                mi = mi + 1
+
+// `for i in a..b` shares the N_FOR node with array iteration; the iterable is a
+// range exactly when it parsed as a `..`/`..<` binary node.
+dfn isRangeIt(k: Chk, e: Int) -> Bool:
+    if e == 0:
+        return false
+    if nodeTag(k, e) != N_BIN:
+        return false
+    var op = k.ast.nd[e - 1]
+    if op == T_DOTDOT or op == T_DOTDOTLT:
+        return true
+    return false
+
+dfn checkFn(k: Chk, id: Int) -> Unit:
+    var name = k.ast.nx[id - 1]
+    var fi = fnFind(k, name)
+    if fi < 0:
+        return
+    k.infn = 1
+    k.fret = k.sym.fnr[fi]
+    k.loopd = 0
+    resetVars(k)
+    pushScope(k)
+    var p = k.ast.na[id - 1]
+    while p != 0:
+        var pname = k.ast.nx[p - 1]
+        var pty = checkType(k, k.ast.nt[p - 1], nodeLine(k, p))
+        varDecl(k, pname, pty, nodeLine(k, p))
+        p = k.ast.nn[p - 1]
+    checkBlock(k, k.ast.nc[id - 1])
+    popScope(k)
+    if k.fret != "Unit":
+        if not blockReturns(k, k.ast.nc[id - 1]):
+            cerr(k, "VLE4001", "function " + name + " must return " + k.fret, nodeLine(k, id))
+    k.infn = 0
+
+// regGlobals registers top-level single-name let/var as module globals so
+// function bodies can read and write them. Their initializers are checked
+// here (declaration order) and the resolved type is stamped back on nt so
+// the backends see the canonical spelling.
+dfn regGlobalItem(k: Chk, it: Int) -> Unit:
+    var line = nodeLine(k, it)
+    var name = k.ast.nx[it - 1]
+    if globFind(k, name) >= 0 or fnFind(k, name) >= 0 or syFind(k, name) >= 0 or enFind(k, name) >= 0 or cnFind(k, name) >= 0:
+        cerr(k, "VLE3201", "duplicate global name " + name, line)
+    else:
+        var ty = ""
+        if len(k.ast.nt[it - 1]) > 0:
+            ty = checkType(k, k.ast.nt[it - 1], line)
+        var init = k.ast.nb[it - 1]
+        var vt = ""
+        if len(ty) > 0 and k.ast.ntag[init - 1] == N_ARRAY and k.ast.nb[init - 1] == 0 and isArr(ty):
+            vt = ty
+        else:
+            if len(ty) > 0 and k.ast.ntag[init - 1] == N_INT and k.ast.nb[init - 1] == 0 and ty == "Ptr":
+                vt = "Ptr"
+            else:
+                vt = checkExpr(k, init)
+        if len(ty) == 0:
+            ty = vt
+        else:
+            if vt != ty:
+                cerr(k, "VLE4001", "type mismatch: " + name + " is " + ty + ", initializer is " + vt, line)
+        k.ast.nt[it - 1] = ty
+        astcChkEvGlobal(it, ty)
+        push(k.sym.gn, name)
+        push(k.sym.gt, ty)
+        symHashHook(k, 4, name, len(k.sym.gn) - 1)
+
+// regGlobalsReplay registers a skipped module's globals from its check
+// record: initializer mutations replay as arena events, and each
+// declaration registers with the type the full check stamped. The
+// duplicate check still runs, so a name collision reports exactly as
+// the full path would.
+dfn regGlobalsReplay(k: Chk, mi: Int, firstItem: Int) -> Unit:
+    astcChkReplay(k.ast, mi, 0)
+    var gi = 0
+    var it = firstItem
+    while it != 0 and astcChkModOf(it) == mi:
+        var t = nodeTag(k, it)
+        if (t == N_LET or t == N_VAR) and k.ast.na[it - 1] != 1:
+            var line = nodeLine(k, it)
+            var name = k.ast.nx[it - 1]
+            if globFind(k, name) >= 0 or fnFind(k, name) >= 0 or syFind(k, name) >= 0 or enFind(k, name) >= 0 or cnFind(k, name) >= 0:
+                cerr(k, "VLE3201", "duplicate global name " + name, line)
+            else:
+                var ty = astcChkRbTy(gi)
+                k.ast.nt[it - 1] = ty
+                push(k.sym.gn, name)
+                push(k.sym.gt, ty)
+                symHashHook(k, 4, name, len(k.sym.gn) - 1)
+            gi = gi + 1
+        it = k.ast.nn[it - 1]
+
+dfn regGlobals(k: Chk) -> Unit:
+    var done = make_array(astcChkModCount(), 0)
+    var it = k.ast.ihead
+    while it != 0:
+        var t = nodeTag(k, it)
+        if (t == N_LET or t == N_VAR) and k.ast.na[it - 1] != 1:
+            var mi = astcChkModOf(it)
+            if mi >= 0 and astcChkSkip(mi):
+                if done[mi] == 0:
+                    done[mi] = 1
+                    regGlobalsReplay(k, mi, it)
+            else:
+                astcChkContext(mi, 0)
+                regGlobalItem(k, it)
+                astcChkContextOff()
+        it = k.ast.nn[it - 1]
+
+dfn check(k: Chk) -> Unit:
+    var _ct0 = @time_ns()
+    // Per-module check cache: decide replay vs full check before any
+    // registration, so capture contexts and dispatch below are exact.
+    // Inactive outside incremental builds (prepare returns false and
+    // every dispatch falls through to the plain path).
+    astcChkPrepare(k.ast, k.diag, k.mod, k.unlockCli, k.manualMode)
+    // Explicit exports: a `pub` declaration is public even when its name
+    // keeps the `_` private convention, so record those names for
+    // privateVisible before any body is checked.
+    var pi0 = k.ast.ihead
+    while pi0 != 0:
+        if (k.ast.ncol[pi0 - 1] & 4294967296) != 0:
+            if namePrivate(k.ast.nx[pi0 - 1]):
+                push(k.pubNames, k.ast.nx[pi0 - 1])
+        pi0 = k.ast.nn[pi0 - 1]
+    regEnums(k)
+    regStructs(k)
+    regFuncs(k)
+    regConsts(k)
+    regGlobals(k)
+    // Top-level let/var are globals now (see regGlobals); tuple bindings stay
+    // entry-script locals. The old topNames note becomes inert for single names.
+    // cannot see them; remembering their names lets that rejection say why
+    // instead of a bare "unknown name".
+    var ti = k.ast.ihead
+    while ti != 0:
+        var tt = nodeTag(k, ti)
+        if tt == N_LET or tt == N_VAR:
+            push(k.topNames, k.ast.nx[ti - 1])
+        ti = k.ast.nn[ti - 1]
+    _chkTmReg = @time_ns() - _ct0
+    _ct0 = @time_ns()
+    var fnDone = make_array(astcChkModCount(), 0)
+    var it = k.ast.ihead
+    while it != 0:
+        if nodeTag(k, it) == N_FN:
+            var mi = astcChkModOf(it)
+            if mi >= 0 and astcChkSkip(mi):
+                if fnDone[mi] == 0:
+                    fnDone[mi] = 1
+                    astcChkReplay(k.ast, mi, 1)
+            else:
+                astcChkContext(mi, 1)
+                checkFn(k, it)
+                astcChkContextOff()
+        it = k.ast.nn[it - 1]
+    _chkTmFns = @time_ns() - _ct0
+    _ct0 = @time_ns()
+    k.infn = 0
+    k.fret = "Unit"
+    k.loopd = 0
+    resetVars(k)
+    pushScope(k)
+    var topDone = make_array(astcChkModCount(), 0)
+    it = k.ast.ihead
+    while it != 0:
+        var t = nodeTag(k, it)
+        var isGlobalDecl = (t == N_LET or t == N_VAR) and k.ast.na[it - 1] != 1
+        if t != N_FN and t != N_STRUCT and t != N_CONST and t != N_ENUM and t != N_EXTERN and not isGlobalDecl:
+            var mi2 = astcChkModOf(it)
+            if mi2 >= 0 and astcChkSkip(mi2):
+                if topDone[mi2] == 0:
+                    topDone[mi2] = 1
+                    astcChkReplay(k.ast, mi2, 2)
+                    // Tuple bindings leak into the shared top scope;
+                    // redeclare them so later modules see the same
+                    // names and types the full check left behind.
+                    var bi = 0
+                    while bi < astcChkRbCount():
+                        varDecl(k, astcChkRbName(bi), astcChkRbTy(bi), astcChkRbLine(bi))
+                        bi = bi + 1
+            else:
+                astcChkContext(mi2, 2)
+                checkStmt(k, it)
+                astcChkContextOff()
+        it = k.ast.nn[it - 1]
+    popScope(k)
+    _chkTmTop = @time_ns() - _ct0
+    astcChkFinish(k.diag.failed)
+    if k.manualMode != 0 and k.diag.failed == 0:
+        manualCheck(k)

@@ -1,0 +1,22 @@
+// Velocodex self-host: backend dispatch for the build pipeline.
+//
+// This is the one place that maps a TargetSpec to its backend adapter. main
+// handles frontend/checking and reporting; target-specific build steps live
+// behind the adapter functions imported here.
+
+import "../front/parse/cursor.velo"
+import "../front/target.velo"
+import "arm64/build.velo"
+import "common/build.velo"
+import "wasm/build.velo"
+import "x64/build.velo"
+
+dfn buildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t4: Int) -> Unit:
+    var spec = targetSpec(bo.tgt)
+    if spec.arch == TGT_ARCH_ARM64:
+        agBuildBackend(p, bo, t0, t1, t2, t3, t4)
+        return
+    if spec.arch == TGT_ARCH_WASM:
+        wgBuildBackend(p, bo)
+        return
+    cgBuildBackend(p, bo, t0, t1, t2, t3, t4)

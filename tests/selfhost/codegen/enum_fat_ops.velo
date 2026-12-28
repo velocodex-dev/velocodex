@@ -1,0 +1,14 @@
+enum E:
+    A
+    B(Int)
+
+var x = E.B(5)
+var y = E.B(5)
+
+println(str(x))
+println(int(x))
+println(x == y)
+println(x != y)
+println(E.A == E.B(1))
+println(E.A < E.B(1))
+println(equal(x, y))

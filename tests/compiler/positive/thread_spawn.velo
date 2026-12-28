@@ -1,0 +1,13 @@
+dfn worker(p: Ptr) -> Int:
+    [unlock-memory-partial]:
+        @atomic_add(p, 7)
+    return 0
+
+[unlock-memory-partial]:
+    let cell = @alloc(8)
+    @store_u64(cell, 0)
+    let h = @thread_spawn(@addr(worker), cell)
+    println("spawned")
+    @thread_join(h)
+    println(@load_u64(cell))
+println("end")

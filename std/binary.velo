@@ -1,0 +1,125 @@
+// Velocodex standard library: binary encoding helpers (spec section
+// 10.3, std:binary). Little-endian fixed-width integers and LEB128
+// varints over [Int] byte arrays ([Int] doubles as the byte buffer type:
+// one low byte per element, exactly what str_from_bytes and write_bytes
+// consume).
+
+dfn put_u8(bs: [Int], v: Int) -> Unit:
+    push(bs, v & 255)
+
+dfn put_u16(bs: [Int], v: Int) -> Unit:
+    put_u8(bs, v)
+    put_u8(bs, v >> 8)
+
+dfn put_u32(bs: [Int], v: Int) -> Unit:
+    var i = 0
+    while i < 4:
+        put_u8(bs, v >> (8 * i))
+        i = i + 1
+
+dfn put_u64(bs: [Int], v: Int) -> Unit:
+    var i = 0
+    while i < 8:
+        put_u8(bs, v >> (8 * i))
+        i = i + 1
+
+dfn get_u8(bs: [Int], at: Int) -> Int:
+    return bs[at] & 255
+
+dfn get_u16(bs: [Int], at: Int) -> Int:
+    return get_u8(bs, at) | (get_u8(bs, at + 1) << 8)
+
+dfn get_u32(bs: [Int], at: Int) -> Int:
+    var v = 0
+    var i = 0
+    while i < 4:
+        v = v | (get_u8(bs, at + i) << (8 * i))
+        i = i + 1
+    return v
+
+dfn get_u64(bs: [Int], at: Int) -> Int:
+    var v = 0
+    var i = 0
+    while i < 8:
+        v = v | (get_u8(bs, at + i) << (8 * i))
+        i = i + 1
+    return v
+
+// zigzag maps signed values to unsigned ones so small negatives stay
+// short varints: 0, -1, 1, -2, 2, ... -> 0, 1, 2, 3, 4, ...
+dfn zigzag(v: Int) -> Int:
+    return (v << 1) ^ (v >> 63)
+
+dfn unzigzag(v: Int) -> Int:
+    return (v >> 1) ^ (0 - (v & 1))
+
+dfn put_varint(bs: [Int], v: Int) -> Unit:
+    var x = v
+    while true:
+        var b = x & 127
+        x = x >> 7
+        if x == 0:
+            put_u8(bs, b)
+            return
+        put_u8(bs, b | 128)
+
+// get_varint decodes one LEB128 value at `at`. varint_next returns the
+// offset just past it: two scanners instead of one tuple-returning
+// function, because annotated tuple returns are not part of the language.
+dfn get_varint(bs: [Int], at: Int) -> Int:
+    var v = 0
+    var shift = 0
+    var i = at
+    while true:
+        var b = get_u8(bs, i)
+        v = v | ((b & 127) << shift)
+        i = i + 1
+        if (b & 128) == 0:
+            return v
+        shift = shift + 7
+    return 0
+
+dfn varint_next(bs: [Int], at: Int) -> Int:
+    var i = at
+    while true:
+        var b = get_u8(bs, i)
+        i = i + 1
+        if (b & 128) == 0:
+            return i
+    return at
+
+// Big-endian counterparts for network protocols and binary formats.
+dfn put_u16_be(bs: [Int], v: Int) -> Unit:
+    put_u8(bs, (v >> 8) & 255)
+    put_u8(bs, v & 255)
+
+dfn put_u32_be(bs: [Int], v: Int) -> Unit:
+    var i = 3
+    while i >= 0:
+        put_u8(bs, v >> (8 * i))
+        i = i - 1
+
+dfn put_u64_be(bs: [Int], v: Int) -> Unit:
+    var i = 7
+    while i >= 0:
+        put_u8(bs, v >> (8 * i))
+        i = i - 1
+
+dfn get_u16_be(bs: [Int], at: Int) -> Int:
+    return (get_u8(bs, at) << 8) | get_u8(bs, at + 1)
+
+dfn get_u32_be(bs: [Int], at: Int) -> Int:
+    var v = 0
+    var i = 0
+    while i < 4:
+        v = (v << 8) | get_u8(bs, at + i)
+        i = i + 1
+    return v
+
+dfn get_u64_be(bs: [Int], at: Int) -> Int:
+    var v = 0
+    var i = 0
+    while i < 8:
+        v = (v << 8) | get_u8(bs, at + i)
+        i = i + 1
+    return v

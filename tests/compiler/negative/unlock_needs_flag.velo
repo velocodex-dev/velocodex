@@ -1,0 +1,8 @@
+// unlock-memory
+dfn main2() -> Int:
+    var p = @alloc(32)
+    @store_u64(p, 7)
+    @free(p)
+    return 0
+
+println(main2())

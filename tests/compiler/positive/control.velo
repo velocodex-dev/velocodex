@@ -1,0 +1,21 @@
+dfn add(a: Int, b: Int) -> Int:
+    return a + b
+
+dfn fact(n: Int) -> Int:
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+let x = add(2, 3)
+if x == 5:
+    println("add ok")
+else:
+    println("add bad")
+if fact(5) == 120:
+    println("fact ok")
+else:
+    println("fact bad")
+var i = 0
+while i < 3:
+    i = i + 1
+println(i)

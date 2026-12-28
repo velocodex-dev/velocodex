@@ -1,0 +1,13 @@
+// Frame reclaim + recursive compaction of a struct return: every managed
+// field must be relocated and readable after the frame rewind.
+struct Pair:
+    a: Str
+    b: Str
+dfn mk(n: Int) -> Pair:
+    let a = "a" + str(n)
+    let b = "b" + str(n)
+    return Pair(a, b)
+let x = mk(7)
+println(x.a + "/" + x.b)
+let y = mk(8)
+println(y.a + "/" + y.b)

@@ -1,0 +1,6 @@
+let n = 1
+match n:
+    case "x":
+        println("x")
+    case _:
+        println("other")

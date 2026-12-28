@@ -1,0 +1,36 @@
+dfn g(x: Int) -> Int:
+    if x > 100:
+        if x == 101:
+            return 1
+        elif x == 102:
+            return 2
+        elif x == 103:
+            return 3
+        else:
+            return 9
+    elif x > 50:
+        if x == 51:
+            return 51
+        elif x == 52:
+            return 52
+        else:
+            return 59
+    elif x > 10:
+        return 11
+    else:
+        return 0
+dfn h(x: Int) -> Int:
+    if x == 1:
+        return g(101)
+    elif x == 2:
+        return g(102)
+    elif x == 3:
+        return g(53)
+    elif x == 4:
+        return g(11)
+    elif x == 5:
+        return g(7)
+    else:
+        return -1
+println(str(g(101)) + " " + str(g(102)) + " " + str(g(103)) + " " + str(g(104)) + " " + str(g(51)) + " " + str(g(99)) + " " + str(g(11)) + " " + str(g(5)))
+println(str(h(1)) + " " + str(h(2)) + " " + str(h(3)) + " " + str(h(4)) + " " + str(h(5)) + " " + str(h(6)))

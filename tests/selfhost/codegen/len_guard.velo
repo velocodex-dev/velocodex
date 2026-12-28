@@ -1,0 +1,10 @@
+// The i < len(s) guard proves s[i] in bounds: len is hoisted, the compare
+// is fused, and the byte load needs no bounds check (seed parity).
+
+var s = "hello world"
+var sum = 0
+var i = 0
+while i < len(s):
+    sum = sum + s[i]
+    i = i + 1
+println(sum)

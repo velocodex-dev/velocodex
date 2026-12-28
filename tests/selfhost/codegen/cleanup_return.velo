@@ -1,0 +1,8 @@
+dfn f(n: Int) -> Int:
+    cleanup println("bye")
+    if n > 0:
+        return n * 10
+    return 0 - 1
+println(f(3))
+println(f(0 - 2))
+exit(0)

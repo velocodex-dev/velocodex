@@ -1,0 +1,12 @@
+// Match payload binding inside a loop: the bound Str is fresh and must be
+// reclaimed with the iteration.
+enum Box:
+    Val(Str)
+var i = 0
+while i < 3:
+    let v = Box.Val("x" + str(i))
+    match v:
+        case Box.Val(s):
+            [unlock-memory-partial]:
+                println("addr " + str(@pbits(@addr(s))))
+    i = i + 1

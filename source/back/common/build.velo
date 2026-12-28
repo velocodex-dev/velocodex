@@ -1,0 +1,47 @@
+// Velocodex self-host: target-neutral build request and output record.
+//
+// main.velo fills this from CLI flags; each backend adapter consumes it and
+// fills the shared BuildReport. Keeping the shape here lets main stay free of
+// Cg/AGCG fields and gives every future target one contract to implement.
+
+import "../../front/target.velo"
+import "report.velo"
+
+struct BuildOut:
+    gui: Int
+    exe: Str
+    map: Str
+    src: Str
+    bytes: Str
+    asm: Str
+    memRegion: Int
+    unlockSafety: Int
+    interp: Str
+    tgt: Int
+    statsTime: Int
+    checkMem: Int
+    trace: Int
+    manualMode: Int
+    needExplain: Int
+    report: BuildReport
+    runMem: Int
+    incMode: Int
+    incTag: Str
+    incManifest: Str
+    unitMap: Int
+    unitObjsDir: Str
+    unitCacheDir: Str
+    modHashes: [Str]
+    // 1 when the allocation census / source marks will be read back
+    // (--stats=memory|alloc, --explain-memory, --mem=region).
+    needCensus: Int
+
+// buildOutNew starts a build request with no sidecar outputs requested. The
+// target defaults to this host; cmdBuild overrides it when -t/--elf is given.
+dfn buildOutNew(exe: Str) -> BuildOut:
+    return BuildOut(0, exe, "", "", "", "", 0, 0, "", targetHostDefault(), 0, 0, 0, 0, 0, reportNew(), 0, 0, "", "", 0, "", "", make_array(0, ""), 0)
+
+dfn sidecarWanted(path: Str) -> Int:
+    if len(path) > 0:
+        return 1
+    return 0

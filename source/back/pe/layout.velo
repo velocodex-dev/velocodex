@@ -1,0 +1,323 @@
+// Velocodex self-host: PE32+ layout shared by the code generator and the image
+// writer. .text starts at RVA 0x1000 and its virtual size is rounded up to a
+// page, so .idata can follow immediately: the Windows loader rejects images
+// whose sections leave a whole unmapped page between them. The IAT slots are
+// offsets inside .idata; call sites are patched once the final RVA is known.
+
+const TEXT_RVA = 4096
+
+const IMAGE_BASE = 5368709120
+
+const IAT_GETSTD = 368
+
+const IAT_WRITE = 376
+
+const IAT_EXIT = 384
+
+// The array runtime keeps its element buffers on the process heap, so the image
+// also imports the three kernel32 entry points that own that heap. The handle
+// and the growth path both need them, and the stub still imports only
+// ExitProcess through a separate descriptor.
+const IAT_GETHEAP = 392
+
+const IAT_HEAPALLOC = 400
+
+const IAT_HEAPREALLOC = 408
+
+// File I/O uses the ANSI entry points the seed runtime uses, so a managed Str
+// path can be passed as its NUL-terminated payload without UTF-16 conversion.
+// The process helpers behind `run` use CreateProcessA and DeleteFileA. The
+// import lists live in one 2 KiB .idata block: the descriptor sits at 0, the IAT
+// at 368 and the lookup table at 536, each closed by its own zero terminator,
+// and the hint/name entries start at 704 with a fixed 22-byte stride.
+const IAT_CREATE = 416
+
+const IAT_CLOSE = 424
+
+const IAT_READ = 432
+
+const IAT_FILESIZE = 440
+
+const IAT_CMDLINE = 448
+
+const IAT_PROC = 456
+
+const IAT_WAIT = 464
+
+const IAT_EXITCODE = 472
+
+const IAT_DELETE = 480
+
+// TerminateProcess backs the watchdog: a child that outlives its budget is
+// killed instead of left to be reaped by the next reboot. IDATA_SIZE stays
+// 2048 (one virtual page, so every RVA after .idata keeps its address) while
+// the on-disk raw size is trimmed below: the hint/name entries are packed, not
+// fixed-stride, so the block ends well inside the page.
+const IAT_TERMINATE = 488
+
+const IAT_TICK = 496
+
+const IAT_THREAD = 504
+
+const IAT_LOADLIB = 512
+
+const IAT_GETPROC = 520
+
+// Directory enumeration and process environment: the runtime needs the find
+// trio to list a directory and the two getters for env/cwd. They extend the
+// IAT past the original twenty slots; the ILT and hint/name tables move
+// accordingly in back/pe/exe.velo.
+const IAT_FINDFIRST = 528
+
+const IAT_FINDNEXT = 536
+
+const IAT_FINDCLOSE = 544
+
+const IAT_GETENV = 552
+
+const IAT_GETCWD = 560
+
+// Anonymous pipe for the @pipe primitive (std:process), plus
+// SetHandleInformation so @spawn can hand exactly the two descriptors it
+// redirects to the child: pipe ends are created non-inheritable, and only
+// the passed ends are made inheritable around CreateProcessA. Without that
+// the child would inherit the other end too and never see EOF on stdin.
+const IAT_CREATEPIPE = 568
+
+const IAT_SETHANDLEINFO = 576
+
+// GetModuleFileNameA: the running image path for @exe_path.
+const IAT_GETMOD = 584
+
+// MoveFileExA: rename_file on PE (replaces an existing destination file).
+const IAT_MOVEFILE = 592
+
+// HeapFree: checkpoint rollback and the task reap pass hand back element
+// buffers of arrays (rt/arr.velo threads them through the buffer/task lists).
+// ELF's bump heap implements the same slot as a free list.
+const IAT_HEAPFREE = 600
+
+// Number of slots in the IAT, derived from the first and last slot constants.
+// The ELF stub tables index by it, so adding an import above moves them
+// instead of leaving a stale literal behind.
+const IAT_SLOTS = (IAT_HEAPFREE - IAT_GETSTD) / 8 + 1
+
+const IDATA_SIZE = 2048
+
+// Trimmed to the bytes the import block actually uses: the hint/name
+// entries are packed (not fixed-stride), so with 27 imports the table ends
+// well before 1280 and the DLL name ends at 1280+13=1293, padded up to the
+// 512-byte FileAlignment (1536). The virtual size stays a full 2048 page
+// (IDATA_SIZE); the loader zero-fills the rest, exactly like .rdata already
+// relies on. This keeps small programs near the seed's 2-4 KiB instead of
+// paying a padded page.
+const IDATA_RAW = 1536
+
+// Call sites, .rdata references, and .bss references use signed 32-bit
+// displacements. The initialized image and the arena must stay inside that
+// architectural range; this is a code-model limit, not a source-size budget.
+const REL32_MAX = 2147483647
+
+// .text virtual size is page-rounded because .idata follows at the next page.
+// The map and the image writer must agree on this number.
+dfn textSize(n: Int) -> Int:
+    var s = ((n + 4095) / 4096) * 4096
+    if s < 4096:
+        s = 4096
+    return s
+
+// .text bytes actually present in the file: the code padded only to the
+// 512-byte FileAlignment. The PE reader reports min(VirtualSize, raw) as
+// the readable .text size, so .map/.src/.bytes/.asm side files must record
+// this number — not the page-rounded virtual size — for `velocodex dis`
+// pairing to agree.
+dfn textFileSize(n: Int) -> Int:
+    return ((n + 511) / 512) * 512
+
+// The array runtime bumps a pointer inside an uninitialised section: BSS_SIZE
+// bytes are reserved in the image but cost nothing on disk. ARENA_OFF is the
+// bump pointer's offset in .bss and ARENA_BASE (ELF only) the first block
+// past the .bss cells;
+// ARENA_LIMIT is the largest offset a 24-byte header plus one element can
+// still fit under once the arena base is reserved.
+//
+// ELF targets keep the bump arena inside load2 (.bss-sized by ARENA_LIMIT).
+// PE targets instead VirtualAlloc the arena at first grow and commit
+// 64 KiB chunks on demand (rt/arena.velo emitArenaAllocPE), so BSS_SIZE
+// only covers the .bss globals (cursor, fd table, VA slots) and
+// SizeOfImage stays ~1 MiB. A giant .bss reserve is not free on Windows:
+// measured 2026-12-15 (16 MiB read_file, header-patched A/B), startup
+// grows roughly 3us per MiB of SizeOfImage, so the old 1.5 GiB section
+// made every arena-using program ~4.6 ms slower than the seed (file
+// workload 24.8 ms vs seed 19.0 ms). The VA arena keeps 2 GiB-class
+// capacity (ARENA_VIRT_SIZE) at seed-level startup cost.
+const BSS_SIZE = 1048576
+
+const ARENA_OFF = 555
+
+// Legacy Reference Counting (RC) free-list slots: the RC flag is removed and the
+// arena tier is the only automatic tier, so these bins are never allocated from. The offsets
+// stay reserved (zero-initialised .bss) because FD_TAB_OFF and every later
+// .bss cell are laid out past them; shrinking the gap would move the whole
+// layout for no behavioural gain.
+const RC_BINS_OFF = 571
+
+// The @open descriptor table (64 handle slots) sits after the legacy RC
+// bins and before the arena base, so the bump arena can never grow into it.
+const FD_TAB_OFF = 1595
+
+// ELF entry saves the initial stack pointer here (argc/argv for args()).
+const ELFK_STACK = 2107
+
+// The ELF bump arena starts well past every .bss cell above (the last is
+// EXT_SLOT_OFF at 2451): the old base 2115 put the first payload blocks on
+// top of the ARENA_LIM/task cells, so the third allocation of any ELF
+// program overwrote the arena limit cell with its own header word.
+const ARENA_BASE = 8192
+
+// ARENA_LIMIT bounds the ELF bump arena: a successful allocation ends at
+// ARENA_BASE + newtop with newtop < ARENA_LIMIT, so the payload copy can
+// never step past the reserved load2 region. PE ignores it (VA arena).
+const ARENA_LIMIT = 1610610621
+
+// PE VA-arena globals live in the first slots at 2115 (the ELF bump
+// arena starts at ARENA_BASE instead; ELF never reads them).
+// ARENA_PTR_OFF holds the VirtualAlloc base, ARENA_COMMIT_OFF the committed
+// byte count, ARENA_LOCK_OFF the grow spinlock word, ARENA_VAPTR_OFF the
+// cached VirtualAlloc entry point (resolved via LoadLibraryA/GetProcAddress
+// because the fixed .idata import table has no free slot).
+const ARENA_PTR_OFF = 2115
+
+const ARENA_COMMIT_OFF = 2123
+
+const ARENA_LOCK_OFF = 2131
+
+const ARENA_VAPTR_OFF = 2139
+
+// .time_ns caches (PE only): QueryPerformanceCounter / Frequency entry
+// points resolved through LoadLibraryA/GetProcAddress like the arena
+// VirtualAlloc pointer above, plus the frequency in ticks per second.
+// Zero means unresolved; a failed resolve falls back to GetTickCount64
+// at millisecond granularity rather than faking nanosecond precision.
+const TIME_QPC_OFF = 2147
+
+const TIME_QPF_OFF = 2155
+
+const TIME_FREQ_OFF = 2163
+
+// .wall_ns cache (PE only): GetSystemTimeAsFileTime entry point,
+// resolved through LoadLibraryA/GetProcAddress like the pointers
+// above. Zero means unresolved (the helper then returns 0).
+const TIME_WALL_OFF = 2171
+
+// .run_wait stall-mode caches (PE only): CreatePipe / PeekNamedPipe /
+// GetProcessTimes / SetHandleInformation entry points for the run verb's
+// hang detector, resolved through LoadLibraryA/GetProcAddress like the
+// pointers above. Zero means unresolved.
+const PROC_CREATEPIPE_OFF = 2179
+
+const PROC_PEEKPIPE_OFF = 2187
+
+const PROC_PROCTIMES_OFF = 2195
+
+const PROC_SETHANDINFO_OFF = 2203
+
+// Arena limit cell (ADR-017 Fase B): the allocator fast path compares the
+// would-be top against this qword instead of an immediate, and the entry
+// code initialises it to ARENA_LIMIT (ELF) / ARENA_VIRT_SIZE (PE). Task
+// switches swap it together with the base/cursor/commit cells, which is
+// what redirects allocations into a task arena without touching call
+// sites (see back/x64/rt/task.velo).
+const ARENA_LIM_OFF = 2211
+
+// Cooperative task scheduler cells (rt/task.velo, ADR-017 Fase B): current
+// task pointer (0 = main flow, not yet initialised), ready-queue head and
+// tail, timer list head (sorted by deadline), count of join-waiting tasks,
+// the cached Sleep entry point (PE), the net runtime block pointer
+// (rt/net.velo, Fase C: resolved ws2_32 entry points + io-wait list +
+// pollfd buffer in one warmed 64 KiB block), and the 176-byte static
+// main-task struct the scheduler snapshots the main flow into at first
+// use.
+// The struct includes the +160/+168 saved-rsi/rdi slots written by a task
+// switch, so the cells after TASK_MAIN_OFF + 176 must stay clear of it.
+const TASK_CUR_OFF = 2219
+
+const TASK_QHEAD_OFF = 2227
+
+const TASK_QTAIL_OFF = 2235
+
+const TASK_TIMER_OFF = 2243
+
+const TASK_NWAIT_OFF = 2251
+
+const TASK_SLEEP_OFF = 2259
+
+const TASK_NET_OFF = 2267
+
+const TASK_MAIN_OFF = 2275
+
+// Head of the tracked array element-buffer list at task struct field 200
+// (rt/arr.velo links every heap buffer allocated inside a spawned task so
+// the reap pass can free it with the task arena). Field 208 is the
+// checkpoint-reclaimed array-handle list head.
+const TK_HEAP_HEAD = 200
+
+const TK_ARR_HEAD = 208
+
+// Two more scheduler cells live inside the static main-task struct's
+// unused fields (the scheduler never reads fields 136/144 of main:
+// main is never finished, cancelled or reaped): the resolved
+// VirtualFree entry point (PE, warmed by cur_init like Sleep) and
+// the head of the reap list of finished tasks whose stack/arena VA
+// reserves are handed back at the next scheduler pass.
+const TASK_VF_OFF = 2411
+
+const TASK_REAP_OFF = 2419
+
+// Main-flow checkpoint array-buffer list head (rt/arr.velo); the matching
+// per-task head lives at task struct field TK_ARR_HEAD. ARR_SEQ_OFF is the
+// monotonic buffer-lifetime sequence counter saved by checkpoints.
+const MAIN_ARR_HEAD_OFF = 2451
+
+const ARR_SEQ_OFF = 2459
+
+// Resolved extern function pointers: 8 bytes per extern declaration,
+// indexed by extern ordinal (see cgDecls). The startup resolver fills
+// each slot with LoadLibrary/GetProcAddress (PE) or dlopen/dlsym (ELF
+// dynamic mode); extern calls indirect through the slot.
+const EXT_SLOT_OFF = 2467
+
+// Module globals (top-level let/var) start at GLOB_OFF in .bss: slot i
+// sits at glOff + 8 * i, where glOff is GLOB_OFF unless the extern slots
+// (EXT_SLOT_OFF + 8 per extern) run past it. Likewise ARENA_BASE is the
+// minimum ELF arena base: cgDecls moves the actual base (Cg.arenaBase)
+// above the globals when there are more than 512 of them, so allocations
+// can never alias global slots. Small programs keep this exact layout.
+const GLOB_OFF = 4096
+
+// ELF dynamic mode (extern/@dlopen) needs a 5-slot GOT for the PLT
+// (dlopen/dlsym): cgDecls reserves this many bytes immediately below the
+// ELF arena base (arenaBase - ELF_GOT_RESERVE) so the GOT stays inside
+// signed-32-bit RIP-relative range of the PLT. It used to sit at the end
+// of the 1.5 GiB heap, past the 1.5 GiB arena: the PLT displacement
+// overflowed rel32 and every dynamic ELF segfaulted on the first PLT jump.
+const ELF_GOT_RESERVE = 64
+
+// Total PE arena reservation (one VirtualAlloc MEM_RESERVE). Kept under
+// 2 GiB so the bump limit compares against a positive imm32.
+const ARENA_VIRT_SIZE = 2130706432
+
+// layoutValidate guards the invariant that the static main-task struct's
+// saved nonvolatile slots (+160/+168) never overlap the checkpoint cells that
+// follow it. A violation must fail the compile instead of silently producing
+// a binary whose task switch corrupts the array-buffer list head.
+dfn layoutValidate() -> Str:
+    if TASK_MAIN_OFF + 176 > MAIN_ARR_HEAD_OFF:
+        return "TASK_MAIN slots overlap MAIN_ARR_HEAD_OFF"
+    if MAIN_ARR_HEAD_OFF + 8 > ARR_SEQ_OFF:
+        return "MAIN_ARR_HEAD_OFF overlaps ARR_SEQ_OFF"
+    if ARR_SEQ_OFF + 8 > EXT_SLOT_OFF:
+        return "ARR_SEQ_OFF overlaps EXT_SLOT_OFF"
+    if GLOB_OFF < EXT_SLOT_OFF or GLOB_OFF >= ARENA_BASE:
+        return "GLOB_OFF outside the pre-arena .bss range"
+    return ""

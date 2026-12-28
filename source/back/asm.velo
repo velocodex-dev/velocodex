@@ -1,0 +1,48 @@
+// Velocodex self-host: the .veloasm listing produced by build --emit-asm.
+// Every byte of .text must decode; an unknown encoding aborts the build
+// instead of printing a raw-data row. Row formatting is shared with the
+// ARM64 renderer in back/common/listing.velo; this file owns the x64 decoder
+// walk and the function/entry headers.
+
+import "../core/hex.velo"
+import "common/listing.velo"
+import "x64/bytes.velo"
+import "x64/cg/state.velo"
+import "x64/decode.velo"
+import "pe/layout.velo"
+
+dfn asmFail(p: Int) -> Unit:
+    println("velocodex: asm: undecodable at +0x" + hexStr(p))
+    exit(1)
+
+dfn asmEmit(buf: [Int], g: Cg, lo: Int, hi: Int) -> Unit:
+    var p = lo
+    while p < hi:
+        var ins = decOne(g.code.b, p)
+        if ins.len == 0:
+            asmFail(p)
+        if p + ins.len > hi:
+            asmFail(p)
+        asmRow(buf, IMAGE_BASE + TEXT_RVA + p, g.code.b, p, ins.len, ins.text, ins.isrel, ins.mn, ins.rel)
+        p = p + ins.len
+
+dfn renderAsm(g: Cg, textSize: Int) -> Str:
+    var buf: [Int] = make_array(0, 0)
+    bufAppend(buf, "veloasm 1\n")
+    bufAppend(buf, "text rva 0x" + hexStr(TEXT_RVA) + " size 0x" + hexStr(textSize) + "\n")
+    var i = 0
+    while i < len(g.fnName):
+        if g.fnOff[i] != 0:
+            var fend = g.entry
+            var j = i + 1
+            while j < len(g.fnName):
+                if g.fnOff[j] != 0:
+                    fend = g.fnOff[j]
+                    break
+                j = j + 1
+            bufAppend(buf, "func " + g.fnName[i] + " rva 0x" + hexStr(TEXT_RVA + g.fnOff[i]) + " size 0x" + hexStr(fend - g.fnOff[i]) + " line " + str(diagLineAt(g.diag, g.fnLine[i])) + "\n")
+            asmEmit(buf, g, g.fnOff[i], fend)
+        i = i + 1
+    bufAppend(buf, "entry rva 0x" + hexStr(TEXT_RVA + g.entry) + " size 0x" + hexStr(bcur(g.code) - g.entry) + "\n")
+    asmEmit(buf, g, g.entry, bcur(g.code))
+    return str_from_bytes(buf)

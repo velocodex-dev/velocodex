@@ -1,0 +1,6 @@
+println("out1")
+eprintln("err1")
+print("out2")
+eprint("err2")
+println("out3")
+eprintln("err3")

@@ -1,0 +1,22 @@
+// A program that spawns an OS thread disables every AutoTier checkpoint
+// (frame, loop, region, statement): rollback in one thread would rewind over
+// blocks another thread allocated. Two sibling regions must therefore NOT
+// reuse an address in a threaded program (addresses grow).
+import "std:thread" as t
+struct Job:
+    n: Int
+dfn worker(arg: Ptr) -> Unit:
+    return
+var job = Job(1)
+var h = @alloc(8)
+[unlock-memory-partial]:
+    h = t.thread_spawn(@addr(worker), @addr(job))
+t.thread_join(h)
+region:
+    let p = ["a"]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+region:
+    let q = ["b"]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(q))))

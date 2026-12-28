@@ -1,0 +1,59 @@
+// Velocodex self-host: shared .veloasm row formatting.
+//
+// Each backend owns its decoder, but the listing layout is one contract:
+// address, hex bytes, mnemonic, and an absolute target for relative branches.
+
+dfn bufAppend(buf: [Int], s: Str) -> Unit:
+    var i = 0
+    while i < len(s):
+        push(buf, s[i])
+        i = i + 1
+
+dfn asmDigit(v: Int) -> Int:
+    if v < 10:
+        return 48 + v
+    return 87 + v
+
+dfn asmHexVar(buf: [Int], n: Int) -> Unit:
+    var sh = 60
+    while sh > 0 and ((n >> sh) & 15) == 0:
+        sh = sh - 4
+    while sh >= 0:
+        push(buf, asmDigit((n >> sh) & 15))
+        sh = sh - 4
+
+dfn asmHex2(buf: [Int], v: Int) -> Unit:
+    push(buf, asmDigit((v >> 4) & 15))
+    push(buf, asmDigit(v & 15))
+
+dfn asmHex16(buf: [Int], n: Int) -> Unit:
+    var sh = 60
+    while sh >= 0:
+        push(buf, asmDigit((n >> sh) & 15))
+        sh = sh - 4
+
+dfn asmSpaces(buf: [Int], n: Int) -> Unit:
+    var i = 0
+    while i < n:
+        push(buf, 32)
+        i = i + 1
+
+dfn asmRow(buf: [Int], addr: Int, code: [Int], at: Int, n: Int, text: Str, isrel: Int, mn: Str, rel: Int) -> Unit:
+    push(buf, 32)
+    asmHex16(buf, addr)
+    asmSpaces(buf, 2)
+    var i = 0
+    while i < n:
+        if i > 0:
+            push(buf, 32)
+        asmHex2(buf, code[at + i])
+        i = i + 1
+    asmSpaces(buf, 26 - (n * 3 - 1))
+    push(buf, 32)
+    if isrel == 0:
+        bufAppend(buf, text)
+    else:
+        bufAppend(buf, mn)
+        bufAppend(buf, " 0x")
+        asmHexVar(buf, addr + n + rel)
+    push(buf, 10)

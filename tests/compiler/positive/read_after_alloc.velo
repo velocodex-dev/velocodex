@@ -1,0 +1,12 @@
+var i = 0
+var keep = make_array(0, 0)
+while i < 200:
+    push(keep, i)
+    i = i + 1
+let b = make_array(0, 0)
+push(b, 65)
+let s = str_from_bytes(b)
+assert(len(s) == 1)
+let t = read_file("tests/compiler/positive/hello.velo")
+assert(len(t) > 0)
+println("ok")

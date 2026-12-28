@@ -1,0 +1,19 @@
+struct Wrap:
+    s: Str
+    n: Int
+
+dfn grab(a: [Wrap]) -> Wrap:
+    var w = Wrap("ffffffffffffffffffffffffffffffffffffffff!", 7)
+    push(a, w)
+    return w
+
+dfn caller2() -> Int:
+    var arr = make_array(0, Wrap("", 0))
+    var r = grab(arr)
+    println(r.s)
+    println(arr[0].s)
+    println(len(arr))
+    println(r.n + arr[0].n)
+    return 0
+
+println(caller2())

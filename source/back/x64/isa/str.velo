@@ -1,0 +1,163 @@
+// Velocodex self-host: machine-code encodings used only by the string runtime
+// helpers and by the string expression emitter. They live next to the backend
+// so the shared instruction table in ../isa.velo stays focused on the integer
+// core; every encoding here is one instruction, named for what it does.
+
+import "../bytes.velo"
+
+// mov rax, [rax-16] / cmp rcx, [rax-16]: managed strings keep their length at
+// [payload-16], which is where the seed runtime reads it too.
+dfn iStrLen(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 64)
+    bbyte(x, 240)
+
+dfn iCmpStrLen(x: Bytes) -> Unit:
+    bseq3(x, 72, 59, 72)
+    bbyte(x, 240)
+// movzx eax, byte [rax+rcx]
+dfn iStrByte(x: Bytes) -> Unit:
+    bseq3(x, 15, 182, 4)
+    bbyte(x, 8)
+
+// Copy support for .str_cat: rep movsb moves rcx bytes from rsi to rdi, and
+// the NUL terminator goes through rdi after the last one. Generated code never
+// keeps live values in rsi/rdi, so the helper is free to use them.
+dfn iLoadRcxRsiNeg16(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 78)
+    bbyte(x, 240)
+
+dfn iRepMovsb(x: Bytes) -> Unit:
+    bseq2(x, 243, 164)
+
+dfn iStoreByteRdiZero(x: Bytes) -> Unit:
+    bseq3(x, 198, 7, 0)
+
+// lea r10, [rdi+rcx]: the byte-array converter walks the destination and
+// source in parallel, then stores through r10 with iStoreR10Dl.
+dfn iLeaR10RdiRcx(x: Bytes) -> Unit:
+    bseq2(x, 76, 141)
+    bseq2(x, 20, 15)
+
+// jb rel32 (unsigned below): the bounds check and the byte loop use it.
+dfn iJb(x: Bytes) -> Int:
+    bseq2(x, 15, 130)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// Byte-loop steps for the string comparison helper.
+dfn iCmpR8R9(x: Bytes) -> Unit:
+    bseq3(x, 77, 57, 200)
+
+dfn iXorR10(x: Bytes) -> Unit:
+    bseq3(x, 77, 49, 210)
+
+dfn iIncR10(x: Bytes) -> Unit:
+    bseq3(x, 73, 255, 194)
+
+dfn iCmpR10R8(x: Bytes) -> Unit:
+    bseq3(x, 77, 57, 194)
+
+dfn iLoadDlRaxR10(x: Bytes) -> Unit:
+    bseq3(x, 66, 138, 20)
+    bbyte(x, 16)
+
+dfn iCmpDlRcxR10(x: Bytes) -> Unit:
+    bseq3(x, 66, 58, 20)
+    bbyte(x, 17)
+
+// lea r9, [rbp + disp32] and mov r8d, imm32: helper arguments. The ModRM byte
+// carries mod=10 so the displacement is always four bytes, unlike the fixed
+// disp8 form in ../isa.velo.
+dfn iLeaR9Rbp(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 141, 141)
+    bdword(x, d)
+
+dfn iMovR8d(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 65, 184)
+    bdword(x, v)
+
+// Copy plumbing for the slice helpers: a slice copies from `subject + start`
+// for `count` bytes, so the helpers need an indexed source and a byte add
+// before rep movsb takes over.
+dfn iAddRsiRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 1, 206)
+
+dfn iLeaRsiRsiRcx8(x: Bytes) -> Unit:
+    bseq3(x, 72, 141, 52)
+    bbyte(x, 206)
+
+// Three-way string comparison support: the lengths of the two operands, a
+// three-way compare of the two lengths, the unsigned ja for the byte loop, and
+// the final cmp eax, 0 that turns the helper result into a condition code.
+dfn iStrLenR8(x: Bytes) -> Unit:
+    bseq3(x, 76, 139, 64)
+    bbyte(x, 240)
+
+dfn iStrLenR9(x: Bytes) -> Unit:
+    bseq3(x, 76, 139, 73)
+    bbyte(x, 240)
+
+dfn iCmpR10R9(x: Bytes) -> Unit:
+    bseq3(x, 77, 57, 202)
+
+dfn iJae(x: Bytes) -> Int:
+    bseq2(x, 15, 131)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJa(x: Bytes) -> Int:
+    bseq2(x, 15, 135)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJp(x: Bytes) -> Int:
+    bseq2(x, 15, 138)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iCmpEaxZero(x: Bytes) -> Unit:
+    bseq3(x, 131, 248, 0)
+
+// Guarded-index forms with the base handle in rcx and the index in a
+// promoted register: cmp reg, [rcx-16] and movzx eax, [rcx+reg].
+dfn iCmpRegRcxNeg16(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 4
+    bbyte(x, rex)
+    bbyte(x, 59)
+    bbyte(x, 128 + ((r & 7) * 8) + 1)
+    bdword(x, 0 - 16)
+
+dfn iMovzxRaxRcxReg(x: Bytes, r: Int) -> Unit:
+    if r >= 8:
+        bbyte(x, 66)
+    bseq3(x, 15, 182, 4)
+    bbyte(x, ((r & 7) * 8) + 1)
+
+// Growable-string header access for .str_append: metadata at [rax-24],
+// capacity at [rax-8], plus lea rdi, [rax+rcx] for the append destination.
+dfn iLoadRcxRaxNeg24(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 72)
+    bbyte(x, 232)
+
+dfn iStoreRcxRaxNeg24(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 72)
+    bbyte(x, 232)
+
+dfn iCmpRcxImm32(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 129, 249)
+    bdword(x, v)
+
+dfn iMovQwordRaxNeg24Imm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 199, 64)
+    bbyte(x, 232)
+    bdword(x, v)
+
+dfn iLeaRdiRaxRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 141, 60)
+    bbyte(x, 8)

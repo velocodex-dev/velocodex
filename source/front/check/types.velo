@@ -1,0 +1,347 @@
+// Velocodex self-host: type and declaration registration: structs, functions,
+// constants, field types, and return-path analysis.
+
+import "../../core/str.velo"
+import "../../core/types.velo"
+import "../ast/tags.velo"
+import "../load/astcache.velo"
+import "state.velo"
+import "../tokens.velo"
+
+dfn checkType(k: Chk, t: Str, line: Int) -> Str:
+    var ct = scalarAlias(t)
+    if ct == "Int" or ct == "Str" or ct == "Bool" or ct == "Unit" or ct == "Ptr" or ct == "Float":
+        return ct
+    if isArr(t):
+        return "[" + checkType(k, elemOf(t), line) + "]"
+    if isTuple(t):
+        var parts = tupleTyParts(t)
+        var out = "("
+        var i = 0
+        while i < len(parts):
+            if i > 0:
+                out = out + ", "
+            out = out + checkType(k, parts[i], line)
+            i = i + 1
+        return out + ")"
+    if isFnTy(t):
+        var fparts = fnTyParams(t)
+        var fout = make_array(0, "")
+        var fi = 0
+        while fi < len(fparts):
+            push(fout, checkType(k, fparts[fi], line))
+            fi = fi + 1
+        var frt = checkType(k, fnTyRet(t), line)
+        return fnTyBuild(fout, frt)
+    var si = syFind(k, t)
+    if si >= 0:
+        if declVisible(k, nodeLine(k, k.sym.syi[si]), line, t):
+            return t
+    var ei = enFind(k, t)
+    if ei >= 0:
+        if declVisible(k, nodeLine(k, k.sym.eni[ei]), line, t):
+            return t
+    cerr(k, "VLE3301", "unknown type " + t, line)
+    return "<error>"
+
+// checkTypeCanon is checkType without validation: the canonical
+// spelling of a type that a previous full check already accepted under
+// the same graph fingerprint. Registration of a check-cache-skipped
+// module uses it, so signatures are not revalidated on every edit.
+dfn checkTypeCanon(t: Str) -> Str:
+    var ct = scalarAlias(t)
+    if ct == "Int" or ct == "Str" or ct == "Bool" or ct == "Unit" or ct == "Ptr" or ct == "Float":
+        return ct
+    if isArr(t):
+        return "[" + checkTypeCanon(elemOf(t)) + "]"
+    if isTuple(t):
+        var parts = tupleTyParts(t)
+        var out = "("
+        var i = 0
+        while i < len(parts):
+            if i > 0:
+                out = out + ", "
+            out = out + checkTypeCanon(parts[i])
+            i = i + 1
+        return out + ")"
+    if isFnTy(t):
+        var fparts = fnTyParams(t)
+        var fout = make_array(0, "")
+        var fi = 0
+        while fi < len(fparts):
+            push(fout, checkTypeCanon(fparts[fi]))
+            fi = fi + 1
+        return fnTyBuild(fout, checkTypeCanon(fnTyRet(t)))
+    return t
+
+// regType validates a declaration type, or canonicalizes it when the
+// declaring module's check is being replayed from the check cache.
+dfn regType(k: Chk, item: Int, t: Str, line: Int) -> Str:
+    var mi = astcChkModOf(item)
+    if mi >= 0 and astcChkSkip(mi):
+        return checkTypeCanon(t)
+    return checkType(k, t, line)
+
+// enFind returns the enum index for a type name, and enumOrd the ordinal of one
+// variant inside it. Variants live in one flat list per enum, so the ordinal is
+// just the position in that slice.
+dfn enFind(k: Chk, name: Str) -> Int:
+    if len(k.sym.heHead) == 0:
+        var i = 0
+        while i < k.sym.nen:
+            if k.sym.enn[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = k.sym.heHead[nameHash(name)]
+    while i >= 0:
+        if k.sym.enn[i] == name:
+            return i
+        i = k.sym.heNext[i]
+    return 0 - 1
+
+// enumPayTy is the payload type of variant v, or "" when it takes none.
+dfn enumPayTy(k: Chk, ei: Int, v: Int) -> Str:
+    // A pattern may name a variant that does not exist; -1 keeps the lookup
+    // total so the caller reports the diagnostic instead of trapping.
+    if ei < 0 or ei >= k.sym.nen or v < 0:
+        return ""
+    return k.sym.envp[k.sym.eno[ei] + v]
+
+// enumFat reports whether any variant of enum ei carries a payload; such an
+// enum is a runtime record [tag, payload], so its tag word is what prints and
+// compares, and its values are pointers instead of ordinals.
+dfn enumFat(k: Chk, ei: Int) -> Bool:
+    if ei < 0 or ei >= k.sym.nen:
+        return false
+    var i = 0
+    while i < k.sym.envn[ei]:
+        if k.sym.envp[k.sym.eno[ei] + i] != "":
+            return true
+        i = i + 1
+    return false
+
+dfn enumOrd(k: Chk, ei: Int, v: Str) -> Int:
+    if ei < 0 or ei >= k.sym.nen:
+        return 0 - 1
+    var i = 0
+    while i < k.sym.envn[ei]:
+        if k.sym.env[k.sym.eno[ei] + i] == v:
+            return i
+        i = i + 1
+    return 0 - 1
+
+// regEnums registers every enum before structs and functions, because a field,
+// parameter, or return type may name an enum declared later in the file.
+dfn regEnums(k: Chk) -> Unit:
+    var it = k.ast.ihead
+    while it != 0:
+        if nodeTag(k, it) == N_ENUM:
+            var name = k.ast.nx[it - 1]
+            if syFind(k, name) >= 0 or enFind(k, name) >= 0 or fnFind(k, name) >= 0 or cnFind(k, name) >= 0:
+                cerr(k, "VLE3201", "duplicate type name " + name, nodeLine(k, it))
+            else:
+                push(k.sym.enn, name)
+                symHashHook(k, 2, name, len(k.sym.enn) - 1)
+                push(k.sym.eni, it)
+                push(k.sym.eno, len(k.sym.env))
+                push(k.sym.envn, 0)
+                k.sym.nen = k.sym.nen + 1
+                var ei = k.sym.nen - 1
+                var v = k.ast.na[it - 1]
+                while v != 0:
+                    var vn = k.ast.nx[v - 1]
+                    if enumOrd(k, ei, vn) >= 0:
+                        cerr(k, "VLE3201", "duplicate variant " + vn, nodeLine(k, v))
+                    else:
+                        push(k.sym.env, vn)
+                        push(k.sym.envp, k.ast.nt[v - 1])
+                        k.sym.envn[ei] = k.sym.envn[ei] + 1
+                        if k.ast.nt[v - 1] != "":
+                            regType(k, it, k.ast.nt[v - 1], nodeLine(k, v))
+                    v = k.ast.nn[v - 1]
+        it = k.ast.nn[it - 1]
+
+dfn nodeLine(k: Chk, id: Int) -> Int:
+    return k.ast.nl[id - 1]
+
+dfn nodeTag(k: Chk, id: Int) -> Int:
+    return k.ast.ntag[id - 1]
+
+dfn regStructs(k: Chk) -> Unit:
+    var it = k.ast.ihead
+    while it != 0:
+        if nodeTag(k, it) == N_STRUCT:
+            var name = k.ast.nx[it - 1]
+            if syFind(k, name) >= 0 or enFind(k, name) >= 0:
+                cerr(k, "VLE3201", "duplicate struct " + name, nodeLine(k, it))
+            else:
+                push(k.sym.syn, name)
+                symHashHook(k, 1, name, len(k.sym.syn) - 1)
+                push(k.sym.syi, it)
+                push(k.sym.syc, 0)
+                push(k.sym.syo, len(k.sym.syf))
+                k.sym.nsy = k.sym.nsy + 1
+        it = k.ast.nn[it - 1]
+    it = k.ast.ihead
+    while it != 0:
+        if nodeTag(k, it) == N_STRUCT:
+            var name = k.ast.nx[it - 1]
+            var si = syFind(k, name)
+            if si >= 0:
+                if k.sym.syi[si] == it:
+                    k.sym.syo[si] = len(k.sym.syf)
+                    var f = k.ast.na[it - 1]
+                    while f != 0:
+                        var fname = k.ast.nx[f - 1]
+                        var dup = false
+                        var i = k.sym.syo[si]
+                        while i < k.sym.syo[si] + k.sym.syc[si]:
+                            if k.sym.syf[i] == fname:
+                                dup = true
+                            i = i + 1
+                        if dup:
+                            cerr(k, "VLE3201", "duplicate field " + fname, nodeLine(k, f))
+                        else:
+                            push(k.sym.syf, fname)
+                            push(k.sym.syt, regType(k, it, k.ast.nt[f - 1], nodeLine(k, f)))
+                            k.sym.syc[si] = k.sym.syc[si] + 1
+                        f = k.ast.nn[f - 1]
+        it = k.ast.nn[it - 1]
+
+// regFuncs registers every named function: plain N_FN items and the N_FN
+// children of N_EXTERN blocks (body-less; recorded in sym.fne). Extern
+// signatures are validated here: only Int/Bool/Float/Ptr may cross the
+// boundary in this version; everything else is VLE4901 (use Ptr and
+// manage the foreign layout by hand).
+dfn regFuncs(k: Chk) -> Unit:
+    var it = k.ast.ihead
+    while it != 0:
+        var fnx = 0
+        var extFlag = 0
+        if nodeTag(k, it) == N_FN:
+            fnx = it
+        if nodeTag(k, it) == N_EXTERN:
+            fnx = k.ast.na[it - 1]
+            extFlag = 1
+        while fnx != 0:
+            var nxt = k.ast.nn[fnx - 1]
+            if nodeTag(k, it) == N_FN:
+                nxt = 0
+            var name = k.ast.nx[fnx - 1]
+            if syFind(k, name) >= 0 or enFind(k, name) >= 0:
+                cerr(k, "VLE3201", "function and type share the name " + name, nodeLine(k, fnx))
+            else:
+                if fnFind(k, name) >= 0:
+                    cerr(k, "VLE3201", "duplicate function " + name, nodeLine(k, fnx))
+                else:
+                    push(k.sym.fnn, name)
+                    symHashHook(k, 0, name, len(k.sym.fnn) - 1)
+                    push(k.sym.fnid, fnx)
+                    push(k.sym.fno, len(k.sym.fnp))
+                    push(k.sym.fnr, regType(k, it, k.ast.nt[fnx - 1], nodeLine(k, fnx)))
+                    var cnt = 0
+                    var p = k.ast.na[fnx - 1]
+                    while p != 0:
+                        push(k.sym.fnp, regType(k, it, k.ast.nt[p - 1], nodeLine(k, p)))
+                        cnt = cnt + 1
+                        p = k.ast.nn[p - 1]
+                    push(k.sym.fnc, cnt)
+                    push(k.sym.fne, extFlag)
+                    k.sym.nfn = k.sym.nfn + 1
+                    if extFlag == 1:
+                        var rt2 = k.sym.fnr[len(k.sym.fnr) - 1]
+                        if rt2 != "Int" and rt2 != "Bool" and rt2 != "Float" and rt2 != "Ptr":
+                            cerr(k, "VLE4901", "extern function " + name + " returns " + rt2 + ", which cannot cross the extern boundary yet (use Ptr)", nodeLine(k, fnx))
+                        var pv = k.sym.fno[len(k.sym.fno) - 1]
+                        var pi2 = 0
+                        while pi2 < cnt:
+                            var pty2 = k.sym.fnp[pv + pi2]
+                            if pty2 != "Int" and pty2 != "Bool" and pty2 != "Float" and pty2 != "Ptr":
+                                cerr(k, "VLE4901", "extern function " + name + " parameter " + str(pi2 + 1) + " is " + pty2 + ", which cannot cross the extern boundary yet (use Ptr)", nodeLine(k, fnx))
+                            pi2 = pi2 + 1
+            fnx = nxt
+        it = k.ast.nn[it - 1]
+
+dfn regConsts(k: Chk) -> Unit:
+    var it = k.ast.ihead
+    while it != 0:
+        if nodeTag(k, it) == N_CONST:
+            var name = k.ast.nx[it - 1]
+            if fnFind(k, name) >= 0 or syFind(k, name) >= 0 or enFind(k, name) >= 0 or cnFind(k, name) >= 0:
+                cerr(k, "VLE3201", "duplicate constant name " + name, nodeLine(k, it))
+            else:
+                push(k.sym.cnn, name)
+                symHashHook(k, 3, name, len(k.sym.cnn) - 1)
+                push(k.sym.cnid, it)
+                if k.ast.nd[it - 1] == T_INT:
+                    push(k.sym.cnt, "Int")
+                    push(k.sym.cni, k.ast.nb[it - 1])
+                    push(k.sym.cns, "")
+                else:
+                    push(k.sym.cnt, "Str")
+                    push(k.sym.cni, 0)
+                    push(k.sym.cns, k.ast.nt[it - 1])
+                k.sym.ncn = k.sym.ncn + 1
+        it = k.ast.nn[it - 1]
+
+dfn blockReturns(k: Chk, id: Int) -> Bool:
+    if id == 0:
+        return false
+    if nodeTag(k, id) != N_BLOCK:
+        return false
+    var s = k.ast.na[id - 1]
+    while s != 0:
+        if stmtReturns(k, s):
+            return true
+        s = k.ast.nn[s - 1]
+    return false
+
+dfn stmtReturns(k: Chk, id: Int) -> Bool:
+    var t = nodeTag(k, id)
+    if t == N_RETURN:
+        return true
+    if t == N_BLOCK:
+        return blockReturns(k, id)
+    if t == N_REGION or t == N_MANUAL:
+        // Both nodes carry their body block in na; a return inside them is
+        // still a return of the enclosing function.
+        return blockReturns(k, k.ast.na[id - 1])
+    if t == N_MATCH:
+        var wild = false
+        var sawTrue = false
+        var sawFalse = false
+        var c = k.ast.nb[id - 1]
+        while c != 0:
+            var pat = k.ast.na[c - 1]
+            var ptag = nodeTag(k, pat)
+            if ptag == PAT_NAME:
+                wild = true
+            if ptag == PAT_LIT and k.ast.nd[pat - 1] == 2:
+                if k.ast.nb[pat - 1] == 1:
+                    sawTrue = true
+                else:
+                    sawFalse = true
+            if not blockReturns(k, k.ast.nb[c - 1]):
+                return false
+            c = k.ast.nn[c - 1]
+        return wild or (sawTrue and sawFalse)
+    if t == N_IF:
+        var e = k.ast.nc[id - 1]
+        if e == 0:
+            return false
+        if nodeTag(k, e) == N_BLOCK:
+            return blockReturns(k, k.ast.nb[id - 1]) and blockReturns(k, e)
+        return blockReturns(k, k.ast.nb[id - 1]) and stmtReturns(k, e)
+    return false
+
+dfn fieldType(k: Chk, st: Str, fname: Str) -> Str:
+    var si = syFind(k, st)
+    if si < 0:
+        return ""
+    var i = k.sym.syo[si]
+    while i < k.sym.syo[si] + k.sym.syc[si]:
+        if k.sym.syf[i] == fname:
+            return k.sym.syt[i]
+        i = i + 1
+    return ""

@@ -1,0 +1,47 @@
+// Velocodex self-host: division traps.
+//
+// `idiv` raises #DE on a zero divisor and on INT64_MIN / -1, and Windows turns
+// that fault into an access violation with no message. The codegen for / and %
+// branches to .div_zero or .div_ovf instead, which print the same text the seed
+// runtime writes and exit 70 — the status the other panics use.
+//
+// The helpers are emitted after user code and only when a site asks for them,
+// like every other runtime module, and each recorded call site is patched here.
+
+import "../../common/runtime.velo"
+import "../bytes.velo"
+import "../cg/state.velo"
+import "../isa.velo"
+import "../../pe/layout.velo"
+import "arena.velo"
+
+dfn emitDivRt(g: Cg) -> Unit:
+    if len(g.fxAt) == 0:
+        return
+    var needZero = 0
+    var needOvf = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 21:
+            needZero = 1
+        if g.fxK[i] == 22:
+            needOvf = 1
+        i = i + 1
+    if needZero == 0 and needOvf == 0:
+        return
+    var zoff = 0 - 1
+    var ooff = 0 - 1
+    if needZero != 0:
+        zoff = bcur(g.code)
+        emitPanicMsg(g, RT_PANIC_DIV_ZERO)
+    if needOvf != 0:
+        ooff = bcur(g.code)
+        emitPanicMsg(g, RT_PANIC_OVERFLOW)
+    i = 0
+    while i < len(g.fxAt):
+        var kk = g.fxK[i]
+        if kk == 21:
+            patch(g.code, g.fxAt[i], zoff - (g.fxAt[i] + 4))
+        if kk == 22:
+            patch(g.code, g.fxAt[i], ooff - (g.fxAt[i] + 4))
+        i = i + 1

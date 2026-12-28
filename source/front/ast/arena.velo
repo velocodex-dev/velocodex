@@ -1,0 +1,83 @@
+// Velocodex self-host: the AST arena. Nodes are 1-based ids; every attribute
+// lives in a parallel array so a node costs no pointers. The parser builds
+// nodes, the checker reads them, and parameter/field lists are threaded
+// through ihead/itail.
+//
+// The ncol word packs four attributes that used to be separate columns
+// (three of them almost always zero): bits 0-31 the source column,
+// bit 32 the `pub` modifier on a top-level declaration, bits 33-34 the
+// unlock-memory flag, and bits 35+ the closure capture count the
+// checker discovers (nd[lambda-1] stores the capture start offset).
+// Packing drops three columns (24 bytes/node) from every arena pass:
+// parse pushes, slice decode fills, and whole-graph scans. Readers of
+// the plain column mask with 4294967295; the helpers below read the
+// packed fields. Column writes must preserve the high bits.
+
+struct Ast:
+    nnode: Int
+    na: [Int]
+    nb: [Int]
+    nc: [Int]
+    nd: [Int]
+    nn: [Int]
+    nx: [Str]
+    nt: [Str]
+    nl: [Int]
+    ntag: [Int]
+    nitem: Int
+    ihead: Int
+    itail: Int
+    ncol: [Int]
+    capName: [Str]
+    capTy: [Str]
+    capNext: [Int]
+    // scal[0] is set by the parser when any extended scalar spelling appears
+    // (type annotation or conversion call), so scalarRun can skip the whole
+    // AST scan when the program does not use them. A one-element array is
+    // shared by value like the other arena fields.
+    scal: [Int]
+
+dfn newAst() -> Ast:
+    return Ast(0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(1, 0))
+
+// Packed ncol field readers (see the layout above).
+dfn astCol(a: Ast, id: Int) -> Int:
+    return a.ncol[id - 1] & 4294967295
+
+dfn astPub(a: Ast, id: Int) -> Int:
+    return (a.ncol[id - 1] >> 32) & 1
+
+dfn astFlag(a: Ast, id: Int) -> Int:
+    return (a.ncol[id - 1] >> 33) & 3
+
+dfn astCap(a: Ast, id: Int) -> Int:
+    return a.ncol[id - 1] >> 35
+
+dfn nnode(a: Ast, tag: Int, line: Int, col: Int) -> Int:
+ // Hoist the arena arrays to locals: push on an identifier takes the
+ // codegen fast path without a frame temporary per push.
+ var na = a.na
+ var nb = a.nb
+ var nc = a.nc
+ var nd = a.nd
+ var nn = a.nn
+ var ntag = a.ntag
+ var nx = a.nx
+ var nt = a.nt
+ var nl = a.nl
+ var ncol = a.ncol
+ push(na, 0)
+ push(nb, 0)
+ push(nc, 0)
+ push(nd, 0)
+ push(nn, 0)
+ push(ntag, tag)
+ push(nx, "")
+ push(nt, "")
+ push(nl, line)
+ if col <= 0:
+  push(ncol, 1)
+ else:
+  push(ncol, col & 4294967295)
+ a.nnode = a.nnode + 1
+ return a.nnode

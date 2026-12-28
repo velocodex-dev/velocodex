@@ -1,0 +1,1129 @@
+// linux_arm64 expression codegen: literals, binary operations, struct,
+// enum, tuple, and field expressions.
+
+import "state.velo"
+import "types.velo"
+import "equal.velo"
+import "../../common/tables.velo"
+import "../../../core/f128.velo"
+import "../../../core/types.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../isa.velo"
+
+// agDivOverflowGuard traps INT64_MIN / -1 (and the matching % case)
+// through rtPanicDiv: aarch64 sdiv silently wraps that single pair, but
+// the language treats it as a division fault like division by zero. At
+// entry x9 holds the dividend and x0 the divisor; x10 is scratch here.
+dfn agDivOverflowGuard(g: AGCg, f: AGFn) -> Unit:
+    var x = g.code
+    var ok = agLab(g)
+    aMovImm(x, 10, 0 - 1)
+    aCmpReg(x, 0, 10)
+    agEmitBcond(g, x, 1, ok)
+    aMovImm(x, 10, 1)
+    aLslImm(x, 10, 10, 63)
+    aCmpReg(x, 9, 10)
+    agEmitBcond(g, x, 1, ok)
+    agEmitB(g, x, agPnBranch(g, f, g.rtPanicDiv))
+    agSet(g, ok)
+
+// agPow2Divisor returns the right operand's value when it is a
+// compile-time constant (int literal or named int constant, not shadowed
+// by a local) and a positive power of two, else 0. % 1 qualifies: the
+// mask is 0 and the sequence below yields 0 for every dividend.
+dfn agPow2Divisor(g: AGCg, f: AGFn, rid: Int) -> Int:
+    var v = 0
+    if g.ast.ntag[rid - 1] == N_INT:
+        v = g.ast.nb[rid - 1]
+    else:
+        if g.ast.ntag[rid - 1] != N_ID:
+            return 0
+        var name = g.ast.nx[rid - 1]
+        if agLocalFind(f, name) >= 0:
+            return 0
+        var ci = agConstFind(g, name)
+        if ci < 0 or g.cIsStr[ci] != 0:
+            return 0
+        v = g.cVal[ci]
+    if v > 0 and (v & (v - 1)) == 0:
+        return v
+    return 0
+
+// agBinModPow2 emits x % 2^k without sdiv. % is truncated, so the
+// remainder takes the dividend's sign ((-7) % 8 == -7) and a plain AND
+// would be wrong for negatives. Negating first makes the mask exact:
+//   mov x10, mask / cmp x0, 0 / b.ge pos / neg x0, x0 /
+//   and x0, x0, x10 / neg x0, x0 / b done / pos: and x0, x0, x10 / done:
+// INT64_MIN negates to itself, but its low k bits are all zero for
+// k <= 62, so the masked result is 0 and the second neg keeps 0 --
+// correct, since INT64_MIN % 2^k == 0. The divisor is a nonzero
+// constant, so no div-by-zero guard is needed.
+dfn agBinModPow2(g: AGCg, f: AGFn, id: Int, d: Int) -> Str:
+    var lt = agExpr(g, f, g.ast.nb[id - 1])
+    if lt == "<error>":
+        return "<error>"
+    return agBinModPow2Apply(g, f, id, d, lt)
+
+dfn agBinModPow2Apply(g: AGCg, f: AGFn, id: Int, d: Int, lt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    if lt == "Float" or lt == "Str":
+        agErr(g, "codegen: cannot combine " + lt + " with Int on linux_arm64", line)
+        return "<error>"
+    aMovImm(g.code, 10, d - 1)
+    var lpos = agLab(g)
+    var ldone = agLab(g)
+    aCmpImm(g.code, 0, 0)
+    agEmitBcond(g, g.code, 10, lpos)
+    aNeg(g.code, 0, 0)
+    aAndReg(g.code, 0, 0, 10)
+    aNeg(g.code, 0, 0)
+    agEmitB(g, g.code, ldone)
+    agSet(g, lpos)
+    aAndReg(g.code, 0, 0, 10)
+    agSet(g, ldone)
+    return "Int"
+
+// ---- Float register promotion: expression evaluation in d registers ----
+// Promoted Float locals live in d8-d15 (see state.velo); expression
+// temporaries use d0-d7. agFloatTy is a conservative static check: only
+// shapes it proves Float take the fast path, everything else keeps the
+// generic x0-bits path, so a miss costs speed, never correctness.
+
+dfn agFloatTy(g: AGCg, f: AGFn, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_FLOAT:
+        return true
+    if tag == N_ID:
+        var nm = g.ast.nx[id - 1]
+        var li = agLocalIdx(f, nm)
+        if li >= 0:
+            return f.vt[li] == "Float"
+        var gi = agGlobFind(g, nm)
+        if gi >= 0:
+            return g.gType[gi] == "Float"
+        return false
+    if tag == N_UNARY:
+        if g.ast.nd[id - 1] == T_NOT or g.ast.nd[id - 1] == T_TILDE:
+            return false
+        return agFloatTy(g, f, g.ast.na[id - 1])
+    if tag == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op != T_PLUS and op != T_MINUS and op != T_STAR and op != T_SLASH:
+            return false
+        var cur = id
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            var cop = g.ast.nd[cur - 1]
+            if cop != T_PLUS and cop != T_MINUS and cop != T_STAR and cop != T_SLASH:
+                return false
+            if not agFloatTy(g, f, g.ast.nc[cur - 1]):
+                return false
+            cur = g.ast.nb[cur - 1]
+        return agFloatTy(g, f, cur)
+    if tag == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee == 0 or g.ast.ntag[callee - 1] != N_ID:
+            return false
+        var cn = g.ast.nx[callee - 1]
+        if agLocalIdx(f, cn) >= 0 or agGlobFind(g, cn) >= 0:
+            return false
+        if cn == "float":
+            return true
+        var fi = agFnFind(g, cn)
+        if fi >= 0:
+            return g.fnRet[fi] == "Float"
+        return false
+    if tag == N_INDEX:
+        return agGuess(g, id) == "Float"
+    return false
+
+// Pure shapes evaluate without calls and without touching d registers
+// other than their destination/scratch pair, so a left operand already
+// in a temporary survives the right operand's evaluation.
+dfn agFloatPure(g: AGCg, f: AGFn, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_FLOAT or tag == N_ID:
+        return true
+    if tag == N_UNARY:
+        return agFloatPure(g, f, g.ast.na[id - 1])
+    if tag == N_BIN:
+        var cur = id
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            if not agFloatPure(g, f, g.ast.nc[cur - 1]):
+                return false
+            cur = g.ast.nb[cur - 1]
+        return agFloatPure(g, f, cur)
+    return false
+
+// Emit a Float expression into dDest. Precondition: agFloatTy(id).
+// dest is a temporary d0-d7 or a promoted register d8-d15 (accumulation
+// target, only reached when the left operand is the target itself or
+// through agFloatExpr(rhs, 0) + fmov). An impure right operand is
+// evaluated with the left temporary spilled, because generic evaluation
+// may use d0-d2; a promoted dest needs no spill (nothing generic
+// touches d8-d15). Deep left spines fall back to agExpr, which folds
+// them iteratively.
+dfn agFloatExpr(g: AGCg, f: AGFn, id: Int, dest: Int, depth: Int) -> Unit:
+    var tag = g.ast.ntag[id - 1]
+    if depth > 64:
+        var dt = agExpr(g, f, id)
+        if dt != "<error>":
+            aFmovG2F(g.code, dest, 0)
+        return
+    if tag == N_FLOAT:
+        agEmitFpConstD(g, dest, decToBits(g.ast.nx[id - 1]))
+        return
+    if tag == N_ID:
+        var nm = g.ast.nx[id - 1]
+        var slot = agLocalFind(f, nm)
+        if slot > 0:
+            var pr = agPromRegOf(g, slot)
+            if pr != 0:
+                if pr != dest:
+                    aFmovDD(g.code, dest, pr)
+            else:
+                agLdDSlot(g, dest, slot)
+            return
+        var gi = agGlobFind(g, nm)
+        agAddrGlob(g, 9, gi)
+        aLdrDImm(g.code, dest, 9, 0)
+        return
+    if tag == N_UNARY:
+        var negs = 0
+        var u = id
+        while u != 0 and g.ast.ntag[u - 1] == N_UNARY:
+            negs = negs + 1
+            u = g.ast.na[u - 1]
+        agFloatExpr(g, f, u, dest, depth + 1)
+        if negs % 2 == 1:
+            aFneg(g.code, dest, dest)
+        return
+    if tag == N_BIN:
+        var op = g.ast.nd[id - 1]
+        var scratch = 0
+        if dest < 7:
+            scratch = dest + 1
+        elif dest == 7:
+            var gt = agExpr(g, f, id)
+            if gt != "<error>":
+                aFmovG2F(g.code, dest, 0)
+            return
+        // A promoted operand feeds the operator directly, no fmov pair:
+        // x * x is one fmul, acc + x0 one fadd.
+        var lr = agFloatSimpleReg(g, f, g.ast.nb[id - 1])
+        var rr = agFloatSimpleReg(g, f, g.ast.nc[id - 1])
+        if lr != 0 and rr != 0:
+            agFloatOp(g, op, dest, lr, rr)
+            return
+        if lr != 0:
+            agFloatExpr(g, f, g.ast.nc[id - 1], scratch, depth + 1)
+            if g.fail != 0:
+                return
+            agFloatOp(g, op, dest, lr, scratch)
+            return
+        if rr != 0 and dest != rr:
+            agFloatExpr(g, f, g.ast.nb[id - 1], dest, depth + 1)
+            if g.fail != 0:
+                return
+            agFloatOp(g, op, dest, dest, rr)
+            return
+        agFloatExpr(g, f, g.ast.nb[id - 1], dest, depth + 1)
+        if g.fail != 0:
+            return
+        var rid = g.ast.nc[id - 1]
+        if dest < 8 and not agFloatPure(g, f, rid):
+            aSubImm(g.code, 31, 31, 16)
+            aStrDImm(g.code, dest, 31, 0)
+            agFloatExpr(g, f, rid, scratch, depth + 1)
+            aLdrDImm(g.code, dest, 31, 0)
+            aAddImm(g.code, 31, 31, 16)
+        else:
+            agFloatExpr(g, f, rid, scratch, depth + 1)
+        if g.fail != 0:
+            return
+        agFloatOp(g, op, dest, dest, scratch)
+        return
+    var gt2 = agExpr(g, f, id)
+    if gt2 != "<error>":
+        aFmovG2F(g.code, dest, 0)
+
+dfn agFloatOp(g: AGCg, op: Int, dest: Int, ln: Int, rm: Int) -> Unit:
+    if op == T_PLUS:
+        aFadd(g.code, dest, ln, rm)
+    elif op == T_MINUS:
+        aFsub(g.code, dest, ln, rm)
+    elif op == T_STAR:
+        aFmul(g.code, dest, ln, rm)
+    else:
+        aFdiv(g.code, dest, ln, rm)
+
+// The d register holding a promoted Float local reference, else 0.
+dfn agFloatSimpleReg(g: AGCg, f: AGFn, id: Int) -> Int:
+    if id == 0 or g.ast.ntag[id - 1] != N_ID:
+        return 0
+    var slot = agLocalFind(f, g.ast.nx[id - 1])
+    if slot <= 0:
+        return 0
+    return agPromRegOf(g, slot)
+
+// Emit fcmp for a Float comparison node (left in d0, right in d1, or
+// directly on promoted registers when both operands are promoted).
+dfn agFloatCmpEmit(g: AGCg, f: AGFn, id: Int) -> Unit:
+    var lr = agFloatSimpleReg(g, f, g.ast.nb[id - 1])
+    var rr = agFloatSimpleReg(g, f, g.ast.nc[id - 1])
+    if lr != 0 and rr != 0:
+        aFcmp(g.code, lr, rr)
+        return
+    if lr != 0:
+        agFloatExpr(g, f, g.ast.nc[id - 1], 1, 0)
+        if g.fail != 0:
+            return
+        aFcmp(g.code, lr, 1)
+        return
+    if rr != 0:
+        agFloatExpr(g, f, g.ast.nb[id - 1], 0, 0)
+        if g.fail != 0:
+            return
+        aFcmp(g.code, 0, rr)
+        return
+    agFloatExpr(g, f, g.ast.nb[id - 1], 0, 0)
+    if g.fail != 0:
+        return
+    var rid = g.ast.nc[id - 1]
+    if not agFloatPure(g, f, rid):
+        aSubImm(g.code, 31, 31, 16)
+        aStrDImm(g.code, 0, 31, 0)
+        agFloatExpr(g, f, rid, 1, 0)
+        aLdrDImm(g.code, 0, 31, 0)
+        aAddImm(g.code, 31, 31, 16)
+    else:
+        agFloatExpr(g, f, rid, 1, 0)
+    if g.fail != 0:
+        return
+    aFcmp(g.code, 0, 1)
+
+dfn agIsCmpOp(op: Int) -> Bool:
+    return op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE
+
+// Branch-fused condition shapes: a Float comparison, its negation, or an
+// AND of fused shapes (short-circuit order preserved).
+dfn agCondShape(g: AGCg, f: AGFn, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_BIN and g.ast.nd[id - 1] == T_AND:
+        return agCondShape(g, f, g.ast.nb[id - 1]) or agCondShape(g, f, g.ast.nc[id - 1])
+    if tag == N_UNARY and g.ast.nd[id - 1] == T_NOT:
+        var inner = g.ast.na[id - 1]
+        if inner != 0 and g.ast.ntag[inner - 1] == N_BIN and agIsCmpOp(g.ast.nd[inner - 1]):
+            return agFloatTy(g, f, g.ast.nb[inner - 1]) and agFloatTy(g, f, g.ast.nc[inner - 1])
+        return false
+    if tag == N_BIN and agIsCmpOp(g.ast.nd[id - 1]):
+        return agFloatTy(g, f, g.ast.nb[id - 1]) and agFloatTy(g, f, g.ast.nc[id - 1])
+    return false
+
+// Branch to lab when the condition is false. NaN semantics are exact:
+// ordered predicates are false on unordered (b.vs), NE is true on
+// unordered, and the negated forms mirror that.
+dfn agCondFalse(g: AGCg, f: AGFn, id: Int, lab: Int) -> Unit:
+    var tag = g.ast.ntag[id - 1]
+    if not agCondShape(g, f, id):
+        // Non-fused sub-condition of an AND: generic evaluation + cbz,
+        // still short-circuit because the AND walk emits it in order.
+        var ct = agExpr(g, f, id)
+        if ct == "<error>":
+            return
+        agEmitCbz(g, g.code, 0, lab)
+        return
+    if tag == N_BIN and g.ast.nd[id - 1] == T_AND:
+        agCondFalse(g, f, g.ast.nb[id - 1], lab)
+        if g.fail != 0:
+            return
+        agCondFalse(g, f, g.ast.nc[id - 1], lab)
+        return
+    if tag == N_UNARY:
+        var inner = g.ast.na[id - 1]
+        var iop = g.ast.nd[inner - 1]
+        agFloatCmpEmit(g, f, inner)
+        if g.fail != 0:
+            return
+        if iop == T_NE:
+            // not(a != b) is false iff a != b: unordered or NE.
+            agEmitBcond(g, g.code, 6, lab)
+            agEmitBcond(g, g.code, 1, lab)
+        else:
+            // not(ordered) is false iff ordered-and-true.
+            var lok = agLab(g)
+            agEmitBcond(g, g.code, 6, lok)
+            agEmitBcond(g, g.code, agCondOf(iop), lab)
+            agSet(g, lok)
+        return
+    var op = g.ast.nd[id - 1]
+    agFloatCmpEmit(g, f, id)
+    if g.fail != 0:
+        return
+    if op == T_NE:
+        // a != b is false only when ordered and equal.
+        var lok2 = agLab(g)
+        agEmitBcond(g, g.code, 6, lok2)
+        agEmitBcond(g, g.code, 0, lab)
+        agSet(g, lok2)
+    else:
+        agEmitBcond(g, g.code, 6, lab)
+        agEmitBcond(g, g.code, agCondOf(op) ^ 1, lab)
+
+dfn agBin(g: AGCg, f: AGFn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var op = g.ast.nd[id - 1]
+    var lid = g.ast.nb[id - 1]
+    var rid = g.ast.nc[id - 1]
+    if op == T_AND:
+        var lr = agLab(g)
+        var le = agLab(g)
+        var lt = agExpr(g, f, lid)
+        if lt == "<error>":
+            return "<error>"
+        agEmitCbnz(g, g.code, 0, lr)
+        aMovImm(g.code, 0, 0)
+        agEmitB(g, g.code, le)
+        agSet(g, lr)
+        var rt2 = agExpr(g, f, rid)
+        if rt2 == "<error>":
+            return "<error>"
+        aCmpImm(g.code, 0, 0)
+        aCset(g.code, 0, 1)
+        agSet(g, le)
+        return "Bool"
+    if op == T_OR:
+        var lr2 = agLab(g)
+        var le2 = agLab(g)
+        var lt2 = agExpr(g, f, lid)
+        if lt2 == "<error>":
+            return "<error>"
+        agEmitCbnz(g, g.code, 0, lr2)
+        var rt3 = agExpr(g, f, rid)
+        if rt3 == "<error>":
+            return "<error>"
+        aCmpImm(g.code, 0, 0)
+        aCset(g.code, 0, 1)
+        agEmitB(g, g.code, le2)
+        agSet(g, lr2)
+        aMovImm(g.code, 0, 1)
+        agSet(g, le2)
+        return "Bool"
+    if op == T_PCT:
+        var pd = agPow2Divisor(g, f, rid)
+        if pd != 0:
+            return agBinModPow2(g, f, id, pd)
+    // Float fast path: evaluate in d registers instead of pushing the
+    // left operand's bits through the stack and fmov-ing both sides.
+    if (op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_SLASH) and agFloatTy(g, f, lid) and agFloatTy(g, f, rid):
+        agFloatExpr(g, f, id, 0, 0)
+        if g.fail != 0:
+            return "<error>"
+        aFmovF2G(g.code, 0, 0)
+        return "Float"
+    if agIsCmpOp(op) and agFloatTy(g, f, lid) and agFloatTy(g, f, rid):
+        agFloatCmpEmit(g, f, id)
+        if g.fail != 0:
+            return "<error>"
+        if op == T_NE:
+            aCset(g.code, 0, 1)
+        else:
+            aCset(g.code, 0, agCondOf(op))
+            aCset(g.code, 9, 7)
+            aAndReg(g.code, 0, 0, 9)
+        return "Bool"
+    var lt3 = agExpr(g, f, lid)
+    if lt3 == "<error>":
+        return "<error>"
+    aPush16(g.code, 0)
+    var rt4 = agExpr(g, f, rid)
+    if rt4 == "<error>":
+        return "<error>"
+    aPop16(g.code, 9)
+    return agBinApply(g, f, id, op, lt3, rt4)
+
+// agBinApply emits the operator once both operands are loaded (left in
+// x9, right in x0). Split out of agBin so a long left-deep spine can be
+// emitted iteratively (see agBinSpine).
+dfn agBinApply(g: AGCg, f: AGFn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    var rid = g.ast.nc[id - 1]
+    var isStr = lt == "Str" or rt == "Str"
+    if lt == "Float" or rt == "Float":
+        if lt != "Float" or rt != "Float":
+            agErr(g, "codegen: cannot combine " + lt + " with " + rt + " on linux_arm64", line)
+            return "<error>"
+        aFmovG2F(g.code, 0, 0)
+        aFmovG2F(g.code, 1, 9)
+        if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+            aFcmp(g.code, 1, 0)
+            if op == T_NE:
+                aCset(g.code, 0, 1)
+            else:
+                aCset(g.code, 0, agCondOf(op))
+                // FCMP sets V=1 for unordered (NaN): every ordered predicate
+                // must then be false. VC is the "ordered" mask.
+                aCset(g.code, 9, 7)
+                aAndReg(g.code, 0, 0, 9)
+            return "Bool"
+        if op == T_PLUS:
+            aFadd(g.code, 0, 1, 0)
+        else if op == T_MINUS:
+            aFsub(g.code, 0, 1, 0)
+        else if op == T_STAR:
+            aFmul(g.code, 0, 1, 0)
+        else if op == T_SLASH:
+            aFdiv(g.code, 0, 1, 0)
+        else:
+            agErr(g, "codegen: operator " + str(op) + " is not defined for Float on linux_arm64", line)
+            return "<error>"
+        aFmovF2G(g.code, 0, 0)
+        return "Float"
+    if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+        if isStr:
+            if op != T_EQ and op != T_NE:
+                aMovReg(g.code, 1, 0)
+                aMovReg(g.code, 0, 9)
+                agEmitBl(g, g.code, g.rtStrCmp)
+                aCmpImm(g.code, 0, 0)
+                aCset(g.code, 0, agCondOf(op))
+                return "Bool"
+            aMovReg(g.code, 1, 0)
+            aMovReg(g.code, 0, 9)
+            agEmitBl(g, g.code, g.rtStrEq)
+            if op == T_NE:
+                aCmpImm(g.code, 0, 0)
+                aCset(g.code, 0, 0)
+            return "Bool"
+        if cgEnIsEnum(g.en, lt):
+            var eiB = cgEnFind(g.en, lt)
+            if cgEnFat(g.en, eiB):
+                if op == T_EQ or op == T_NE:
+                    // Deep equality: handles in x9 (left) and x0 (right).
+                    aMovReg(g.code, 10, 0)
+                    agEqRec(g, f, lt)
+                    if op == T_NE:
+                        aCmpImm(g.code, 0, 0)
+                        aCset(g.code, 0, 0)
+                    return "Bool"
+                // Ordering compares the variant tag, not the record address.
+                aLdrImm(g.code, 9, 9, 16)
+                aLdrImm(g.code, 9, 9, 0)
+                aLdrImm(g.code, 0, 0, 16)
+                aLdrImm(g.code, 0, 0, 0)
+        aCmpReg(g.code, 9, 0)
+        aCset(g.code, 0, agCondOf(op))
+        return "Bool"
+    if isStr:
+        if lt != "Str" or rt != "Str":
+            agErr(g, "codegen: cannot combine " + lt + " with " + rt + " on linux_arm64", line)
+            return "<error>"
+        if op != T_PLUS:
+            agErr(g, "codegen: only + is defined for Str on linux_arm64", line)
+            return "<error>"
+        aMovReg(g.code, 1, 0)
+        aMovReg(g.code, 0, 9)
+        agSite(g, f, 6)
+        agEmitBl(g, g.code, g.rtCat)
+        return "Str"
+    if op == T_PLUS:
+        aAddReg(g.code, 0, 9, 0)
+        return "Int"
+    if op == T_MINUS:
+        aSubReg(g.code, 0, 9, 0)
+        return "Int"
+    if op == T_STAR:
+        aMul(g.code, 0, 9, 0)
+        return "Int"
+    if op == T_SLASH:
+        agEmitCbz(g, g.code, 0, agPnBranch(g, f, g.rtPanicDiv))
+        agDivOverflowGuard(g, f)
+        aSdiv(g.code, 0, 9, 0)
+        return "Int"
+    if op == T_PCT:
+        agEmitCbz(g, g.code, 0, agPnBranch(g, f, g.rtPanicDiv))
+        // No overflow guard: aarch64 sdiv wraps INT64_MIN/-1 to INT64_MIN,
+        // so the msub remainder is 0 -- exactly the x64 -1-shortcut result.
+        aSdiv(g.code, 10, 9, 0)
+        aMsub(g.code, 0, 10, 0, 9)
+        return "Int"
+    if op == T_AMP:
+        aAndReg(g.code, 0, 9, 0)
+        return "Int"
+    if op == T_PIPE:
+        aOrrReg(g.code, 0, 9, 0)
+        return "Int"
+    if op == T_CARET:
+        aEorReg(g.code, 0, 9, 0)
+        return "Int"
+    if op == T_SHL or op == T_SHR:
+        var immForm = 0
+        var shv = 0
+        if g.ast.ntag[rid - 1] == N_INT:
+            shv = g.ast.nb[rid - 1]
+            if shv >= 0 and shv < 64:
+                immForm = 1
+        if immForm != 0:
+            if op == T_SHL:
+                aLslImm(g.code, 0, 9, shv)
+            else:
+                aAsrImm(g.code, 0, 9, shv)
+        else:
+            if op == T_SHL:
+                aLslReg(g.code, 0, 9, 0)
+            else:
+                aAsrReg(g.code, 0, 9, 0)
+        return "Int"
+    agErr(g, "codegen: operator " + str(op) + " is not implemented yet on linux_arm64", line)
+    return "<error>"
+
+// Long left-deep spines fold iteratively in the parser; recursing down
+// them overflowed the compiler stack (segfault near 2,778 terms on this
+// backend). Deep spines are emitted bottom-up one operator at a time,
+// mirroring the x64 cgBinSpine/cgPostSpine; shallow spines keep the
+// original recursive path.
+const AG_SPINE_GATE = 64
+
+dfn agBinSpineDeep(g: AGCg, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+        n = n + 1
+        if n > AG_SPINE_GATE:
+            return true
+        cur = g.ast.nb[cur - 1]
+    return false
+
+// owned=1 means the left value is a temporary produced by the
+// previous spine step, uniquely owned and unaliased. A Str + step may
+// then use rtStrAppend (geometric in-place growth) instead of rtCat:
+// without it a 100,000-term concatenation chain copies quadratically
+// and exhausts the arena at runtime even though it compiles. The
+// first step always uses rtCat, because the base may be a variable
+// holding a marked accumulator block that must not be mutated
+// through this read (mirrors x64 cgBinStep).
+dfn agBinStep(g: AGCg, f: AGFn, id: Int, lt: Str, owned: Int) -> Str:
+    var op = g.ast.nd[id - 1]
+    var rid = g.ast.nc[id - 1]
+    if owned != 0 and lt == "Str" and op == T_PLUS:
+        aPush16(g.code, 0)
+        var arty = agExpr(g, f, rid)
+        if arty == "<error>":
+            return "<error>"
+        if arty != "Str":
+            agErr(g, "codegen: cannot combine Str with " + arty + " on linux_arm64", g.ast.nl[id - 1])
+            return "<error>"
+        aMovReg(g.code, 1, 0)
+        aPop16(g.code, 0)
+        agSite(g, f, 77)
+        agEmitBl(g, g.code, g.rtStrAppend)
+        return "Str"
+    if op == T_AND:
+        var lr = agLab(g)
+        var le = agLab(g)
+        agEmitCbnz(g, g.code, 0, lr)
+        aMovImm(g.code, 0, 0)
+        agEmitB(g, g.code, le)
+        agSet(g, lr)
+        var rt2 = agExpr(g, f, rid)
+        if rt2 == "<error>":
+            return "<error>"
+        aCmpImm(g.code, 0, 0)
+        aCset(g.code, 0, 1)
+        agSet(g, le)
+        return "Bool"
+    if op == T_OR:
+        var lr2 = agLab(g)
+        var le2 = agLab(g)
+        agEmitCbnz(g, g.code, 0, lr2)
+        var rt3 = agExpr(g, f, rid)
+        if rt3 == "<error>":
+            return "<error>"
+        aCmpImm(g.code, 0, 0)
+        aCset(g.code, 0, 1)
+        agEmitB(g, g.code, le2)
+        agSet(g, lr2)
+        aMovImm(g.code, 0, 1)
+        agSet(g, le2)
+        return "Bool"
+    if op == T_PCT:
+        var pd = agPow2Divisor(g, f, rid)
+        if pd != 0:
+            return agBinModPow2Apply(g, f, id, pd, lt)
+    aPush16(g.code, 0)
+    var rt = agExpr(g, f, rid)
+    if rt == "<error>":
+        return "<error>"
+    aPop16(g.code, 9)
+    return agBinApply(g, f, id, op, lt, rt)
+
+dfn agBinSpine(g: AGCg, f: AGFn, id: Int) -> Str:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+        push(spine, cur)
+        cur = g.ast.nb[cur - 1]
+    var lt = agExpr(g, f, cur)
+    if lt == "<error>":
+        return "<error>"
+    var i = len(spine) - 1
+    var owned = 0
+    while i >= 0:
+        lt = agBinStep(g, f, spine[i], lt, owned)
+        if lt == "<error>":
+            return "<error>"
+        owned = 1
+        i = i - 1
+    return lt
+
+dfn agPostSpineDeep(g: AGCg, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and (g.ast.ntag[cur - 1] == N_FIELD or g.ast.ntag[cur - 1] == N_INDEX):
+        n = n + 1
+        if n > AG_SPINE_GATE:
+            return true
+        cur = g.ast.na[cur - 1]
+    return false
+
+dfn agIndexStep(g: AGCg, f: AGFn, id: Int, bt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    if bt != "Str":
+        var et6 = agElemType(bt)
+        if et6 == "":
+            agErr(g, "codegen: indexing " + bt + " is not implemented yet on linux_arm64", line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var it2 = agExpr(g, f, g.ast.nb[id - 1])
+        if it2 == "<error>":
+            return "<error>"
+        aPop16(g.code, 1)
+        agEmitBl(g, g.code, g.rtArrGet)
+        return et6
+    aPush16(g.code, 0)
+    var it = agExpr(g, f, g.ast.nb[id - 1])
+    if it == "<error>":
+        return "<error>"
+    aPop16(g.code, 9)
+    aCmpImm(g.code, 0, 0)
+    agEmitBcond(g, g.code, 11, agPnBranch(g, f, g.rtPanicIdx))
+    aLdrImm(g.code, 2, 9, 0)
+    aCmpReg(g.code, 0, 2)
+    agEmitBcond(g, g.code, 10, agPnBranch(g, f, g.rtPanicIdx))
+    aAddImm(g.code, 9, 9, 8)
+    aLdrbReg(g.code, 0, 9, 0)
+    return "Int"
+
+dfn agPostSpine(g: AGCg, f: AGFn, id: Int) -> Str:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and (g.ast.ntag[cur - 1] == N_FIELD or g.ast.ntag[cur - 1] == N_INDEX):
+        push(spine, cur)
+        cur = g.ast.na[cur - 1]
+    var i = len(spine) - 1
+    var bt = ""
+    var bottom = spine[i]
+    if g.ast.ntag[bottom - 1] == N_FIELD and cur != 0 and g.ast.ntag[cur - 1] == N_ID and cgEnFind(g.en, g.ast.nx[cur - 1]) >= 0:
+        bt = agField(g, f, bottom)
+        i = i - 1
+    else:
+        bt = agExpr(g, f, cur)
+    if bt == "<error>":
+        return "<error>"
+    while i >= 0:
+        var node = spine[i]
+        if g.ast.ntag[node - 1] == N_INDEX:
+            bt = agIndexStep(g, f, node, bt)
+        else:
+            bt = agFieldApply(g, f, node, bt)
+        if bt == "<error>":
+            return "<error>"
+        i = i - 1
+    return bt
+
+dfn agExpr(g: AGCg, f: AGFn, id: Int) -> Str:
+    if g.fail != 0:
+        return "<error>"
+    if id == 0:
+        agErr(g, "codegen: missing expression on linux_arm64", 1)
+        return "<error>"
+    var line = g.ast.nl[id - 1]
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_INT:
+        aMovImm(g.code, 0, g.ast.nb[id - 1])
+        return "Int"
+    if tag == N_BOOL:
+        aMovImm(g.code, 0, g.ast.nd[id - 1])
+        return "Bool"
+    if tag == N_STR:
+        agAddrRo(g, 0, agStrLit(g, g.ast.nx[id - 1]))
+        return "Str"
+    if tag == N_FLOAT:
+        agEmitFpConstX(g, 0, decToBits(g.ast.nx[id - 1]))
+        return "Float"
+    if tag == N_ID:
+        var nm = g.ast.nx[id - 1]
+        var slot = agLocalFind(f, nm)
+        if slot > 0:
+            agLdSlot(g, 0, slot)
+            return f.vt[agLocalIdx(f, nm)]
+        var ci = agConstFind(g, nm)
+        if ci >= 0:
+            if g.cIsStr[ci] != 0:
+                agAddrRo(g, 0, agStrLit(g, g.cStr[ci]))
+                return "Str"
+            aMovImm(g.code, 0, g.cVal[ci])
+            return "Int"
+        var gi = agGlobFind(g, nm)
+        if gi >= 0:
+            agAddrGlob(g, 0, gi)
+            aLdrImm(g.code, 0, 0, 0)
+            var gt = g.gType[gi]
+            if gt == "":
+                gt = "Int"
+            return gt
+        var fi0 = agFnFind(g, nm)
+        if fi0 >= 0:
+            agAddrFn(g, 0, g.fnLab[fi0])
+            return "Ptr"
+        agErr(g, "codegen: unknown name " + nm + " on linux_arm64", line)
+        return "<error>"
+    if tag == N_FN:
+        return agLamLit(g, f, id)
+    if tag == N_UNARY:
+        if g.ast.nd[id - 1] != T_NOT and g.ast.nd[id - 1] != T_TILDE and agFloatTy(g, f, g.ast.na[id - 1]):
+            agFloatExpr(g, f, id, 0, 0)
+            if g.fail != 0:
+                return "<error>"
+            aFmovF2G(g.code, 0, 0)
+            return "Float"
+        var ot = agExpr(g, f, g.ast.na[id - 1])
+        if ot == "<error>":
+            return "<error>"
+        if g.ast.nd[id - 1] == T_NOT:
+            aCmpImm(g.code, 0, 0)
+            aCset(g.code, 0, 0)
+            return "Bool"
+        if g.ast.nd[id - 1] == T_TILDE:
+            aMovImm(g.code, 9, 0 - 1)
+            aEorReg(g.code, 0, 0, 9)
+            return "Int"
+        if ot == "Float":
+            aMovImm(g.code, 9, 0 - 9223372036854775807 - 1)
+            aEorReg(g.code, 0, 0, 9)
+            return "Float"
+        aNeg(g.code, 0, 0)
+        return "Int"
+    if tag == N_MATCH:
+        return agMatchExpr(g, f, id)
+    if tag == N_BIN:
+        if agBinSpineDeep(g, id):
+            return agBinSpine(g, f, id)
+        return agBin(g, f, id)
+    if tag == N_CALL:
+        return agCall(g, f, id)
+    if tag == N_INDEX:
+        if agPostSpineDeep(g, id):
+            return agPostSpine(g, f, id)
+        var bt = agExpr(g, f, g.ast.na[id - 1])
+        if bt == "<error>":
+            return "<error>"
+        if bt != "Str":
+            var et6 = agElemType(bt)
+            if et6 == "":
+                agErr(g, "codegen: indexing " + bt + " is not implemented yet on linux_arm64", line)
+                return "<error>"
+            aPush16(g.code, 0)
+            var it2 = agExpr(g, f, g.ast.nb[id - 1])
+            if it2 == "<error>":
+                return "<error>"
+            aPop16(g.code, 1)
+            agEmitBl(g, g.code, g.rtArrGet)
+            return et6
+        aPush16(g.code, 0)
+        var it = agExpr(g, f, g.ast.nb[id - 1])
+        if it == "<error>":
+            return "<error>"
+        aPop16(g.code, 9)
+        // Bounds check (no len-guard elision on this backend): negative or
+        // past-end indexes trap through rtPanicIdx like rtArrGet.
+        aCmpImm(g.code, 0, 0)
+        agEmitBcond(g, g.code, 11, agPnBranch(g, f, g.rtPanicIdx))
+        aLdrImm(g.code, 2, 9, 0)
+        aCmpReg(g.code, 0, 2)
+        agEmitBcond(g, g.code, 10, agPnBranch(g, f, g.rtPanicIdx))
+        aAddImm(g.code, 9, 9, 8)
+        aLdrbReg(g.code, 0, 9, 0)
+        return "Int"
+    if tag == N_ARRAY:
+        var cnt2 = g.ast.nb[id - 1]
+        var firstTy = ""
+        aMovImm(g.code, 0, cnt2)
+        aMovImm(g.code, 1, 0)
+        agEmitBl(g, g.code, g.rtMakeArr)
+        aPush16(g.code, 0)
+        var ei = 0
+        var en = g.ast.na[id - 1]
+        while en != 0:
+            var ety2 = agExpr(g, f, g.ast.na[en - 1])
+            agAccClearTransfer(g, f, g.ast.na[en - 1], ety2)
+            if ety2 == "<error>":
+                return "<error>"
+            if ei == 0:
+                firstTy = ety2
+            else:
+                if ety2 != firstTy:
+                    agErr(g, "codegen: array elements must share one type, got " + firstTy + " and " + ety2, line)
+                    return "<error>"
+            aMovReg(g.code, 2, 0)
+            aLdrImm(g.code, 0, 31, 0)
+            aLdrImm(g.code, 3, 0, 16)
+            if 8 * ei <= 32760:
+                aStrImm(g.code, 2, 3, 8 * ei)
+            else:
+                aMovImm(g.code, 9, 8 * ei)
+                aAddReg(g.code, 9, 3, 9)
+                aStrImm(g.code, 2, 9, 0)
+            en = g.ast.nb[en - 1]
+            ei = ei + 1
+        aPop16(g.code, 0)
+        if firstTy == "":
+            firstTy = "Int"
+        return "[" + firstTy + "]"
+    if tag == N_FIELD:
+        if agPostSpineDeep(g, id):
+            return agPostSpine(g, f, id)
+        return agField(g, f, id)
+    if tag == N_TUPLE:
+        return agTupleLitExpr(g, f, id)
+    if tag == N_INTRINSIC:
+        return agIntrinsic(g, f, id)
+    agErr(g, "codegen: expression kind " + str(tag) + " is not implemented yet on linux_arm64", line)
+    return "<error>"
+
+// agLamLit allocates a closure record in the arena as a standard ARM64 record
+// box (len/cap/data): data[0] = function pointer, data[i+1] = capture i. The
+// checker already computed and ordered the capture chain; every capture is
+// loaded from the enclosing frame local (or a top-level global) as a value
+// snapshot. The reclaim proof treats the record like any fresh arena value:
+// local records are reclaimed with their frame/loop, while escaping closure
+// values and indirect calls stay fail-closed (same rule as x64).
+dfn agLamLit(g: AGCg, f: AGFn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var fi = agFnFind(g, agLamName(id))
+    if fi < 0:
+        agErr(g, "codegen: closure function was not registered on linux_arm64", line)
+        return "<error>"
+    var ncap = g.ast.ncol[id - 1] >> 35
+    var capE = g.ast.nd[id - 1]
+    agSite(g, f, 10)
+    agAllocWords(g, ncap + 1)
+    aPush16(g.code, 0)
+    agAddrFn(g, 2, g.fnLab[fi])
+    agRawStoreTop(g, 0)
+    var ci = 0
+    while capE != 0:
+        var capIdx = capE - 1
+        var cname = g.ast.capName[capIdx]
+        var cslot = agLocalFind(f, cname)
+        if cslot > 0:
+            agLdSlot(g, 2, cslot)
+        else:
+            var gi = agGlobFind(g, cname)
+            if gi >= 0:
+                agAddrGlob(g, 2, gi)
+                aLdrImm(g.code, 2, 2, 0)
+            else:
+                agErr(g, "codegen: captured name " + cname + " is not a local or global on linux_arm64", line)
+                return "<error>"
+        agRawStoreTop(g, (ci + 1) * 8)
+        ci = ci + 1
+        capE = g.ast.capNext[capIdx]
+    aPop16(g.code, 0)
+    return agFnNodeType(g, id)
+
+dfn agStructLit(g: AGCg, f: AGFn, sx: Int, argv: [Int], line: Int) -> Str:
+    var cnt = g.st.sc[sx]
+    var name = g.st.sn[sx]
+    if len(argv) != cnt:
+        agErr(g, "codegen: struct " + name + " expects " + str(cnt) + " field value(s), got " + str(len(argv)) + " on linux_arm64", line)
+        return "<error>"
+    agSite(g, f, 10)
+    agAllocWords(g, cnt)
+    aPush16(g.code, 0)
+    var i = 0
+    while i < cnt:
+        var at = agExpr(g, f, argv[i])
+        agAccClearTransfer(g, f, argv[i], at)
+        if at == "<error>":
+            return "<error>"
+        var want = stFieldTy(g.st, sx, i)
+        if at != want:
+            agErr(g, "codegen: field " + g.st.sf[g.st.so[sx] + i] + " of " + name + " must be " + want + ", got " + at + " on linux_arm64", g.ast.nl[argv[i] - 1])
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        agRawStoreTop(g, i * 8)
+        i = i + 1
+    aPop16(g.code, 0)
+    return name
+
+dfn agEnumCtor(g: AGCg, f: AGFn, ei: Int, vname: Str, argv: [Int], line: Int) -> Str:
+    var en = g.en.en[ei]
+    var ord = cgEnOrd(g.en, ei, vname)
+    if ord < 0:
+        agErr(g, "codegen: enum " + en + " has no variant " + vname + " on linux_arm64", line)
+        return "<error>"
+    var pty = cgEnPayTy(g.en, ei, ord)
+    if pty == "":
+        if len(argv) != 0:
+            agErr(g, "codegen: variant " + en + "." + vname + " takes no payload on linux_arm64", line)
+            return "<error>"
+        if not cgEnFat(g.en, ei):
+            aMovImm(g.code, 0, ord)
+            return en
+        agSite(g, f, 10)
+        agAllocWords(g, 2)
+        aPush16(g.code, 0)
+        aMovImm(g.code, 2, ord)
+        agRawStoreTop(g, 0)
+        aMovImm(g.code, 2, 0)
+        agRawStoreTop(g, 8)
+        aPop16(g.code, 0)
+        return en
+    if len(argv) != 1:
+        agErr(g, "codegen: variant " + en + "." + vname + " needs exactly one payload on linux_arm64", line)
+        return "<error>"
+    var aty = agExpr(g, f, argv[0])
+    agAccClearTransfer(g, f, argv[0], aty)
+    if aty == "<error>":
+        return "<error>"
+    if aty != pty:
+        agErr(g, "codegen: payload of " + en + "." + vname + " must be " + pty + ", got " + aty + " on linux_arm64", g.ast.nl[argv[0] - 1])
+        return "<error>"
+    aPush16(g.code, 0)
+    agSite(g, f, 10)
+    agAllocWords(g, 2)
+    aPush16(g.code, 0)
+    aMovImm(g.code, 2, ord)
+    agRawStoreTop(g, 0)
+    aLdrImm(g.code, 2, 31, 16)
+    agRawStoreTop(g, 8)
+    aPop16(g.code, 0)
+    aPop16(g.code, 9)
+    return en
+
+dfn agEnumVariant(g: AGCg, f: AGFn, ei: Int, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var argv: [Int] = make_array(0, 0)
+    var parg = g.ast.nc[id - 1]
+    if parg != 0:
+        push(argv, parg)
+    return agEnumCtor(g, f, ei, g.ast.nx[id - 1], argv, line)
+
+// agField mirrors x64 cgField: a variant name on an enum type is a value
+// constructor; a field on a value reads one raw word; tuple fields carry
+// their index as digits.
+dfn agField(g: AGCg, f: AGFn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var base = g.ast.na[id - 1]
+    if base != 0 and g.ast.ntag[base - 1] == N_ID:
+        var ei = cgEnFind(g.en, g.ast.nx[base - 1])
+        if ei >= 0:
+            return agEnumVariant(g, f, ei, id)
+    var bt = agExpr(g, f, base)
+    if bt == "<error>":
+        return "<error>"
+    return agFieldApply(g, f, id, bt)
+
+dfn agFieldApply(g: AGCg, f: AGFn, id: Int, bt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    if isTuple(bt):
+        var tix = decInt(g.ast.nx[id - 1])
+        if tix < 0 or tix >= len(tupleTyParts(bt)):
+            agErr(g, "codegen: tuple index out of range on linux_arm64", line)
+            return "<error>"
+        agRawLoadTop(g, tix * 8)
+        return tupleTyParts(bt)[tix]
+    var ei2 = cgEnFind(g.en, bt)
+    if ei2 >= 0:
+        var vo = cgEnOrd(g.en, ei2, g.ast.nx[id - 1])
+        if vo < 0:
+            agErr(g, "codegen: enum " + bt + " has no variant " + g.ast.nx[id - 1] + " on linux_arm64", line)
+            return "<error>"
+        var pty2 = cgEnPayTy(g.en, ei2, vo)
+        if pty2 == "":
+            agErr(g, "codegen: reading the payload of unit variant " + bt + "." + g.ast.nx[id - 1] + " on linux_arm64", line)
+            return "<error>"
+        agRawLoadTop(g, 8)
+        return pty2
+    var sx = stFind(g.st, bt)
+    if sx < 0:
+        agErr(g, "codegen: field access requires a struct, got " + bt + " on linux_arm64", line)
+        return "<error>"
+    var fi = stField(g.st, sx, g.ast.nx[id - 1])
+    if fi < 0:
+        agErr(g, "codegen: struct " + bt + " has no field " + g.ast.nx[id - 1] + " on linux_arm64", line)
+        return "<error>"
+    agRawLoadTop(g, fi * 8)
+    return stFieldTy(g.st, sx, fi)
+
+dfn agTupleLitExpr(g: AGCg, f: AGFn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var cnt = g.ast.nb[id - 1]
+    // `()` is the Unit value: no payload, and the result word is zero.
+    if cnt == 0:
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if cnt < 2:
+        agErr(g, "codegen: a tuple needs at least two elements on linux_arm64", line)
+        return "<error>"
+    agSite(g, f, 10)
+    agAllocWords(g, cnt)
+    aPush16(g.code, 0)
+    var ty = "("
+    var idx = 0
+    var e = g.ast.na[id - 1]
+    while e != 0:
+        var et = agExpr(g, f, g.ast.na[e - 1])
+        agAccClearTransfer(g, f, g.ast.na[e - 1], et)
+        if et == "<error>":
+            return "<error>"
+        if idx > 0:
+            ty = ty + ", "
+        ty = ty + et
+        aMovReg(g.code, 2, 0)
+        agRawStoreTop(g, idx * 8)
+        idx = idx + 1
+        e = g.ast.nb[e - 1]
+    aPop16(g.code, 0)
+    return ty + ")"
+
+// cgTupleBind mirror: evaluate the tuple once, park it, copy each word out.
+dfn agTupleBind(g: AGCg, f: AGFn, id: Int) -> Unit:
+    var line = g.ast.nl[id - 1]
+    var tt = agExpr(g, f, g.ast.nb[id - 1])
+    if tt == "<error>":
+        return
+    if not isTuple(tt):
+        agErr(g, "codegen: tuple binding requires a tuple initializer on linux_arm64", line)
+        return
+    var names = splitComma(g.ast.nx[id - 1])
+    if len(names) != len(tupleTyParts(tt)):
+        agErr(g, "codegen: tuple binding arity mismatch on linux_arm64", line)
+        return
+    aPush16(g.code, 0)
+    var i = 0
+    while i < len(names):
+        aLdrImm(g.code, 0, 31, 0)
+        agRawLoadTop(g, i * 8)
+        var slot = agDeclare(g, f, names[i], tupleTyParts(tt)[i])
+        agStSlot(g, 0, slot)
+        i = i + 1
+    aPop16(g.code, 9)

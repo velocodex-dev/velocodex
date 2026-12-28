@@ -1,0 +1,19 @@
+let a = make_array(1, 7)
+let b = a
+push(a, 8)
+println(len(a))
+println(len(b))
+println(b[0])
+b[0] = 9
+println(a[0])
+let c = slice(a, 0, 1)
+push(a, 10)
+println(len(c))
+println(c[0])
+let d = [1, 2]
+var count = 0
+for x in d:
+    count = count + 1
+    push(d, x)
+println(count)
+println(len(d))

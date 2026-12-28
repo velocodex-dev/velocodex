@@ -1,0 +1,1599 @@
+// Velocodex self-host: static ELF64 executable writer for generated .text.
+//
+// The image is two PT_LOAD segments and no sections, no interpreter, no
+// dynamic linking: segment 1 (R+X) carries the ELF header, program headers,
+// a tiny _start preamble, the code, syscall stubs, and .rodata string
+// literals; segment 2 (RW) is all zero-initialised .bss with the globals,
+// the bump arena, and a bump heap for array element buffers. Call sites
+// that PE routes through the kernel32 import table become direct calls to
+// the syscall stubs (same fixup lists, patched here once every VA is
+// known), and the stub register convention mirrors the Win64 call sites:
+// arguments in rcx/rdx/r8/r9, result in rax. File imports (CreateFileA/ReadFile/WriteFile/CloseHandle/
+// GetFileSizeEx/DeleteFileA) are real: openat/read/write/close/fstat/
+// unlink syscalls behind the same Win64-shaped stubs, returning raw fds
+// as opaque handles. Process execution (fork/execve/wait4) and threads
+// (clone with ctid slots) are real behind the same stubs. When the
+// program uses @dlopen/@dlsym (bridge wrappers), the image switches to a
+// dynamically linked variant: PT_INTERP + PT_DYNAMIC + a SysV hash table
+// + PLT slots for dlopen/dlsym bound eagerly (DT_BIND_NOW) against
+// libc.so.6/libdl.so.2, with the GOT in the ELF_GOT_RESERVE slot block
+// cgDecls reserves immediately below the arena base in segment 2 (the
+// old placement past the 1.5 GiB heap overflowed the PLT's rel32
+// displacement and segfaulted every dynamic ELF). Everything else
+// stays on the syscall stubs.
+
+import "../pe/exe.velo"
+import "../pe/layout.velo"
+import "../pe/write.velo"
+import "../x64/bytes.velo"
+import "../x64/cg/state.velo"
+
+const ELF_TEXT_VA = 4194304
+
+const ELF_HDR = 176
+
+// The ELF arena mirrors the PE layout's 1.5 GiB heap: the segment is
+// BSS (zero pages, faulted in on demand), so the size costs no file
+// space, and big compiles (sidecar rendering over a large .text) stay
+// inside it instead of running off the mapped heap.
+const ELF_HEAP_SIZE = 1610612736
+
+const ELF_CMDLINE_SIZE = 65536
+
+dfn elfAlign(v: Int, a: Int) -> Int:
+    return ((v + a - 1) / a) * a
+
+dfn elfErr(g: Cg) -> Unit:
+    cgerr(g, "VLE8003", "codegen: image layout exceeds the signed 32-bit range", 1)
+
+dfn elfHashName(name: Str) -> Int:
+    var h = 0
+    var i = 0
+    while i < len(name):
+        h = (h << 4) + name[i]
+        var g = h & 4026531840
+        if g != 0:
+            h = h ^ (g >> 24)
+            h = h ^ g
+        i = i + 1
+    return h & 4294967295
+
+dfn elfHashInsert(buckets: [Int], chains: [Int], name: Str, idx: Int) -> Unit:
+    var b = elfHashName(name) % 16
+    if buckets[b] == 0:
+        buckets[b] = idx
+    else:
+        var c = buckets[b]
+        while chains[c] != 0:
+            c = chains[c]
+        chains[c] = idx
+
+dfn elfInterpPath(ovr: Str) -> Str:
+    if len(ovr) > 0:
+        return ovr
+    // The dynamic payload links libc.so.6/libdl.so.2, which are glibc names:
+    // prefer the glibc loader so the image runs on ordinary Linux hosts (CI
+    // runners included). Alpine's gcompat provides the same path for local
+    // builds; musl stays the fallback when no glibc loader is present.
+    if file_exists("/lib64/ld-linux-x86-64.so.2"):
+        return "/lib64/ld-linux-x86-64.so.2"
+    if file_exists("/lib/ld-musl-x86_64.so.1"):
+        return "/lib/ld-musl-x86_64.so.1"
+    return "/lib64/ld-linux-x86-64.so.2"
+
+dfn elfPutDyn(image: [Int], off: Int, tag: Int, val: Int) -> Int:
+    put64(image, off, tag)
+    put64(image, off + 8, val)
+    return off + 16
+
+// --- stub builders (lengths are VA-independent; emitted twice: measure,
+// then with real VAs) ---
+
+dfn eb2(x: Bytes, a: Int, b: Int) -> Unit:
+    bbyte(x, a)
+    bbyte(x, b)
+
+dfn eb3(x: Bytes, a: Int, b: Int, c: Int) -> Unit:
+    bbyte(x, a)
+    bbyte(x, b)
+    bbyte(x, c)
+
+dfn eb4(x: Bytes, a: Int, b: Int, c: Int, d: Int) -> Unit:
+    bbyte(x, a)
+    bbyte(x, b)
+    bbyte(x, c)
+    bbyte(x, d)
+
+dfn elfPreamble(bssVa: Int, entryVa: Int, ownOff: Int) -> Bytes:
+    var x = newBytes()
+    eb3(x, 72, 137, 37)
+    bdword(x, (bssVa + ELFK_STACK) - (ELF_TEXT_VA + ownOff + 7))
+    bbyte(x, 233)
+    bdword(x, entryVa - (ELF_TEXT_VA + ownOff + 12))
+    return x
+
+dfn elfStubExit() -> Bytes:
+    var x = newBytes()
+    eb2(x, 139, 249)
+    bbyte(x, 184)
+    // exit_group (231), not exit (60): a panic inside an OS thread must
+    // terminate the process like ExitProcess on PE, not just the thread.
+    bdword(x, 231)
+    eb2(x, 15, 5)
+    return x
+
+dfn elfStubIo(sysno: Int) -> Bytes:
+    var x = newBytes()
+    // Map the Windows handle selector in rcx to a Linux fd in edi: .put_int
+    // passes -11/-12 straight through, while .put_str pre-maps via GETSTD.
+    eb4(x, 72, 131, 249, 245)
+    var je1 = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 72, 131, 249, 244)
+    var je2 = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 72, 131, 249, 246)
+    var je3 = bcur(x)
+    eb2(x, 116, 0)
+    eb2(x, 139, 249)
+    var jmp1 = bcur(x)
+    eb2(x, 235, 0)
+    var lab1 = bcur(x)
+    bbyte(x, 191)
+    bdword(x, 1)
+    var jmp2 = bcur(x)
+    eb2(x, 235, 0)
+    var lab2 = bcur(x)
+    bbyte(x, 191)
+    bdword(x, 2)
+    var jmp3 = bcur(x)
+    eb2(x, 235, 0)
+    var lab3 = bcur(x)
+    eb2(x, 49, 255)
+    var labEnd = bcur(x)
+    x.b[je1 + 1] = lab1 - (je1 + 2)
+    x.b[je2 + 1] = lab2 - (je2 + 2)
+    x.b[je3 + 1] = lab3 - (je3 + 2)
+    x.b[jmp1 + 1] = labEnd - (jmp1 + 2)
+    x.b[jmp2 + 1] = labEnd - (jmp2 + 2)
+    x.b[jmp3 + 1] = labEnd - (jmp3 + 2)
+    eb3(x, 72, 137, 214)
+    eb3(x, 76, 137, 194)
+    bbyte(x, 184)
+    bdword(x, sysno)
+    eb2(x, 15, 5)
+    // Store the byte count through r9 only when the caller passed a
+    // non-NULL out pointer: the extern fail block passes r9 = 0
+    // (Win64 NULL lpOverlapped shape) and used to segfault here after
+    // printing its message.
+    eb3(x, 77, 133, 201)
+    eb2(x, 116, 3)
+    eb3(x, 73, 137, 1)
+    eb3(x, 72, 133, 192)
+    eb2(x, 120, 6)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    return x
+
+dfn elfStubGetStd() -> Bytes:
+    var x = newBytes()
+    eb4(x, 72, 131, 249, 245)
+    eb2(x, 117, 6)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    eb4(x, 72, 131, 249, 244)
+    eb2(x, 117, 6)
+    bbyte(x, 184)
+    bdword(x, 2)
+    bbyte(x, 195)
+    eb4(x, 72, 131, 249, 246)
+    eb2(x, 117, 6)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    return x
+
+dfn elfStubConst(v: Int) -> Bytes:
+    var x = newBytes()
+    if v == 0:
+        eb2(x, 49, 192)
+    else:
+        bbyte(x, 72)
+        bbyte(x, 199)
+        bbyte(x, 192)
+        bdword(x, v)
+    bbyte(x, 195)
+    return x
+
+// Bump heap in segment 2 past the arena. Cursor qword at heapBase
+// (zero-filled; first call centimetres it to heapBase+16 via the movabs).
+// Every block is [requested size:8][padding:8][payload...], 16-aligned, and
+// the padding word doubles as the free-list link, so freed blocks are reused
+// before the cursor moves (the scheduler reap pass frees array element
+// buffers). The free-list head lives at heapBase+8.
+dfn elfStubHeapAlloc(ownVa: Int, heapBase: Int, heapEnd: Int) -> Bytes:
+    var x = newBytes()
+    // Large blocks (>= 256 KiB, the glibc mmap threshold) come from
+    // mmap instead of the bump heap, tagged with bit 63 of the size
+    // word, so grow can mremap and free can munmap: a sequentially
+    // pushed array then costs no copying and no retained slack pages,
+    // even when other allocations interleave. Small blocks keep the
+    // bump/free-list path below.
+    eb3(x, 73, 129, 248)
+    bdword(x, 262144)
+    var pSmall = bcur(x)
+    eb2(x, 114, 0)
+    // Preserve r11 across the syscall (it clobbers rcx/r11): the
+    // realloc stub keeps the old size in r11 across this call.
+    bbyte(x, 83)
+    bbyte(x, 65)
+    bbyte(x, 83)
+    eb3(x, 76, 137, 195)
+    eb4(x, 73, 141, 112, 31)
+    eb4(x, 72, 131, 230, 240)
+    eb2(x, 49, 255)
+    bbyte(x, 186)
+    bdword(x, 3)
+    eb3(x, 73, 199, 194)
+    bdword(x, 34)
+    eb3(x, 73, 199, 192)
+    bdword(x, 0 - 1)
+    eb3(x, 69, 49, 201)
+    bbyte(x, 184)
+    bdword(x, 9)
+    eb2(x, 15, 5)
+    eb2(x, 72, 61)
+    bdword(x, 0 - 4095)
+    var pMmapFail = bcur(x)
+    eb2(x, 115, 0)
+    eb3(x, 72, 137, 217)
+    eb4(x, 72, 15, 186, 233)
+    bbyte(x, 63)
+    eb3(x, 72, 137, 8)
+    eb4(x, 72, 141, 64, 16)
+    bbyte(x, 65)
+    bbyte(x, 91)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labMmapFail = bcur(x)
+    eb2(x, 49, 192)
+    bbyte(x, 65)
+    bbyte(x, 91)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labSmall = bcur(x)
+    x.b[pSmall + 1] = (labSmall - (pSmall + 2)) & 255
+    x.b[pMmapFail + 1] = (labMmapFail - (pMmapFail + 2)) & 255
+    // Reuse a freed block when it is big enough; otherwise bump.
+    eb3(x, 72, 139, 5)
+    bdword(x, (heapBase + 8) - (ownVa + bcur(x) + 4))
+    eb3(x, 72, 133, 192)
+    eb2(x, 116, 21)
+    eb4(x, 72, 139, 72, 240)
+    eb2(x, 76, 57)
+    bbyte(x, 193)
+    eb2(x, 114, 12)
+    eb4(x, 72, 139, 72, 248)
+    eb3(x, 72, 137, 13)
+    bdword(x, (heapBase + 8) - (ownVa + bcur(x) + 4))
+    bbyte(x, 195)
+    eb3(x, 72, 139, 5)
+    bdword(x, heapBase - (ownVa + bcur(x) + 4))
+    eb3(x, 72, 133, 192)
+    eb2(x, 117, 10)
+    eb2(x, 72, 184)
+    bqword(x, heapBase + 16)
+    eb2(x, 73, 186)
+    bqword(x, heapEnd)
+    // The cursor advances past the 16-byte header plus the full
+    // requested payload: the size word stores the usable payload
+    // size (as on the mmap path and PE HeapAlloc), so a block filled
+    // to its exact capacity must not overwrite the next block's
+    // size word.
+    bbyte(x, 74)
+    eb4(x, 141, 76, 0, 16)              // lea rcx, [rax+r8+16]
+    eb3(x, 73, 59, 202)
+    eb2(x, 119, 15)
+    eb3(x, 76, 137, 0)
+    eb3(x, 72, 137, 13)
+    bdword(x, heapBase - (ownVa + bcur(x) + 4))
+    eb4(x, 72, 141, 64, 16)
+    bbyte(x, 195)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    return x
+
+// HeapFree(heap, flags, ptr): push the block onto the free list. The link
+// lives in the header padding word at ptr-8, so a freed block costs nothing
+// and the next HeapAlloc can hand it back.
+dfn elfStubHeapFree(ownVa: Int, heapBase: Int) -> Bytes:
+    var x = newBytes()
+    // An mmap block (size word bit 63) is munmapped, returning its
+    // pages to the OS; a bump block joins the free list below.
+    eb3(x, 77, 133, 192)
+    var pNull = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 73, 139, 64, 240)
+    eb3(x, 72, 133, 192)
+    var pBump = bcur(x)
+    eb2(x, 121, 0)
+    eb4(x, 72, 15, 186, 248)
+    bbyte(x, 63)
+    eb4(x, 72, 141, 112, 31)
+    eb4(x, 72, 131, 230, 240)
+    eb4(x, 73, 141, 120, 240)
+    bbyte(x, 65)
+    bbyte(x, 83)
+    bbyte(x, 184)
+    bdword(x, 11)
+    eb2(x, 15, 5)
+    bbyte(x, 65)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labOld = bcur(x)
+    x.b[pNull + 1] = (labOld - (pNull + 2)) & 255
+    x.b[pBump + 1] = (labOld - (pBump + 2)) & 255
+    eb3(x, 77, 133, 192)
+    eb2(x, 116, 18)
+    eb3(x, 72, 139, 5)
+    bdword(x, (heapBase + 8) - (ownVa + bcur(x) + 4))
+    eb3(x, 73, 137, 64)
+    bbyte(x, 248)
+    eb3(x, 76, 137, 5)
+    bdword(x, (heapBase + 8) - (ownVa + bcur(x) + 4))
+    bbyte(x, 195)
+    return x
+
+dfn elfStubHeapRealloc(ownVa: Int, allocVa: Int, heapBase: Int, heapEnd: Int) -> Bytes:
+    var x = newBytes()
+    // Save the old pointer in rbx (callee-saved, restored before ret): the
+    // alloc stub below clobbers r10 with the heap bound, so keeping the
+    // pointer there across the call would copy from heapEnd after return.
+    bbyte(x, 83)
+    eb3(x, 76, 137, 195)
+    // r11 = old stored size. A shrink (or same size) keeps the block as
+    // is: the stored size stays the block's true capacity, so a later
+    // grow back into it is still exact.
+    eb4(x, 76, 139, 91, 240)
+    // An mmap block (bit 63) grows through mremap at the end.
+    eb3(x, 77, 133, 219)
+    var pMremap = bcur(x)
+    eb2(x, 15, 136)
+    bdword(x, 0)
+    eb3(x, 77, 57, 217)
+    var pShrink = bcur(x)
+    eb2(x, 118, 0)
+    // Grow in place when the block ends exactly at the bump cursor --
+    // the common case for a sequentially pushed array, and the ELF
+    // analogue of realloc's mremap: no copy, no extra pages faulted
+    // beyond the new capacity, and the slack stays virtual until
+    // written. Anything else falls through to alloc+copy below.
+    eb3(x, 72, 139, 5)
+    bdword(x, heapBase - (ownVa + bcur(x) + 4))
+    eb3(x, 72, 133, 192)
+    var pNoCursor = bcur(x)
+    eb2(x, 116, 0)
+    // Block end is payload + stored size, matching the bump cursor
+    // (header + payload); the new cursor is payload + new size.
+    eb4(x, 74, 141, 12, 27)             // lea rcx, [rbx+r11]
+    eb3(x, 72, 57, 193)
+    var pNotTop = bcur(x)
+    eb2(x, 117, 0)
+    eb4(x, 74, 141, 12, 11)             // lea rcx, [rbx+r9]
+    eb2(x, 73, 186)
+    bqword(x, heapEnd)
+    eb3(x, 76, 57, 209)
+    var pTooBig = bcur(x)
+    eb2(x, 119, 0)
+    eb4(x, 76, 137, 75, 240)
+    eb3(x, 72, 137, 13)
+    bdword(x, heapBase - (ownVa + bcur(x) + 4))
+    var labRet = bcur(x)
+    eb3(x, 72, 137, 216)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labAlloc = bcur(x)
+    eb3(x, 77, 137, 200)
+    eb2(x, 49, 210)
+    bbyte(x, 232)
+    bdword(x, allocVa - (ownVa + bcur(x) + 4))
+    eb3(x, 72, 133, 192)
+    eb2(x, 116, 48)
+    // Copy min(old capacity, new capacity) bytes. The new block's stored
+    // size is its actual capacity (a reused free block may be larger than
+    // the request), so the copy can never overrun either side. Mask the
+    // mmap tag bit: the new block may be an mmap block.
+    eb4(x, 76, 139, 72, 240)
+    eb4(x, 73, 15, 186, 249)
+    bbyte(x, 63)
+    eb3(x, 76, 137, 217)
+    eb3(x, 76, 57, 201)
+    eb2(x, 118, 3)
+    eb3(x, 76, 137, 201)
+    eb3(x, 72, 137, 222)
+    eb3(x, 72, 137, 199)
+    eb2(x, 243, 164)
+    // Release the old block to the free list (the copy already ran).
+    eb3(x, 76, 139, 21)
+    bdword(x, (heapBase + 8) - (ownVa + bcur(x) + 4))
+    eb3(x, 76, 137, 83)
+    bbyte(x, 248)
+    eb3(x, 72, 137, 29)
+    bdword(x, (heapBase + 8) - (ownVa + bcur(x) + 4))
+    bbyte(x, 91)
+    bbyte(x, 195)
+    bbyte(x, 91)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    // mremap path: r11 = old size | tag, r9 = new size, rbx = payload.
+    // Shrink keeps the mapping; grow remaps (MAYMOVE), so interleaved
+    // large arrays never copy. Failure returns 0 for the caller's OOM
+    // panic (the old stub returned -1, which slipped past that check).
+    var labMremap = bcur(x)
+    eb4(x, 73, 15, 186, 251)
+    bbyte(x, 63)
+    eb3(x, 77, 57, 217)
+    var pMremapShrink = bcur(x)
+    eb2(x, 118, 0)
+    eb4(x, 73, 141, 115, 31)
+    eb4(x, 72, 131, 230, 240)
+    eb4(x, 73, 141, 81, 31)
+    eb4(x, 72, 131, 226, 240)
+    eb4(x, 72, 141, 123, 240)
+    eb3(x, 73, 199, 194)
+    bdword(x, 1)
+    bbyte(x, 184)
+    bdword(x, 25)
+    eb2(x, 15, 5)
+    eb2(x, 72, 61)
+    bdword(x, 0 - 4095)
+    var pMremapFail = bcur(x)
+    eb2(x, 115, 0)
+    eb3(x, 76, 137, 201)
+    eb4(x, 72, 15, 186, 233)
+    bbyte(x, 63)
+    eb3(x, 72, 137, 8)
+    eb4(x, 72, 141, 64, 16)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labMremapFail = bcur(x)
+    eb2(x, 49, 192)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labMremapRet = bcur(x)
+    eb3(x, 72, 137, 216)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var mremapDisp = labMremap - (pMremap + 6)
+    x.b[pMremap + 2] = mremapDisp & 255
+    x.b[pMremap + 3] = (mremapDisp / 256) & 255
+    x.b[pMremap + 4] = (mremapDisp / 65536) & 255
+    x.b[pMremap + 5] = (mremapDisp / 16777216) & 255
+    x.b[pMremapShrink + 1] = (labMremapRet - (pMremapShrink + 2)) & 255
+    x.b[pMremapFail + 1] = (labMremapFail - (pMremapFail + 2)) & 255
+    x.b[pShrink + 1] = (labRet - (pShrink + 2)) & 255
+    x.b[pNoCursor + 1] = (labAlloc - (pNoCursor + 2)) & 255
+    x.b[pNotTop + 1] = (labAlloc - (pNotTop + 2)) & 255
+    x.b[pTooBig + 1] = (labAlloc - (pTooBig + 2)) & 255
+    return x
+
+dfn elfStubTick() -> Bytes:
+    var x = newBytes()
+    eb4(x, 72, 131, 236, 24)
+    bbyte(x, 191)
+    bdword(x, 1)
+    eb4(x, 72, 141, 52, 36)
+    bbyte(x, 184)
+    bdword(x, 228)
+    eb2(x, 15, 5)
+    eb4(x, 72, 139, 4, 36)
+    bbyte(x, 72)
+    bbyte(x, 199)
+    bbyte(x, 193)
+    bdword(x, 1000)
+    eb3(x, 72, 15, 175)
+    bbyte(x, 193)
+    // Preserve sec*1000 in r9 and load nsec into rax for the div:
+    // the old code divided sec*1000 itself (quotient 0 for sec < 1000)
+    // and added rcx holding raw nsec, returning ~nsec alone -- a
+    // sawtooth inside each second, so @time_ms on ELF was never
+    // monotonic. Both loads now feed the register the div consumes.
+    eb3(x, 73, 137, 193)
+    eb4(x, 72, 139, 68, 36)
+    bbyte(x, 8)
+    eb2(x, 49, 210)
+    eb3(x, 73, 199, 192)
+    bdword(x, 1000000)
+    eb3(x, 73, 247, 240)
+    eb3(x, 76, 1, 200)
+    eb4(x, 72, 131, 196, 24)
+    bbyte(x, 195)
+    return x
+
+dfn elfStubCmdline(ownVa: Int, bssVa: Int, bufVa: Int) -> Bytes:
+    var x = newBytes()
+    eb3(x, 72, 139, 5)
+    bdword(x, (bssVa + ELFK_STACK) - (ownVa + 7))
+    eb3(x, 72, 139, 8)
+    eb4(x, 72, 141, 112, 8)
+    eb2(x, 72, 191)
+    bqword(x, bufVa)
+    eb3(x, 73, 137, 249)
+    eb3(x, 72, 133, 201)
+    eb2(x, 116, 0)
+    var jzDone = bcur(x) - 1
+    var loopTop = bcur(x)
+    eb3(x, 72, 139, 22)
+    eb3(x, 72, 133, 210)
+    eb2(x, 116, 0)
+    var jzNext = bcur(x) - 1
+    // Quote each argv so the args() tokenizer keeps embedded spaces.
+    eb3(x, 198, 7, 34)
+    eb3(x, 72, 255, 199)
+    var copyTop = bcur(x)
+    eb2(x, 138, 2)
+    eb2(x, 132, 192)
+    eb2(x, 116, 0)
+    var jzCopied = bcur(x) - 1
+    eb2(x, 136, 7)
+    eb3(x, 72, 255, 199)
+    eb3(x, 72, 255, 194)
+    eb2(x, 235, 0 - (bcur(x) + 2 - copyTop))
+    x.b[jzCopied] = (bcur(x) - (jzCopied + 1)) & 255
+    eb3(x, 198, 7, 34)
+    eb3(x, 72, 255, 199)
+    eb3(x, 198, 7, 32)
+    eb3(x, 72, 255, 199)
+    x.b[jzNext] = (bcur(x) - (jzNext + 1)) & 255
+    eb4(x, 72, 131, 198, 8)
+    eb3(x, 72, 255, 201)
+    eb2(x, 117, 0 - (bcur(x) + 2 - loopTop))
+    x.b[jzDone] = (bcur(x) - (jzDone + 1)) & 255
+    eb3(x, 198, 7, 0)
+    eb3(x, 76, 137, 200)
+    bbyte(x, 195)
+    return x
+dfn elfStubCreate() -> Bytes:
+    var x = newBytes()
+    // openat(AT_FDCWD, path in rcx, flags, 0777) — executable bit included
+    // because the main outputs are programs (umask still subtracts). The
+    // Win64 access bits in
+    // rdx become the low open flags: shr 30 already yields O_WRONLY for
+    // write-only and 3 for read-write (2 = O_RDWR); read-only (2) folds to
+    // O_RDONLY (0). The disposition stack argument, at [rsp+40] here after
+    // the call pushed its return address, adds the O_CREAT/O_TRUNC bits.
+    // Failure returns -1 (INVALID_HANDLE_VALUE), matching the callers'
+    // cmp rax,-1 checks; success returns the raw fd, which the helpers
+    // treat as an opaque handle exactly like a Win32 HANDLE.
+    eb3(x, 72, 137, 206)
+    eb2(x, 137, 208)
+    eb3(x, 193, 232, 30)
+    eb3(x, 131, 248, 2)
+    var pS0 = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 131, 248, 3)
+    var pS2 = bcur(x)
+    eb2(x, 116, 0)
+    var pD1 = bcur(x)
+    eb2(x, 235, 0)
+    var labS0 = bcur(x)
+    eb2(x, 49, 192)
+    var pD2 = bcur(x)
+    eb2(x, 235, 0)
+    var labS2 = bcur(x)
+    bbyte(x, 184)
+    bdword(x, 2)
+    var labD = bcur(x)
+    bbyte(x, 68)
+    bbyte(x, 139)
+    bbyte(x, 84)
+    bbyte(x, 36)
+    bbyte(x, 40)
+    eb3(x, 65, 131, 250)
+    bbyte(x, 1)
+    var pC1 = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 65, 131, 250)
+    bbyte(x, 2)
+    var pC2 = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 65, 131, 250)
+    bbyte(x, 4)
+    var pC4 = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 65, 131, 250)
+    bbyte(x, 5)
+    var pC5 = bcur(x)
+    eb2(x, 116, 0)
+    var pDone0 = bcur(x)
+    eb2(x, 235, 0)
+    var labC1 = bcur(x)
+    bbyte(x, 13)
+    bdword(x, 192)
+    var pDone1 = bcur(x)
+    eb2(x, 235, 0)
+    var labC2 = bcur(x)
+    bbyte(x, 13)
+    bdword(x, 576)
+    var pDone2 = bcur(x)
+    eb2(x, 235, 0)
+    var labC4 = bcur(x)
+    bbyte(x, 13)
+    bdword(x, 64)
+    var pDone4 = bcur(x)
+    eb2(x, 235, 0)
+    var labC5 = bcur(x)
+    bbyte(x, 13)
+    bdword(x, 512)
+    var labDone = bcur(x)
+    eb3(x, 72, 137, 194)
+    eb2(x, 65, 186)
+    bdword(x, 511)
+    eb3(x, 72, 199, 199)
+    bdword(x, 0 - 100)
+    bbyte(x, 184)
+    bdword(x, 257)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    var pFail = bcur(x)
+    eb2(x, 120, 0)
+    bbyte(x, 195)
+    var labFail = bcur(x)
+    eb3(x, 72, 199, 192)
+    bdword(x, 0 - 1)
+    bbyte(x, 195)
+    x.b[pS0 + 1] = labS0 - (pS0 + 2)
+    x.b[pS2 + 1] = labS2 - (pS2 + 2)
+    x.b[pD1 + 1] = labD - (pD1 + 2)
+    x.b[pD2 + 1] = labD - (pD2 + 2)
+    x.b[pC1 + 1] = labC1 - (pC1 + 2)
+    x.b[pC2 + 1] = labC2 - (pC2 + 2)
+    x.b[pC4 + 1] = labC4 - (pC4 + 2)
+    x.b[pC5 + 1] = labC5 - (pC5 + 2)
+    x.b[pDone0 + 1] = labDone - (pDone0 + 2)
+    x.b[pDone1 + 1] = labDone - (pDone1 + 2)
+    x.b[pDone2 + 1] = labDone - (pDone2 + 2)
+    x.b[pDone4 + 1] = labDone - (pDone4 + 2)
+    x.b[pFail + 1] = labFail - (pFail + 2)
+    return x
+
+dfn elfStubClose() -> Bytes:
+    var x = newBytes()
+    eb2(x, 139, 249)
+    bbyte(x, 184)
+    bdword(x, 3)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    eb2(x, 120, 6)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    return x
+
+dfn elfStubFileSize() -> Bytes:
+    var x = newBytes()
+    // fstat(handle, rsp buffer); st_size sits at offset 48 in the x86-64
+    // kernel stat struct. The file position is not touched, so the caller's
+    // next read starts where it expects. Result is the Win32 BOOL.
+    eb2(x, 139, 249)
+    eb3(x, 72, 129, 236)
+    bdword(x, 160)
+    eb4(x, 72, 141, 52, 36)
+    bbyte(x, 184)
+    bdword(x, 5)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    var pFail = bcur(x)
+    eb2(x, 120, 0)
+    eb4(x, 72, 139, 68, 36)
+    bbyte(x, 48)
+    eb3(x, 72, 137, 2)
+    eb3(x, 72, 129, 196)
+    bdword(x, 160)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    var labFail = bcur(x)
+    eb3(x, 72, 129, 196)
+    bdword(x, 160)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    x.b[pFail + 1] = labFail - (pFail + 2)
+    return x
+
+dfn elfStubDelete() -> Bytes:
+    var x = newBytes()
+    eb3(x, 72, 137, 207)
+    bbyte(x, 184)
+    bdword(x, 87)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    eb2(x, 120, 6)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    return x
+
+dfn elfStubCreateProcess(ownVa: Int, allocVa: Int, bssVa: Int) -> Bytes:
+    var x = newBytes()
+    // CreateProcessA(NULL, cmdline, ...) shaped stub: fork + execve. The
+    // command line is copied to a stack buffer and tokenized in place
+    // (spaces split, double quotes toggle and are stripped, mirroring the
+    // args() tokenizer). The parent stores the child pid in a 24-byte heap
+    // block tagged with a magic qword at +16 and hands that block back as
+    // both PROCESS_INFORMATION handles; Wait/ExitCode/Terminate recover
+    // the pid and exit code from it. The tokenize buffers are stack-local,
+    // so concurrent calls stay independent.
+    bbyte(x, 83)
+    bbyte(x, 86)
+    bbyte(x, 87)
+    eb2(x, 65, 84)
+    eb2(x, 65, 85)
+    eb2(x, 65, 86)
+    eb2(x, 65, 87)
+    // STARTUPINFO pointer (10th argument) into r15, read AFTER the
+    // pushes so the matching pop restores the caller's r15 (the stack
+    // limit register), not the pointer: [rsp+80] at entry is
+    // [rsp+136] after seven pushes.
+    eb4(x, 76, 139, 188, 36)
+    bdword(x, 136)
+    eb3(x, 72, 129, 236)
+    bdword(x, 16496)
+    eb3(x, 72, 137, 211)
+    eb3(x, 72, 133, 219)
+    var pHave = bcur(x)
+    eb2(x, 117, 0)
+    eb3(x, 72, 137, 203)
+    var labHave = bcur(x)
+    eb3(x, 72, 133, 219)
+    var pCmdOk = bcur(x)
+    eb2(x, 15, 132)
+    bdword(x, 0)
+    eb3(x, 72, 137, 222)
+    eb3(x, 72, 137, 231)
+    bbyte(x, 185)
+    bdword(x, 8192)
+    var labCopy = bcur(x)
+    eb2(x, 138, 6)
+    eb2(x, 136, 7)
+    eb2(x, 132, 192)
+    var pCopied = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 72, 255, 198)
+    eb3(x, 72, 255, 199)
+    eb3(x, 72, 255, 201)
+    var pCopyLoop = bcur(x)
+    eb2(x, 117, 0)
+    eb3(x, 198, 7, 0)
+    var labCopied = bcur(x)
+    eb4(x, 72, 141, 156, 36)
+    bdword(x, 8192)
+    eb3(x, 73, 137, 228)
+    eb3(x, 73, 137, 229)
+    eb3(x, 69, 49, 246)
+    eb3(x, 69, 49, 210)
+    var labTok = bcur(x)
+    eb4(x, 65, 138, 4, 36)
+    eb2(x, 132, 192)
+    var pTokEnd = bcur(x)
+    eb2(x, 116, 0)
+    bbyte(x, 60)
+    bbyte(x, 32)
+    var pSkip = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 78, 137, 44, 243)
+    eb3(x, 73, 255, 198)
+    eb3(x, 69, 49, 210)
+    var labChr = bcur(x)
+    eb4(x, 65, 138, 4, 36)
+    eb2(x, 132, 192)
+    var pTokEnd2 = bcur(x)
+    eb2(x, 116, 0)
+    bbyte(x, 60)
+    bbyte(x, 34)
+    var pTog = bcur(x)
+    eb2(x, 116, 0)
+    bbyte(x, 60)
+    bbyte(x, 32)
+    var pMaybe = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 65, 136, 68, 37)
+    bbyte(x, 0)
+    eb3(x, 73, 255, 196)
+    eb3(x, 73, 255, 197)
+    var pChrLoop = bcur(x)
+    eb2(x, 235, 0)
+    var labTog = bcur(x)
+    eb3(x, 73, 255, 196)
+    eb4(x, 65, 131, 242, 1)
+    var pTogLoop = bcur(x)
+    eb2(x, 235, 0)
+    var labMaybe = bcur(x)
+    eb3(x, 69, 133, 210)
+    var pSpace = bcur(x)
+    eb2(x, 117, 0)
+    eb4(x, 65, 198, 68, 37)
+    bbyte(x, 0)
+    bbyte(x, 0)
+    eb3(x, 73, 255, 197)
+    eb3(x, 73, 255, 196)
+    var pTokAgain = bcur(x)
+    eb2(x, 235, 0)
+    var labSpace = bcur(x)
+    eb4(x, 65, 136, 68, 37)
+    bbyte(x, 0)
+    eb3(x, 73, 255, 196)
+    eb3(x, 73, 255, 197)
+    var pSpaceLoop = bcur(x)
+    eb2(x, 235, 0)
+    var labSkip = bcur(x)
+    eb3(x, 73, 255, 196)
+    var pSkipTok = bcur(x)
+    eb2(x, 235, 0)
+    var labTokEnd = bcur(x)
+    eb4(x, 65, 198, 68, 37)
+    bbyte(x, 0)
+    bbyte(x, 0)
+    var labDone = bcur(x)
+    eb4(x, 78, 199, 68, 243)
+    bbyte(x, 0)
+    bdword(x, 0)
+    eb3(x, 77, 133, 246)
+    var pArgc = bcur(x)
+    eb2(x, 15, 132)
+    bdword(x, 0)
+    bbyte(x, 184)
+    bdword(x, 57)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    var pForkNeg = bcur(x)
+    eb2(x, 15, 136)
+    bdword(x, 0)
+    var pForkZero = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 72, 137, 195)
+    eb3(x, 73, 199, 192)
+    bdword(x, 24)
+    eb2(x, 49, 210)
+    var cpAlloc = bcur(x)
+    bbyte(x, 232)
+    bdword(x, allocVa - (ownVa + cpAlloc + 5))
+    eb3(x, 72, 133, 192)
+    var pAllocFail = bcur(x)
+    eb2(x, 15, 132)
+    bdword(x, 0)
+    eb3(x, 72, 137, 24)
+    eb4(x, 72, 199, 64, 8)
+    bdword(x, 0)
+    eb4(x, 72, 199, 64, 16)
+    bdword(x, 1347174227)
+    eb3(x, 73, 137, 7)
+    eb4(x, 73, 137, 71, 8)
+    bbyte(x, 184)
+    bdword(x, 1)
+    var pExitOk = bcur(x)
+    bbyte(x, 233)
+    bdword(x, 0)
+    var labChild = bcur(x)
+    // Child: execve with the inherited environment (envp from the initial
+    // stack cell) and a PATH search when argv[0] has no slash, mirroring
+    // CreateProcessA on PE and the ARM64 runtime: each PATH segment (empty
+    // means ".", unset PATH means /usr/bin:/bin) is tried as
+    // <dir>/<argv0> in the candidate buffer at rsp+12400; total failure
+    // exits 127 so run/capture report it instead of succeeding silently.
+    eb4(x, 72, 141, 156, 36)
+    eb4(x, 0, 32, 0, 0)
+    eb3(x, 72, 139, 5)
+    bdword(x, (bssVa + ELFK_STACK) - (ownVa + bcur(x) + 4))
+    eb4(x, 72, 139, 8, 76)
+    eb4(x, 141, 100, 200, 16)
+    eb4(x, 72, 139, 51, 72)
+    eb4(x, 137, 247, 128, 63)
+    eb4(x, 0, 116, 31, 128)
+    eb4(x, 63, 47, 116, 5)
+    eb4(x, 72, 255, 199, 235)
+    eb4(x, 241, 72, 137, 247)
+    eb4(x, 72, 137, 222, 76)
+    eb4(x, 137, 226, 184, 59)
+    eb4(x, 0, 0, 0, 15)
+    eb4(x, 5, 233, 202, 0)
+    eb4(x, 0, 0, 77, 137)
+    eb4(x, 229, 73, 139, 117)
+    eb4(x, 0, 72, 133, 246)
+    eb4(x, 116, 20, 129, 62)
+    eb4(x, 80, 65, 84, 72)
+    eb4(x, 117, 6, 128, 126)
+    eb4(x, 4, 61, 116, 15)
+    eb4(x, 73, 131, 197, 8)
+    eb4(x, 235, 227, 76, 141)
+    eb4(x, 53, 175, 0, 0)
+    eb4(x, 0, 235, 4, 76)
+    eb4(x, 141, 118, 5, 72)
+    eb4(x, 141, 188, 36, 112)
+    eb4(x, 48, 0, 0, 76)
+    eb4(x, 137, 246, 128, 62)
+    eb4(x, 0, 116, 59, 128)
+    eb4(x, 62, 58, 116, 54)
+    eb4(x, 138, 6, 60, 0)
+    eb4(x, 116, 57, 60, 58)
+    eb4(x, 116, 53, 72, 141)
+    eb4(x, 140, 36, 96, 64)
+    eb4(x, 0, 0, 72, 57)
+    eb4(x, 207, 115, 10, 136)
+    eb4(x, 7, 72, 255, 198)
+    eb4(x, 72, 255, 199, 235)
+    eb4(x, 223, 128, 62, 0)
+    eb4(x, 116, 98, 128, 62)
+    eb4(x, 58, 116, 5, 72)
+    eb4(x, 255, 198, 235, 241)
+    eb4(x, 76, 141, 118, 1)
+    eb4(x, 235, 181, 198, 7)
+    eb4(x, 46, 72, 255, 199)
+    eb4(x, 76, 137, 246, 198)
+    eb4(x, 7, 47, 72, 255)
+    eb4(x, 199, 72, 139, 19)
+    eb4(x, 72, 141, 140, 36)
+    eb4(x, 111, 64, 0, 0)
+    eb4(x, 72, 57, 207, 115)
+    eb4(x, 51, 138, 2, 136)
+    eb4(x, 7, 72, 255, 194)
+    eb4(x, 72, 255, 199, 132)
+    eb4(x, 192, 117, 229, 86)
+    eb4(x, 72, 141, 188, 36)
+    eb4(x, 120, 48, 0, 0)
+    eb4(x, 72, 137, 222, 76)
+    eb4(x, 137, 226, 184, 59)
+    eb4(x, 0, 0, 0, 15)
+    eb4(x, 5, 94, 128, 62)
+    eb4(x, 0, 116, 9, 76)
+    eb4(x, 141, 118, 1, 233)
+    eb4(x, 99, 255, 255, 255)
+    eb4(x, 184, 231, 0, 0)
+    eb4(x, 0, 191, 127, 0)
+    eb4(x, 0, 0, 15, 5)
+    eb4(x, 47, 117, 115, 114)
+    eb4(x, 47, 98, 105, 110)
+    eb4(x, 58, 47, 98, 105)
+    eb2(x, 110, 0)
+    var labFail = bcur(x)
+    eb2(x, 49, 192)
+    var labExit = bcur(x)
+    eb3(x, 72, 129, 196)
+    bdword(x, 16496)
+    eb2(x, 65, 95)
+    eb2(x, 65, 94)
+    eb2(x, 65, 93)
+    eb2(x, 65, 92)
+    bbyte(x, 95)
+    bbyte(x, 94)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    x.b[pHave + 1] = (labHave - (pHave + 2)) & 255
+    patch(x, pCmdOk + 2, labFail - (pCmdOk + 6))
+    x.b[pCopied + 1] = (labCopied - (pCopied + 2)) & 255
+    x.b[pCopyLoop + 1] = (labCopy - (pCopyLoop + 2)) & 255
+    x.b[pTokEnd + 1] = (labTokEnd - (pTokEnd + 2)) & 255
+    x.b[pSkip + 1] = (labSkip - (pSkip + 2)) & 255
+    x.b[pChrLoop + 1] = (labChr - (pChrLoop + 2)) & 255
+    x.b[pTogLoop + 1] = (labChr - (pTogLoop + 2)) & 255
+    x.b[pTokEnd2 + 1] = (labTokEnd - (pTokEnd2 + 2)) & 255
+    x.b[pTog + 1] = (labTog - (pTog + 2)) & 255
+    x.b[pMaybe + 1] = (labMaybe - (pMaybe + 2)) & 255
+    x.b[pSpace + 1] = (labSpace - (pSpace + 2)) & 255
+    x.b[pTokAgain + 1] = (labTok - (pTokAgain + 2)) & 255
+    x.b[pSpaceLoop + 1] = (labChr - (pSpaceLoop + 2)) & 255
+    x.b[pSkipTok + 1] = (labTok - (pSkipTok + 2)) & 255
+    patch(x, pArgc + 2, labFail - (pArgc + 6))
+    patch(x, pForkNeg + 2, labFail - (pForkNeg + 6))
+    x.b[pForkZero + 1] = (labChild - (pForkZero + 2)) & 255
+    patch(x, pAllocFail + 2, labFail - (pAllocFail + 6))
+    patch(x, pExitOk + 1, labExit - (pExitOk + 5))
+    return x
+
+dfn elfStubWait() -> Bytes:
+    var x = newBytes()
+    // WaitForSingleObject(handle, ms): handles from CreateProcess are heap
+    // blocks tagged at +16 (pid at +0, exit code at +8); handles from
+    // CreateThread are ctid slots (cleared to 0 by the kernel at thread
+    // exit). Process waits poll wait4(WNOHANG) with a 10 ms nanosleep,
+    // counting the budget down in milliseconds; thread waits poll the
+    // ctid word. Returns 0 signaled, 258 timeout, -1 failed.
+    bbyte(x, 83)
+    bbyte(x, 86)
+    bbyte(x, 87)
+    eb3(x, 72, 129, 236)
+    bdword(x, 64)
+    eb4(x, 72, 137, 76, 36)
+    bbyte(x, 32)
+    eb4(x, 72, 137, 84, 36)
+    bbyte(x, 40)
+    eb4(x, 72, 137, 76, 36)
+    bbyte(x, 48)
+    eb4(x, 72, 199, 68, 36)
+    bbyte(x, 16)
+    bdword(x, 0)
+    eb3(x, 72, 133, 201)
+    var pNull = bcur(x)
+    eb2(x, 15, 132)
+    bdword(x, 0)
+    eb3(x, 72, 129, 249)
+    bdword(x, 1048576)
+    var pProcLow = bcur(x)
+    eb2(x, 114, 0)
+    eb3(x, 72, 139, 65)
+    bbyte(x, 16)
+    eb2(x, 72, 61)
+    bdword(x, 1347174227)
+    var pIsProc = bcur(x)
+    eb2(x, 116, 0)
+    var pThread = bcur(x)
+    bbyte(x, 233)
+    bdword(x, 0)
+    var labProc = bcur(x)
+    eb3(x, 72, 139, 9)
+    eb4(x, 72, 137, 76, 36)
+    bbyte(x, 32)
+    eb4(x, 72, 199, 68, 36)
+    bbyte(x, 24)
+    bdword(x, 10000000)
+    var labPLoop = bcur(x)
+    eb4(x, 72, 139, 124, 36)
+    bbyte(x, 32)
+    eb4(x, 72, 141, 52, 36)
+    bbyte(x, 186)
+    bdword(x, 1)
+    eb3(x, 69, 49, 210)
+    bbyte(x, 184)
+    bdword(x, 61)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    var pWFail = bcur(x)
+    eb2(x, 120, 0)
+    eb4(x, 72, 59, 68, 36)
+    bbyte(x, 32)
+    var pReaped = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 72, 139, 68, 36)
+    bbyte(x, 40)
+    eb4(x, 72, 131, 248, 255)
+    var pInf = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 72, 137, 68, 36)
+    bbyte(x, 40)
+    eb3(x, 72, 133, 192)
+    var pZero = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 72, 131, 108, 36)
+    bbyte(x, 40)
+    bbyte(x, 10)
+    var pNeg = bcur(x)
+    eb2(x, 120, 0)
+    var pSleep = bcur(x)
+    eb2(x, 235, 0)
+    var labTimeout = bcur(x)
+    bbyte(x, 184)
+    bdword(x, 258)
+    var pTimeoutExit = bcur(x)
+    eb2(x, 235, 0)
+    var labSleep = bcur(x)
+    eb4(x, 72, 141, 124, 36)
+    bbyte(x, 16)
+    eb2(x, 49, 246)
+    bbyte(x, 184)
+    bdword(x, 35)
+    eb2(x, 15, 5)
+    var pPLoop = bcur(x)
+    eb2(x, 235, 0)
+    var labReaped = bcur(x)
+    eb4(x, 72, 139, 4, 36)
+    eb3(x, 72, 137, 193)
+    eb3(x, 131, 225, 127)
+    eb2(x, 133, 201)
+    var pExited = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 131, 249, 127)
+    var pExited2 = bcur(x)
+    eb2(x, 116, 0)
+    eb2(x, 137, 200)
+    bbyte(x, 5)
+    bdword(x, 128)
+    var pStore = bcur(x)
+    eb2(x, 235, 0)
+    var labExited = bcur(x)
+    eb3(x, 193, 232, 8)
+    bbyte(x, 37)
+    bdword(x, 255)
+    var labStore = bcur(x)
+    eb4(x, 76, 139, 84, 36)
+    bbyte(x, 48)
+    eb4(x, 65, 137, 66, 8)
+    eb2(x, 49, 192)
+    var pStoreExit = bcur(x)
+    eb2(x, 235, 0)
+    var labWFail = bcur(x)
+    bbyte(x, 184)
+    bdword(x, 0 - 1)
+    var labExit = bcur(x)
+    eb3(x, 72, 129, 196)
+    bdword(x, 64)
+    bbyte(x, 95)
+    bbyte(x, 94)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labThread = bcur(x)
+    eb4(x, 72, 199, 68, 36)
+    bbyte(x, 24)
+    bdword(x, 1000000)
+    var labTLoop = bcur(x)
+    eb4(x, 72, 139, 68, 36)
+    bbyte(x, 48)
+    eb3(x, 72, 139, 0)
+    eb2(x, 133, 192)
+    var pTDone = bcur(x)
+    eb2(x, 116, 0)
+    eb4(x, 72, 141, 124, 36)
+    bbyte(x, 16)
+    eb2(x, 49, 246)
+    bbyte(x, 184)
+    bdword(x, 35)
+    eb2(x, 15, 5)
+    var pTLoop = bcur(x)
+    eb2(x, 235, 0)
+    var labTZero = bcur(x)
+    eb2(x, 49, 192)
+    var pTExit = bcur(x)
+    eb2(x, 235, 0)
+    patch(x, pNull + 2, labWFail - (pNull + 6))
+    x.b[pProcLow + 1] = (labProc - (pProcLow + 2)) & 255
+    x.b[pIsProc + 1] = (labProc - (pIsProc + 2)) & 255
+    patch(x, pThread + 1, labThread - (pThread + 5))
+    x.b[pWFail + 1] = (labWFail - (pWFail + 2)) & 255
+    x.b[pReaped + 1] = (labReaped - (pReaped + 2)) & 255
+    x.b[pInf + 1] = (labSleep - (pInf + 2)) & 255
+    x.b[pZero + 1] = (labTimeout - (pZero + 2)) & 255
+    x.b[pNeg + 1] = (labTimeout - (pNeg + 2)) & 255
+    x.b[pSleep + 1] = (labSleep - (pSleep + 2)) & 255
+    x.b[pTimeoutExit + 1] = (labExit - (pTimeoutExit + 2)) & 255
+    x.b[pPLoop + 1] = (labPLoop - (pPLoop + 2)) & 255
+    x.b[pExited + 1] = (labExited - (pExited + 2)) & 255
+    x.b[pExited2 + 1] = (labExited - (pExited2 + 2)) & 255
+    x.b[pStore + 1] = (labStore - (pStore + 2)) & 255
+    x.b[pStoreExit + 1] = (labExit - (pStoreExit + 2)) & 255
+    x.b[pTDone + 1] = (labTZero - (pTDone + 2)) & 255
+    x.b[pTLoop + 1] = (labTLoop - (pTLoop + 2)) & 255
+    x.b[pTExit + 1] = (labExit - (pTExit + 2)) & 255
+    return x
+
+dfn elfStubExitCode() -> Bytes:
+    var x = newBytes()
+    eb3(x, 72, 139, 65)
+    bbyte(x, 8)
+    eb2(x, 137, 2)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    return x
+
+dfn elfStubTerminate() -> Bytes:
+    var x = newBytes()
+    eb2(x, 139, 57)
+    bbyte(x, 190)
+    bdword(x, 9)
+    bbyte(x, 184)
+    bdword(x, 62)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    eb2(x, 120, 6)
+    bbyte(x, 184)
+    bdword(x, 1)
+    bbyte(x, 195)
+    eb2(x, 49, 192)
+    bbyte(x, 195)
+    return x
+
+dfn elfStubThread(ownVa: Int, allocVa: Int) -> Bytes:
+    var x = newBytes()
+    // CreateThread(NULL, 0, start, param, 0, NULL) shaped stub: clone with
+    // a 1 MiB bump-heap stack. The first qword of the allocation is the
+    // ctid slot (kernel-cleared at thread exit; the parent installs the
+    // tid with a locked cmpxchg from the -1 sentinel so an early exit is
+    // never overwritten). The returned handle is the slot address, which
+    // the Wait stub polls. The child lands in the trampoline below with
+    // rsp on the new stack: rcx = param, call start, exit syscall.
+    bbyte(x, 83)
+    eb2(x, 65, 84)
+    eb2(x, 65, 85)
+    eb3(x, 76, 137, 195)
+    eb3(x, 77, 137, 204)
+    eb3(x, 73, 199, 192)
+    bdword(x, 1048592)
+    eb2(x, 49, 210)
+    var cpAlloc = bcur(x)
+    bbyte(x, 232)
+    bdword(x, allocVa - (ownVa + cpAlloc + 5))
+    eb3(x, 72, 133, 192)
+    var pAllocFail = bcur(x)
+    eb2(x, 116, 0)
+    eb3(x, 73, 137, 197)
+    eb4(x, 73, 199, 69, 0)
+    bdword(x, 0 - 1)
+    bbyte(x, 191)
+    bdword(x, 2428672)
+    eb3(x, 73, 141, 181)
+    bdword(x, 1048576)
+    eb2(x, 49, 210)
+    eb3(x, 77, 137, 234)
+    eb3(x, 69, 49, 192)
+    bbyte(x, 184)
+    bdword(x, 56)
+    eb2(x, 15, 5)
+    eb3(x, 72, 133, 192)
+    var pChild = bcur(x)
+    eb2(x, 116, 0)
+    var pFail = bcur(x)
+    eb2(x, 120, 0)
+    eb3(x, 72, 137, 193)
+    eb3(x, 72, 199, 192)
+    bdword(x, 0 - 1)
+    bbyte(x, 240)
+    eb4(x, 73, 15, 177, 77)
+    bbyte(x, 0)
+    eb3(x, 76, 137, 232)
+    eb2(x, 65, 93)
+    eb2(x, 65, 92)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labFail = bcur(x)
+    eb2(x, 49, 192)
+    eb2(x, 65, 93)
+    eb2(x, 65, 92)
+    bbyte(x, 91)
+    bbyte(x, 195)
+    var labChild = bcur(x)
+    // Plant the stack limit (r15) for the prologue guard: the child
+    // stack is the 1 MiB allocation below rsp; keep 64 KiB under the
+    // limit for the panic path. r15 was inherited from the parent at
+    // clone and points into the main stack, so it must be reset here.
+    eb4(x, 76, 141, 188, 36)
+    bdword(x, 0 - 983040)
+    // rbp = rsp so the start function's guard sees this stack, not the
+    // parent frame inherited at clone.
+    eb3(x, 72, 137, 229)
+    eb4(x, 72, 131, 236, 8)
+    eb3(x, 76, 137, 225)
+    eb2(x, 255, 211)
+    bbyte(x, 184)
+    bdword(x, 60)
+    eb2(x, 49, 255)
+    eb2(x, 15, 5)
+    x.b[pAllocFail + 1] = (labFail - (pAllocFail + 2)) & 255
+    x.b[pChild + 1] = (labChild - (pChild + 2)) & 255
+    x.b[pFail + 1] = (labFail - (pFail + 2)) & 255
+    return x
+
+dfn elfStubBytes(slot: Int, ownVa: Int, ctx: [Int]) -> Bytes:
+    if slot == IAT_EXIT:
+        return elfStubExit()
+    if slot == IAT_WRITE:
+        return elfStubIo(1)
+    if slot == IAT_READ:
+        return elfStubIo(0)
+    if slot == IAT_GETSTD:
+        return elfStubGetStd()
+    if slot == IAT_GETHEAP:
+        return elfStubConst(1)
+    if slot == IAT_HEAPALLOC:
+        return elfStubHeapAlloc(ownVa, ctx[1], ctx[2])
+    if slot == IAT_HEAPFREE:
+        return elfStubHeapFree(ownVa, ctx[1])
+    if slot == IAT_HEAPREALLOC:
+        return elfStubHeapRealloc(ownVa, ctx[4], ctx[1], ctx[2])
+    if slot == IAT_PROC:
+        return elfStubCreateProcess(ownVa, ctx[4], ctx[0])
+    if slot == IAT_WAIT:
+        return elfStubWait()
+    if slot == IAT_EXITCODE:
+        return elfStubExitCode()
+    if slot == IAT_TERMINATE:
+        return elfStubTerminate()
+    if slot == IAT_THREAD:
+        return elfStubThread(ownVa, ctx[4])
+    if slot == IAT_TICK:
+        return elfStubTick()
+    if slot == IAT_CMDLINE:
+        return elfStubCmdline(ownVa, ctx[0], ctx[3])
+    if slot == IAT_CREATE:
+        return elfStubCreate()
+    if slot == IAT_CLOSE:
+        return elfStubClose()
+    if slot == IAT_FILESIZE:
+        return elfStubFileSize()
+    if slot == IAT_DELETE:
+        return elfStubDelete()
+    // Unknown slot: emit nothing. The caller records no VA for it, so a call
+    // site that needs it fails the build instead of calling a no-op stub.
+    return newBytes()
+
+dfn elfStubLen(slot: Int) -> Int:
+    // Lengths are VA-independent; measure with dummy addresses.
+    return bcur(elfStubBytes(slot, 0, make_array(5, 0)))
+
+dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
+    var codeLen = bcur(g.code)
+    var roLen = bcur(g.ro)
+    var preLen = bcur(elfPreamble(0, 0, 0))
+    // Dynamic mode when the program goes through @dlopen/@dlsym: the two
+    // IAT slots then call libc PLT entries instead of the clean-fail stubs.
+    var dynMode = false
+    var di = 0
+    while di < len(g.iatSlot):
+        if g.iatSlot[di] == IAT_LOADLIB:
+            dynMode = true
+        if g.iatSlot[di] == IAT_GETPROC:
+            dynMode = true
+        di = di + 1
+    var hdrSize = ELF_HDR
+    var interp = ""
+    if dynMode:
+        hdrSize = 288
+        interp = elfInterpPath(interpOvr)
+    // Stub lengths in slot order (index = (slot - IAT_GETSTD) / 8). The slot
+    // count comes from the IAT constants, so a new import can never walk past
+    // these tables.
+    var stubLens = make_array(IAT_SLOTS, 0)
+    var stubsTotal = 0
+    var si = 0
+    while si < IAT_SLOTS:
+        var len = elfStubLen(IAT_GETSTD + si * 8)
+        stubLens[si] = len
+        stubsTotal = stubsTotal + len
+        si = si + 1
+    var codeVa = ELF_TEXT_VA + hdrSize + preLen
+    var stubsOff = hdrSize + preLen + codeLen
+    // Dynamic-linking payload after the stubs: PLT (3 slots), rela.plt
+    // (2), .dynsym (3), .dynstr, SysV hash, PT_DYNAMIC entries, interp.
+    var pltOff = 0
+    var relaOff = 0
+    var symOff = 0
+    var strOff = 0
+    var hashOff = 0
+    var dynEntOff = 0
+    var interpOff = 0
+    var dynExtra = 0
+    if dynMode:
+        pltOff = elfAlign(stubsOff + stubsTotal, 16)
+        relaOff = pltOff + 48
+        symOff = relaOff + 48
+        strOff = symOff + 72
+        hashOff = elfAlign(strOff + 34, 8)
+        dynEntOff = hashOff + 84
+        interpOff = dynEntOff + 240
+        dynExtra = interpOff + len(interp) + 1 - (stubsOff + stubsTotal)
+    var roOff = elfAlign(stubsOff + stubsTotal + dynExtra, 8)
+    var roVa = ELF_TEXT_VA + roOff
+    var load1Size = roOff + roLen
+    var load2Va = elfAlign(ELF_TEXT_VA + load1Size, 4096)
+    var load2Off = load2Va - ELF_TEXT_VA
+    var heapBase = elfAlign(load2Va + g.arenaBase + ARENA_LIMIT, 16)
+    var heapEnd = heapBase + ELF_HEAP_SIZE
+    var bufVa = heapEnd - ELF_CMDLINE_SIZE
+    // GOT inside the reserved block below the arena base: within rel32
+    // of the PLT in segment 1, unlike the heap end (~3 GiB out).
+    var gotVa = load2Va + g.arenaBase - ELF_GOT_RESERVE
+    var load2Size = heapEnd - load2Va
+    if not fitsLimit(codeLen, REL32_MAX - ELF_TEXT_VA):
+        elfErr(g)
+        return
+    if not fitsLimit(load2Va, REL32_MAX - ELF_HEAP_SIZE):
+        elfErr(g)
+        return
+    var elfCtx = make_array(5, 0)
+    elfCtx[0] = load2Va
+    elfCtx[1] = heapBase
+    elfCtx[2] = heapEnd
+    elfCtx[3] = bufVa
+    // Emit stubs with real VAs and remember each one's VA by slot index.
+    var stubVas = make_array(IAT_SLOTS, 0)
+    var stubs = newBytes()
+    si = 0
+    while si < IAT_SLOTS:
+        var vaHere = ELF_TEXT_VA + stubsOff + bcur(stubs)
+        elfCtx[4] = stubVas[4]
+        var sb = elfStubBytes(IAT_GETSTD + si * 8, vaHere, elfCtx)
+        // An unsupported slot emits nothing and keeps VA 0: a call site that
+        // ever references it fails the build below instead of calling a stub
+        // that silently returns zero.
+        if bcur(sb) > 0:
+            stubVas[si] = vaHere
+        var bj = 0
+        while bj < bcur(sb):
+            bbyte(stubs, sb.b[bj])
+            bj = bj + 1
+        si = si + 1
+    if bcur(stubs) != stubsTotal:
+        elfErr(g)
+        return
+    // Patch call sites, literal references, and .bss references.
+    var i = 0
+    var pltVa = ELF_TEXT_VA + pltOff
+    while i < len(g.iatAt):
+        var at = g.iatAt[i]
+        var sidx = (g.iatSlot[i] - IAT_GETSTD) / 8
+        if sidx < 0 or sidx >= IAT_SLOTS:
+            elfErr(g)
+            return
+        var tVa = stubVas[sidx]
+        if dynMode and g.iatSlot[i] == IAT_LOADLIB:
+            tVa = pltVa + 16
+        else:
+            if dynMode and g.iatSlot[i] == IAT_GETPROC:
+                tVa = pltVa + 32
+            else:
+                if tVa == 0:
+                    cgerr(g, "VLE4901", "codegen: the ELF target has no runtime stub for this import yet", 1)
+                    return
+        patch(g.code, at, tVa - (codeVa + at + 4))
+        i = i + 1
+    i = 0
+    while i < len(g.roAt):
+        var rat = g.roAt[i]
+        patch(g.code, rat, (roVa + g.roSlot[i]) - (codeVa + rat + 4))
+        i = i + 1
+    i = 0
+    while i < len(g.dtAt):
+        var dat = g.dtAt[i]
+        patch(g.code, dat, (load2Va + g.dtSlot[i]) - (codeVa + dat + 4))
+        i = i + 1
+    var pre = elfPreamble(load2Va, codeVa + g.entry, hdrSize)
+    var image = make_array(load2Off, 0)
+    // ELF header.
+    image[0] = 127
+    image[1] = 69
+    image[2] = 76
+    image[3] = 70
+    image[4] = 2
+    image[5] = 1
+    image[6] = 1
+    put16(image, 16, 2)
+    put16(image, 18, 62)
+    put32(image, 20, 1)
+    put64(image, 24, ELF_TEXT_VA + hdrSize)
+    put64(image, 32, 64)
+    put16(image, 52, 64)
+    put16(image, 54, 56)
+    if dynMode:
+        put16(image, 56, 4)
+    else:
+        put16(image, 56, 2)
+    // Program header 1: the whole file-backed RX segment.
+    put32(image, 64, 1)
+    put32(image, 68, 5)
+    put64(image, 72, 0)
+    put64(image, 80, ELF_TEXT_VA)
+    put64(image, 88, ELF_TEXT_VA)
+    put64(image, 96, load1Size)
+    put64(image, 104, load1Size)
+    put64(image, 112, 4096)
+    // Program header 2: zero-filled RW segment (globals + arena + heap).
+    put32(image, 120, 1)
+    put32(image, 124, 6)
+    put64(image, 128, load2Off)
+    put64(image, 136, load2Va)
+    put64(image, 144, load2Va)
+    put64(image, 152, 0)
+    put64(image, 160, load2Size)
+    put64(image, 168, 4096)
+    if dynMode:
+        // Program header 3: PT_DYNAMIC.
+        put32(image, 176, 2)
+        put32(image, 180, 4)
+        put64(image, 184, dynEntOff)
+        put64(image, 192, ELF_TEXT_VA + dynEntOff)
+        put64(image, 200, ELF_TEXT_VA + dynEntOff)
+        put64(image, 208, 240)
+        put64(image, 216, 240)
+        put64(image, 224, 8)
+        // Program header 4: PT_INTERP.
+        put32(image, 232, 3)
+        put32(image, 236, 4)
+        put64(image, 240, interpOff)
+        put64(image, 248, ELF_TEXT_VA + interpOff)
+        put64(image, 256, ELF_TEXT_VA + interpOff)
+        put64(image, 264, len(interp) + 1)
+        put64(image, 272, len(interp) + 1)
+        put64(image, 280, 1)
+    imgCopy(image, hdrSize, pre.b, 0, bcur(pre))
+    imgCopy(image, hdrSize + preLen, g.code.b, 0, codeLen)
+    imgCopy(image, stubsOff, stubs.b, 0, bcur(stubs))
+    imgCopy(image, roOff, g.ro.b, 0, roLen)
+    var ci = 0
+    if dynMode:
+        // PLT0: push [GOT+8]; jmp [GOT+16]; pad.
+        image[pltOff] = 255
+        image[pltOff + 1] = 53
+        put32(image, pltOff + 2, (gotVa + 8) - (pltVa + 6))
+        image[pltOff + 6] = 255
+        image[pltOff + 7] = 37
+        put32(image, pltOff + 8, (gotVa + 16) - (pltVa + 12))
+        image[pltOff + 12] = 144
+        image[pltOff + 13] = 144
+        image[pltOff + 14] = 144
+        image[pltOff + 15] = 144
+        // PLT slots for dlopen (index 0) and dlsym (index 1):
+        // jmp [GOT+24+8i]; push i; jmp PLT0.
+        var pi = 0
+        while pi < 2:
+            var po = pltOff + 16 + pi * 16
+            image[po] = 255
+            image[po + 1] = 37
+            put32(image, po + 2, (gotVa + 24 + pi * 8) - (ELF_TEXT_VA + po + 6))
+            image[po + 6] = 104
+            put32(image, po + 7, pi)
+            image[po + 11] = 233
+            put32(image, po + 12, pltVa - (ELF_TEXT_VA + po + 16))
+            pi = pi + 1
+        // rela.plt: JUMP_SLOT for symbol 1 at GOT+24, symbol 2 at GOT+32.
+        put64(image, relaOff, gotVa + 24)
+        put64(image, relaOff + 8, 4294967296 + 7)
+        put64(image, relaOff + 24, gotVa + 32)
+        put64(image, relaOff + 32, 8589934592 + 7)
+        // .dynsym: null, dlopen, dlsym (GLOBAL FUNC, undefined).
+        put32(image, symOff + 24, 1)
+        image[symOff + 28] = 18
+        put32(image, symOff + 48, 8)
+        image[symOff + 52] = 18
+        // .dynstr.
+        var dstr = "\x00dlopen\x00dlsym\x00libc.so.6\x00libdl.so.2\x00"
+        ci = 0
+        while ci < len(dstr):
+            image[strOff + ci] = dstr[ci]
+            ci = ci + 1
+        // SysV hash table: 16 buckets, 3 symbols.
+        var buckets = make_array(16, 0)
+        var chains = make_array(3, 0)
+        elfHashInsert(buckets, chains, "dlopen", 1)
+        elfHashInsert(buckets, chains, "dlsym", 2)
+        put32(image, hashOff, 16)
+        put32(image, hashOff + 4, 3)
+        ci = 0
+        while ci < 16:
+            put32(image, hashOff + 8 + ci * 4, buckets[ci])
+            ci = ci + 1
+        ci = 0
+        while ci < 3:
+            put32(image, hashOff + 72 + ci * 4, chains[ci])
+            ci = ci + 1
+        // PT_DYNAMIC entries.
+        var doff = dynEntOff
+        doff = elfPutDyn(image, doff, 1, 14)
+        doff = elfPutDyn(image, doff, 1, 24)
+        doff = elfPutDyn(image, doff, 4, ELF_TEXT_VA + hashOff)
+        doff = elfPutDyn(image, doff, 5, ELF_TEXT_VA + strOff)
+        doff = elfPutDyn(image, doff, 6, ELF_TEXT_VA + symOff)
+        doff = elfPutDyn(image, doff, 10, 34)
+        doff = elfPutDyn(image, doff, 11, 24)
+        doff = elfPutDyn(image, doff, 3, gotVa)
+        doff = elfPutDyn(image, doff, 2, 48)
+        doff = elfPutDyn(image, doff, 23, ELF_TEXT_VA + relaOff)
+        doff = elfPutDyn(image, doff, 20, 7)
+        doff = elfPutDyn(image, doff, 24, 0)
+        doff = elfPutDyn(image, doff, 30, 8)
+        doff = elfPutDyn(image, doff, 1879048187, 1)
+        doff = elfPutDyn(image, doff, 0, 0)
+        // PT_INTERP string (NUL already zero in the image).
+        ci = 0
+        while ci < len(interp):
+            image[interpOff + ci] = interp[ci]
+            ci = ci + 1
+    write_bytes(path, image)
+    stdEmbAppend(path, g.mod)

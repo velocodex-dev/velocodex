@@ -1,0 +1,14 @@
+// unlock-memory
+// Manual memory mode: the directive plus -unlock-safety enables raw memory
+// intrinsics inside [unlock-memory-partial] blocks.
+var p = @alloc(8)
+[unlock-memory-partial]:
+    @store_u64(p, 1234)
+    println("v " + str(@load_u64(p)))
+    var q = @alloc(16)
+    @memcpy(q, p, 8)
+    println("cp " + str(@load_u64(q)))
+    @memset(q, 0, 8)
+    println("ms " + str(@load_u64(q)))
+    @free(q)
+    @free(p)

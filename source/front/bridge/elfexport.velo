@@ -1,0 +1,77 @@
+// Velocodex bridge: ELF64 export reader for `bridge check`
+// (design/06 section 8). No readelf: the .dynsym section and its
+// linked string table are decoded directly from the library bytes.
+// Only little-endian ELF64 is supported; exported names are the
+// GLOBAL FUNC symbols (bind 1, type 2), mirroring the PE reader.
+
+import "peexport.velo"
+
+dfn _e16at(s: Str, i: Int) -> Int:
+    if i < 0 or i + 1 >= len(s):
+        return 0
+    return s[i] + s[i + 1] * 256
+
+dfn _e32at(s: Str, i: Int) -> Int:
+    if i < 0 or i + 3 >= len(s):
+        return 0
+    return s[i] + s[i + 1] * 256 + s[i + 2] * 65536 + s[i + 3] * 16777216
+
+dfn _u64at(s: Str, i: Int) -> Int:
+    if i < 0 or i + 7 >= len(s):
+        return 0
+    return s[i] + s[i + 1] * 256 + s[i + 2] * 65536 + s[i + 3] * 16777216 + _e32at(s, i + 4) * 4294967296
+
+dfn _elfName(s: Str, off: Int) -> Str:
+    if off < 0 or off >= len(s):
+        return ""
+    var j = off
+    while j < len(s) and s[j] != 0:
+        j = j + 1
+    return slice(s, off, j)
+
+dfn elfExports(path: Str) -> PEResult:
+    var empty = make_array(0, "")
+    if not file_exists(path):
+        return PEResult(empty, "library not found: " + path)
+    var s = read_file(path)
+    if len(s) < 64 or s[0] != 127 or s[1] != 69 or s[2] != 76 or s[3] != 70:
+        return PEResult(empty, path + " is not an ELF file")
+    if s[4] != 2:
+        return PEResult(empty, path + " is not an ELF64 file")
+    if s[5] != 1:
+        return PEResult(empty, path + " is not a little-endian ELF file")
+    var shoff = _u64at(s, 40)
+    var shentsize = _e16at(s, 58)
+    var shnum = _e16at(s, 60)
+    if shoff == 0 or shnum == 0 or shentsize < 64:
+        return PEResult(empty, path + " has no section headers")
+    var dynOff = 0
+    var dynSize = 0
+    var dynEnt = 24
+    var strOff = 0
+    var si = 0
+    while si < shnum:
+        var sh = shoff + si * shentsize
+        if _e32at(s, sh + 4) == 11:
+            dynOff = _u64at(s, sh + 24)
+            dynSize = _u64at(s, sh + 32)
+            dynEnt = _u64at(s, sh + 56)
+            var link = _e32at(s, sh + 40)
+            var lsh = shoff + link * shentsize
+            strOff = _u64at(s, lsh + 24)
+            si = shnum
+        else:
+            si = si + 1
+    if dynOff == 0 or dynEnt < 24:
+        return PEResult(empty, path + " has no .dynsym section")
+    var names: [Str] = make_array(0, "")
+    var off = dynOff
+    while off + 24 <= dynOff + dynSize and off + 5 < len(s):
+        var noff = _e32at(s, off)
+        var info = s[off + 4]
+        if info / 16 == 1 and info % 16 == 2 and noff > 0:
+            var nm = _elfName(s, strOff + noff)
+            if nm != "":
+                push(names, nm)
+        off = off + dynEnt
+    return PEResult(names, "")

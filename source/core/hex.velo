@@ -1,0 +1,26 @@
+// Velocodex self-host: lowercase hexadecimal without printf. Sidecars use this
+// for RVAs and sizes; the digits are stable and never locale-dependent.
+
+dfn hexDigit(v: Int) -> Str:
+    if v < 10:
+        return slice("0123456789", v, v + 1)
+    return slice("abcdef", v - 10, v - 9)
+
+dfn hexStr(n: Int) -> Str:
+    if n == 0:
+        return "0"
+    var out = ""
+    var v = n
+    while v > 0:
+        out = hexDigit(v % 16) + out
+        v = v / 16
+    return out
+
+dfn hexByte(v: Int) -> Str:
+    return hexDigit((v >> 4) & 15) + hexDigit(v & 15)
+
+dfn hexMin8(n: Int) -> Str:
+    var s = hexStr(n)
+    while len(s) < 8:
+        s = "0" + s
+    return s

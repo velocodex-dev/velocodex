@@ -1,0 +1,68 @@
+// Strings: static literals, parameters, locals, returns, len, indexing,
+// content equality, and println/eprintln through the shared runtime helper.
+// The seed compiler produces the reference output recorded in expected/.
+
+dfn label(n: Int) -> Str:
+    if n == 1:
+        return "one"
+    if n == 2:
+        return "two"
+    return "many"
+
+dfn echo(s: Str) -> Str:
+    return s
+
+dfn pick(a: Str, b: Str, c: Str, d: Str) -> Str:
+    if len(a) > 0:
+        return d
+    return b
+
+dfn countChar(s: Str, ch: Int) -> Int:
+    var n = 0
+    var i = 0
+    while i < len(s):
+        if s[i] == ch:
+            n = n + 1
+        i = i + 1
+    return n
+
+dfn overwrite(s: Str) -> Str:
+    s = "overwritten"
+    return s
+
+dfn first(s: Str) -> Int:
+    if len(s) == 0:
+        return 0
+    return s[0]
+
+println("literal")
+println(echo("returned"))
+println(label(1))
+println(label(2))
+println(label(7))
+println(pick("", "second", "third", "fourth"))
+println(first("zeta"))
+println(first(""))
+println(len("alpha"))
+println(len(""))
+println(countChar("banana", 97))
+var a = "alpha"
+var b = "alpha"
+var c = "beta"
+var s = "start"
+s = "next"
+println(s)
+if a == b:
+    println("same")
+if a != c:
+    println("differ")
+if "" == "":
+    println("empty-eq")
+if a != b:
+    println("wrong")
+println(a)
+var t: Str = "typed"
+println(t)
+println(overwrite("payload"))
+eprintln("stderr-line")
+exit(0)

@@ -1,0 +1,46 @@
+// Arrays: literal, length, element read, element store, parameters, and a walk
+// with a while loop. Elements are 8-byte values, so [Int], [Bool], and [Str] all
+// travel through the same instructions.
+
+dfn total(xs: [Int]) -> Int:
+    var s = 0
+    var i = 0
+    while i < len(xs):
+        s = s + xs[i]
+        i = i + 1
+    return s
+
+dfn build() -> [Int]:
+    return [5, 6, 7]
+
+let a = [10, 20, 30, 40]
+println(len(a))
+println(a[0])
+println(a[3])
+a[1] = a[0] + a[2]
+println(a[1])
+println(total(a))
+println(total(build()))
+
+let words = ["alpha", "beta"]
+println(words[0])
+println(words[1])
+println(len(words))
+
+let flags = [true, false]
+if flags[0]:
+    println(1)
+else:
+    println(0)
+if flags[1]:
+    println(1)
+else:
+    println(0)
+
+var i = 0
+var sum = 0
+while i < len(a):
+    sum = sum + a[i]
+    i = i + 1
+println(sum)
+exit(0)

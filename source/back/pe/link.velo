@@ -1,0 +1,461 @@
+// Velocodex self-host: x64 code-object linker core (M-mod-3).
+//
+// Each LinkUnit carries its own code bytes, exported symbol offsets and
+// rel32 call relocations (displacement field offset + target symbol name).
+// linkLayout assigns 16-byte aligned code bases and linkCode concatenates the
+// code, resolves symbols across units and patches the rel32 displacements.
+// Codegen and .velounit serialization will feed this core in the next step.
+
+struct LinkUnit:
+    code: [Int]
+    expName: [Str]
+    expOff: [Int]
+    relOff: [Int]
+    relSym: [Str]
+    ro: [Int]
+    bssSize: Int
+    iatSize: Int
+    litSlot: [Int]
+    litText: [Str]
+
+dfn linkPut32(a: [Int], at: Int, v: Int) -> Unit:
+    let u = v & 4294967295
+    a[at] = u & 255
+    a[at + 1] = (u >> 8) & 255
+    a[at + 2] = (u >> 16) & 255
+    a[at + 3] = (u >> 24) & 255
+
+dfn linkLayout(units: [LinkUnit]) -> [Int]:
+    var bases = make_array(0, 0)
+    var off = 0
+    var i = 0
+    while i < len(units):
+        push(bases, off)
+        off = off + len(units[i].code)
+        off = ((off + 15) / 16) * 16
+        i = i + 1
+    return bases
+
+dfn linkSlotOf(name: Str, prefix: Str) -> Int:
+    if len(name) <= len(prefix):
+        return 0 - 1
+    var i = 0
+    while i < len(prefix):
+        if name[i] != prefix[i]:
+            return 0 - 1
+        i = i + 1
+    var n = 0
+    while i < len(name):
+        let c = name[i]
+        if c < 48 or c > 57:
+            return 0 - 1
+        n = n * 10 + (c - 48)
+        i = i + 1
+    return n
+
+dfn linkFindSym(units: [LinkUnit], bases: [Int], roBase: Int, bssBase: Int, iatBase: Int, name: Str) -> Int:
+    let rs = linkSlotOf(name, "#ro#")
+    if rs >= 0:
+        return roBase + rs
+    let bs = linkSlotOf(name, "#bss#")
+    if bs >= 0:
+        return bssBase + bs
+    let is = linkSlotOf(name, "#iat#")
+    if is >= 0:
+        return iatBase + is
+    var i = 0
+    while i < len(units):
+        var u = units[i]
+        var j = 0
+        while j < len(u.expName):
+            if u.expName[j] == name:
+                return bases[i] + u.expOff[j]
+            j = j + 1
+        i = i + 1
+    return 0 - 1
+
+// Streaming binary unit writer: writes V3B bytes through a small raw buffer
+// directly to a file descriptor instead of building a large [Int]/Str.
+dfn lwFlush(buf: Ptr, ws: [Int]) -> Unit:
+    let n = ws[1]
+    if n <= 0:
+        return
+    var off = 0
+    [unlock-memory-partial]:
+        while off < n:
+            let p = @pfrombits(@pbits(buf) + off)
+            let w = @write(ws[0], p, n - off)
+            if w <= 0:
+                off = n
+            else:
+                off = off + w
+    ws[1] = 0
+
+dfn lwByte(buf: Ptr, ws: [Int], v: Int) -> Unit:
+    if ws[1] >= 8192:
+        lwFlush(buf, ws)
+    [unlock-memory-partial]:
+        @store_u8(@pfrombits(@pbits(buf) + ws[1]), v & 255)
+    ws[1] = ws[1] + 1
+
+dfn lwU16(buf: Ptr, ws: [Int], v: Int) -> Unit:
+    lwByte(buf, ws, v)
+    lwByte(buf, ws, v >> 8)
+
+dfn lwU32(buf: Ptr, ws: [Int], v: Int) -> Unit:
+    lwByte(buf, ws, v)
+    lwByte(buf, ws, v >> 8)
+    lwByte(buf, ws, v >> 16)
+    lwByte(buf, ws, v >> 24)
+
+dfn lwName(buf: Ptr, ws: [Int], s: Str) -> Unit:
+    lwU16(buf, ws, len(s))
+    var i = 0
+    while i < len(s):
+        lwByte(buf, ws, s[i])
+        i = i + 1
+
+dfn lwBytes(buf: Ptr, ws: [Int], a: [Int]) -> Unit:
+    var i = 0
+    while i < len(a):
+        if ws[1] >= 8192:
+            lwFlush(buf, ws)
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(@pbits(buf) + ws[1]), a[i] & 255)
+        ws[1] = ws[1] + 1
+        i = i + 1
+
+dfn linkWriteUnitFile(u: LinkUnit, path: Str) -> Unit:
+    var fd = 0
+    [unlock-memory-partial]:
+        fd = @open(@str_ptr(path), 1)
+    if fd < 0:
+        return
+    let buf = @alloc(8192)
+    let ws = make_array(2, 0)
+    ws[0] = fd
+    lwByte(buf, ws, 86)
+    lwByte(buf, ws, 51)
+    lwByte(buf, ws, 66)
+    lwU32(buf, ws, len(u.code))
+    lwBytes(buf, ws, u.code)
+    lwU32(buf, ws, len(u.expName))
+    var i = 0
+    while i < len(u.expName):
+        lwName(buf, ws, u.expName[i])
+        lwU32(buf, ws, u.expOff[i])
+        i = i + 1
+    lwU32(buf, ws, len(u.relOff))
+    i = 0
+    while i < len(u.relOff):
+        lwU32(buf, ws, u.relOff[i])
+        lwName(buf, ws, u.relSym[i])
+        i = i + 1
+    lwU32(buf, ws, len(u.ro))
+    lwBytes(buf, ws, u.ro)
+    lwU32(buf, ws, u.bssSize)
+    lwU32(buf, ws, u.iatSize)
+    lwU32(buf, ws, len(u.litSlot))
+    i = 0
+    while i < len(u.litSlot):
+        lwU32(buf, ws, u.litSlot[i])
+        lwName(buf, ws, u.litText[i])
+        i = i + 1
+    lwFlush(buf, ws)
+    [unlock-memory-partial]:
+        @close(fd)
+    @free(buf)
+
+dfn linkHexDigit(v: Int) -> Str:
+    let d = "0123456789abcdef"
+    return slice(d, v & 15, (v & 15) + 1)
+
+dfn linkHexBytes(a: [Int]) -> Str:
+    var out = make_array(len(a) * 2, 0)
+    var i = 0
+    while i < len(a):
+        let v = a[i] & 255
+        let hi = (v >> 4) & 15
+        let lo = v & 15
+        var ch = 48 + hi
+        if hi >= 10:
+            ch = 87 + hi
+        out[i * 2] = ch
+        ch = 48 + lo
+        if lo >= 10:
+            ch = 87 + lo
+        out[i * 2 + 1] = ch
+        i = i + 1
+    return str_from_bytes(out)
+
+dfn linkHexVal(c: Int) -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+dfn linkParseHex(s: Str) -> [Int]:
+    var out = make_array(0, 0)
+    var i = 0
+    while i + 1 < len(s):
+        let hi = linkHexVal(s[i])
+        let lo = linkHexVal(s[i + 1])
+        if hi >= 0 and lo >= 0:
+            push(out, (hi << 4) | lo)
+        i = i + 2
+    return out
+
+dfn linkSplitLines(s: Str) -> [Str]:
+    var out = make_array(0, "")
+    var cur = ""
+    var i = 0
+    while i < len(s):
+        if s[i] == 10:
+            push(out, cur)
+            cur = ""
+        elif s[i] != 13:
+            cur = cur + slice(s, i, i + 1)
+        i = i + 1
+    if len(cur) > 0:
+        push(out, cur)
+    return out
+
+dfn linkFirstWord(s: Str) -> Str:
+    var i = 0
+    while i < len(s) and s[i] != 32 and s[i] != 9:
+        i = i + 1
+    return slice(s, 0, i)
+
+dfn linkAfterWord(s: Str, w: Str) -> Str:
+    var i = len(w)
+    while i < len(s) and s[i] == 32:
+        i = i + 1
+    return slice(s, i, len(s))
+
+dfn linkPutU16(b: [Int], v: Int) -> Unit:
+    push(b, v & 255)
+    push(b, (v >> 8) & 255)
+
+dfn linkPutU32(b: [Int], v: Int) -> Unit:
+    push(b, v & 255)
+    push(b, (v >> 8) & 255)
+    push(b, (v >> 16) & 255)
+    push(b, (v >> 24) & 255)
+
+dfn linkPutName(b: [Int], s: Str) -> Unit:
+    linkPutU16(b, len(s))
+    var i = 0
+    while i < len(s):
+        push(b, s[i])
+        i = i + 1
+
+// Binary VELOUNIT3 writer: no hex expansion, no giant string concatenation.
+dfn linkWriteUnit(u: LinkUnit) -> Str:
+    var b = make_array(0, 0)
+    push(b, 86)
+    push(b, 51)
+    push(b, 66)
+    linkPutU32(b, len(u.code))
+    var i = 0
+    while i < len(u.code):
+        push(b, u.code[i] & 255)
+        i = i + 1
+    linkPutU32(b, len(u.expName))
+    i = 0
+    while i < len(u.expName):
+        linkPutName(b, u.expName[i])
+        linkPutU32(b, u.expOff[i])
+        i = i + 1
+    linkPutU32(b, len(u.relOff))
+    i = 0
+    while i < len(u.relOff):
+        linkPutU32(b, u.relOff[i])
+        linkPutName(b, u.relSym[i])
+        i = i + 1
+    linkPutU32(b, len(u.ro))
+    i = 0
+    while i < len(u.ro):
+        push(b, u.ro[i] & 255)
+        i = i + 1
+    linkPutU32(b, u.bssSize)
+    linkPutU32(b, u.iatSize)
+    linkPutU32(b, len(u.litSlot))
+    i = 0
+    while i < len(u.litSlot):
+        linkPutU32(b, u.litSlot[i])
+        linkPutName(b, u.litText[i])
+        i = i + 1
+    return str_from_bytes(b)
+
+dfn linkRdU16(d: [Int], p: [Int]) -> Int:
+    let v = d[p[0]] | (d[p[0] + 1] << 8)
+    p[0] = p[0] + 2
+    return v
+
+dfn linkRdU32(d: [Int], p: [Int]) -> Int:
+    let v = d[p[0]] | (d[p[0] + 1] << 8) | (d[p[0] + 2] << 16) | (d[p[0] + 3] << 24)
+    p[0] = p[0] + 4
+    return v
+
+dfn linkRdName(d: [Int], p: [Int]) -> Str:
+    let n = linkRdU16(d, p)
+    var out = make_array(n, 0)
+    var i = 0
+    while i < n:
+        out[i] = d[p[0] + i]
+        i = i + 1
+    p[0] = p[0] + n
+    return str_from_bytes(out)
+
+dfn linkRdU16T(t: Str, p: [Int]) -> Int:
+    let v = t[p[0]] | (t[p[0] + 1] << 8)
+    p[0] = p[0] + 2
+    return v
+
+dfn linkRdU32T(t: Str, p: [Int]) -> Int:
+    let v = t[p[0]] | (t[p[0] + 1] << 8) | (t[p[0] + 2] << 16) | (t[p[0] + 3] << 24)
+    p[0] = p[0] + 4
+    return v
+
+dfn linkRdNameT(t: Str, p: [Int]) -> Str:
+    let n = linkRdU16T(t, p)
+    let s = slice(t, p[0], p[0] + n)
+    p[0] = p[0] + n
+    return s
+
+dfn linkReadUnit(text: Str) -> LinkUnit:
+    if len(text) >= 3 and text[0] == 86 and text[1] == 51 and text[2] == 66:
+        let p = make_array(1, 3)
+        let clen = linkRdU32T(text, p)
+        var code = make_array(clen, 0)
+        var ci = 0
+        while ci < clen:
+            code[ci] = text[p[0] + ci]
+            ci = ci + 1
+        p[0] = p[0] + clen
+        let en = make_array(0, "")
+        let eo = make_array(0, 0)
+        let ec = linkRdU32T(text, p)
+        var ei = 0
+        while ei < ec:
+            push(en, linkRdNameT(text, p))
+            push(eo, linkRdU32T(text, p))
+            ei = ei + 1
+        let ro = make_array(0, 0)
+        let rs = make_array(0, "")
+        let rc = linkRdU32T(text, p)
+        var ri = 0
+        while ri < rc:
+            push(ro, linkRdU32T(text, p))
+            push(rs, linkRdNameT(text, p))
+            ri = ri + 1
+        let rolen = linkRdU32T(text, p)
+        var roData = make_array(rolen, 0)
+        ci = 0
+        while ci < rolen:
+            roData[ci] = text[p[0] + ci]
+            ci = ci + 1
+        p[0] = p[0] + rolen
+        let bssSize = linkRdU32T(text, p)
+        let iatSize = linkRdU32T(text, p)
+        let ls = make_array(0, 0)
+        let lt = make_array(0, "")
+        if p[0] < len(text):
+            let lc = linkRdU32T(text, p)
+            var li = 0
+            while li < lc:
+                push(ls, linkRdU32T(text, p))
+                push(lt, linkRdNameT(text, p))
+                li = li + 1
+        return LinkUnit(code, en, eo, ro, rs, roData, bssSize, iatSize, ls, lt)
+    let lines = linkSplitLines(text)
+    var code = make_array(0, 0)
+    var en = make_array(0, "")
+    var eo = make_array(0, 0)
+    var ro = make_array(0, 0)
+    var rs = make_array(0, "")
+    var roData = make_array(0, 0)
+    var bssSize = 0
+    var iatSize = 0
+    var i = 0
+    while i < len(lines):
+        let line = lines[i]
+        let kw = linkFirstWord(line)
+        let rest = linkAfterWord(line, kw)
+        if kw == "code":
+            code = linkParseHex(rest)
+        elif kw == "export":
+            let nm = linkFirstWord(rest)
+            let numStr = linkAfterWord(rest, nm)
+            push(en, nm)
+            push(eo, int(numStr))
+        elif kw == "reloc":
+            let offStr = linkFirstWord(rest)
+            let sym = linkAfterWord(rest, offStr)
+            push(ro, int(offStr))
+            push(rs, sym)
+        elif kw == "ro":
+            roData = linkParseHex(rest)
+        elif kw == "bss":
+            bssSize = int(rest)
+        elif kw == "iat":
+            iatSize = int(rest)
+        i = i + 1
+    return LinkUnit(code, en, eo, ro, rs, roData, bssSize, iatSize, make_array(0, 0), make_array(0, ""))
+
+dfn linkCode(units: [LinkUnit]) -> [Int]:
+    let bases = linkLayout(units)
+    var codeEnd = 0
+    var totalRo = 0
+    var totalBss = 0
+    var totalIat = 0
+    var i = 0
+    while i < len(units):
+        let e = bases[i] + len(units[i].code)
+        if e > codeEnd:
+            codeEnd = e
+        totalRo = totalRo + len(units[i].ro)
+        totalBss = totalBss + units[i].bssSize
+        totalIat = totalIat + units[i].iatSize
+        i = i + 1
+    let roBase = ((codeEnd + 15) / 16) * 16
+    let bssBase = ((roBase + totalRo + 15) / 16) * 16
+    let iatBase = ((bssBase + totalBss + 15) / 16) * 16
+    let total = iatBase + totalIat
+    var out = make_array(total, 0)
+    i = 0
+    while i < len(units):
+        let base = bases[i]
+        let code = units[i].code
+        var j = 0
+        while j < len(code):
+            out[base + j] = code[j]
+            j = j + 1
+        i = i + 1
+    var roPos = roBase
+    i = 0
+    while i < len(units):
+        let rd = units[i].ro
+        var j = 0
+        while j < len(rd):
+            out[roPos + j] = rd[j]
+            j = j + 1
+        roPos = roPos + len(rd)
+        i = i + 1
+    i = 0
+    while i < len(units):
+        let base = bases[i]
+        let u = units[i]
+        var r = 0
+        while r < len(u.relOff):
+            let target = linkFindSym(units, bases, roBase, bssBase, iatBase, u.relSym[r])
+            if target >= 0:
+                let at = base + u.relOff[r]
+                let next = at + 4
+                linkPut32(out, at, target - next)
+            r = r + 1
+        i = i + 1
+    return out

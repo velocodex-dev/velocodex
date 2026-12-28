@@ -1,0 +1,4 @@
+[unlock-memory-partial]:
+    var p = @alloc(8)
+    @store_u64(p, 42)
+    println(@load_u64(p))

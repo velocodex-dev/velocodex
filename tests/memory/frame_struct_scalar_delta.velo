@@ -1,0 +1,22 @@
+// A struct of scalars carries no arena pointer: its returned block can be
+// copied down to the checkpoint watermark, reclaiming the rest of the frame.
+struct P:
+    x: Int
+    y: Int
+dfn mk(n: Int) -> P:
+    let junk = make_array(0, "")
+    var k = 0
+    while k < 30:
+        push(junk, "junk" + str(k))
+        k = k + 1
+    return P(n, n + 1)
+let a = mk(1)
+let b = mk(2)
+[unlock-memory-partial]:
+    let d = @pbits(@addr(b)) - @pbits(@addr(a))
+    println("delta " + str(d))
+    if d < 300:
+        println("frame-reclaim yes")
+    else:
+        println("frame-reclaim no")
+println(str(a.x) + " " + str(a.y) + " " + str(b.x) + " " + str(b.y))

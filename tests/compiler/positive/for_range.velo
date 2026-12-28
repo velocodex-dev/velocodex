@@ -1,0 +1,32 @@
+for i in 0..<5:
+    print(str(i))
+println("")
+for i in 1..3:
+    print(str(i))
+println("")
+var n = 5
+var sum = 0
+for i in 0..n:
+    sum = sum + i
+println(str(sum))
+let arr = [10, 20]
+for i in 0..<len(arr):
+    println(str(arr[i]))
+for i in 0..10:
+    if i == 3:
+        break
+    print(str(i))
+println("")
+for i in 0..10:
+    if i % 2 == 0:
+        continue
+    print(str(i))
+println("")
+var m = 3
+for i in 0..<m:
+    m = 0
+    print(str(i))
+println("")
+for i in 5..1:
+    print("x")
+println("desc")

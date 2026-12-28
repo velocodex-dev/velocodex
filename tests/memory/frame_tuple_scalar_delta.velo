@@ -1,0 +1,19 @@
+// Same for a tuple of scalars: the tuple branch copies exactly 24 + 8*n bytes
+// and the frame can rewind around it.
+dfn mt(n: Int) -> (Int, Int):
+    let junk = make_array(0, "")
+    var k = 0
+    while k < 30:
+        push(junk, "junk" + str(k))
+        k = k + 1
+    return (n, n + 1)
+let a = mt(1)
+let b = mt(2)
+[unlock-memory-partial]:
+    let d = @pbits(@addr(b)) - @pbits(@addr(a))
+    println("delta " + str(d))
+    if d < 300:
+        println("frame-reclaim yes")
+    else:
+        println("frame-reclaim no")
+println(str(a.0) + " " + str(a.1) + " " + str(b.0) + " " + str(b.1))

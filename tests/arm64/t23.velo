@@ -1,0 +1,7 @@
+// int(Str): decimal prefix parsing, sign, whitespace, junk stop, empty.
+println(int("42"))
+println(int("-7"))
+println(int("  123abc"))
+println(int("abc"))
+println(int(""))
+println(int("007"))

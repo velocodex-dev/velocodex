@@ -1,0 +1,413 @@
+// Velocodex self-host: statement and block parser.
+
+import "../ast/arena.velo"
+import "../ast/tags.velo"
+import "../lex/scan.velo"
+import "cursor.velo"
+import "expr.velo"
+import "../tokens.velo"
+
+// pEndStmt enforces the seed's endStmt rule for simple statements: the
+// next token must be a newline (or the block's dedent / EOF). Compound
+// statements end with their own block's dedent and are exempt — decl
+// parsers may also have consumed the trailing newline already. This
+// only fires where the statement parser itself did not demand the NL
+// (expression statements are the known gap: `7 return t` on one line).
+dfn pEndStmt(p: Parse, id: Int) -> Unit:
+ if p.afterBlock != 0:
+  p.afterBlock = 0
+  return
+ var t = p.ast.ntag[id - 1]
+ if t == N_EXPR or t == N_LET or t == N_VAR or t == N_ASSIGN or t == N_RETURN or t == N_BREAK or t == N_CONTINUE or t == N_CLEANUP or t == N_DISCARD:
+  if p.cur != T_NL and p.cur != T_DEDENT and p.cur != T_EOF:
+   pfail(p, "VLE2003", "expected newline after statement")
+
+// pblock parses a ':' header followed by its indented body. Headers that
+// already consumed their colon before the newline (fn bodies, struct/enum
+// fields) call pblockBody instead.
+dfn pblock(p: Parse) -> Int:
+ pheaderColon(p)
+ return pblockBody(p)
+
+// pblockBody and pIfChain recurse through nested blocks and elif chains, so
+// both are depth-guarded; the inner bodies keep the original logic.
+dfn pblockBody(p: Parse) -> Int:
+ if not pDepthEnter(p, p.cline):
+  return 0
+ var n = pblockBodyInner(p)
+ pDepthLeave(p)
+ return n
+
+dfn pblockBodyInner(p: Parse) -> Int:
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ var n = nnode(p.ast, N_BLOCK, line, col)
+ pskip(p)
+ if p.cur != T_INDENT:
+  pfail(p, "VLE2002", "expected an indented block")
+ padv(p)
+ pskip(p)
+ if p.cur == T_DEDENT:
+  pfail(p, "VLE2002", "empty indented block")
+ var h = 0
+ var t = 0
+ var cnt = 0
+ var unlockStart = 0
+ while p.cur != T_DEDENT and p.cur != T_EOF:
+  // [unlock-memory-partial] marks the rest of this block for manual memory
+  // access. The node range is recorded at block exit and stamped onto nflag
+  // after the module ranges, so a partial block inside a locked module works
+  // and a partial inside an unlock module is simply redundant.
+  // A `[unlock-memory-partial]` line without a colon marks the rest of this
+  // block; with a colon it is a block header and pstmt parses it (the
+  // manual-memory block, usable without the CLI switch).
+  if p.cur == T_UNLOCKPART and ppeek(p) != T_COLON:
+   if unlockStart == 0:
+    unlockStart = p.ast.nnode + 1
+   padv(p)
+   pexpect(p, T_NL, "expected newline after [unlock-memory-partial]")
+   pskip(p)
+   continue
+  var s = pstmt(p)
+  if h == 0:
+   h = s
+  else:
+   p.ast.nn[t - 1] = s
+  t = s
+  cnt = cnt + 1
+  pEndStmt(p, s)
+  pskip(p)
+ if unlockStart != 0:
+  push(p.mod.pranges, unlockStart)
+  push(p.mod.pranges, p.ast.nnode)
+ if p.cur == T_DEDENT:
+  padv(p)
+ p.ast.na[n - 1] = h
+ p.ast.nb[n - 1] = t
+ p.ast.nc[n - 1] = cnt
+ return n
+
+// match is a statement: the subject is evaluated once and every case compares
+// against the parked value. Patterns: wildcard, Int/Bool/Str literal, Int
+// range, or enum variant with optional payload binding. A plain PAT_NAME other
+// than `_` parses but is rejected by the checker (VLE4901).
+dfn pmatch(p: Parse) -> Int:
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ padv(p)
+ var subj = pexpr(p)
+ var m = nnode(p.ast, N_MATCH, line, col)
+ p.ast.na[m - 1] = subj
+ pheaderColon(p)
+ pexpect(p, T_NL, "expected newline after match subject")
+ pskip(p)
+ pexpect(p, T_INDENT, "expected indented case block")
+ pskip(p)
+ var h = 0
+ var t = 0
+ while p.cur == T_CASE:
+  var cl = p.lex.tl[p.lex.pos]
+  var ccol = p.lex.tc[p.lex.pos]
+  padv(p)
+  var c = nnode(p.ast, N_CASE, cl, ccol)
+  // ppat returns [pattern, first payload declaration]. A case binds at most
+  // one payload name today; pd[1] is stored in nd and 0 when there is none.
+  var pd = ppat(p, c)
+  var body = pblock(p)
+  p.ast.na[c - 1] = pd[0]
+  p.ast.nd[c - 1] = pd[1]
+  p.ast.nb[c - 1] = body
+  if h == 0:
+   h = c
+  else:
+   p.ast.nn[t - 1] = c
+  t = c
+  pskip(p)
+ if h == 0:
+  pfail(p, "VLE2002", "match requires at least one case")
+ if p.cur == T_DEDENT:
+  padv(p)
+ p.ast.nb[m - 1] = h
+ return m
+
+// ppatBound parses one integer pattern bound: an optional minus followed by
+// an integer literal. Negative literals are real PAT_LIT values now (codegen
+// compares the i64 value), so `-5` and `-5..-1` work as expected.
+dfn ppatBound(p: Parse) -> Int:
+ var neg = false
+ if p.cur == T_MINUS:
+  neg = true
+  padv(p)
+ if p.cur != T_INT:
+  pfail(p, "VLE2005", "pattern bound needs an integer literal")
+ var v = pint(p.lex.tv[p.lex.pos])
+ padv(p)
+ if neg:
+  return 0 - v
+ return v
+
+// ppat parses one case pattern and returns [node, first payload binding].
+dfn ppat(p: Parse, c: Int) -> [Int]:
+ var k = p.cur
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ if k == T_MINUS or k == T_INT:
+  var lo = ppatBound(p)
+  if p.cur == T_DOTDOT or p.cur == T_DOTDOTLT:
+   var excl = p.cur == T_DOTDOTLT
+   padv(p)
+   var hi = ppatBound(p)
+   if excl:
+    hi = hi - 1
+   var rn = nnode(p.ast, PAT_RANGE, line, col)
+   p.ast.nb[rn - 1] = lo
+   p.ast.na[rn - 1] = hi
+   return [rn, 0]
+  var n1 = nnode(p.ast, PAT_LIT, line, col)
+  p.ast.nb[n1 - 1] = lo
+  return [n1, 0]
+ if k == T_STR:
+  var s = nnode(p.ast, PAT_LIT, line, col)
+  p.ast.nd[s - 1] = 1
+  p.ast.nx[s - 1] = p.lex.tv[p.lex.pos]
+  padv(p)
+  return [s, 0]
+ if k == T_TRUE or k == T_FALSE:
+  var b = nnode(p.ast, PAT_LIT, line, col)
+  p.ast.nd[b - 1] = 2
+  if k == T_TRUE:
+   p.ast.nb[b - 1] = 1
+  padv(p)
+  return [b, 0]
+ if k == T_ID:
+  var nm = p.lex.tv[p.lex.pos]
+  padv(p)
+  if p.cur == T_DOT:
+   padv(p)
+   if not pname(p):
+    pfail(p, "VLE2005", "expected variant name")
+   var q = nnode(p.ast, PAT_QUAL, line, col)
+   p.ast.nx[q - 1] = nm
+   p.ast.nt[q - 1] = p.lex.tv[p.lex.pos]
+   padv(p)
+   // A payload pattern binds the payload to a fresh name kept in na; codegen
+   // turns that N_VAR into a real local so the case body can read it.
+   if p.cur == T_LPAREN:
+    padv(p)
+    if p.cur != T_ID:
+     pfail(p, "VLE2005", "expected payload binding name")
+    var bn = nnode(p.ast, N_VAR, p.lex.tl[p.lex.pos], p.lex.tc[p.lex.pos])
+    p.ast.nx[bn - 1] = p.lex.tv[p.lex.pos]
+    padv(p)
+    pexpect(p, T_RPAREN, "expected ) after payload binding")
+    return [q, bn]
+   return [q, 0]
+  var wn = nnode(p.ast, PAT_NAME, line, col)
+  p.ast.nx[wn - 1] = nm
+  return [wn, 0]
+ pfail(p, "VLE2005", "expected pattern")
+ return [0, 0]
+
+dfn ptupnames(p: Parse) -> Str:
+ padv(p)
+ var s = ""
+ var n = 0
+ while p.cur != T_RPAREN:
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected name in tuple pattern")
+  if n > 0:
+   s = s + ","
+  s = s + p.lex.tv[p.lex.pos]
+  n = n + 1
+  padv(p)
+  if not paccept(p, T_COMMA):
+   break
+ pexpect(p, T_RPAREN, "expected ) after tuple pattern")
+ return s
+
+// pzeroLit builds the zero literal for a `var name: T` declaration without an
+// initializer. Only scalar and array types have a zero value; anything else
+// (structs, enums, tuples-with-fields) must spell out an initializer.
+dfn pzeroLit(p: Parse, ty: Str, line: Int, col: Int) -> Int:
+ if ty == "Int" or ty == "Ptr":
+  var n = nnode(p.ast, N_INT, line, col)
+  p.ast.nb[n - 1] = 0
+  p.ast.nx[n - 1] = "0"
+  return n
+ if ty == "Bool":
+  return nnode(p.ast, N_BOOL, line, col)
+ if ty == "Float":
+  var n = nnode(p.ast, N_FLOAT, line, col)
+  p.ast.nx[n - 1] = "0.0"
+  return n
+ if ty == "Str":
+  var n = nnode(p.ast, N_STR, line, col)
+  p.ast.nx[n - 1] = ""
+  return n
+ if ty == "Unit":
+  return nnode(p.ast, N_TUPLE, line, col)
+ if len(ty) > 0 and ty[0] == 91:
+  var n = nnode(p.ast, N_ARRAY, line, col)
+  p.ast.na[n - 1] = 0
+  p.ast.nb[n - 1] = 0
+  return n
+ pfailLine(p, "VLE2001", "var without an initializer needs a scalar or array type annotation", line)
+ return 0
+
+// pIfChain parses if/elif/else; elif is else-if without the extra level.
+dfn pIfChain(p: Parse, line: Int, col: Int) -> Int:
+ if not pDepthEnter(p, line):
+  return 0
+ var n = pIfChainInner(p, line, col)
+ pDepthLeave(p)
+ return n
+
+dfn pIfChainInner(p: Parse, line: Int, col: Int) -> Int:
+  if p.cur == T_ELIF:
+   padv(p)
+  else:
+   pexpect(p, T_IF, "expected if")
+  var cond = pexpr(p)
+  var body = pblock(p)
+  var n = nnode(p.ast, N_IF, line, col)
+  p.ast.na[n - 1] = cond
+  p.ast.nb[n - 1] = body
+  pskip(p)
+  if paccept(p, T_ELSE):
+   if p.cur == T_IF or p.cur == T_ELIF:
+    p.ast.nc[n - 1] = pIfChain(p, line, col)
+   else:
+    p.ast.nc[n - 1] = pblock(p)
+  else:
+   // A bare `elif` (no `else` token) continues the same chain: it is the
+   // else-branch of this if, not a sibling statement. Without this the
+   // branch body fell through into the next elif/else.
+   if p.cur == T_ELIF:
+    p.ast.nc[n - 1] = pIfChain(p, line, col)
+  return n
+
+dfn pstmt(p: Parse) -> Int:
+ var k = p.cur
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ if k == T_LET or k == T_VAR:
+  padv(p)
+  if p.cur == T_LPAREN:
+   var bn = ptupnames(p)
+   var bty = ""
+   if paccept(p, T_COLON):
+    bty = ptype(p)
+   pexpect(p, T_ASSIGN, "variable requires an initializer")
+   var bv = pexpr(p)
+   var bnode = nnode(p.ast, N_LET, line, col)
+   if k == T_VAR:
+    p.ast.nd[bnode - 1] = 1
+   p.ast.na[bnode - 1] = 1
+   p.ast.nx[bnode - 1] = bn
+   p.ast.nt[bnode - 1] = bty
+   p.ast.nb[bnode - 1] = bv
+   return bnode
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected variable name")
+  var name = p.lex.tv[p.lex.pos]
+  var namecol = p.lex.tc[p.lex.pos]
+  padv(p)
+  var ty = ""
+  if paccept(p, T_COLON):
+   ty = ptype(p)
+  var v = 0
+  if paccept(p, T_ASSIGN):
+   v = pexpr(p)
+  else:
+   if k == T_VAR:
+    v = pzeroLit(p, ty, line, col)
+   else:
+    pexpect(p, T_ASSIGN, "variable requires an initializer")
+  var n = nnode(p.ast, N_LET, line, col)
+  if k == T_VAR:
+   p.ast.nd[n - 1] = 1
+  p.ast.nx[n - 1] = name
+  p.ast.nc[n - 1] = namecol
+  p.ast.nt[n - 1] = ty
+  p.ast.nb[n - 1] = v
+  return n
+ if k == T_IF:
+  return pIfChain(p, line, col)
+ if k == T_ELIF:
+  pfail(p, "VLE2001", "elif without a preceding if")
+ if k == T_WHILE:
+  padv(p)
+  var cond = pexpr(p)
+  var body = pblock(p)
+  var n = nnode(p.ast, N_WHILE, line, col)
+  p.ast.na[n - 1] = cond
+  p.ast.nb[n - 1] = body
+  return n
+ if k == T_FOR:
+  padv(p)
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected loop variable")
+  var lname = p.lex.tv[p.lex.pos]
+  padv(p)
+  pexpect(p, T_IN, "expected in after loop variable")
+  var iter = pexpr(p)
+  var lbody = pblock(p)
+  var f = nnode(p.ast, N_FOR, line, col)
+  p.ast.nx[f - 1] = lname
+  p.ast.nb[f - 1] = iter
+  p.ast.nc[f - 1] = lbody
+  return f
+ if k == T_RETURN:
+  padv(p)
+  var n = nnode(p.ast, N_RETURN, line, col)
+  if p.cur != T_NL and p.cur != T_DEDENT and p.cur != T_EOF:
+   p.ast.na[n - 1] = pexpr(p)
+  return n
+ if k == T_MATCH:
+  return pmatch(p)
+ if k == T_BREAK:
+  padv(p)
+  return nnode(p.ast, N_BREAK, line, col)
+ if k == T_CONTINUE:
+  padv(p)
+  return nnode(p.ast, N_CONTINUE, line, col)
+ if k == T_REGION:
+  padv(p)
+  var rbody = pblock(p)
+  var rn = nnode(p.ast, N_REGION, line, col)
+  p.ast.na[rn - 1] = rbody
+  return rn
+ if k == T_CLEANUP:
+  padv(p)
+  var cexpr = pexpr(p)
+  var cn = nnode(p.ast, N_CLEANUP, line, col)
+  p.ast.na[cn - 1] = cexpr
+  return cn
+ if k == T_DISCARD:
+  padv(p)
+  var dexpr = pexpr(p)
+  var dn = nnode(p.ast, N_DISCARD, line, col)
+  p.ast.na[dn - 1] = dexpr
+  return dn
+ if k == T_UNLOCKPART:
+  // Block form: a manual-memory block. No CLI switch is needed; the node
+  // range is recorded like the line form so nflag marks the block too and
+  // the backends emit the same magic/null checks as the module-header path.
+  padv(p)
+  var uStart = p.ast.nnode + 1
+  var ubody = pblock(p)
+  push(p.mod.pranges, uStart)
+  push(p.mod.pranges, p.ast.nnode)
+  var ublk = nnode(p.ast, N_MANUAL, line, col)
+  p.ast.na[ublk - 1] = ubody
+  return ublk
+ var e = pexpr(p)
+ if paccept(p, T_ASSIGN):
+  var r = pexpr(p)
+  var n = nnode(p.ast, N_ASSIGN, line, col)
+  p.ast.na[n - 1] = e
+  p.ast.nb[n - 1] = r
+  return n
+ var n = nnode(p.ast, N_EXPR, line, col)
+ p.ast.na[n - 1] = e
+ return n

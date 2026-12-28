@@ -1,0 +1,6 @@
+import "b64x.velo"
+let s = "hello"
+println(encode(s))
+println(decode("aGVsbG8="))
+println(encode(""))
+println("end")

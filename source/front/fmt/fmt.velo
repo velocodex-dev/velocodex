@@ -1,0 +1,562 @@
+// Velocodex self-host: the source formatter behind `velocodex fmt`.
+//
+// The formatter is token-based, not AST-based: it preserves the source's
+// line breaks, blank lines and comments verbatim in kind, and normalizes
+// only indentation (4 spaces per block level, derived from the compiler
+// lexer's own INDENT/DEDENT structure so the depth is the true block
+// nesting) and intra-line spacing. Strings (including f-string holes) are
+// single verbatim tokens, so their contents are never touched. Lines
+// inside brackets are continuations: NEWLINE is insignificant there by
+// spec, so they sit one level deeper than their enclosing block.
+// Formatting is idempotent: fmt(fmt(x)) == fmt(x).
+
+import "../../core/diag.velo"
+import "../../core/str.velo"
+import "../lex/scan.velo"
+import "../tokens.velo"
+
+struct FmtScan:
+    txt: [Str]
+    kind: [Int]
+    line: [Int]
+
+const FK_WORD = 0
+const FK_STR = 1
+const FK_PUNCT = 2
+const FK_COMMENT = 3
+const FK_DIRECTIVE = 4
+
+dfn fmtIsDigit(c: Int) -> Bool:
+    return c >= 48 and c <= 57
+
+dfn fmtIsAlpha(c: Int) -> Bool:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+dfn fmtIsAlnum(c: Int) -> Bool:
+    return fmtIsAlpha(c) or fmtIsDigit(c)
+
+// fmtRtrim drops trailing spaces, tabs and carriage returns.
+dfn fmtRtrim(s: Str) -> Str:
+    var n = len(s)
+    while n > 0:
+        var c = s[n - 1]
+        if c != 32 and c != 9 and c != 13:
+            return slice(s, 0, n)
+        n = n - 1
+    return ""
+
+dfn fmtPushTok(sc: FmtScan, t: Str, k: Int, ln: Int) -> Unit:
+    push(sc.txt, t)
+    push(sc.kind, k)
+    push(sc.line, ln)
+
+// fmtAtLineHead reports whether src[i] is the first non-whitespace byte on
+// its line (spaces/tabs/CR allowed before it, newline or BOF before those).
+dfn fmtAtLineHead(src: Str, i: Int) -> Bool:
+    var j = i
+    while j > 0:
+        var c = src[j - 1]
+        if c == 10:
+            return true
+        if c != 32 and c != 9 and c != 13:
+            return false
+        j = j - 1
+    return true
+
+// fmtScan tokenizes the whole source. Multi-character operators are matched
+// longest-first; strings and f-strings are captured verbatim from the
+// opening quote to the closing quote (backslash escapes honored).
+dfn fmtCountNl(src: Str, a: Int, z: Int) -> Int:
+    var c = 0
+    var i = a
+    while i < z:
+        if src[i] == 10:
+            c = c + 1
+        i = i + 1
+    return c
+
+dfn fmtScan(src: Str) -> FmtScan:
+    var sc = FmtScan(make_array(0, ""), make_array(0, 0), make_array(0, 0))
+    var n = len(src)
+    var i = 0
+    var ln = 0
+    while i < n:
+        var c = src[i]
+        if c == 10:
+            ln = ln + 1
+            i = i + 1
+            continue
+        if c == 32 or c == 9 or c == 13:
+            i = i + 1
+            continue
+        if c == 47 and i + 1 < n and src[i + 1] == 47:
+            var j = i
+            while j < n and src[j] != 10:
+                j = j + 1
+            fmtPushTok(sc, fmtRtrim(slice(src, i, j)), FK_COMMENT, ln)
+            i = j
+            continue
+        if c == 34:
+            var j = i + 1
+            var trip = 0
+            if j + 1 < n and src[j] == 34 and src[j + 1] == 34:
+                trip = 1
+                j = j + 2
+            while j < n:
+                if src[j] == 92:
+                    j = j + 2
+                    continue
+                if trip != 0:
+                    if src[j] == 34 and j + 2 < n and src[j + 1] == 34 and src[j + 2] == 34:
+                        j = j + 3
+                        break
+                else:
+                    if src[j] == 34:
+                        j = j + 1
+                        break
+                j = j + 1
+            if j > n:
+                j = n
+            fmtPushTok(sc, slice(src, i, j), FK_STR, ln)
+            ln = ln + fmtCountNl(src, i, j)
+            i = j
+            continue
+        if fmtIsAlpha(c):
+            var j = i
+            while j < n and fmtIsAlnum(src[j]):
+                j = j + 1
+            var w = slice(src, i, j)
+            if w == "f" and j < n and src[j] == 34:
+                var k = j + 1
+                var trip2 = 0
+                if k + 1 < n and src[k] == 34 and src[k + 1] == 34:
+                    trip2 = 1
+                    k = k + 2
+                while k < n:
+                    if src[k] == 92:
+                        k = k + 2
+                        continue
+                    if trip2 != 0:
+                        if src[k] == 34 and k + 2 < n and src[k + 1] == 34 and src[k + 2] == 34:
+                            k = k + 3
+                            break
+                    else:
+                        if src[k] == 34:
+                            k = k + 1
+                            break
+                    k = k + 1
+                if k > n:
+                    k = n
+                fmtPushTok(sc, slice(src, i, k), FK_STR, ln)
+                ln = ln + fmtCountNl(src, i, k)
+                i = k
+                continue
+            fmtPushTok(sc, w, FK_WORD, ln)
+            i = j
+            continue
+        if fmtIsDigit(c):
+            var j = i
+            while j < n and fmtIsAlnum(src[j]):
+                j = j + 1
+            if j + 1 < n and src[j] == 46 and fmtIsDigit(src[j + 1]):
+                j = j + 1
+                while j < n and fmtIsAlnum(src[j]):
+                    j = j + 1
+            fmtPushTok(sc, slice(src, i, j), FK_WORD, ln)
+            i = j
+            continue
+        // Prologue lines are not code: `#...` (shebang included) and the
+        // [GUI-APP] directive are kept verbatim as comment tokens.
+        if c == 35 and (ln == 0 or ln == 1) and (i == 0 or src[i - 1] == 10):
+            var jh = i
+            while jh < n and src[jh] != 10:
+                jh = jh + 1
+            fmtPushTok(sc, fmtRtrim(slice(src, i, jh)), FK_COMMENT, ln)
+            i = jh
+            continue
+        // The [GUI-APP] prologue directive is not code: keep the line
+        // verbatim as a comment token so formatting never rewrites it into
+        // `[GUI - APP]` (which would silently disable the GUI subsystem).
+        if c == 91 and (ln == 0 or ln == 1) and fmtAtLineHead(src, i):
+            if i + 8 < n and slice(src, i, i + 9) == "[GUI-APP]":
+                var jd = i
+                while jd < n and src[jd] != 10:
+                    jd = jd + 1
+                fmtPushTok(sc, fmtRtrim(slice(src, i, jd)), FK_COMMENT, ln)
+                i = jd
+                continue
+        // [unlock-memory] (module header, first two lines) and
+        // [unlock-memory-partial] (block directive / block header) are
+        // lexer directives, not array expressions. Keep them as one atomic
+        // token so formatting never rewrites them to `[unlock - memory]`,
+        // which would silently drop the manual-memory opt-in.
+        if c == 91 and i + 23 <= n and slice(src, i, i + 23) == "[unlock-memory-partial]":
+            fmtPushTok(sc, "[unlock-memory-partial]", FK_DIRECTIVE, ln)
+            i = i + 23
+            continue
+        if c == 91 and (ln == 0 or ln == 1) and fmtAtLineHead(src, i):
+            if i + 15 <= n and slice(src, i, i + 15) == "[unlock-memory]":
+                fmtPushTok(sc, "[unlock-memory]", FK_DIRECTIVE, ln)
+                i = i + 15
+                continue
+        if c == 46 and i + 2 < n and src[i + 1] == 46 and src[i + 2] == 60:
+            fmtPushTok(sc, "..<", FK_PUNCT, ln)
+            i = i + 3
+            continue
+        if i + 1 < n:
+            var c2 = src[i + 1]
+            var two = ""
+            if c == 45 and c2 == 62:
+                two = "->"
+            if c == 61 and c2 == 61:
+                two = "=="
+            if c == 33 and c2 == 61:
+                two = "!="
+            if c == 60 and c2 == 61:
+                two = "<="
+            if c == 62 and c2 == 61:
+                two = ">="
+            if c == 38 and c2 == 38:
+                two = "&&"
+            if c == 124 and c2 == 124:
+                two = "||"
+            if c == 60 and c2 == 60:
+                two = "<<"
+            if c == 62 and c2 == 62:
+                two = ">>"
+            if c == 46 and c2 == 46:
+                two = ".."
+            if len(two) > 0:
+                fmtPushTok(sc, two, FK_PUNCT, ln)
+                i = i + 2
+                continue
+        fmtPushTok(sc, slice(src, i, i + 1), FK_PUNCT, ln)
+        i = i + 1
+    return sc
+
+dfn fmtBracketDelta(t: Str, k: Int) -> Int:
+    if k != FK_PUNCT:
+        return 0
+    if t == "(" or t == "[" or t == "{":
+        return 1
+    if t == ")" or t == "]" or t == "}":
+        return 0 - 1
+    return 0
+
+dfn fmtIsKwOp(w: Str) -> Bool:
+    return w == "not" or w == "and" or w == "or" or w == "in"
+
+dfn fmtIsKwStart(w: Str) -> Bool:
+    return w == "return" or w == "if" or w == "while" or w == "for" or w == "case" or w == "else" or w == "let" or w == "var" or w == "const" or fmtIsKwOp(w)
+
+// fmtEndsExpr reports whether a token can end an operand, which decides
+// index-vs-literal for a following `[` and unary-vs-binary for `-`.
+dfn fmtEndsExpr(t: Str, k: Int) -> Bool:
+    if k == FK_STR:
+        return true
+    if k == FK_WORD:
+        return not fmtIsKwStart(t)
+    return t == ")" or t == "]"
+
+// fmtSpace decides whether a space goes between the previous token of the
+// line and the current one. prevUnary marks a `-`/`!` already classified
+// as unary (no space after it).
+dfn fmtSpace(prev: Str, prevKind: Int, prevUnary: Bool, cur: Str, curKind: Int) -> Bool:
+    if curKind == FK_PUNCT:
+        if cur == "," or cur == ")" or cur == "]" or cur == ":" or cur == "." or cur == ".." or cur == "..<":
+            return false
+        if cur == "[" and fmtEndsExpr(prev, prevKind):
+            return false
+        if cur == "(" and prevKind == FK_WORD and not fmtIsKwStart(prev):
+            return false
+        if cur == "(" and (prev == ")" or prev == "]"):
+            return false
+    if prevKind == FK_PUNCT:
+        if prev == "(" or prev == "[" or prev == "." or prev == "@" or prev == ".." or prev == "..<":
+            return false
+        if prevUnary:
+            return false
+    return true
+
+// fmtIsUnaryStart classifies a `-`/`!` token from its predecessor: it is
+// unary at line start, after an operator or opener, or after a keyword
+// that introduces an operand; after an operand-ending token it is binary.
+dfn fmtIsUnaryStart(prev: Str, prevKind: Int, hasPrev: Bool) -> Bool:
+    if not hasPrev:
+        return true
+    if prevKind == FK_WORD:
+        return fmtIsKwStart(prev)
+    if prevKind == FK_STR:
+        return false
+    if prev == ")" or prev == "]":
+        return false
+    return prevKind == FK_PUNCT
+
+// fmtExpandLeadTabs rewrites leading tabs of every line as 4 spaces each
+// so the compiler lexer (which rejects tab indentation with VLE1010) can
+// still produce its INDENT/DEDENT structure for depth computation.
+dfn fmtExpandLeadTabs(src: Str) -> Str:
+    var b: [Int] = make_array(0, 0)
+    var atStart = true
+    var i = 0
+    while i < len(src):
+        var c = src[i]
+        if atStart and c == 9:
+            push(b, 32)
+            push(b, 32)
+            push(b, 32)
+            push(b, 32)
+            i = i + 1
+            continue
+        push(b, c)
+        if c == 10:
+            atStart = true
+        else:
+            if c != 32 and c != 9:
+                atStart = false
+        i = i + 1
+    return str_from_bytes(b)
+
+// fmtLineDepths returns the block depth of every source line (0-based
+// lines), or an empty array when the source does not lex. Depths come from
+// the compiler lexer's INDENT/DEDENT stream (whose lines are 1-based, so
+// tl is converted), which reflects the true block structure of any
+// compilable file; lines inside brackets are deeper by the bracket count,
+// and INDENT/DEDENT tokens there are ignored. Comment-only and blank
+// lines are filled from the next code line (or the previous at EOF).
+dfn fmtLineDepths(src: Str) -> [Int]:
+    var dd = newDiag()
+    var lx = lex(fmtExpandLeadTabs(src), dd, 0)
+    if dd.failed != 0:
+        return make_array(0, 0)
+    var nlines = lineCount(src)
+    var depths: [Int] = make_array(0, 0)
+    var i = 0
+    while i < nlines:
+        push(depths, 0 - 1)
+        i = i + 1
+    var dep = 0
+    var brk = 0
+    var ti = 0
+    while ti < lx.ntok:
+        var k = lx.tk[ti]
+        var ln = lx.tl[ti] - 1
+        if k == T_INDENT and brk == 0:
+            dep = dep + 1
+        else:
+            if k == T_DEDENT and brk == 0:
+                dep = dep - 1
+                if dep < 0:
+                    dep = 0
+            else:
+                if k != T_NL and k != T_EOF and ln >= 0 and ln < nlines and depths[ln] < 0:
+                    depths[ln] = dep + brk
+        if k == T_LPAREN or k == T_LBRACK:
+            brk = brk + 1
+        if k == T_RPAREN or k == T_RBRACK:
+            brk = brk - 1
+            if brk < 0:
+                brk = 0
+        ti = ti + 1
+    var lastCode = 0 - 1
+    var q = 0
+    while q < nlines:
+        if depths[q] >= 0:
+            lastCode = q
+        q = q + 1
+    var next = 0 - 1
+    var j = nlines - 1
+    while j >= 0:
+        if depths[j] >= 0:
+            next = depths[j]
+        else:
+            depths[j] = next
+        j = j - 1
+    var prev = 0
+    var m = 0
+    while m < nlines:
+        if depths[m] < 0:
+            depths[m] = prev
+        else:
+            prev = depths[m]
+        m = m + 1
+    // Lines after the last code line have nothing below to inherit from, so
+    // a comment written at column 0 at the end of a file would otherwise be
+    // pulled into the block above it. A column-0 comment is top level: the
+    // source's own column wins over the inherited depth there.
+    var leads = fmtLeads(src)
+    var tail = lastCode + 1
+    while tail < nlines:
+        if tail < len(leads) and leads[tail] == 0:
+            depths[tail] = 0
+        tail = tail + 1
+    return depths
+
+// fmtJoinLines joins rendered lines with LF endings (and a trailing LF)
+// through a byte buffer, so large files stay linear instead of quadratic
+// in arena copies.
+dfn fmtJoinLines(lines: [Str]) -> Str:
+    var b: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(lines):
+        var s = lines[i]
+        var j = 0
+        while j < len(s):
+            push(b, s[j])
+            j = j + 1
+        push(b, 10)
+        i = i + 1
+    return str_from_bytes(b)
+
+dfn fmtIndentStr(depth: Int) -> Str:
+    var s = ""
+    var i = 0
+    while i < depth:
+        s = s + "    "
+        i = i + 1
+    return s
+
+// fmtLeads precomputes the leading-column count of every source line
+// (tabs advance to the next multiple of 4); only the no-lexer fallback
+// indentation path uses it.
+dfn fmtLeads(src: Str) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var col = 0
+    var atStart = true
+    var i = 0
+    while i < len(src):
+        var c = src[i]
+        if atStart:
+            if c == 32:
+                col = col + 1
+                i = i + 1
+                continue
+            if c == 9:
+                col = (col / 4 + 1) * 4
+                i = i + 1
+                continue
+            push(out, col)
+            col = 0
+            atStart = false
+        if c == 10:
+            atStart = true
+            col = 0
+        i = i + 1
+    if atStart:
+        push(out, col)
+    return out
+
+// fmtDepthFor returns the block depth whose indent column is the largest
+// stack entry <= col (comment lines align to an existing level).
+dfn fmtDepthFor(inds: [Int], col: Int) -> Int:
+    var d = 0
+    var k = 0
+    while k < len(inds):
+        if inds[k] <= col:
+            d = k
+        k = k + 1
+    return d
+
+// fmtLineWithColon makes a header line canonical: when the next line is
+// indented deeper (a block follows) and the line did not end inside a
+// bracket continuation, the closing ':' is part of the syntax, so a source
+// line missing it is fixed instead of preserved. The colon goes at the end of
+// the code, before a trailing comment.
+dfn fmtLineWithColon(text: Str, codeLen: Int, nextLn: Int, depth: Int, depths: [Int], brackets: Int) -> Str:
+    if brackets != 0 or codeLen == 0:
+        return text
+    if len(depths) == 0 or nextLn >= len(depths) or depths[nextLn] <= depth:
+        return text
+    if text[codeLen - 1] == 58:
+        return text
+    return slice(text, 0, codeLen) + ":" + slice(text, codeLen, len(text))
+
+// fmtRender formats one source text. See the file header for the rules.
+dfn fmtRender(src: Str) -> Str:
+    var sc = fmtScan(src)
+    var depths = fmtLineDepths(src)
+    var leads = fmtLeads(src)
+    var inds: [Int] = make_array(0, 0)
+    push(inds, 0)
+    var brackets = 0
+    var outLines: [Str] = make_array(0, "")
+    var curLine = 0 - 1
+    var lineText = ""
+    var codeLen = 0
+    var lineDepth = 0
+    var hasCode = false
+    var prevTxt = ""
+    var prevKind = 0
+    var prevUnary = false
+    var blankRun = 0
+    var ti = 0
+    while ti < len(sc.txt):
+        var ln = sc.line[ti]
+        if ln != curLine:
+            if curLine >= 0:
+                if lineText != "":
+                    push(outLines, fmtIndentStr(lineDepth) + fmtLineWithColon(lineText, codeLen, ln, lineDepth, depths, brackets))
+                    blankRun = 0
+            var gap = ln - curLine - 1
+            if curLine < 0:
+                gap = 0
+            var g = 0
+            while g < gap:
+                if len(outLines) > 0 and blankRun == 0:
+                    push(outLines, "")
+                    blankRun = 1
+                g = g + 1
+            curLine = ln
+            lineText = ""
+            codeLen = 0
+            hasCode = false
+            prevTxt = ""
+            prevUnary = false
+            if len(depths) > 0:
+                lineDepth = depths[ln]
+                if lineDepth < 0:
+                    lineDepth = 0
+            else:
+                var col = 0
+                if ln < len(leads):
+                    col = leads[ln]
+                if brackets == 0:
+                    if sc.kind[ti] == FK_COMMENT:
+                        lineDepth = fmtDepthFor(inds, col)
+                    else:
+                        if col > inds[len(inds) - 1]:
+                            push(inds, col)
+                        else:
+                            while len(inds) > 1 and col < inds[len(inds) - 1]:
+                                inds = slice(inds, 0, len(inds) - 1)
+                            if col != inds[len(inds) - 1]:
+                                push(inds, col)
+                        lineDepth = len(inds) - 1
+                else:
+                    lineDepth = len(inds)
+        var k = sc.kind[ti]
+        var t = sc.txt[ti]
+        brackets = brackets + fmtBracketDelta(t, k)
+        if brackets < 0:
+            brackets = 0
+        if k == FK_COMMENT:
+            if hasCode:
+                lineText = lineText + "  " + t
+            else:
+                lineText = t
+        else:
+            var unary = false
+            if k == FK_PUNCT and (t == "-" or t == "!"):
+                unary = fmtIsUnaryStart(prevTxt, prevKind, prevTxt != "")
+            if prevTxt != "" and fmtSpace(prevTxt, prevKind, prevUnary, t, k):
+                lineText = lineText + " "
+            lineText = lineText + t
+            codeLen = len(lineText)
+            hasCode = true
+            prevTxt = t
+            prevKind = k
+            prevUnary = unary
+        ti = ti + 1
+    if curLine >= 0 and lineText != "":
+        push(outLines, fmtIndentStr(lineDepth) + lineText)
+    return fmtJoinLines(outLines)

@@ -1,0 +1,33 @@
+// list_dir on ELF used to re-scan the directory from offset 0 for every
+// entry (O(n^2)); 120 long names span many 512-byte getdents chunks and
+// must all come back once, in a single pass.
+import "std:fs"
+
+let names = make_array(0, "")
+var i = 0
+while i < 120:
+    let nm = "velo_ld_" + str(i) + "_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    write_file(nm, "x")
+    push(names, nm)
+    i = i + 1
+let got = entries(".")
+var count = 0
+for g in got:
+    if len(g) >= 8 and slice(g, 0, 8) == "velo_ld_":
+        count = count + 1
+var missing = 0
+for nm in names:
+    var seen = false
+    for g in got:
+        if g == nm:
+            seen = true
+    if not seen:
+        missing = missing + 1
+println(count)
+println(missing)
+println(len(got) >= 120)
+var j = 0
+while j < 120:
+    remove_file("velo_ld_" + str(j) + "_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    j = j + 1
+println("done")

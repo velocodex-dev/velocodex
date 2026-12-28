@@ -1,0 +1,4 @@
+// -unlock-safety alone is not enough: the module must also carry the
+// unlock-memory directive before raw access outside [unlock-memory-partial] is allowed.
+var p = @alloc(8)
+println(str(@load_u64(p)))

@@ -1,0 +1,15 @@
+dfn sumTo(n: Int) -> Int:
+    var s = 0
+    for i in 0..n:
+        s = s + i
+    return s
+
+dfn span(a: Int, b: Int) -> Int:
+    var c = 0
+    for i in a..<b:
+        c = c + 1
+    return c
+
+println(sumTo(5))
+println(span(2, 6))
+println(span(6, 2))

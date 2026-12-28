@@ -1,0 +1,22 @@
+var a = true
+var b = false
+println(a and b)
+println(a or b)
+println(not b)
+println(not a)
+var x = 5
+println(x >= 1 and x <= 10)
+println(x >= 6 and x <= 10)
+println(x < 1 or x > 10)
+println(x < 1 or x <= 10)
+if x >= 1 and x <= 10:
+    println("in range")
+else:
+    println("out")
+var c = 0
+var i = 0
+while i < len("hello") and i < 3:
+    c = c + 1
+    i = i + 1
+println(c)
+println(i)

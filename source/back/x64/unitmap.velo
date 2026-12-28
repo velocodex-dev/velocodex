@@ -1,0 +1,838 @@
+// Velocodex self-host: function/module code map + relocation census (slice 1
+// of per-module codegen). It does not change emitted machine code; it walks
+// the finished Cg and reports which module owns each emitted function and
+// every relocation site (calls, rodata, bss, IAT) that a unit linker must
+// resolve.
+
+import "../../core/diag.velo"
+import "../pe/layout.velo"
+import "../pe/link.velo"
+import "cg/rodata.velo"
+import "cg/state.velo"
+
+// Bump UC_CACHE_TAG whenever codegen/unit layout changes incompatibly.
+// uc5: uc4-era builds could cache zero-filled reused modules (see ucTryEmit),
+// so their units and exe-cache entries must not be trusted.
+// uc6: units may carry source-map marks as #sm# relocations (see
+// cgWriteModuleUnits); uc5 units never do, so an --emit-src build must
+// not reuse them and lose the reused module's .velosrc entries.
+const UC_CACHE_TAG = "uc6"
+
+var _ucDir: Str = ""
+var _ucHashes: [Str] = make_array(0, "")
+// 1 when this build writes a .velosrc sidecar: reuse then requires the
+// unit to carry its source marks (the "#sm#" sentinel), because the
+// reused module never runs codegen to record them again.
+var _ucSrcWanted: Int = 0
+// Modules ucTryEmit refused only because their unit lacks source marks.
+// They are recompiled with marks recorded, so cgWriteModuleUnits must
+// overwrite their existing unit file instead of skipping it.
+var _ucRefused: [Int] = make_array(0, 0)
+// --stats=time accounting: wall time inside ucTryEmit (hit or miss) and
+// how many modules were actually reused, so an edit build shows what
+// reuse cost versus the emit it saved.
+var _ucTmReuse: Int = 0
+var _ucReused: Int = 0
+var _ucTmRead: Int = 0
+var _ucTmMap: Int = 0
+var _ucTmVal: Int = 0
+var _ucTmCopy: Int = 0
+var _ucTmReloc: Int = 0
+// Modules ucTryEmit reused this build: their unit file exists by
+// construction, so cgWriteModuleUnits must not stat it again per module.
+var _ucReusedMods: [Int] = make_array(0, 0)
+
+dfn ucConfigure(dir: Str, hashes: [Str], srcWanted: Int) -> Unit:
+    _ucDir = dir
+    _ucHashes = hashes
+    _ucSrcWanted = srcWanted
+    _ucRefused = make_array(0, 0)
+    _ucTmReuse = 0
+    _ucReused = 0
+    _ucTmRead = 0
+    _ucTmMap = 0
+    _ucTmVal = 0
+    _ucTmCopy = 0
+    _ucTmReloc = 0
+    _ucReusedMods = make_array(0, 0)
+
+dfn ucTmReuse() -> Int:
+    return _ucTmReuse
+
+dfn ucReused() -> Int:
+    return _ucReused
+
+dfn ucReuseDetail() -> Str:
+    return "reuse-detail: read=" + msText(_ucTmRead) + " map=" + msText(_ucTmMap) + " validate=" + msText(_ucTmVal) + " copy=" + msText(_ucTmCopy) + " reloc=" + msText(_ucTmReloc) + " (ms)"
+
+dfn ucWasRefused(mi: Int) -> Bool:
+    var i = 0
+    while i < len(_ucRefused):
+        if _ucRefused[i] == mi:
+            return true
+        i = i + 1
+    return false
+
+dfn ucActive() -> Bool:
+    return len(_ucDir) > 0
+
+struct FnRange:
+    mod: Int
+    idx: Int
+    name: Str
+    start: Int
+    end: Int
+
+dfn cgReadI32(b: [Int], off: Int) -> Int:
+    let u = b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+    if u >= 2147483648:
+        return u - 4294967296
+    return u
+
+dfn cgCallTarget(g: Cg, at: Int) -> Int:
+    return at + 4 + cgReadI32(g.code.b, at)
+
+// extract the literal text whose payload starts at ro slot off (header is 24
+// bytes, length is stored at off-8).
+dfn cgRoTextAt(g: Cg, off: Int) -> Str:
+    if off < 24 or off > bcur(g.ro):
+        return ""
+    let n = g.ro.b[off - 8] | (g.ro.b[off - 7] << 8) | (g.ro.b[off - 6] << 16) | (g.ro.b[off - 5] << 24)
+    var bytes = make_array(0, 0)
+    var i = 0
+    while i < n and off + i < bcur(g.ro):
+        push(bytes, g.ro.b[off + i])
+        i = i + 1
+    return str_from_bytes(bytes)
+
+dfn cgFnRanges(g: Cg) -> [FnRange]:
+    var out = make_array(0, FnRange(0, 0, "", 0, 0))
+    var idxs = make_array(0, 0)
+    var starts = make_array(0, 0)
+    var i = 0
+    while i < len(g.fnOff):
+        if g.fnOff[i] > 0:
+            push(idxs, i)
+            push(starts, g.fnOff[i])
+        i = i + 1
+    // emitted functions are emitted in index order, so starts are sorted;
+    // defensive insertion keeps the map valid if that changes.
+    var k = 1
+    while k < len(starts):
+        var v = starts[k]
+        var vi = idxs[k]
+        var j = k - 1
+        while j >= 0 and starts[j] > v:
+            starts[j + 1] = starts[j]
+            idxs[j + 1] = idxs[j]
+            j = j - 1
+        starts[j + 1] = v
+        idxs[j + 1] = vi
+        k = k + 1
+    k = 0
+    while k < len(idxs):
+        var start = starts[k]
+        var end = g.entry
+        if k + 1 < len(idxs):
+            end = starts[k + 1]
+        let mod = diagFileIdx(g.diag, g.fnLine[idxs[k]])
+        push(out, FnRange(mod, idxs[k], g.fnName[idxs[k]], start, end))
+        k = k + 1
+    return out
+
+dfn cgFindRange(ranges: [FnRange], off: Int) -> Int:
+    var i = 0
+    while i < len(ranges):
+        if off >= ranges[i].start and off < ranges[i].end:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn cgBisectRanges(ranges: [FnRange], at: Int) -> Int:
+    var lo = 0
+    var hi = len(ranges)
+    while lo < hi:
+        let mid = (lo + hi) / 2
+        if ranges[mid].start <= at:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        return 0 - 1
+    let r = lo - 1
+    if at < ranges[r].end:
+        return r
+    return 0 - 1
+
+dfn cgBisectStarts(starts: [Int], ends: [Int], at: Int) -> Int:
+    var lo = 0
+    var hi = len(starts)
+    while lo < hi:
+        let mid = (lo + hi) / 2
+        if starts[mid] <= at:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        return 0 - 1
+    let r = lo - 1
+    if at < ends[r]:
+        return r
+    return 0 - 1
+
+// First source mark at or after at. srcOff is non-decreasing by
+// construction: marks append at the emission cursor, counting passes
+// roll back by truncation, and replayed marks append in unit order at
+// increasing module bases.
+dfn cgSrcMarkLowerBound(g: Cg, at: Int) -> Int:
+    var lo = 0
+    var hi = len(g.srcOff)
+    while lo < hi:
+        let mid = (lo + hi) / 2
+        if g.srcOff[mid] < at:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+dfn cgFindFnRange(ranges: [FnRange], fnIdx: Int) -> Int:
+    var i = 0
+    while i < len(ranges):
+        if ranges[i].idx == fnIdx:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn cgUnitReport(g: Cg) -> Str:
+    let ranges = cgFnRanges(g)
+    var s = "unitmap: modules=" + str(len(g.diag.paths)) + " functions=" + str(len(ranges)) + "\n"
+    var mi = 0
+    while mi < len(g.diag.paths):
+        var cnt = 0
+        var i = 0
+        while i < len(ranges):
+            if ranges[i].mod == mi:
+                cnt = cnt + 1
+            i = i + 1
+        s = s + "module " + str(mi) + " " + g.diag.paths[mi] + " functions=" + str(cnt) + "\n"
+        i = 0
+        while i < len(ranges):
+            if ranges[i].mod == mi:
+                let r = ranges[i]
+                s = s + "  fn " + r.name + " [" + str(r.start) + ".." + str(r.end) + "] size=" + str(r.end - r.start) + "\n"
+                var c = 0
+                while c < len(g.cAt):
+                    let at = g.cAt[c]
+                    if at >= r.start and at < r.end:
+                        let ti = cgFindFnRange(ranges, g.cFn[c])
+                        var tname = "?"
+                        if ti >= 0:
+                            tname = ranges[ti].name
+                        s = s + "    call +" + str(at - r.start) + " -> " + tname + "\n"
+                    c = c + 1
+                c = 0
+                while c < len(g.roAt):
+                    let at = g.roAt[c]
+                    if at >= r.start and at < r.end:
+                        s = s + "    ro +" + str(at - r.start) + " slot=" + str(g.roSlot[c]) + "\n"
+                    c = c + 1
+                c = 0
+                while c < len(g.dtAt):
+                    let at = g.dtAt[c]
+                    if at >= r.start and at < r.end:
+                        s = s + "    bss +" + str(at - r.start) + " slot=" + str(g.dtSlot[c]) + "\n"
+                    c = c + 1
+                c = 0
+                while c < len(g.iatAt):
+                    let at = g.iatAt[c]
+                    if at >= r.start and at < r.end:
+                        s = s + "    iat +" + str(at - r.start) + " slot=" + str(g.iatSlot[c]) + "\n"
+                    c = c + 1
+            i = i + 1
+        mi = mi + 1
+    var ordered = 1
+    var oi = 1
+    while oi < len(ranges):
+        if ranges[oi].start < ranges[oi - 1].end:
+            ordered = 0
+        oi = oi + 1
+    s = s + "unitverify: ranges=" + str(len(ranges)) + " ordered=" + str(ordered) + " calls=" + str(len(g.cAt)) + " ro=" + str(len(g.roAt)) + " bss=" + str(len(g.dtAt)) + " iat=" + str(len(g.iatAt)) + "\n"
+    return s
+
+dfn ucPrefixInt(s: Str, prefix: Str) -> Int:
+    if len(s) <= len(prefix):
+        return 0 - 1
+    var i = 0
+    while i < len(prefix):
+        if s[i] != prefix[i]:
+            return 0 - 1
+        i = i + 1
+    var n = 0
+    while i < len(s):
+        let c = s[i]
+        if c < 48 or c > 57:
+            return 0 - 1
+        n = n * 10 + (c - 48)
+        i = i + 1
+    return n
+
+dfn ucFindExport(u: LinkUnit, name: Str) -> Int:
+    var i = 0
+    while i < len(u.expName):
+        if u.expName[i] == name:
+            return u.expOff[i]
+        i = i + 1
+    return 0 - 1
+
+// Bucket count for a per-unit lookup map, sized to the unit: a fixed
+// 8192+4096 bucket pair per reused module cost more zeroing than the
+// lookups saved (21.8 ms of a 45.5 ms reuse at 200 small modules).
+dfn ucMapCap(n: Int) -> Int:
+    var cap = 16
+    while cap < n * 4:
+        cap = cap * 2
+    return cap
+
+dfn ucExpMapFind(u: LinkUnit, head: [Int], next: [Int], name: Str) -> Int:
+    var i = head[cgNameHash(name) & (len(head) - 1)]
+    while i >= 0:
+        if u.expName[i] == name:
+            return u.expOff[i]
+        i = next[i]
+    return 0 - 1
+
+dfn ucLitMapFind(slots: [Int], head: [Int], next: [Int], slot: Int) -> Int:
+    var h = (slot * 2654435761) & (len(head) - 1)
+    var i = head[h]
+    while i >= 0:
+        if slots[i] == slot:
+            return i
+        i = next[i]
+    return 0 - 1
+
+// ucReplaySrcMark replays one stored source-map mark at absolute code
+// offset at. The stored form is #sm#<line>#<col> for a mark in the
+// reused module itself (the common case; repeating the path per mark
+// would multiply the unit size) and #sm#<line>#<col>#<path> for a
+// foreign mark inlined from another module. Line is local to its file:
+// the flat line is rebuilt against the current module layout, whose
+// starts shift when an earlier module is edited, like the #pn# panic
+// sites. An own-module mark therefore also stays correct when the same
+// content is reused under a new path, and a foreign path that left the
+// graph falls back to the reused module. The dedup mirrors cgSrcMark
+// so the replayed sequence is exactly the one a no-cache build records.
+dfn ucReplaySrcMark(g: Cg, mi: Int, at: Int, sym: Str) -> Unit:
+    var line = 0
+    var col = 0
+    var i = 4
+    while i < len(sym) and sym[i] != 35:
+        line = line * 10 + (sym[i] - 48)
+        i = i + 1
+    i = i + 1
+    while i < len(sym) and sym[i] != 35:
+        col = col * 10 + (sym[i] - 48)
+        i = i + 1
+    if line <= 0:
+        return
+    if col <= 0:
+        col = 1
+    var fi = mi
+    if i < len(sym):
+        let path = slice(sym, i + 1, len(sym))
+        if mi < 0 or mi >= len(g.diag.paths) or g.diag.paths[mi] != path:
+            fi = 0 - 1
+            var k = 0
+            while k < len(g.diag.paths):
+                if g.diag.paths[k] == path:
+                    fi = k
+                k = k + 1
+            if fi < 0:
+                fi = mi
+    if fi < 0 or fi >= len(g.diag.starts):
+        return
+    let flat = g.diag.starts[fi] + line - 1
+    if len(g.srcOff) > 0:
+        let last = len(g.srcOff) - 1
+        if g.srcOff[last] == at and g.srcLine[last] == flat and g.srcCol[last] == col:
+            return
+    push(g.srcOff, at)
+    push(g.srcLine, flat)
+    push(g.srcCol, col)
+
+// ucTryEmit loads the cached VELOUNIT for a module, re-interns its literal
+// texts, appends its code and synthesizes the Cg relocation tables so the
+// normal backend patches everything after codegen. Lookups use small hash
+// maps so self-host units do not pay quadratic scans.
+dfn ucTryEmit(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: Int) -> Bool:
+    var t0 = @time_ns()
+    let ok = ucTryEmitInner(g, dfeSeen, mi, modFn, lo, hi)
+    _ucTmReuse = _ucTmReuse + @time_ns() - t0
+    if ok:
+        _ucReused = _ucReused + 1
+        while len(_ucReusedMods) <= mi:
+            push(_ucReusedMods, 0)
+        _ucReusedMods[mi] = 1
+    return ok
+
+dfn ucTryEmitInner(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: Int) -> Bool:
+    if len(_ucDir) == 0 or mi >= len(_ucHashes):
+        return false
+    let path = _ucDir + "/" + UC_CACHE_TAG + "-" + _ucHashes[mi] + ".velounit"
+    var tt0 = @time_ns()
+    if not file_exists(path):
+        return false
+    let u = linkReadUnit(read_file(path))
+    _ucTmRead = _ucTmRead + @time_ns() - tt0
+    if len(u.code) == 0:
+        return false
+    tt0 = @time_ns()
+    var ehead = make_array(ucMapCap(len(u.expName)), 0 - 1)
+    var enext = make_array(len(u.expName), 0 - 1)
+    var ei = 0
+    while ei < len(u.expName):
+        let h = cgNameHash(u.expName[ei]) & (len(ehead) - 1)
+        enext[ei] = ehead[h]
+        ehead[h] = ei
+        ei = ei + 1
+    var lhead = make_array(ucMapCap(len(u.litSlot)), 0 - 1)
+    var lnext = make_array(len(u.litSlot), 0 - 1)
+    var li = 0
+    while li < len(u.litSlot):
+        let h = (u.litSlot[li] * 2654435761) & (len(lhead) - 1)
+        lnext[li] = lhead[h]
+        lhead[h] = li
+        li = li + 1
+    _ucTmMap = _ucTmMap + @time_ns() - tt0
+    tt0 = @time_ns()
+    // modFn[lo..hi] is this module's reachable function list, built
+    // once by cgEmitCachedModules; scanning all of fnName here (and
+    // again below to restore fnOff) made reuse O(modules x functions).
+    var req = 0
+    var i = lo
+    while i < hi:
+        if ucExpMapFind(u, ehead, enext, g.fnName[modFn[i]]) < 0:
+            return false
+        req = req + 1
+        i = i + 1
+    if req == 0:
+        return false
+    // validate all relocations before mutating Cg
+    var hasSrcMarks = 0
+    var r = 0
+    while r < len(u.relOff):
+        let sym = u.relSym[r]
+        if sym == "#sm#":
+            hasSrcMarks = 1
+        let vs = ucPrefixInt(sym, "#ro#")
+        if vs >= 0:
+            if ucLitMapFind(u.litSlot, lhead, lnext, vs) < 0:
+                return false
+        if len(sym) > 6 and sym[0] == 35 and sym[1] == 103 and sym[2] == 108 and sym[3] == 111 and sym[4] == 98 and sym[5] == 35:
+            if cgGlobFind(g, slice(sym, 6, len(sym))) < 0:
+                return false
+        r = r + 1
+    // A unit written by a build that recorded no source marks (plain
+    // build, srcOn off) cannot serve an --emit-src build: reusing it
+    // would silently drop this module's .velosrc entries. Refuse it so
+    // the module recompiles with marks, and remember the refusal so
+    // the writer overwrites the markless unit afterwards.
+    if _ucSrcWanted != 0 and hasSrcMarks == 0:
+        push(_ucRefused, mi)
+        return false
+    _ucTmVal = _ucTmVal + @time_ns() - tt0
+    tt0 = @time_ns()
+    var newSlots = make_array(len(u.litSlot), 0)
+    li = 0
+    while li < len(u.litSlot):
+        newSlots[li] = cgLit(g, u.litText[li])
+        li = li + 1
+    let base = bcur(g.code)
+    var c = 0
+    while c < len(u.code):
+        // bbyte stores at the logical cursor cnt[0]; push would append at
+        // len(b), which is preallocated capacity (newBytesCap), leaving a
+        // zero-filled hole where the reused module code belongs.
+        bbyte(g.code, u.code[c])
+        c = c + 1
+    _ucTmCopy = _ucTmCopy + @time_ns() - tt0
+    tt0 = @time_ns()
+    // Restore fnOff from the unit's exports (names are module-mangled
+    // unique, so the hashed lookup lands on the same function the old
+    // full scan matched).
+    i = 0
+    while i < len(u.expName):
+        let fi = cgFnFind(g, u.expName[i])
+        if fi >= 0 and g.fnExt[fi] == 0:
+            g.fnOff[fi] = base + u.expOff[i]
+        i = i + 1
+    r = 0
+    while r < len(u.relOff):
+        let at = base + u.relOff[r]
+        let sym = u.relSym[r]
+        let vs = ucPrefixInt(sym, "#ro#")
+        let bs = ucPrefixInt(sym, "#bss#")
+        let isv = ucPrefixInt(sym, "#iat#")
+        let fk = ucPrefixInt(sym, "#fx#")
+        if vs >= 0:
+            let idx = ucLitMapFind(u.litSlot, lhead, lnext, vs)
+            push(g.roAt, at)
+            push(g.roSlot, newSlots[idx])
+        elif sym == "#arena#":
+            push(g.dtAt, at)
+            push(g.dtSlot, g.arenaBase)
+        elif bs >= 0:
+            push(g.dtAt, at)
+            push(g.dtSlot, bs)
+        elif isv >= 0:
+            push(g.iatAt, at)
+            push(g.iatSlot, isv)
+        elif fk >= 0:
+            push(g.fxAt, at)
+            push(g.fxK, fk)
+        elif len(sym) > 4 and sym[0] == 35 and sym[1] == 112 and sym[2] == 110 and sym[3] == 35:
+            // #pn#<line>#<path>: replay the panic-location site.
+            var pline = 0
+            var pi = 4
+            while pi < len(sym) and sym[pi] != 35:
+                pline = pline * 10 + (sym[pi] - 48)
+                pi = pi + 1
+            if pi + 1 < len(sym):
+                pnRecordLoc(g.pn, g.diag, slice(sym, pi + 1, len(sym)), at, pline)
+        elif len(sym) >= 4 and sym[0] == 35 and sym[1] == 115 and sym[2] == 109 and sym[3] == 35:
+            // #sm# sentinel (len 4) and #sm#<line>#<col>[#<path>] marks:
+            // replay only when this build writes .velosrc, so plain and
+            // --emit-map builds pay no per-mark parse for marks nobody
+            // reads (.velomap derives from fnOff, already restored).
+            if _ucSrcWanted != 0 and len(sym) > 4:
+                ucReplaySrcMark(g, mi, at, sym)
+        elif len(sym) > 6 and sym[0] == 35 and sym[1] == 103 and sym[2] == 108 and sym[3] == 111 and sym[4] == 98 and sym[5] == 35:
+            let gj = cgGlobFind(g, slice(sym, 6, len(sym)))
+            if gj >= 0:
+                push(g.dtAt, at)
+                push(g.dtSlot, g.glOff + gj * 8)
+        else:
+            let fi = cgFnFind(g, sym)
+            if fi >= 0:
+                push(g.cAt, at)
+                push(g.cFn, fi)
+        r = r + 1
+    _ucTmReloc = _ucTmReloc + @time_ns() - tt0
+    return true
+dfn cgCoreLocal(at: Int, prefixLen: Int, firstStart: Int, entry: Int) -> Int:
+    if at < firstStart:
+        return at
+    return prefixLen + (at - entry)
+
+// cgWriteCodeUnits emits one VELOUNIT2 code object per module with function
+// exports and rel32 call/data relocation records. Data/import relocations
+// use placeholder symbol names (#ro#/#bss#/#iat#) until the core data unit
+// provides those symbols.
+dfn cgWriteCodeUnits(g: Cg, dir: Str) -> Int:
+    return cgWriteModuleUnits(g, dir, make_array(0, ""), 0)
+
+dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int:
+    // Ranges and the literal index are built lazily on the first module
+    // that actually needs writing: an edit build writes one unit, and
+    // a fully reused build writes none.
+    var ranges = make_array(0, FnRange(0, 0, "", 0, 0))
+    var glHead = make_array(0, 0)
+    var glNext = make_array(0, 0)
+    var rangesReady = 0
+    var written = 0
+    var mi = 0
+    while mi < len(g.diag.paths):
+        if skipExisting == 2 and mi == 0:
+            mi = mi + 1
+            continue
+        // Skip before serializing: building the unit (scan all ranges
+        // and relocation tables per module) only to discover the file
+        // already exists made every edit-build pay O(modules x relocs).
+        // A module refused for missing source marks is the exception:
+        // it just recompiled with marks recorded, and its existing
+        // markless unit must be overwritten or every later --emit-src
+        // build refuses it again.
+        if skipExisting == 2 and mi < len(_ucReusedMods) and _ucReusedMods[mi] != 0:
+            mi = mi + 1
+            continue
+        if skipExisting == 2 and mi < len(hashes) and not ucWasRefused(mi) and file_exists(dir + "/" + UC_CACHE_TAG + "-" + hashes[mi] + ".velounit"):
+            mi = mi + 1
+            continue
+        if rangesReady == 0:
+            rangesReady = 1
+            ranges = cgFnRanges(g)
+            glHead = make_array(4096, 0 - 1)
+            glNext = make_array(len(g.roText), 0 - 1)
+            var gi = 0
+            while gi < len(g.roText):
+                let sl = g.roOff[gi]
+                let h = (sl * 2654435761) % 4096
+                glNext[gi] = glHead[h]
+                glHead[h] = gi
+                gi = gi + 1
+        var totalCode = 0
+        var tf = 0
+        while tf < len(ranges):
+            if ranges[tf].mod == mi:
+                totalCode = totalCode + (ranges[tf].end - ranges[tf].start)
+            tf = tf + 1
+        var code = make_array(totalCode, 0)
+        var cpos = 0
+        var en = make_array(0, "")
+        var eo = make_array(0, 0)
+        var roff = make_array(0, 0)
+        var rsym = make_array(0, "")
+        var lslot = make_array(0, 0)
+        var ltext = make_array(0, "")
+        var have = 0
+        var fOldS = make_array(0, 0)
+        var fOldE = make_array(0, 0)
+        var fLoc = make_array(0, 0)
+        var lhead = make_array(64, 0 - 1)
+        var lnext = make_array(0, 0)
+        var i = 0
+        while i < len(ranges):
+            let r = ranges[i]
+            if r.mod == mi:
+                have = 1
+                let localStart = cpos
+                push(en, r.name)
+                push(eo, localStart)
+                push(fOldS, r.start)
+                push(fOldE, r.end)
+                push(fLoc, localStart)
+                var p = r.start
+                while p < r.end:
+                    code[cpos] = g.code.b[p]
+                    cpos = cpos + 1
+                    p = p + 1
+            i = i + 1
+        if have != 0:
+            var c = 0
+            while c < len(g.cAt):
+                let at = g.cAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    let ti = cgFindFnRange(ranges, g.cFn[c])
+                    if ti >= 0:
+                        push(roff, fLoc[k] + (at - fOldS[k]))
+                        push(rsym, ranges[ti].name)
+                c = c + 1
+            c = 0
+            while c < len(g.roAt):
+                let at = g.roAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    let oldSlot = g.roSlot[c]
+                    let h = (oldSlot * 2654435761) & 63
+                    var seenLit = 0
+                    var li = lhead[h]
+                    while li >= 0:
+                        if lslot[li] == oldSlot:
+                            seenLit = 1
+                        li = lnext[li]
+                    if seenLit == 0:
+                        var ltextVal = ""
+                        var lh = glHead[(oldSlot * 2654435761) % 4096]
+                        while lh >= 0:
+                            if g.roOff[lh] == oldSlot:
+                                ltextVal = g.roText[lh]
+                            lh = glNext[lh]
+                        push(lslot, oldSlot)
+                        push(ltext, ltextVal)
+                        push(lnext, lhead[h])
+                        lhead[h] = len(lslot) - 1
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    push(rsym, "#ro#" + str(oldSlot))
+                c = c + 1
+            c = 0
+            while c < len(g.dtAt):
+                let at = g.dtAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    let dslot = g.dtSlot[c]
+                    if dslot == g.arenaBase:
+                        // The ELF arena-base cell reference must re-resolve
+                        // against the linked program's layout, not bake in
+                        // this unit's arena offset as a raw #bss# slot.
+                        push(rsym, "#arena#")
+                    elif dslot >= g.glOff and (dslot - g.glOff) % 8 == 0:
+                        let gj = (dslot - g.glOff) / 8
+                        if gj < len(g.glName):
+                            push(rsym, "#glob#" + g.glName[gj])
+                        else:
+                            push(rsym, "#bss#" + str(dslot))
+                    else:
+                        push(rsym, "#bss#" + str(dslot))
+                c = c + 1
+            c = 0
+            while c < len(g.iatAt):
+                let at = g.iatAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    push(rsym, "#iat#" + str(g.iatSlot[c]))
+                c = c + 1
+            c = 0
+            while c < len(g.fxAt):
+                let at = g.fxAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    push(rsym, "#fx#" + str(g.fxK[c]))
+                c = c + 1
+            // Panic-location sites inside this module ride along as
+            // #pn#<line>#<path> relocations; without them a reused
+            // module's panics lose their " at <path>:<line>" suffix.
+            // A site return address may sit exactly at a function end
+            // (call is the last instruction), so the end is inclusive;
+            // the start is exclusive, because a return address at a
+            // function start belongs to the previous function. That
+            // keeps boundary sites in exactly one module's unit.
+            c = 0
+            while c < len(g.pn.offs):
+                let at = g.pn.offs[c]
+                var k = 0 - 1
+                var fi2 = 0
+                while fi2 < len(fOldS):
+                    if at > fOldS[fi2] and at <= fOldE[fi2]:
+                        k = fi2
+                    fi2 = fi2 + 1
+                if k >= 0:
+                    let loc = g.pn.locs[c]
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    push(rsym, "#pn#" + str(loc % 1048576) + "#" + g.pn.files[loc / 1048576])
+                c = c + 1
+            // Source-map marks ride along the same way, as
+            // #sm#<line>#<col>[#<path>] relocations, but only when this
+            // build recorded them (srcOn): a plain build's unit stays
+            // markless and an --emit-src build refuses it (ucTryEmit)
+            // instead of trusting an empty mark list. The bare "#sm#"
+            // sentinel distinguishes "recorded, module has no marks"
+            // from "never recorded". Unlike panic return addresses, a
+            // mark offset belongs to the function it precedes, so the
+            // range is [start, end): a mark at a function end is the
+            // next function's (or the entry's) first mark and is
+            // stored by that owner, never twice. Generated marks
+            // (line 0, the entry cgSrcGen) sit outside every function
+            // range and are regenerated on each build.
+            if g.srcOn != 0 and len(fOldS) > 0:
+                push(roff, 0)
+                push(rsym, "#sm#")
+                c = cgSrcMarkLowerBound(g, fOldS[0])
+                while c < len(g.srcOff) and g.srcOff[c] < fOldE[len(fOldE) - 1]:
+                    let at = g.srcOff[c]
+                    let k = cgBisectStarts(fOldS, fOldE, at)
+                    if k >= 0 and g.srcLine[c] > 0:
+                        let fi2 = diagFileIdx(g.diag, g.srcLine[c])
+                        push(roff, fLoc[k] + (at - fOldS[k]))
+                        if fi2 == mi:
+                            push(rsym, "#sm#" + str(diagLineAt(g.diag, g.srcLine[c])) + "#" + str(g.srcCol[c]))
+                        else:
+                            push(rsym, "#sm#" + str(diagLineAt(g.diag, g.srcLine[c])) + "#" + str(g.srcCol[c]) + "#" + g.diag.paths[fi2])
+                    c = c + 1
+        if have != 0:
+            let unit = LinkUnit(code, en, eo, roff, rsym, make_array(0, 0), 0, 0, lslot, ltext)
+            var leaf = "mod-" + str(mi)
+            if mi < len(hashes):
+                leaf = UC_CACHE_TAG + "-" + hashes[mi]
+            let upath = dir + "/" + leaf + ".velounit"
+            if skipExisting == 0 or ucWasRefused(mi) or not file_exists(upath):
+                linkWriteUnitFile(unit, upath)
+                written = written + 1
+        mi = mi + 1
+    if skipExisting == 2:
+        return written
+    if rangesReady == 0:
+        ranges = cgFnRanges(g)
+    // core runtime/entry unit: pre-function runtime, entry + post-entry helpers,
+    // plus .rdata literals, .bss globals and .idata/import slots.
+    var firstStart = bcur(g.code)
+    if len(ranges) > 0:
+        firstStart = ranges[0].start
+    var prefixLen = firstStart
+    var ccode = make_array(0, 0)
+    var q = 0
+    while q < firstStart:
+        push(ccode, g.code.b[q])
+        q = q + 1
+    q = g.entry
+    while q < bcur(g.code):
+        push(ccode, g.code.b[q])
+        q = q + 1
+    var cen = make_array(0, "")
+    var ceo = make_array(0, 0)
+    push(cen, "__entry")
+    push(ceo, prefixLen)
+    // export #fx#<kind> helpers living in the core tail so module units can
+    // resolve fixup relocations through the normal linker symbol lookup.
+    var fxi = 0
+    while fxi < len(g.fxAt):
+        let target = cgCallTarget(g, g.fxAt[fxi])
+        if target < firstStart or target >= g.entry:
+            let nm = "#fx#" + str(g.fxK[fxi])
+            var dup = 0
+            var di = 0
+            while di < len(cen):
+                if cen[di] == nm:
+                    dup = 1
+                di = di + 1
+            if dup == 0:
+                push(cen, nm)
+                push(ceo, cgCoreLocal(target, prefixLen, firstStart, g.entry))
+        fxi = fxi + 1
+    var croff = make_array(0, 0)
+    var crsym = make_array(0, "")
+    var cc = 0
+    while cc < len(g.cAt):
+        let at = g.cAt[cc]
+        if cgBisectRanges(ranges, at) < 0 and (at < firstStart or at >= g.entry):
+            let ti = cgFindFnRange(ranges, g.cFn[cc])
+            if ti >= 0:
+                push(croff, cgCoreLocal(at, prefixLen, firstStart, g.entry))
+                push(crsym, ranges[ti].name)
+        cc = cc + 1
+    cc = 0
+    while cc < len(g.roAt):
+        let at = g.roAt[cc]
+        if cgBisectRanges(ranges, at) < 0 and (at < firstStart or at >= g.entry):
+            push(croff, cgCoreLocal(at, prefixLen, firstStart, g.entry))
+            push(crsym, "#ro#" + str(g.roSlot[cc]))
+        cc = cc + 1
+    cc = 0
+    while cc < len(g.dtAt):
+        let at = g.dtAt[cc]
+        if cgBisectRanges(ranges, at) < 0 and (at < firstStart or at >= g.entry):
+            push(croff, cgCoreLocal(at, prefixLen, firstStart, g.entry))
+            push(crsym, "#bss#" + str(g.dtSlot[cc]))
+        cc = cc + 1
+    cc = 0
+    while cc < len(g.iatAt):
+        let at = g.iatAt[cc]
+        if cgBisectRanges(ranges, at) < 0 and (at < firstStart or at >= g.entry):
+            push(croff, cgCoreLocal(at, prefixLen, firstStart, g.entry))
+            push(crsym, "#iat#" + str(g.iatSlot[cc]))
+        cc = cc + 1
+    cc = 0
+    while cc < len(g.fxAt):
+        let at = g.fxAt[cc]
+        if cgBisectRanges(ranges, at) < 0 and (at < firstStart or at >= g.entry):
+            push(croff, cgCoreLocal(at, prefixLen, firstStart, g.entry))
+            push(crsym, "#fx#" + str(g.fxK[cc]))
+        cc = cc + 1
+    var rb = make_array(0, 0)
+    var ri = 0
+    while ri < bcur(g.ro):
+        push(rb, g.ro.b[ri])
+        ri = ri + 1
+    let core = LinkUnit(ccode, cen, ceo, croff, crsym, rb, BSS_SIZE, IDATA_SIZE, make_array(0, 0), make_array(0, ""))
+    let cpath = dir + "/core.velounit"
+    if skipExisting == 0 or not file_exists(cpath):
+        linkWriteUnitFile(core, cpath)
+    return written
+
+
+
+
+
+

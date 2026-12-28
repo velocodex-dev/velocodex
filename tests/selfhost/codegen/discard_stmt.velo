@@ -1,0 +1,7 @@
+dfn g() -> Str:
+    return "x"
+
+discard g()
+discard 5
+discard println(1)
+println(2)

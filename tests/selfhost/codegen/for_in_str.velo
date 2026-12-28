@@ -1,0 +1,20 @@
+// for-in over a Str yields Int bytes; the loop variable is a plain Int.
+var sum = 0
+for c in "abc":
+    println(c)
+    sum = sum + c
+println(sum)
+var empty = 0
+for c in "":
+    empty = empty + 1
+println(empty)
+var s = "hi"
+for c in s:
+    print(c)
+println("")
+// nested: iterate a string inside an array loop
+var words: [Str] = ["ab", "cd"]
+for w in words:
+    for c in w:
+        print(c)
+println("")

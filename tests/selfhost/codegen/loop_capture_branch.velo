@@ -1,0 +1,25 @@
+// Regression: same branch-flag loss in the loop checkpoint walker.
+// The conditional rebind inside the if-branch erased v's fresh flag,
+// the loop was checkpointed, and each iteration's restore handed
+// v's block to the next allocation (arr elements corrupted silently).
+dfn drive(outer: [Str]) -> Int:
+    var i = 0
+    while i < 3:
+        var v = "fresh-" + str(i)
+        if i > 100:
+            v = outer[0]
+        push(outer, v)
+        i = i + 1
+    return len(outer)
+
+var arr = make_array(0, "")
+println(drive(arr))
+println(arr[0])
+println(arr[2])
+var churn = ""
+var i = 0
+while i < 200000:
+    churn = "churn-churn-churn-" + str(i)
+    i = i + 1
+println(arr[0])
+println(arr[2])

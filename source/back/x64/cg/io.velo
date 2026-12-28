@@ -1,0 +1,93 @@
+// Velocodex self-host: call sites for file I/O helpers. The argument setup and
+// expression evaluation stay in cg/expr.velo; this module only owns the fixup
+// kind so the expression emitter does not need another runtime import.
+
+import "state.velo"
+
+// cgWriteFileCall records a .write_file call. rcx carries the path payload and
+// rdx the content payload; the helper exits 70 on failure.
+dfn cgWriteFileCall(g: Cg) -> Unit:
+    cgFix(g, 15)
+
+// cgReadFileCall records a .read_file call. rax carries the path payload and
+// the helper returns the managed content payload in rax, or exits 70.
+dfn cgReadFileCall(g: Cg) -> Unit:
+    cgFix(g, 16)
+
+// cgFileExistsCall records a .file_exists call. rax carries the path payload
+// and the helper returns 1 or 0 in rax.
+dfn cgFileExistsCall(g: Cg) -> Unit:
+    cgFix(g, 18)
+
+// cgRunWaitCall records a .run_wait call; rax carries the command line and the
+// helper returns the child exit code, or -1 when it cannot start.
+dfn cgRunWaitCall(g: Cg) -> Unit:
+    cgFix(g, 19)
+
+// cgRemoveFileCall records a .remove_file call; rax carries the path and the
+// helper returns Bool.
+dfn cgRemoveFileCall(g: Cg) -> Unit:
+    cgFix(g, 20)
+
+// cgArgsCall records an args() call. The helper returns a managed [Str] handle.
+dfn cgArgsCall(g: Cg) -> Unit:
+    cgFix(g, 17)
+
+// cgFdWriteCall records a @write call. rcx carries the standard handle
+// selector, rdx the buffer, r8 the byte count; rax gets the count or -1.
+dfn cgFdWriteCall(g: Cg) -> Unit:
+    cgFix(g, 26)
+
+// cgFdReadCall records a @read call with the same ABI as cgFdWriteCall.
+dfn cgFdReadCall(g: Cg) -> Unit:
+    cgFix(g, 27)
+
+// cgFdWriteHandleCall records a @write on an @open handle: rcx already
+// carries the Win32 handle, so the helper skips GetStdHandle.
+dfn cgFdWriteHandleCall(g: Cg) -> Unit:
+    cgFix(g, 28)
+
+// cgFdReadHandleCall records a @read on an @open handle (kind 29).
+dfn cgFdReadHandleCall(g: Cg) -> Unit:
+    cgFix(g, 29)
+
+// cgListDirCall records a .list_dir call. rax carries the search pattern
+// (a directory path plus a wildcard, e.g. "dir\\*") and the helper returns
+// a managed [Str] handle with one entry per match (dot entries excluded).
+dfn cgListDirCall(g: Cg) -> Unit:
+    cgFix(g, 55)
+
+// cgCwdCall records a .cwd call: no arguments, returns the current working
+// directory as a managed Str handle.
+dfn cgCwdCall(g: Cg) -> Unit:
+    cgFix(g, 56)
+
+// cgExeCall records an @exe_path call: the path of the running image.
+dfn cgExeCall(g: Cg) -> Unit:
+    cgFix(g, 71)
+
+// cgEnvCall records a .env call. rax carries the variable name (managed Str)
+// and the helper returns the value as a managed Str ("" when unset).
+dfn cgEnvCall(g: Cg) -> Unit:
+    cgFix(g, 57)
+
+// cgPipeCall records a @pipe call: it returns a managed [Int] holding
+// [readFd, writeFd] registered in the fd table.
+dfn cgPipeCall(g: Cg) -> Unit:
+    cgFix(g, 58)
+
+// cgSpawnCall records an @spawn call. rcx carries the command line (Str),
+// rdx the stdin fd, r8 the stdout fd; rax gets the process handle (-1 on
+// failure).
+dfn cgSpawnCall(g: Cg) -> Unit:
+    cgFix(g, 59)
+
+// cgWaitCall records an @wait call: rcx carries the process handle from
+// @spawn and rax gets the exit code.
+dfn cgWaitCall(g: Cg) -> Unit:
+    cgFix(g, 70)
+
+// cgRenameFileCall records a .rename_file call. rcx carries the source path
+// payload and rdx the destination path payload; the helper returns Bool.
+dfn cgRenameFileCall(g: Cg) -> Unit:
+    cgFix(g, 75)

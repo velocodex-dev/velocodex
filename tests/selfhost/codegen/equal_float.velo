@@ -1,0 +1,6 @@
+println(equal(1.5, 1.5))
+println(equal(1.5, 2.5))
+var z = 0.0
+var n = z / z
+println(equal(n, n))
+println(equal(-0.0, 0.0))

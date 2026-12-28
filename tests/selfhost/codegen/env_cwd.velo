@@ -1,0 +1,3 @@
+println(cwd() != "")
+println(env("VELOCODEX_DEFINITELY_UNSET_VAR_XYZ") == "")
+println(env("VELOCODEX_DEFINITELY_UNSET_VAR_XYZ"))

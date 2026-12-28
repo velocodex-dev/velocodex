@@ -1,0 +1,6 @@
+// An end past the length is a bounds failure, not a short string: the slice
+// helper traps before it allocates, so the process exits 70 and prints nothing.
+
+let text = "abc"
+println(slice(text, 0, 4))
+exit(0)

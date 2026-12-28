@@ -1,0 +1,11 @@
+let x = 10
+let y: Float = 1.5
+var n: Int = 0
+let (a, b) = pair()
+let s = "tab\tnewline\nquote\"end"
+let f = f"value={x + 1} {{literal}}"
+let arr = [1, 2, 3]
+let empty: [Int] = []
+let t = (a, b, x)
+let bits = (1 << 3) | (7 & 2) ^ 4
+let ok = not false and true or false

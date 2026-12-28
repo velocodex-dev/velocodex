@@ -1,0 +1,5 @@
+// Ordered comparison still requires matching operand types: a Str compared
+// with an Int must be rejected by the checker before codegen sees it.
+if "a" < 1:
+    println("mixed")
+exit(0)

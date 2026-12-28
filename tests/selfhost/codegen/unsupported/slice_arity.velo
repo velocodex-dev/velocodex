@@ -1,0 +1,5 @@
+// slice takes exactly three arguments; a two-argument call fails closed with a
+// diagnostic instead of an image.
+
+let text = "abc"
+println(slice(text, 1))

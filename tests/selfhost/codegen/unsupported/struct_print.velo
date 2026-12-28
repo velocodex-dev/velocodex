@@ -1,0 +1,7 @@
+// Struct values have no printer yet, so printing one fails closed in codegen
+// instead of emitting garbage bytes.
+
+struct P:
+    x: Int
+
+println(P(1))

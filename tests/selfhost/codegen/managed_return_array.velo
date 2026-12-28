@@ -1,0 +1,15 @@
+// Regression: returning a composite [Str] copies its data and handle through
+// the heap allocator. On ARM64 compaction must take the lazy-mprotect path
+// (rtBump) instead of bumping heapIdx directly into an uncommitted page.
+dfn make_lines(n: Int) -> [Str]:
+    var out = make_array(0, "")
+    var i = 0
+    while i < n:
+        push(out, str(i))
+        i = i + 1
+    return out
+
+let lines = make_lines(1000)
+println(len(lines))
+println(lines[0])
+println(lines[999])

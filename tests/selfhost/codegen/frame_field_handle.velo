@@ -1,0 +1,50 @@
+// Per-field handle provenance (fh): a param scalar in Tok.base/Tok.src
+// must not poison the sibling array field Tok.tv. fill/fill2 are
+// frame-reclaimable (seed agrees); fillParam pushes through a
+// parameter field and stays retained, caller data intact under churn.
+struct Tok:
+    src: Str
+    base: Int
+    tv: [Str]
+
+dfn fill(n: Int) -> Int:
+    var t = Tok("x", n, make_array(0, ""))
+    var i = 0
+    while i < n:
+        push(t.tv, "v-" + str(i))
+        i = i + 1
+    return len(t.tv)
+
+dfn fill2(s: Str) -> Int:
+    var t = Tok("x", 0, make_array(0, ""))
+    t.src = s
+    push(t.tv, "fresh-" + str(3))
+    push(t.tv, t.src)
+    return len(t.tv)
+
+dfn fillParam(t: Tok) -> Int:
+    push(t.tv, "v-" + str(3))
+    return len(t.tv)
+
+var total = 0
+var i = 0
+while i < 20000:
+    total = total + fill(40)
+    i = i + 1
+println(total)
+var arr = make_array(0, "")
+push(arr, "keep-" + str(9))
+var tk = Tok("s", 0, make_array(0, ""))
+println(fillParam(tk))
+var j = 0
+while j < 20000:
+    total = total + fill2("p")
+    j = j + 1
+var churn = ""
+var k = 0
+while k < 200000:
+    churn = "churn-churn-churn-" + str(k)
+    k = k + 1
+println(arr[0])
+println(tk.tv[0])
+println(total + fill(5))

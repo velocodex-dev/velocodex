@@ -1,0 +1,27 @@
+// Velocodex self-host: backend-facing type predicates.
+//
+// The canonical spelling lives in core/types.velo; this module adds the one
+// predicate that needs backend tables (Structs) so x64 and ARM64 share it.
+
+import "../../core/str.velo"
+import "../../core/types.velo"
+import "tables.velo"
+
+dfn tyIsArr(t: Str) -> Bool:
+    return isArr(t)
+
+dfn tyElem(t: Str) -> Str:
+    return elemOf(t)
+
+dfn tyManaged(t: Str, st: Structs) -> Bool:
+    if t == "Str":
+        return true
+    if isTuple(t):
+        return true
+    if isArr(t):
+        return true
+    if isFnTy(t):
+        return true
+    if stIsStruct(st, t):
+        return true
+    return false

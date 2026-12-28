@@ -1,0 +1,2 @@
+dfn f() Int:
+    return 1

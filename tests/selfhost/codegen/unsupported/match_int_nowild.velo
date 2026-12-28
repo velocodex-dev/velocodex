@@ -1,0 +1,4 @@
+let n = 3
+match n:
+    case 1:
+        println("one")

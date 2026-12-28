@@ -1,0 +1,9 @@
+// A helper that only reads its argument must not block the loop checkpoint.
+dfn peek(a: [Int]) -> Int:
+    return len(a)
+var i = 0
+while i < 3:
+    let p = [i]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))) + " n " + str(peek(p)))
+    i = i + 1

@@ -1,0 +1,7 @@
+var s = "ab" + str(12) + "!"
+println(s)
+println(str(true) + "/" + str(-5) + "/" + str(0))
+println("x" + "y" + "z")
+var n = 42
+println("n=" + str(n))
+println(str(false))

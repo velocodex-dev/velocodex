@@ -1,0 +1,17 @@
+// Regression: a match payload binding is scoped to its own case. Before the
+// fix the checker kept the first case's binding alive, so case B saw `v` as Int
+// (the type from case A) and len(v) was rejected even though v is a Str.
+enum E:
+    A(Int)
+    B(Str)
+
+dfn show(e: E) -> Unit:
+    match e:
+        case E.A(v):
+            println(str(v + 1))
+        case E.B(v):
+            println(str(len(v)))
+    return
+
+show(E.A(7))
+show(E.B("teks"))

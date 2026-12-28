@@ -1,0 +1,4 @@
+// @alloc/@free need no [unlock-memory-partial] block and no unlock directive.
+var p = @alloc(8)
+@free(p)
+println("ok")

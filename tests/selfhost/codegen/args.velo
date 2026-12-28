@@ -1,0 +1,2 @@
+let av = args()
+println(len(av))

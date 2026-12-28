@@ -1,0 +1,73 @@
+// Velocodex self-host: wasm32 binary primitives - LEB128, names, vectors,
+// sections, and buffer append.
+
+dfn uleb(v: Int, out: [Int]) -> Unit:
+    var x = v
+    while true:
+        var b = x & 127
+        x = x >> 7
+        if x == 0:
+            push(out, b)
+            return
+        push(out, b | 128)
+
+dfn sleb(v: Int, out: [Int]) -> Unit:
+    var x = v
+    var more = true
+    while more:
+        var b = x & 127
+        x = x >> 7
+        if (x == 0 and (b & 64) == 0) or (x == 0 - 1 and (b & 64) != 0):
+            more = false
+        else:
+            b = b | 128
+        push(out, b)
+
+dfn wname(s: Str, out: [Int]) -> Unit:
+    uleb(len(s), out)
+    var i = 0
+    while i < len(s):
+        push(out, s[i])
+        i = i + 1
+
+dfn wvec(n: Int, out: [Int]) -> Unit:
+    uleb(n, out)
+
+dfn wsection(id: Int, body: [Int], out: [Int]) -> Unit:
+    push(out, id)
+    uleb(len(body), out)
+    append(out, body)
+
+// append bulk-copies src onto dst sixteen elements per iteration (the
+// wasm module writer appends whole code/data sections this way); push
+// order is unchanged, so the emitted module is byte-identical. The
+// length is snapshotted once: callers never append an array onto
+// itself, and the snapshot keeps that case terminating instead of
+// chasing a growing len(src).
+dfn append(dst: [Int], src: [Int]) -> Unit:
+    var n = len(src)
+    var i = 0
+    var n16 = n & (0 - 16)
+    while i < n16:
+        push(dst, src[i])
+        push(dst, src[i + 1])
+        push(dst, src[i + 2])
+        push(dst, src[i + 3])
+        push(dst, src[i + 4])
+        push(dst, src[i + 5])
+        push(dst, src[i + 6])
+        push(dst, src[i + 7])
+        push(dst, src[i + 8])
+        push(dst, src[i + 9])
+        push(dst, src[i + 10])
+        push(dst, src[i + 11])
+        push(dst, src[i + 12])
+        push(dst, src[i + 13])
+        push(dst, src[i + 14])
+        push(dst, src[i + 15])
+        i = i + 16
+    while i < n:
+        push(dst, src[i])
+        i = i + 1
+
+// ---- string pool -----------------------------------------------------------

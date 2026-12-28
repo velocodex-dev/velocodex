@@ -1,0 +1,85 @@
+// Velocodex self-host: AST node tags for the flat arena.
+
+const N_BLOCK = 1
+
+const N_FLOAT = 60
+
+const N_LET = 2
+
+const N_VAR = 3
+
+const N_ASSIGN = 4
+
+const N_IF = 5
+
+const N_WHILE = 6
+
+const N_RETURN = 7
+
+const N_BREAK = 8
+
+const N_CONTINUE = 9
+
+const N_EXPR = 10
+
+const N_BIN = 11
+
+const N_UNARY = 12
+
+const N_CALL = 13
+
+const N_INDEX = 14
+
+const N_FIELD = 15
+
+const N_ID = 16
+
+const N_INT = 17
+
+const N_STR = 18
+
+const N_BOOL = 19
+
+const N_FN = 20
+
+const N_STRUCT = 21
+
+const N_FIELD_DECL = 22
+
+const N_PARAM = 23
+
+const N_CONST = 24
+
+const N_ARRAY = 25
+
+const N_AEL = 26
+
+const N_FOR = 27
+
+const N_ENUM = 28
+
+const N_MATCH = 29
+
+const N_CASE = 30
+
+const PAT_NAME = 31
+
+const PAT_LIT = 32
+
+const PAT_QUAL = 33
+
+const PAT_RANGE = 34
+
+const N_TUPLE = 35
+
+const N_REGION = 36
+
+const N_MANUAL = 37
+
+const N_CLEANUP = 38
+
+const N_INTRINSIC = 39
+
+const N_DISCARD = 40
+
+const N_EXTERN = 41

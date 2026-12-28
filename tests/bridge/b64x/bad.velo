@@ -1,0 +1,3 @@
+import "b64x.velo"
+println(decode("!!!not-base64!!!"))
+println("unreachable")

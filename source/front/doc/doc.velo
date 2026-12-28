@@ -1,0 +1,517 @@
+// Velocodex self-host: documentation generation behind `velocodex doc`.
+//
+// Renders one Markdown document per source file: every top-level fn,
+// struct, enum and const of the file itself (imported modules are not
+// documented), with its signature, and the `//` comment block directly
+// above the declaration as its documentation text. A comment block at
+// the very top of the file becomes the module introduction. Generation
+// needs only a successful lex+parse (type errors do not block docs).
+
+import "../../core/diag.velo"
+import "../../core/str.velo"
+import "../ast/tags.velo"
+import "../ast/arena.velo"
+import "../lex/scan.velo"
+import "../tokens.velo"
+import "../parse/cursor.velo"
+import "../parse/program.velo"
+
+dfn docLineText(text: Str, ln1: Int) -> Str:
+    var cur = 1
+    var start = 0
+    var i = 0
+    while i < len(text):
+        if text[i] == 10:
+            if cur == ln1:
+                return slice(text, start, i)
+            cur = cur + 1
+            start = i + 1
+        i = i + 1
+    if cur == ln1:
+        return slice(text, start, len(text))
+    return ""
+
+// docCommentAt returns the // block immediately above 1-based line ln1
+// (adjacent lines only), with comment markers stripped. "" when none.
+dfn docCommentAt(src: Str, ln1: Int) -> Str:
+    var out = ""
+    var ln = ln1 - 1
+    while ln >= 1:
+        var line = docLineText(src, ln)
+        var t = line
+        var sp = 0
+        while sp < len(t) and (t[sp] == 32 or t[sp] == 9):
+            sp = sp + 1
+        t = slice(t, sp, len(t))
+        if len(t) < 2 or slice(t, 0, 2) != "//":
+            return out
+        var body = slice(t, 2, len(t))
+        if len(body) > 0 and slice(body, 0, 1) == "/":
+            body = slice(body, 1, len(body))
+        if len(body) > 0 and slice(body, 0, 1) == " ":
+            body = slice(body, 1, len(body))
+        if out == "":
+            out = body
+        else:
+            out = body + "\n" + out
+        ln = ln - 1
+    return out
+
+// docTopComment returns the contiguous // run starting at line 1 and the
+// 1-based line it ends on (0 when the file does not start with a
+// comment). The end line is returned in `ends` (single-element array).
+dfn docTopComment(src: Str, ends: [Int]) -> Str:
+    var out = ""
+    var ln = 1
+    while true:
+        var line = docLineText(src, ln)
+        var t = line
+        var sp = 0
+        while sp < len(t) and (t[sp] == 32 or t[sp] == 9):
+            sp = sp + 1
+        t = slice(t, sp, len(t))
+        if len(t) < 2 or slice(t, 0, 2) != "//":
+            ends[0] = ln - 1
+            return out
+        var body = slice(t, 2, len(t))
+        if len(body) > 0 and slice(body, 0, 1) == "/":
+            body = slice(body, 1, len(body))
+        if len(body) > 0 and slice(body, 0, 1) == " ":
+            body = slice(body, 1, len(body))
+        if out != "":
+            out = out + "\n"
+        out = out + body
+        ln = ln + 1
+    return out
+
+dfn docRetType(nt: Str) -> Str:
+    if nt == "":
+        return "Unit"
+    return nt
+
+dfn docFnSection(p: Parse, src: Str, id: Int, doc: Str) -> Str:
+    var name = p.ast.nx[id - 1]
+    var pre = "dfn "
+    if (p.ast.ncol[id - 1] & 4294967296) != 0:
+        pre = "pub " + pre
+    var sig = pre + name + "("
+    var params = ""
+    var first = true
+    var pp = p.ast.na[id - 1]
+    while pp != 0:
+        var one = p.ast.nx[pp - 1] + ": " + p.ast.nt[pp - 1]
+        if not first:
+            sig = sig + ", "
+            params = params + "\n"
+        first = false
+        sig = sig + one
+        params = params + "- `" + one + "`"
+        pp = p.ast.nn[pp - 1]
+    sig = sig + ") -> " + docRetType(p.ast.nt[id - 1])
+    var out = "## " + name + "\n\n```velo\n" + sig + "\n```\n"
+    if doc != "":
+        out = out + "\n" + doc + "\n"
+    if params != "":
+        out = out + "\nParameters:\n\n" + params + "\n"
+    return out
+
+dfn docStructSection(p: Parse, src: Str, id: Int, doc: Str) -> Str:
+    var name = p.ast.nx[id - 1]
+    var pre = "struct "
+    if (p.ast.ncol[id - 1] & 4294967296) != 0:
+        pre = "pub " + pre
+    var out = "## " + name + "\n\n```velo\n" + pre + name + "\n"
+    var fields = ""
+    var f = p.ast.na[id - 1]
+    while f != 0:
+        var one = p.ast.nx[f - 1] + ": " + p.ast.nt[f - 1]
+        out = out + "    " + one + "\n"
+        if fields != "":
+            fields = fields + "\n"
+        fields = fields + "- `" + one + "`"
+        f = p.ast.nn[f - 1]
+    out = out + "```\n"
+    if doc != "":
+        out = out + "\n" + doc + "\n"
+    if fields != "":
+        out = out + "\nFields:\n\n" + fields + "\n"
+    return out
+
+dfn docEnumSection(p: Parse, src: Str, id: Int, doc: Str) -> Str:
+    var name = p.ast.nx[id - 1]
+    var pre = "enum "
+    if (p.ast.ncol[id - 1] & 4294967296) != 0:
+        pre = "pub " + pre
+    var out = "## " + name + "\n\n```velo\n" + pre + name + "\n"
+    var vars = ""
+    var v = p.ast.na[id - 1]
+    while v != 0:
+        var one = p.ast.nx[v - 1]
+        if p.ast.nt[v - 1] != "":
+            one = one + "(" + p.ast.nt[v - 1] + ")"
+        out = out + "    " + one + "\n"
+        if vars != "":
+            vars = vars + "\n"
+        vars = vars + "- `" + one + "`"
+        v = p.ast.nn[v - 1]
+    out = out + "```\n"
+    if doc != "":
+        out = out + "\n" + doc + "\n"
+    if vars != "":
+        out = out + "\nVariants:\n\n" + vars + "\n"
+    return out
+
+dfn docConstSection(p: Parse, src: Str, id: Int, doc: Str) -> Str:
+    var name = p.ast.nx[id - 1]
+    var sig = "const " + name
+    if (p.ast.ncol[id - 1] & 4294967296) != 0:
+        sig = "pub " + sig
+    if p.ast.nd[id - 1] == T_INT:
+        sig = sig + ": Int = " + str(p.ast.nb[id - 1])
+    else:
+        sig = sig + ": Str"
+    var out = "## " + name + "\n\n```velo\n" + sig + "\n```\n"
+    if doc != "":
+        out = out + "\n" + doc + "\n"
+    return out
+
+dfn docStem(path: Str) -> Str:
+    var base = path
+    var i = len(path) - 1
+    while i >= 0:
+        if path[i] == 47 or path[i] == 92:
+            base = slice(path, i + 1, len(path))
+            i = 0 - 1
+        else:
+            i = i - 1
+    if len(base) > 5 and slice(base, len(base) - 5, len(base)) == ".velo":
+        base = slice(base, 0, len(base) - 5)
+    return base
+
+// docRender builds the Markdown for one already-parsed file. Only items
+// owned by the first (main) module are documented. The contiguous
+// comment run at the top of the file becomes the module introduction;
+// when it runs directly into the first declaration it is shown once
+// (as the introduction) and not repeated as that declaration's doc.
+dfn docRender(path: Str, src: Str, p: Parse) -> Str:
+    var out = "# " + docStem(path) + "\n"
+    var ends: [Int] = make_array(0, 0)
+    push(ends, 0)
+    var intro = docTopComment(src, ends)
+    if intro != "":
+        out = out + "\n" + intro + "\n"
+    var firstId = docFirstDeclId(p)
+    var sections = ""
+    var it = p.ast.ihead
+    while it != 0:
+        var tag = p.ast.ntag[it - 1]
+        var mine = diagFileIdx(p.diag, p.ast.nl[it - 1]) == 0
+        var isDecl = tag == N_FN or tag == N_STRUCT or tag == N_ENUM or tag == N_CONST
+        if mine and isDecl:
+            var dln = diagLineAt(p.diag, p.ast.nl[it - 1])
+            var doc = docCommentAt(src, dln)
+            if it == firstId and ends[0] >= dln - 1:
+                doc = ""
+            if tag == N_FN:
+                sections = sections + "\n" + docFnSection(p, src, it, doc) + "\n"
+            if tag == N_STRUCT:
+                sections = sections + "\n" + docStructSection(p, src, it, doc) + "\n"
+            if tag == N_ENUM:
+                sections = sections + "\n" + docEnumSection(p, src, it, doc) + "\n"
+            if tag == N_CONST:
+                sections = sections + "\n" + docConstSection(p, src, it, doc) + "\n"
+        it = p.ast.nn[it - 1]
+    return out + sections
+
+dfn docFirstDeclId(p: Parse) -> Int:
+    var best = 0
+    var bestId = 0
+    var it = p.ast.ihead
+    while it != 0:
+        var tag = p.ast.ntag[it - 1]
+        if diagFileIdx(p.diag, p.ast.nl[it - 1]) == 0 and (tag == N_FN or tag == N_STRUCT or tag == N_ENUM or tag == N_CONST or tag == N_LET or tag == N_VAR):
+            var ln = diagLineAt(p.diag, p.ast.nl[it - 1])
+            if best == 0 or ln < best:
+                best = ln
+                bestId = it
+        it = p.ast.nn[it - 1]
+    return bestId
+
+// --- combined documents (directory and project modes) ---------------------
+// Directory enumeration: on Windows docListDir shells out to `dir /b /s`
+// and reads the listing from a temporary file; on Linux/ARM64 docWalkNative
+// memakai syscall getdents64 langsung (lihat di bawah).
+
+dfn docRenderFile(path: Str) -> Str:
+    var src = read_file(path)
+    let d = newDiag()
+    d.path = path
+    let lx = lex(src, d, 0)
+    if d.failed != 0:
+        die(d)
+    let p = newParse(lx, d, path)
+    parse(p)
+    if d.failed != 0:
+        die(d)
+    return docRender(path, src, p)
+
+dfn docSlug(t: Str) -> Str:
+    var out = ""
+    var lo = "abcdefghijklmnopqrstuvwxyz"
+    var i = 0
+    while i < len(t):
+        var c = t[i]
+        if c >= 65 and c <= 90:
+            out = out + slice(lo, c - 65, c - 64)
+        else:
+            if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 95:
+                out = out + slice(t, i, i + 1)
+            else:
+                if c == 32 or c == 47 or c == 92:
+                    out = out + "-"
+        i = i + 1
+    return out
+
+dfn docStripTrail(s: Str) -> Str:
+    var e = len(s)
+    while e > 1 and (s[e - 1] == 47 or s[e - 1] == 92):
+        e = e - 1
+    return slice(s, 0, e)
+
+dfn docFwd(s: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(s):
+        if s[i] == 92:
+            out = out + "/"
+        else:
+            out = out + slice(s, i, i + 1)
+        i = i + 1
+    return out
+
+dfn docEqPrefixCI(a: Str, b: Str) -> Bool:
+    if len(a) < len(b):
+        return false
+    var i = 0
+    while i < len(b):
+        var ca = a[i]
+        var cb = b[i]
+        if ca >= 65 and ca <= 90:
+            ca = ca + 32
+        if cb >= 65 and cb <= 90:
+            cb = cb + 32
+        if ca != cb:
+            return false
+        i = i + 1
+    return true
+
+// docStripRoot returns path relative to root when it sits under root,
+// else the path unchanged. Both sides are separator-normalised first:
+// `dir` output and loader paths mix '/' and '\\' freely on Windows,
+// and `dir /s` also absolutises its results, so a relative root is
+// matched as a path suffix when it is not a literal prefix.
+dfn docStripRoot(root0: Str, path0: Str) -> Str:
+    var root = docFwd(docStripTrail(root0))
+    var path = docFwd(path0)
+    if root == ".":
+        if len(path) > 2 and slice(path, 0, 2) == "./":
+            return slice(path, 2, len(path))
+        return path
+    if len(path) > len(root) and docEqPrefixCI(path, root):
+        var sep = path[len(root)]
+        if sep == 47:
+            return slice(path, len(root) + 1, len(path))
+    var needle = "/" + root + "/"
+    var i = 0
+    while i + len(needle) <= len(path):
+        if slice(path, i, i + len(needle)) == needle:
+            return slice(path, i + len(needle), len(path))
+        i = i + 1
+    return path
+
+dfn docTitle(root: Str, path: Str) -> Str:
+    var rel = docStripRoot(root, path)
+    if rel == path:
+        return docStem(path)
+    if len(rel) > 5 and slice(rel, len(rel) - 5, len(rel)) == ".velo":
+        rel = slice(rel, 0, len(rel) - 5)
+    var out = ""
+    var i = 0
+    while i < len(rel):
+        if rel[i] == 92:
+            out = out + "/"
+        else:
+            out = out + slice(rel, i, i + 1)
+        i = i + 1
+    if len(out) > 2 and slice(out, 0, 2) == "./":
+        out = slice(out, 2, len(out))
+    return out
+
+dfn docSortFiles(files: [Str]) -> Unit:
+    var i = 1
+    while i < len(files):
+        var j = i
+        while j > 0 and files[j] < files[j - 1]:
+            var tmp = files[j]
+            files[j] = files[j - 1]
+            files[j - 1] = tmp
+            j = j - 1
+        i = i + 1
+
+// docWalkNative enumerates .velo files under dir recursively through
+// getdents64 (x86-64 nr 217, aarch64 nr 61), the ELF-host counterpart of
+// the cmd.exe `dir` shell-out below. Directory records are
+// {u64 ino, u64 off, u16 reclen, u8 type, char name[]} (type 4 = dir,
+// 8 = regular file); entries with an accepted .velo suffix are pushed
+// as full paths. Unreadable directories simply contribute nothing.
+dfn docWalkNative(dir: Str, out: [Str]) -> Unit:
+    var names: [Str] = make_array(0, "")
+    var kinds: [Int] = make_array(0, 0)
+    [unlock-memory-partial]:
+        // Raw openat on a NUL-terminated copy of dir (a bump Str payload
+        // can be followed by the next allocation's header byte). @open
+        // would return a handle-table slot (+3 on x64), not the kernel
+        // fd that getdents needs, so the walk stays on raw syscalls.
+        var db = @pbits(@alloc(len(dir) + 8))
+        var di = 0
+        var dp = @pbits(@str_ptr(dir))
+        while di < len(dir):
+            @store_u8(@pfrombits(db + di), @load_u8(@pfrombits(dp + di)))
+            di = di + 1
+        @store_u8(@pfrombits(db + len(dir)), 0)
+        var nrOpen = 257
+        var nrClose = 3
+        if hostIsArm64() != 0:
+            nrOpen = 56
+            nrClose = 57
+        var fd = @syscall(nrOpen, 0 - 100, db, 0, 0, 0, 0)
+        if fd >= 0:
+            var bp = @pbits(@alloc(8192))
+            var done = false
+            while not done:
+                var n = 0
+                if hostIsArm64() != 0:
+                    n = @syscall(61, fd, bp, 8192, 0, 0, 0)
+                else:
+                    n = @syscall(217, fd, bp, 8192, 0, 0, 0)
+                if n <= 0:
+                    done = true
+                else:
+                    var off = 0
+                    while off < n:
+                        var reclen = @load_u8(@pfrombits(bp + off + 16)) + @load_u8(@pfrombits(bp + off + 17)) * 256
+                        if reclen <= 0:
+                            off = n
+                        else:
+                            var dtype = @load_u8(@pfrombits(bp + off + 18))
+                            var bytes: [Int] = make_array(0, 0)
+                            var p = off + 19
+                            while @load_u8(@pfrombits(bp + p)) != 0:
+                                push(bytes, @load_u8(@pfrombits(bp + p)))
+                                p = p + 1
+                            push(names, str_from_bytes(bytes))
+                            push(kinds, dtype)
+                            off = off + reclen
+            fd = @syscall(nrClose, fd, 0, 0, 0, 0, 0)
+    var i = 0
+    while i < len(names):
+        var nm = names[i]
+        if nm != "." and nm != "..":
+            var full = dir + "/" + nm
+            if kinds[i] == 4:
+                docWalkNative(full, out)
+            else if len(nm) > 5 and slice(nm, len(nm) - 5, len(nm)) == ".velo":
+                push(out, full)
+        i = i + 1
+
+dfn docListDir(dir0: Str) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    var dir = docStripTrail(dir0)
+    if hostElfDefault() != 0:
+        docWalkNative(dir, out)
+        var kept: [Str] = make_array(0, "")
+        var ki = 0
+        while ki < len(out):
+            var rel = docStripRoot(dir, out[ki])
+            var inDoc = false
+            if len(rel) >= 4 and (slice(rel, 0, 4) == "doc/" or slice(rel, 0, 4) == "doc\\"):
+                inDoc = true
+            if not inDoc:
+                push(kept, out[ki])
+            ki = ki + 1
+        docSortFiles(kept)
+        return kept
+    var tmp = dir + "/.velodoc-list.tmp"
+    var cmd = "cmd.exe /c dir /b /s \"" + dir + "\\*.velo\" > \"" + tmp + "\""
+    var code = run_wait_max(cmd, 60000)
+    if code != 0:
+        return out
+    if not file_exists(tmp):
+        return out
+    var text = read_file(tmp)
+    remove_file(tmp)
+    var start = 0
+    var i = 0
+    while i <= len(text):
+        if i == len(text) or text[i] == 10:
+            var line = slice(text, start, i)
+            var e = len(line)
+            while e > 0 and (line[e - 1] == 13 or line[e - 1] == 32 or line[e - 1] == 9):
+                e = e - 1
+            line = slice(line, 0, e)
+            if len(line) > 5 and slice(line, len(line) - 5, len(line)) == ".velo":
+                var rel = docStripRoot(dir, line)
+                var inDoc = false
+                if len(rel) >= 4 and (slice(rel, 0, 4) == "doc/" or slice(rel, 0, 4) == "doc\\"):
+                    inDoc = true
+                if not inDoc:
+                    push(out, line)
+            start = i + 1
+        i = i + 1
+    docSortFiles(out)
+    return out
+
+// docProjectFiles parses the project entry (resolving its import graph)
+// and returns every loaded file, sorted for a stable document order.
+dfn docProjectFiles(entry: Str) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    if not file_exists(entry):
+        return out
+    var src = read_file(entry)
+    let d = newDiag()
+    d.path = entry
+    let lx = lex(src, d, 0)
+    if d.failed != 0:
+        die(d)
+    let p = newParse(lx, d, entry)
+    parse(p)
+    if d.failed != 0:
+        die(d)
+    var i = 0
+    while i < len(p.mod.files):
+        push(out, p.mod.files[i])
+        i = i + 1
+    docSortFiles(out)
+    return out
+
+// docCombined renders one Markdown document: a module index with anchor
+// links, then each file's own render with its top heading demoted one
+// level under the file title.
+dfn docCombined(title: Str, files: [Str], titles: [Str]) -> Str:
+    var out = "# " + title + "\n\n## Modules\n"
+    var i = 0
+    while i < len(files):
+        out = out + "\n- [" + titles[i] + "](#" + docSlug(titles[i]) + ")"
+        i = i + 1
+    out = out + "\n"
+    i = 0
+    while i < len(files):
+        var body = docRenderFile(files[i])
+        var nl = 0
+        while nl < len(body) and body[nl] != 10:
+            nl = nl + 1
+        if nl < len(body):
+            body = slice(body, nl + 1, len(body))
+        out = out + "\n## " + titles[i] + "\n" + body
+        i = i + 1
+    return out

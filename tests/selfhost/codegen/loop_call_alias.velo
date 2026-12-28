@@ -1,0 +1,15 @@
+dfn ident(a: [Str]) -> [Str]:
+    return a
+
+dfn main2() -> Int:
+    var arr = make_array(0, "")
+    var i = 0
+    while i < 3:
+        var c = ident(arr)
+        push(c, "mmmmmmmmmmmmmmmmmmmmmmmm!")
+        i = i + 1
+    println(arr[0])
+    println(len(arr))
+    return 0
+
+println(main2())

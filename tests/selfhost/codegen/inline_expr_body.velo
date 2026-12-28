@@ -1,0 +1,30 @@
+// Expression-bodied helpers are inlined at their call sites; the printed
+// values must match direct evaluation.
+
+dfn twice(x: Int) -> Int = x * 2
+dfn inc(x: Int) -> Int = x + 1
+dfn pick(a: Int, b: Int) -> Int = a + b
+
+var n = 0
+while n < 3:
+    n = inc(n)
+println("n " + str(n))
+
+var i = 0
+var acc = 0
+while i < 5:
+    acc = twice(acc) + i
+    i = i + 1
+println("acc " + str(acc))
+
+println("pick " + str(pick(40, 2)))
+
+// nested: the inner call is inlined into the outer expression
+println("nested " + str(twice(inc(pick(1, 2)))))
+
+// a function with a multi-statement body is not inlined, and still works
+dfn bump(x: Int) -> Int:
+    var y = x + 1
+    return y
+
+println("bump " + str(bump(41)))

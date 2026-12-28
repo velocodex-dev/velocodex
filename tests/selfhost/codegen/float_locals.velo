@@ -1,0 +1,53 @@
+dfn hyp(a: Float, b: Float) -> Float:
+    var s: Float = a * a + b * b
+    var r = s
+    r = r / 2.0
+    return r
+
+var x: Float = 1.5
+var y = x * 3.0 + 0.25
+println(y)
+y = y - x
+println(y)
+println(hyp(3.0, 4.0))
+var arr = [1.5, 2.5]
+arr[0] = y
+println(arr[0])
+for v in arr:
+    println(v)
+var i = 0
+var total = 0.0
+while i < 2:
+    total = total + arr[i]
+    i = i + 1
+println(total)
+if total > 4.0:
+    println("big")
+else:
+    println("small")
+let t = (1.5, 2)
+println(t.0 + float(t.1))
+struct Box:
+    w: Float
+
+var bx = Box(1.25)
+bx.w = bx.w * 4.0
+println(bx.w)
+println(hyp(y, hyp(x, x)))
+var acc = 0.0
+for v in arr:
+    acc = acc + v * v
+println(acc)
+println(2.5 < 4.0)
+println(4.0 < 2.5)
+println(x < y)
+println(y <= x)
+println(x == 1.5)
+println(x * 10000000000.0)
+// Negative fractional values must keep their sign (-1 < v < 0 used to print
+// without '-' because the truncated integer part was zero).
+println(-0.5)
+println(-0.25)
+println(-0.999)
+println(-0.000001)
+println(-1.5)

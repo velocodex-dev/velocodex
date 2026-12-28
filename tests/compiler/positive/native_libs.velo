@@ -1,0 +1,21 @@
+import "std:hash" as hash
+import "std:encoding" as enc
+
+println(hash.crc32("123456789"))
+println(hash.crc32(""))
+println(hash.fnv1a32(""))
+println(hash.fnv1a32("a"))
+println(hash.sha256_hex("abc"))
+println(hash.sha256_hex(""))
+println(hash.sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+println(enc.base64_encode("hello"))
+println(enc.base64_encode("h"))
+println(enc.base64_encode("he"))
+println(enc.base64_encode(""))
+println(enc.base64_decode("aGVsbG8="))
+println(enc.base64_decode("aA=="))
+println(enc.base64_decode(enc.base64_encode("Velocodex native!")) == "Velocodex native!")
+println(enc.hex_encode("abc"))
+println(enc.hex_decode("616263"))
+println(len(enc.hex_decode("00ff")))
+println("end")

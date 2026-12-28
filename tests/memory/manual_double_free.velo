@@ -1,0 +1,6 @@
+// unlock-memory
+// The second free must be caught by the LIVE/DEAD magic word.
+var p = @alloc(8)
+[unlock-memory-partial]:
+    @free(p)
+    @free(p)

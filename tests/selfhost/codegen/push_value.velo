@@ -1,0 +1,7 @@
+var a = [1]
+var b = push(a, 2)
+println(len(b))
+println(b[1])
+var c = push(push(a, 3), 4)
+println(len(c))
+println(c[2])

@@ -1,0 +1,4 @@
+import "inner.velo" as i
+
+dfn chain(n: Int) -> Int:
+    return i.bump(i.bump(n))

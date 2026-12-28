@@ -1,0 +1,6 @@
+// start > end is a bounds failure for arrays too, and the check runs before the
+// payload is requested, so nothing is allocated on the way out.
+
+let a = [1, 2, 3]
+println(len(slice(a, 2, 1)))
+exit(0)

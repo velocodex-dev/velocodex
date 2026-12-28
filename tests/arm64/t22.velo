@@ -1,0 +1,12 @@
+// for-in over Str: byte values, empty string, and a variable subject.
+var sum = 0
+for c in "abc":
+    println(c)
+    sum = sum + c
+println(sum)
+for c in "":
+    println(999)
+var s = "hi"
+for c in s:
+    print(c)
+println("")

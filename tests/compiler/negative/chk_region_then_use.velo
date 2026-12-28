@@ -1,0 +1,3 @@
+region:
+    let a = "x"
+println(a)

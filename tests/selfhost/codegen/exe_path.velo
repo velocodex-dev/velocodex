@@ -1,0 +1,4 @@
+// @exe_path names the running image: a non-empty path that exists.
+var p = @exe_path()
+println(len(p) > 0)
+println(file_exists(p))

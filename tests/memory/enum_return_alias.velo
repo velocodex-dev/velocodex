@@ -1,0 +1,25 @@
+// Known unsoundness: a function returning a fat enum gets a frame checkpoint
+// (cgManagedTy does not recognise enums), the record is never compacted, and
+// the epilogue rewinds the arena -- so e0 and e2 alias and e0 reads e2's
+// payload. .xfail marks the expected correct output; the runner reports
+// known-bug until this is fixed, and XPASS if it starts passing.
+enum E:
+    A(Int)
+    B(Str)
+dfn mk(n: Int) -> E:
+    if n % 2 == 0:
+        return E.A(n)
+    return E.B("s" + str(n))
+let e0 = mk(0)
+let e1 = mk(1)
+let e2 = mk(2)
+match e0:
+    case E.A(v):
+        println("e0 A " + str(v))
+    case E.B(s):
+        println("e0 B " + s)
+match e1:
+    case E.A(v):
+        println("e1 A " + str(v))
+    case E.B(s):
+        println("e1 B " + s)

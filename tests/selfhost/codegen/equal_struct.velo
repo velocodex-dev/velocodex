@@ -1,0 +1,18 @@
+struct P:
+    x: Int
+    name: Str
+
+let p1 = P(1, "a")
+let p2 = P(1, "a")
+let p3 = P(2, "a")
+println(equal(p1, p2))
+println(equal(p1, p3))
+println(same(p1, p1))
+println(same(p1, p2))
+let t1 = (1, "x")
+let t2 = (1, "x")
+let t3 = (1, "y")
+println(equal(t1, t2))
+println(equal(t1, t3))
+println(same(t1, t1))
+println(same(t1, t2))

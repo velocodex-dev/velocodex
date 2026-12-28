@@ -1,0 +1,800 @@
+// Velocodex self-host: process runtime helpers behind the compiler's run verb.
+// .run_wait executes a command line with CreateProcessA, waits for the child,
+// and returns its exit code; a missing or unstartable image returns -1, and a
+// child that outlives its rdx budget is terminated and reported as -2.
+// .remove_file deletes a path and returns Bool.
+
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/slot.velo"
+import "../isa/arr.velo"
+import "../isa/str.velo"
+import "../cg/state.velo"
+import "../../pe/layout.velo"
+
+// emitProcessRt patches kind-19/20 call sites and emits the helpers once.
+dfn emitProcessRt(g: Cg) -> Unit:
+    var needRun = 0
+    var needDel = 0
+    var needPipe = 0
+    var needSpawn = 0
+    var needWaitP = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 19:
+            needRun = 1
+        if g.fxK[i] == 20:
+            needDel = 1
+        if g.fxK[i] == 58:
+            needPipe = 1
+        if g.fxK[i] == 59:
+            needSpawn = 1
+        if g.fxK[i] == 70:
+            needWaitP = 1
+        i = i + 1
+    if needRun == 0 and needDel == 0 and needPipe == 0 and needSpawn == 0 and needWaitP == 0:
+        return
+    var start = len(g.pAt)
+    var runOff = 0
+    var delOff = 0
+    var pipeOff = 0
+    var spawnOff = 0
+    var waitOff = 0
+    if needRun == 1:
+        runOff = bcur(g.code)
+        emitRunWait(g)
+    if needDel == 1:
+        delOff = bcur(g.code)
+        emitRemoveFile(g)
+    if needPipe == 1:
+        pipeOff = bcur(g.code)
+        emitPipe(g)
+    if needSpawn == 1:
+        spawnOff = bcur(g.code)
+        emitSpawn(g)
+    if needWaitP == 1:
+        waitOff = bcur(g.code)
+        emitWaitProc(g)
+    i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 19:
+            patch(g.code, g.fxAt[i], runOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 20:
+            patch(g.code, g.fxAt[i], delOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 58:
+            patch(g.code, g.fxAt[i], pipeOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 59:
+            patch(g.code, g.fxAt[i], spawnOff - (g.fxAt[i] + 4))
+        if g.fxK[i] == 70:
+            patch(g.code, g.fxAt[i], waitOff - (g.fxAt[i] + 4))
+        i = i + 1
+    cgResolve(g, start)
+
+// .run_wait frame: command line at -8, exit code at -16, budget at -24,
+// inherit flag at -32, pipe handles at -40/-48, stdout handle at -56,
+// stall-mode locals at -64 (last CPU total), -72 (stall accumulator),
+// -80 (output flowed this slice), -88 (CPU busy this slice), -96
+// (resolved kernel32), -104 (final drain). STARTUPINFOA at rsp+96 (136
+// bytes), PROCESS_INFORMATION at rsp+232 (24 bytes), and an 8 KiB
+// command-line copy buffer at rsp+320 (reused as the pipe drain buffer
+// after spawn: avail at rsp+320, bytes-read at rsp+324, bytes-written
+// at rsp+328, GetProcessTimes output at rsp+336). The copy
+// matters: a Str payload is length-prefixed with no terminator, but both
+// CreateProcessA and the ELF stub read a C string, so the line is copied
+// (clamped to the buffer) and NUL-terminated on the frame first. The
+// first four CreateProcessA arguments use rcx/rdx/r8/r9 and the
+// rest sit in the caller shadow space above rsp. rdx carries a wall-clock
+// budget in milliseconds; zero waits forever, and an expired budget terminates
+// the child and returns -2 so a hang becomes a diagnostic, not a stuck console.
+// A budget of -1 (PE only) selects stall detection instead of a wall clock:
+// the child stdout/stderr are redirected through a pipe that the parent
+// drains to its own stdout in 200 ms wait slices, and the child is killed
+// (-2) only when it has produced no output for a whole slice while its CPU
+// time kept advancing, sustained for 10 s -- a spinning loop that makes no
+// observable progress. A child blocked on stdin, asleep, or printing is
+// never killed, however long it runs: elapsed time alone is not a hang.
+// ELF has no stall mode; -1 is clamped to 0 (wait forever) at helper entry.
+dfn emitRunWait(g: Cg) -> Unit:
+    var fail = cgLab(g)
+    var infinite = cgLab(g)
+    var expired = cgLab(g)
+    var spawnArgs = cgLab(g)
+    var stallSetup = cgLab(g)
+    var stallLoop = cgLab(g)
+    var loopTop = cgLab(g)
+    var exited = cgLab(g)
+    var drainTop = cgLab(g)
+    var drainDone = cgLab(g)
+    var capOk = cgLab(g)
+    var evalStall = cgLab(g)
+    var notBusy = cgLab(g)
+    var checkStall = cgLab(g)
+    var finish = cgLab(g)
+    var haveApis = cgLab(g)
+    cgEnterFrame(g, 8512)
+    iStoreRbpRax(g.code, 0 - 8)
+    iStoreRbpRdx(g.code, 0 - 24)
+    iXorEaxEax(g.code)
+    iStoreRbpRax(g.code, 0 - 32)
+    if g.elf == 1:
+        var clampDone = cgLab(g)
+        iLoadRbpRax(g.code, 0 - 24)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJnz(g.code), clampDone)
+        iXorEaxEax(g.code)
+        iStoreRbpRax(g.code, 0 - 24)
+        cgSet(g, clampDone)
+    var b = 96
+    while b < 232:
+        iStoreRspImm(g.code, b, 0)
+        b = b + 8
+    iStoreRspImm(g.code, 96, 104)
+    iStoreRspImm(g.code, 32, 0)
+    iStoreRspImm(g.code, 40, 0)
+    iStoreRspImm(g.code, 48, 0)
+    iStoreRspImm(g.code, 56, 0)
+    // Copy the command line to the frame buffer and NUL-terminate it:
+    // payload bytes end at the Str length, not at a zero byte.
+    var lenOk = cgLab(g)
+    iLoadRbpRax(g.code, 0 - 8)
+    iMovRsiRax(g.code)
+    iStrLen(g.code)
+    iCmpRaxImm(g.code, 8191)
+    cgPatch(g, iJbe(g.code), lenOk)
+    iMovRaxImm32(g.code, 8191)
+    cgSet(g, lenOk)
+    iMovRcxRax(g.code)
+    iLeaRspRax(g.code, 320)
+    iMovRdiRax(g.code)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    if g.elf == 0:
+        iLoadRbpRax(g.code, 0 - 24)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJnz(g.code), spawnArgs)
+        cgPatch(g, iJmp(g.code), stallSetup)
+    cgSet(g, spawnArgs)
+    iXorEcxEcx(g.code)
+    iLeaRspRax(g.code, 320)
+    iMovRdxRax(g.code)
+    iXorR8d(g.code)
+    iXorR9d(g.code)
+    iLoadRbpRax(g.code, 0 - 32)
+    iStoreRspRax(g.code, 32)
+    iLeaRspRax(g.code, 96)
+    iStoreRspRax(g.code, 64)
+    iLeaRspRax(g.code, 232)
+    iStoreRspRax(g.code, 72)
+    cgCallIat(g, IAT_PROC)
+    iTestEax(g.code)
+    cgPatch(g, iJz(g.code), fail)
+    if g.elf == 0:
+        iLoadRbpRax(g.code, 0 - 24)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJz(g.code), stallLoop)
+    iLoadRspRcx(g.code, 232)
+    iLoadRbpRdx(g.code, 0 - 24)
+    iTestRdx(g.code)
+    cgPatch(g, iJnz(g.code), infinite)
+    iMovRdx(g.code, 0 - 1)
+    iJmp(g.code)
+    cgSet(g, infinite)
+    cgCallIat(g, IAT_WAIT)
+    iCmpEaxImm(g.code, 258)
+    cgPatch(g, iJz(g.code), expired)
+    cgSet(g, finish)
+    iLoadRspRcx(g.code, 232)
+    iLeaRbpRdx(g.code, 0 - 16)
+    cgCallIat(g, IAT_EXITCODE)
+    iLoadRspRcx(g.code, 240)
+    cgCallIat(g, IAT_CLOSE)
+    iLoadRspRcx(g.code, 232)
+    cgCallIat(g, IAT_CLOSE)
+    // GetExitCodeProcess fills a DWORD, so read it back as one and sign-extend:
+    // an 8-byte load would return stale high bytes, and a crash code such as
+    // 0xC0000139 must read as -1073741511 like the seed reports it.
+    iLoadRbpEax(g.code, 0 - 16)
+    iSignExtendEax(g.code)
+    cgLeaveFrame(g)
+    // The budget expired: kill the child, reap it, and answer -2.
+    cgSet(g, expired)
+    iLoadRspRcx(g.code, 232)
+    iMovEdxImm(g.code, 259)
+    cgCallIat(g, IAT_TERMINATE)
+    iLoadRspRcx(g.code, 232)
+    iMovRdx(g.code, 0 - 1)
+    cgCallIat(g, IAT_WAIT)
+    iLoadRspRcx(g.code, 240)
+    cgCallIat(g, IAT_CLOSE)
+    iLoadRspRcx(g.code, 232)
+    cgCallIat(g, IAT_CLOSE)
+    iMovRax(g.code, 0 - 2)
+    cgLeaveFrame(g)
+    cgSet(g, fail)
+    iMovRax(g.code, 0 - 1)
+    cgLeaveFrame(g)
+    // Stall mode (PE only, budget -1): slice-wait on the child, drain its
+    // pipe to our stdout, and sample its CPU time. The accumulator grows
+    // only on slices that were busy (CPU advanced) yet silent (no bytes
+    // drained); 10 s of that is a spinning no-progress loop and jumps to
+    // the shared expired path (terminate, reap, -2). Blocked, asleep, or
+    // printing children hold the accumulator at zero forever.
+    if g.elf == 0:
+        cgSet(g, stallLoop)
+        iLoadRbpRcx(g.code, 0 - 48)
+        cgCallIat(g, IAT_CLOSE)
+        iXorEaxEax(g.code)
+        iStoreRbpRax(g.code, 0 - 64)
+        iStoreRbpRax(g.code, 0 - 72)
+        iStoreRbpRax(g.code, 0 - 104)
+        cgSet(g, loopTop)
+        iXorEaxEax(g.code)
+        iStoreRbpRax(g.code, 0 - 80)
+        iStoreRbpRax(g.code, 0 - 88)
+        iLoadRspRcx(g.code, 232)
+        iMovEdxImm(g.code, 200)
+        cgCallIat(g, IAT_WAIT)
+        iCmpEaxImm(g.code, 0)
+        cgPatch(g, iJz(g.code), exited)
+        cgPatch(g, iJmp(g.code), drainTop)
+        cgSet(g, exited)
+        iMovRaxImm32(g.code, 1)
+        iStoreRbpRax(g.code, 0 - 104)
+        cgSet(g, drainTop)
+        iXorEaxEax(g.code)
+        iStoreRax(g.code, 0 - 8188)
+        iLoadRbpRcx(g.code, 0 - 40)
+        iLeaRspRax(g.code, 328)
+        iMovRdxRax(g.code)
+        iMovRaxImm32(g.code, 8184)
+        iMovR8Rax(g.code)
+        iLeaRspRax(g.code, 324)
+        bseq3(g.code, 73, 137, 193)
+        iLeaRspRax(g.code, 320)
+        iStoreRspRax(g.code, 32)
+        iStoreRspImm(g.code, 40, 0)
+        push(g.dtAt, iRipLoadRax(g.code))
+        push(g.dtSlot, PROC_PEEKPIPE_OFF)
+        iCallRax(g.code)
+        iTestEax(g.code)
+        cgPatch(g, iJz(g.code), drainDone)
+        iLoadRax(g.code, 0 - 8188)
+        cgTestJz(g, drainDone)
+        iMovRaxImm32(g.code, 1)
+        iStoreRbpRax(g.code, 0 - 80)
+        iLoadRbpRcx(g.code, 0 - 56)
+        iLeaRspRax(g.code, 328)
+        iMovRdxRax(g.code)
+        iLoadRax(g.code, 0 - 8188)
+        iMovR8Rax(g.code)
+        iLeaRspRax(g.code, 320)
+        bseq3(g.code, 73, 137, 193)
+        iStoreRspImm(g.code, 32, 0)
+        cgCallIat(g, IAT_WRITE)
+        iLoadRbpRcx(g.code, 0 - 40)
+        iLeaRspRax(g.code, 328)
+        iMovRdxRax(g.code)
+        iLoadRax(g.code, 0 - 8188)
+        iMovR8Rax(g.code)
+        iLeaRspRax(g.code, 320)
+        bseq3(g.code, 73, 137, 193)
+        iStoreRspImm(g.code, 32, 0)
+        cgCallIat(g, IAT_READ)
+        cgPatch(g, iJmp(g.code), drainTop)
+        cgSet(g, drainDone)
+        iLoadRax(g.code, 0 - 104)
+        cgTestJnz(g, finish)
+        iLoadRspRcx(g.code, 232)
+        iLeaRspRax(g.code, 336)
+        iMovRdxRax(g.code)
+        iLeaRspRax(g.code, 344)
+        iMovR8Rax(g.code)
+        iLeaRspRax(g.code, 352)
+        bseq3(g.code, 73, 137, 193)
+        iLeaRspRax(g.code, 360)
+        iStoreRspRax(g.code, 32)
+        push(g.dtAt, iRipLoadRax(g.code))
+        push(g.dtSlot, PROC_PROCTIMES_OFF)
+        iCallRax(g.code)
+        iTestEax(g.code)
+        cgPatch(g, iJz(g.code), evalStall)
+        iLoadRax(g.code, 0 - 8160)
+        iLoadRcx(g.code, 0 - 8152)
+        iAddRaxReg(g.code, 1)
+        iLoadRcx(g.code, 0 - 64)
+        iCmpRegReg(g.code, 0, 1)
+        cgPatch(g, iJe(g.code), evalStall)
+        iStoreRax(g.code, 0 - 64)
+        iMovRaxImm32(g.code, 1)
+        iStoreRbpRax(g.code, 0 - 88)
+        cgSet(g, evalStall)
+        iLoadRax(g.code, 0 - 88)
+        cgTestJz(g, notBusy)
+        iLoadRax(g.code, 0 - 80)
+        cgTestJnz(g, notBusy)
+        iLoadRax(g.code, 0 - 72)
+        iAddRaxImm(g.code, 200)
+        iStoreRax(g.code, 0 - 72)
+        cgPatch(g, iJmp(g.code), checkStall)
+        cgSet(g, notBusy)
+        iXorEaxEax(g.code)
+        iStoreRax(g.code, 0 - 72)
+        cgSet(g, checkStall)
+        iLoadRax(g.code, 0 - 72)
+        iCmpRaxImm(g.code, 10000)
+        cgPatch(g, iJge(g.code), expired)
+        cgPatch(g, iJmp(g.code), loopTop)
+        // Stall setup (PE only): resolve the four pipe/process APIs once,
+        // create the pipe, make only the write end inheritable, point the
+        // child std handles at it (stdin stays ours), then rejoin the
+        // shared spawn argument setup with bInheritHandle set.
+        cgSet(g, stallSetup)
+        push(g.dtAt, iRipLoadRax(g.code))
+        push(g.dtSlot, PROC_CREATEPIPE_OFF)
+        cgTestJnz(g, haveApis)
+        var libOff = cgLit(g, "kernel32.dll")
+        bseq3(g.code, 72, 141, 13)
+        push(g.roAt, bcur(g.code))
+        push(g.roSlot, libOff)
+        bdword(g.code, 0)
+        cgCallIat(g, IAT_LOADLIB)
+        iStoreRbpRax(g.code, 0 - 96)
+        iLoadRbpRcx(g.code, 0 - 96)
+        var cpOff = cgLit(g, "CreatePipe")
+        bseq3(g.code, 72, 141, 21)
+        push(g.roAt, bcur(g.code))
+        push(g.roSlot, cpOff)
+        bdword(g.code, 0)
+        cgCallIat(g, IAT_GETPROC)
+        cgTestJz(g, fail)
+        push(g.dtAt, iRipStoreRax(g.code))
+        push(g.dtSlot, PROC_CREATEPIPE_OFF)
+        iLoadRbpRcx(g.code, 0 - 96)
+        var pkOff = cgLit(g, "PeekNamedPipe")
+        bseq3(g.code, 72, 141, 21)
+        push(g.roAt, bcur(g.code))
+        push(g.roSlot, pkOff)
+        bdword(g.code, 0)
+        cgCallIat(g, IAT_GETPROC)
+        cgTestJz(g, fail)
+        push(g.dtAt, iRipStoreRax(g.code))
+        push(g.dtSlot, PROC_PEEKPIPE_OFF)
+        iLoadRbpRcx(g.code, 0 - 96)
+        var ptOff = cgLit(g, "GetProcessTimes")
+        bseq3(g.code, 72, 141, 21)
+        push(g.roAt, bcur(g.code))
+        push(g.roSlot, ptOff)
+        bdword(g.code, 0)
+        cgCallIat(g, IAT_GETPROC)
+        cgTestJz(g, fail)
+        push(g.dtAt, iRipStoreRax(g.code))
+        push(g.dtSlot, PROC_PROCTIMES_OFF)
+        iLoadRbpRcx(g.code, 0 - 96)
+        var shOff = cgLit(g, "SetHandleInformation")
+        bseq3(g.code, 72, 141, 21)
+        push(g.roAt, bcur(g.code))
+        push(g.roSlot, shOff)
+        bdword(g.code, 0)
+        cgCallIat(g, IAT_GETPROC)
+        cgTestJz(g, fail)
+        push(g.dtAt, iRipStoreRax(g.code))
+        push(g.dtSlot, PROC_SETHANDINFO_OFF)
+        cgSet(g, haveApis)
+        iLeaRspRax(g.code, 8472)
+        iMovRcxRax(g.code)
+        iLeaRspRax(g.code, 8464)
+        iMovRdxRax(g.code)
+        iXorR8d(g.code)
+        iXorR9d(g.code)
+        push(g.dtAt, iRipLoadRax(g.code))
+        push(g.dtSlot, PROC_CREATEPIPE_OFF)
+        iCallRax(g.code)
+        iTestEax(g.code)
+        cgPatch(g, iJz(g.code), fail)
+        iLoadRbpRcx(g.code, 0 - 48)
+        iMovEdxOne(g.code)
+        iMovR8dOne(g.code)
+        push(g.dtAt, iRipLoadRax(g.code))
+        push(g.dtSlot, PROC_SETHANDINFO_OFF)
+        iCallRax(g.code)
+        iTestEax(g.code)
+        cgPatch(g, iJz(g.code), fail)
+        iMovRcx(g.code, 0 - 10)
+        cgCallIat(g, IAT_GETSTD)
+        iStoreRspRax(g.code, 176)
+        iMovRcx(g.code, 0 - 11)
+        cgCallIat(g, IAT_GETSTD)
+        iStoreRbpRax(g.code, 0 - 56)
+        iLoadRax(g.code, 0 - 48)
+        iStoreRspRax(g.code, 184)
+        iStoreRspRax(g.code, 192)
+        iStoreRspImm(g.code, 156, 256)
+        iMovRaxImm32(g.code, 1)
+        iStoreRbpRax(g.code, 0 - 32)
+        cgPatch(g, iJmp(g.code), spawnArgs)
+
+// .remove_file takes the path payload in rax and returns Bool in rax.
+dfn emitRemoveFile(g: Cg) -> Unit:
+    cgEnterFrame(g, 32)
+    iMovRcxRax(g.code)
+    cgCallIat(g, IAT_DELETE)
+    iTestEax(g.code)
+    iSetcc(g.code, 5)
+    cgLeaveFrame(g)
+
+// --- pipe/spawn/wait primitives (std:process) ---
+
+// .pipe creates an anonymous pipe, registers both ends in the fd table, and
+// returns a managed [Int] = [readFd, writeFd]. The ends are created so that
+// a spawned child inherits only what @spawn hands it (PE: non-inheritable
+// handles; ELF: O_CLOEXEC descriptors); @spawn re-enables exactly the ends
+// it redirects. Frame: pipe ends at +96/+104 (PE also SECURITY_ATTRIBUTES
+// at +112, ELF the raw fd pair at +128), result array at -8.
+dfn emitPipe(g: Cg) -> Unit:
+    var fail = cgLab(g)
+    var scanR = cgLab(g)
+    var storeR = cgLab(g)
+    var scanW = cgLab(g)
+    var storeW = cgLab(g)
+    cgEnterFrame(g, 160)
+    if g.elf == 1:
+        // pipe2(fds at +128, O_CLOEXEC), then widen the two 32-bit fds to
+        // the qword slots the shared registration below reads.
+        iMovRaxImm32(g.code, 293)
+        iLeaRspRdi(g.code, 128)
+        iMovEsiImm(g.code, 524288)
+        iSyscallRaw(g.code)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJl(g.code), fail)
+        iLoadRspEdx(g.code, 128)
+        iStoreRspRdx(g.code, 96)
+        iLoadRspEdx(g.code, 132)
+        iStoreRspRdx(g.code, 104)
+    else:
+        // SECURITY_ATTRIBUTES at +112 (NOT inheritable: @spawn makes exactly
+        // the ends it redirects inheritable), pipe handles at +96/+104: all
+        // above the call shadow space at [rsp..rsp+32].
+        iStoreRspImm(g.code, 112, 24)
+        iStoreRspImm(g.code, 120, 0)
+        iStoreRspImm(g.code, 128, 0)
+        bseq3(g.code, 72, 141, 76)
+        bbyte(g.code, 36)
+        bbyte(g.code, 96)
+        bseq3(g.code, 72, 141, 84)
+        bbyte(g.code, 36)
+        bbyte(g.code, 104)
+        bseq3(g.code, 76, 141, 68)
+        bbyte(g.code, 36)
+        bbyte(g.code, 112)
+        iXorR9d(g.code)
+        cgCallIat(g, IAT_CREATEPIPE)
+        iTestEax(g.code)
+        cgPatch(g, iJz(g.code), fail)
+    // result = array_new(2, 2); the handle is a box whose [0] is the data.
+    iMovRcx(g.code, 2)
+    iMovRdxImm(g.code, 2)
+    cgFix(g, 4)
+    iStoreRbpRax(g.code, 0 - 8)
+    push(g.dtAt, iRipLeaR10(g.code))
+    push(g.dtSlot, FD_TAB_OFF)
+    iXorEdxEdx(g.code)
+    cgSet(g, scanR)
+    iCmpRdxImm8(g.code, 64)
+    cgPatch(g, iJae(g.code), fail)
+    iMovRcxR10Idx(g.code)
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), storeR)
+    iIncRdx(g.code)
+    cgJmp(g, scanR)
+    cgSet(g, storeR)
+    bseq3(g.code, 72, 139, 68)
+    bbyte(g.code, 36)
+    bbyte(g.code, 96)
+    iStoreRaxR10Idx(g.code)
+    bseq3(g.code, 72, 131, 194)
+    bbyte(g.code, 3)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRaxRax0(g.code)
+    iStoreRdxRax0(g.code)
+    // second handle
+    iXorEdxEdx(g.code)
+    cgSet(g, scanW)
+    iCmpRdxImm8(g.code, 64)
+    cgPatch(g, iJae(g.code), fail)
+    iMovRcxR10Idx(g.code)
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), storeW)
+    iIncRdx(g.code)
+    cgJmp(g, scanW)
+    cgSet(g, storeW)
+    bseq3(g.code, 72, 139, 68)
+    bbyte(g.code, 36)
+    bbyte(g.code, 104)
+    iStoreRaxR10Idx(g.code)
+    bseq3(g.code, 72, 131, 194)
+    bbyte(g.code, 3)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRaxRax0(g.code)
+    iStoreRdxRax8(g.code)
+    iLoadRbpRax(g.code, 0 - 8)
+    cgLeaveFrame(g)
+    cgSet(g, fail)
+    // [-1, -1]
+    iMovRcx(g.code, 2)
+    iMovRdxImm(g.code, 2)
+    cgFix(g, 4)
+    iStoreRbpRax(g.code, 0 - 8)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRaxRax0(g.code)
+    iMovRdxImm(g.code, 0 - 1)
+    iStoreRdxRax0(g.code)
+    iStoreRdxRax8(g.code)
+    iLoadRbpRax(g.code, 0 - 8)
+    cgLeaveFrame(g)
+// .wait_proc(rcx = process handle) waits for the child and returns its exit
+// code. Frame: handle at -8, exit code at +32.
+dfn emitWaitProc(g: Cg) -> Unit:
+    cgEnterFrame(g, 64)
+    iStoreRbpRcx(g.code, 0 - 8)
+    iStoreRspImm(g.code, 32, 0)
+    iLoadRbpRcx(g.code, 0 - 8)
+    iMovRdx(g.code, 0 - 1)
+    cgCallIat(g, IAT_WAIT)
+    iLoadRbpRcx(g.code, 0 - 8)
+    bseq3(g.code, 72, 141, 84)
+    bbyte(g.code, 36)
+    bbyte(g.code, 32)
+    cgCallIat(g, IAT_EXITCODE)
+    // GetExitCodeProcess fills a DWORD: read it back as one and sign-extend.
+    bseq3(g.code, 139, 68, 36)
+    bbyte(g.code, 32)
+    iSignExtendEax(g.code)
+    cgLeaveFrame(g)
+
+dfn iStoreRdxRax0(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 16)
+
+dfn iStoreRdxRax8(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 80)
+    bbyte(x, 8)
+
+// mov [rsp+disp32], r10: the STARTUPINFOA handle fields sit past disp8 range.
+dfn iStoreRspR10W(x: Bytes, off: Int) -> Unit:
+    bseq3(x, 76, 137, 148)
+    bbyte(x, 36)
+    bdword(x, off)
+
+// .spawn(rcx = command line Str, rdx = stdin fd, r8 = stdout fd) starts the
+// child with inherited redirected stdio and returns its process handle
+// (-1 on failure). Frame: cmd -8, inFd -16, outFd -24, hIn -32, hOut -40,
+// ELF saved stdin/stdout -48/-56, spawn BOOL -64;
+// STARTUPINFOA at +96 (104 B), PROCESS_INFORMATION at +232 (24 B), the
+// NUL-terminated command-line copy at +320. The stack arguments of
+// CreateProcessA live in the shadow space at +32..+80, clear of both
+// structures (same layout as .run_wait).
+dfn emitSpawn(g: Cg) -> Unit:
+    var fail = cgLab(g)
+    var tableIn = cgLab(g)
+    var tableOut = cgLab(g)
+    var isIn = cgLab(g)
+    var isOut = cgLab(g)
+    var callStdIn = cgLab(g)
+    var isIn2 = cgLab(g)
+    var isOut2 = cgLab(g)
+    var callStd2 = cgLab(g)
+    var haveIn = cgLab(g)
+    var haveOut = cgLab(g)
+    var spawn = cgLab(g)
+    var lenOk = cgLab(g)
+    cgEnterFrame(g, 768)
+    iStoreRbpRcx(g.code, 0 - 8)
+    iStoreRbpRdx(g.code, 0 - 16)
+    iStoreRbpR8(g.code, 0 - 24)
+    // zero STARTUPINFOA
+    var b = 96
+    while b < 200:
+        iStoreRspImm(g.code, b, 0)
+        b = b + 8
+    iStoreRspImm(g.code, 96, 104)
+    // dwFlags = STARTF_USESTDHANDLES (0x100) at si+60 = +156
+    iStoreRspImm(g.code, 156, 256)
+    // resolve stdin fd -> handle
+    iLoadRbpRax(g.code, 0 - 16)
+    iCmpRaxImm(g.code, 2)
+    cgPatch(g, iJa(g.code), tableIn)
+    iCmpRaxImm(g.code, 0)
+    cgPatch(g, iJz(g.code), isIn)
+    iCmpRaxImm(g.code, 1)
+    cgPatch(g, iJz(g.code), isOut)
+    iMovRcx(g.code, 0 - 12)
+    cgJmp(g, callStdIn)
+    cgSet(g, isOut)
+    iMovRcx(g.code, 0 - 11)
+    cgJmp(g, callStdIn)
+    cgSet(g, isIn)
+    iMovRcx(g.code, 0 - 10)
+    cgSet(g, callStdIn)
+    cgCallIat(g, IAT_GETSTD)
+    cgJmp(g, haveIn)
+    cgSet(g, tableIn)
+    iMovRdxRax(g.code)
+    iSubRdxImm8(g.code, 3)
+    iCmpRdxImm8(g.code, 64)
+    cgPatch(g, iJae(g.code), fail)
+    push(g.dtAt, iRipLeaR10(g.code))
+    push(g.dtSlot, FD_TAB_OFF)
+    iMovRcxR10Idx(g.code)
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), fail)
+    iMovRaxRcx(g.code)
+    cgSet(g, haveIn)
+    iStoreRbpRax(g.code, 0 - 32)
+    // resolve stdout fd -> handle
+    iLoadRbpRax(g.code, 0 - 24)
+    iCmpRaxImm(g.code, 2)
+    cgPatch(g, iJa(g.code), tableOut)
+    iCmpRaxImm(g.code, 0)
+    cgPatch(g, iJz(g.code), isIn2)
+    iCmpRaxImm(g.code, 1)
+    cgPatch(g, iJz(g.code), isOut2)
+    iMovRcx(g.code, 0 - 12)
+    cgJmp(g, callStd2)
+    cgSet(g, isOut2)
+    iMovRcx(g.code, 0 - 11)
+    cgJmp(g, callStd2)
+    cgSet(g, isIn2)
+    iMovRcx(g.code, 0 - 10)
+    cgSet(g, callStd2)
+    cgCallIat(g, IAT_GETSTD)
+    cgJmp(g, haveOut)
+    cgSet(g, tableOut)
+    iMovRdxRax(g.code)
+    iSubRdxImm8(g.code, 3)
+    iCmpRdxImm8(g.code, 64)
+    cgPatch(g, iJae(g.code), fail)
+    push(g.dtAt, iRipLeaR10(g.code))
+    push(g.dtSlot, FD_TAB_OFF)
+    iMovRcxR10Idx(g.code)
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), fail)
+    iMovRaxRcx(g.code)
+    cgSet(g, haveOut)
+    iStoreRbpRax(g.code, 0 - 40)
+    // si.hStdInput = +176, hStdOutput = +184, hStdError = +192
+    iLoadRbpR10(g.code, 0 - 32)
+    iStoreRspR10W(g.code, 176)
+    iLoadRbpR10(g.code, 0 - 40)
+    iStoreRspR10W(g.code, 184)
+    iStoreRspR10W(g.code, 192)
+    if g.elf == 0:
+        // Hand exactly these two handles to the child: pipe ends are created
+        // non-inheritable, so mark the redirected ones inheritable first.
+        iLoadRbpRcx(g.code, 0 - 32)
+        iMovEdxOne(g.code)
+        iMovR8dOne(g.code)
+        cgCallIat(g, IAT_SETHANDLEINFO)
+        iLoadRbpRcx(g.code, 0 - 40)
+        iMovEdxOne(g.code)
+        iMovR8dOne(g.code)
+        cgCallIat(g, IAT_SETHANDLEINFO)
+    else:
+        // ELF: no per-handle inheritance, so the parent redirects its own
+        // stdin/stdout onto the resolved descriptors around the fork+execve
+        // stub and restores them afterwards (saved fds at -48/-56). O_CLOEXEC
+        // ends that were not handed over close in the child on exec.
+        iXorEdiEdi(g.code)
+        iMovRaxImm32(g.code, 32)
+        iSyscallRaw(g.code)
+        iStoreRbpRax(g.code, 0 - 48)
+        iIncEdi(g.code)
+        iMovRaxImm32(g.code, 32)
+        iSyscallRaw(g.code)
+        iStoreRbpRax(g.code, 0 - 56)
+        iLoadRbpRax(g.code, 0 - 32)
+        iMovRdiRax(g.code)
+        iXorEsiZero(g.code)
+        iMovRaxImm32(g.code, 33)
+        iSyscallRaw(g.code)
+        iLoadRbpRax(g.code, 0 - 40)
+        iMovRdiRax(g.code)
+        iMovEsiOne(g.code)
+        iMovRaxImm32(g.code, 33)
+        iSyscallRaw(g.code)
+    // copy the command line and NUL-terminate it
+    iLoadRbpRax(g.code, 0 - 8)
+    iMovRsiRax(g.code)
+    iStrLen(g.code)
+    iCmpRaxImm(g.code, 319)
+    cgPatch(g, iJbe(g.code), lenOk)
+    iMovRaxImm32(g.code, 319)
+    cgSet(g, lenOk)
+    iMovRcxRax(g.code)
+    iLeaRspRax(g.code, 320)
+    iMovRdiRax(g.code)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    // CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)
+    iXorEcxEcx(g.code)
+    iLeaRspRdx(g.code, 320)
+    iXorR8d(g.code)
+    iXorR9d(g.code)
+    iStoreRspImm(g.code, 32, 1)
+    iStoreRspImm(g.code, 40, 0)
+    iStoreRspImm(g.code, 48, 0)
+    iStoreRspImm(g.code, 56, 0)
+    iLeaRspRax(g.code, 96)
+    iStoreRspRax(g.code, 64)
+    iLeaRspRax(g.code, 232)
+    iStoreRspRax(g.code, 72)
+    cgCallIat(g, IAT_PROC)
+    iStoreRbpRax(g.code, 0 - 64)
+    if g.elf == 1:
+        iLoadRbpRax(g.code, 0 - 48)
+        iMovRdiRax(g.code)
+        iXorEsiZero(g.code)
+        iMovRaxImm32(g.code, 33)
+        iSyscallRaw(g.code)
+        iLoadRbpRax(g.code, 0 - 48)
+        iMovRdiRax(g.code)
+        iMovRaxImm32(g.code, 3)
+        iSyscallRaw(g.code)
+        iLoadRbpRax(g.code, 0 - 56)
+        iMovRdiRax(g.code)
+        iMovEsiOne(g.code)
+        iMovRaxImm32(g.code, 33)
+        iSyscallRaw(g.code)
+        iLoadRbpRax(g.code, 0 - 56)
+        iMovRdiRax(g.code)
+        iMovRaxImm32(g.code, 3)
+        iSyscallRaw(g.code)
+    iLoadRbpRax(g.code, 0 - 64)
+    cgTestJz(g, fail)
+    iLoadRspRax(g.code, 232)
+    cgLeaveFrame(g)
+    cgSet(g, fail)
+    iMovRax(g.code, 0 - 1)
+    cgLeaveFrame(g)
+
+dfn iLeaRspRdx(x: Bytes, off: Int) -> Unit:
+    bseq2(x, 72, 141)
+    bseq2(x, 148, 36)
+    bdword(x, off)
+
+dfn iLeaRspRdi(x: Bytes, off: Int) -> Unit:
+    bseq3(x, 72, 141, 124)
+    bbyte(x, 36)
+    bbyte(x, off)
+
+dfn iLoadRspEdx(x: Bytes, off: Int) -> Unit:
+    bseq3(x, 139, 84, 36)
+    bbyte(x, off)
+
+dfn iStoreRspRdx(x: Bytes, off: Int) -> Unit:
+    bseq3(x, 72, 137, 84)
+    bbyte(x, 36)
+    bbyte(x, off)
+
+dfn iLoadRspRax(x: Bytes, off: Int) -> Unit:
+    bseq3(x, 72, 139, 132)
+    bbyte(x, 36)
+    bdword(x, off)
+
+dfn iXorEdiEdi(x: Bytes) -> Unit:
+    bseq2(x, 49, 255)
+
+dfn iXorEsiZero(x: Bytes) -> Unit:
+    bseq2(x, 49, 246)
+
+dfn iIncEdi(x: Bytes) -> Unit:
+    bseq2(x, 255, 199)
+
+dfn iMovEsiOne(x: Bytes) -> Unit:
+    bbyte(x, 190)
+    bdword(x, 1)
+
+dfn iMovEsiImm(x: Bytes, v: Int) -> Unit:
+    bbyte(x, 190)
+    bdword(x, v)
+
+dfn iSyscallRaw(x: Bytes) -> Unit:
+    bseq2(x, 15, 5)

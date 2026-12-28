@@ -16,7 +16,7 @@
 
 <p>
   <a href="https://velocodex-dev.github.io/"><img src="https://img.shields.io/badge/Try_in_browser-4f5dff?style=for-the-badge" alt="Try in browser"></a>
-  <a href="https://github.com/velocodex-dev/velocodex/releases"><img src="https://img.shields.io/badge/Release-0.2.0_Alpha-d97706?style=for-the-badge" alt="Latest release: 0.2.0 Alpha Preview"></a>
+  <a href="https://github.com/velocodex-dev/velocodex/releases"><img src="https://img.shields.io/badge/Release-0.3.0_Alpha-d97706?style=for-the-badge" alt="Latest release: 0.3.0 Alpha"></a>
   <a href="https://github.com/velocodex-dev/velocodex"><img src="https://img.shields.io/badge/Repository-0ea98f?style=for-the-badge&logo=github&logoColor=white" alt="Velocodex repository"></a>
 </p>
 
@@ -26,7 +26,7 @@
 
 > **Velocity Coding Experience** - the goal is not just light syntax, but velocity across the whole write-compile-run-edit-compile-run loop: fast to write, fast to compile, fast to run.
 
-Currently in **Alpha Preview** (`0.2.0`) - internal source until stable.
+Currently in **Alpha** (`0.3.0`) - the compiler source is now public in this repository.
 
 ## Why Velocodex
 
@@ -236,6 +236,35 @@ code --install-extension assets/velocodex-vscode-0.3.0.vsix
 
 **Documentation for AI:** use the native [Velocodex MCP server](https://github.com/velocodex-dev/velocodex-mcp) for full language, syntax, style, package API, and tooling docs.
 
+## Building from source
+
+The compiler is self-hosting and written in Velocodex itself. The committed
+binaries in [`assets/`](assets/) are the official bootstrap seeds: use the one
+for your platform to compile `source/main.velo`, then compile it again with
+the result - the two generations are byte-identical (fixpoint), matching the
+hashes in `source/FIXPOINT*.txt`.
+
+```sh
+chmod +x assets/velocodex-linux-x64
+./assets/velocodex-linux-x64 build source/main.velo -o /tmp/velocodex-gen1
+/tmp/velocodex-gen1 build source/main.velo -o /tmp/velocodex-gen2
+sha256sum /tmp/velocodex-gen2   # must match source/FIXPOINT-linux-x64.txt
+```
+
+Build with the canonical relative path `source/main.velo` from the repository
+root: source paths are embedded for panic locations, so a different path yields
+a different (still working) binary that will not match the fixpoint record.
+
+Repository layout: `source/` is the compiler source, `std/` the standard
+library, `tests/` the test suite, `tools/` bootstrap and maintenance scripts,
+and `assets/` the single copy of the bootstrap binaries. See
+[CHANGELOG.md](CHANGELOG.md) for what changed in 0.3.0.
+
 ## License
 
-Velocodex compiler binaries are provided for use with the Velocodex language. See the release notes for details.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

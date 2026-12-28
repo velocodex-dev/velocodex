@@ -1,0 +1,4 @@
+dfn f() -> Int:
+    return 1
+dfn f() -> Int:
+    return 2

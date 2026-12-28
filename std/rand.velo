@@ -1,0 +1,190 @@
+// Velocodex standard library: deterministic pseudo-random numbers (spec
+// section 10.3, std:rand). xorshift64* over an explicit state struct,
+// so two generators never share hidden global state and every sequence
+// is reproducible from its seed. Int arithmetic wraps (two's complement),
+// which is exactly what the shift/xor mix wants.
+
+import "std:fs" as fs
+
+struct Rng:
+    s: Int
+
+// rng_new maps a zero seed to a fixed nonzero constant: xorshift is stuck
+// at zero, so the state must never be zero.
+dfn rng_new(seed: Int) -> Rng:
+    var s0 = seed
+    if s0 == 0:
+        s0 = 88172645463325252
+    return Rng(s0)
+
+dfn rng_next(r: Rng) -> Int:
+    var x = r.s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.s = x
+    return x
+
+// rng_below returns a value in [0, n): the nonnegative magnitude of the
+// next word modulo n. n <= 0 yields 0 so callers cannot divide by zero.
+dfn rng_below(r: Rng, n: Int) -> Int:
+    if n <= 0:
+        return 0
+    var v = rng_next(r)
+    if v < 0:
+        v = 0 - v
+    return v % n
+
+// --- secure randomness (CSPRNG) ---
+//
+// ChaCha20 (RFC 8439) keystream seeded from OS entropy when the platform
+// has it (/dev/urandom on Linux), otherwise from a mix of the wall clock,
+// the monotonic clock and a counter. The xorshift Rng above stays for
+// reproducible sequences; use SecureRng for tokens, keys and nonces.
+//
+// SecureRng mutates its own fields, so pass it directly to the srand_*
+// functions (the same rule as Rng). Do not store it in an array or hand it
+// to a task and expect the state to advance.
+
+struct SecureRng:
+    key: Str
+    nonce: Str
+    counter: Int
+    block: Str
+    pos: Int
+
+dfn srand_rotl(x: Int, n: Int) -> Int:
+    return ((x << n) | (x >> (32 - n))) & 4294967295
+
+dfn srand_lt32(s: Str, at: Int) -> Int:
+    return s[at] | (s[at + 1] << 8) | (s[at + 2] << 16) | (s[at + 3] << 24)
+
+dfn srand_le32(v: Int) -> Str:
+    return str_from_bytes([v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255])
+
+dfn srand_qr(x: [Int], a: Int, b: Int, c: Int, d: Int) -> Unit:
+    x[a] = (x[a] + x[b]) & 4294967295
+    x[d] = srand_rotl(x[d] ^ x[a], 16)
+    x[c] = (x[c] + x[d]) & 4294967295
+    x[b] = srand_rotl(x[b] ^ x[c], 12)
+    x[a] = (x[a] + x[b]) & 4294967295
+    x[d] = srand_rotl(x[d] ^ x[a], 8)
+    x[c] = (x[c] + x[d]) & 4294967295
+    x[b] = srand_rotl(x[b] ^ x[c], 7)
+    return
+
+// srand_block produces one 64-byte ChaCha20 block for the current counter.
+dfn srand_block(r: SecureRng) -> Str:
+    var st: [Int] = make_array(16, 0)
+    st[0] = 1634760805
+    st[1] = 857760878
+    st[2] = 2036477234
+    st[3] = 1797285236
+    var i = 0
+    while i < 8:
+        st[4 + i] = srand_lt32(r.key, i * 4)
+        i = i + 1
+    st[12] = r.counter & 4294967295
+    st[13] = srand_lt32(r.nonce, 0)
+    st[14] = srand_lt32(r.nonce, 4)
+    st[15] = srand_lt32(r.nonce, 8)
+    var x: [Int] = make_array(16, 0)
+    i = 0
+    while i < 16:
+        x[i] = st[i]
+        i = i + 1
+    var round = 0
+    while round < 10:
+        srand_qr(x, 0, 4, 8, 12)
+        srand_qr(x, 1, 5, 9, 13)
+        srand_qr(x, 2, 6, 10, 14)
+        srand_qr(x, 3, 7, 11, 15)
+        srand_qr(x, 0, 5, 10, 15)
+        srand_qr(x, 1, 6, 11, 12)
+        srand_qr(x, 2, 7, 8, 13)
+        srand_qr(x, 3, 4, 9, 14)
+        round = round + 1
+    var out: [Int] = make_array(0, 0)
+    i = 0
+    while i < 16:
+        var v = (x[i] + st[i]) & 4294967295
+        push(out, v & 255)
+        push(out, (v >> 8) & 255)
+        push(out, (v >> 16) & 255)
+        push(out, (v >> 24) & 255)
+        i = i + 1
+    return str_from_bytes(out)
+
+// srand_seed_os returns 32 seed bytes: /dev/urandom on Linux when it can be
+// read, always mixed with the clocks so a failed open still yields a
+// changing seed (weaker on Windows, where no OS entropy primitive is
+// exposed to the language yet).
+dfn srand_seed_os() -> Str:
+    var b: [Int] = make_array(0, 0)
+    if @platform() == "linux":
+        var fd = fs.open("/dev/urandom", 0)
+        if fd >= 0:
+            var buf = @alloc(32)
+            var got = 0
+            while got < 32:
+                var n = 0
+                [unlock-memory-partial]:
+                    n = fs.read(fd, @pfrombits(@pbits(buf) + got), 32 - got)
+                if n <= 0:
+                    break
+                got = got + n
+            fs.close(fd)
+            [unlock-memory-partial]:
+                var i = 0
+                while i < got:
+                    push(b, @load_u8(@pfrombits(@pbits(buf) + i)))
+                    i = i + 1
+            @free(buf)
+    var t = @time_ns()
+    var w = @wall_ns()
+    var z = t ^ (w * 6364136223846793005) ^ (len(b) * 1442695040888963407)
+    while len(b) < 32:
+        z = z * 6364136223846793005 + 1442695040888963407
+        push(b, (z >> 33) & 255)
+    return str_from_bytes(b)
+
+// srand_from builds a generator from an explicit 32-byte seed (shorter or
+// longer seeds are padded/truncated). Use it for deterministic tests.
+dfn srand_from(seed: Str) -> SecureRng:
+    var k: [Int] = make_array(0, 0)
+    var i = 0
+    while i < 32:
+        if i < len(seed):
+            push(k, seed[i])
+        else:
+            push(k, 0)
+        i = i + 1
+    return SecureRng(str_from_bytes(k), str_from_bytes(make_array(12, 0)), 0, "", 64)
+
+dfn srand_new() -> SecureRng:
+    return srand_from(srand_seed_os())
+
+// srand_bytes returns n keystream bytes.
+dfn srand_bytes(r: SecureRng, n: Int) -> Str:
+    var out: [Int] = make_array(0, 0)
+    while len(out) < n:
+        if r.pos >= 64:
+            r.block = srand_block(r)
+            r.counter = r.counter + 1
+            r.pos = 0
+        push(out, r.block[r.pos])
+        r.pos = r.pos + 1
+    return str_from_bytes(out)
+
+// srand_below returns a value in [0, n) with rejection sampling (no modulo
+// bias). n <= 0 yields 0.
+dfn srand_below(r: SecureRng, n: Int) -> Int:
+    if n <= 0:
+        return 0
+    var limit = (2147483647 / n) * n
+    while true:
+        var s = srand_bytes(r, 4)
+        var v = srand_lt32(s, 0) & 2147483647
+        if v < limit:
+            return v % n
+    return 0

@@ -1,0 +1,15 @@
+println(equal(1, 1))
+println(equal(1, 2))
+println(equal(true, true))
+println(equal(false, true))
+println(equal("abc", "ab" + "c"))
+println(equal("abc", "abd"))
+let a = [1, 2, 3]
+let b = [1, 2, 3]
+let c = [1, 2, 4]
+println(equal(a, b))
+println(equal(a, c))
+let s1 = "xy"
+let s2 = "x" + "y"
+println(same(s1, s1))
+println(same(s1, s2))

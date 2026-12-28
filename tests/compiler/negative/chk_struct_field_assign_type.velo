@@ -1,0 +1,4 @@
+struct P:
+    x: Int
+var p = P(1)
+p.x = "s"

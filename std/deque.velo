@@ -1,0 +1,80 @@
+// Velocodex standard library: double-ended queue of Int (spec section
+// 10.3, std:deque). One array plus a head cursor: pop_front advances the
+// cursor and compacts the buffer when the dead prefix outgrows the live
+// data, so repeated pushes/pops do not grow the backing array forever.
+
+struct DequeInt:
+    buf: [Int]
+    head: Int
+
+dfn dq_new() -> DequeInt:
+    return DequeInt(make_array(0, 0), 0)
+
+dfn dq_size(q: DequeInt) -> Int:
+    return len(q.buf) - q.head
+
+dfn _dqCompact(q: DequeInt) -> Unit:
+    if q.head > 32 and q.head * 2 > len(q.buf):
+        q.buf = slice(q.buf, q.head, len(q.buf))
+        q.head = 0
+
+dfn dq_push_back(q: DequeInt, v: Int) -> Unit:
+    push(q.buf, v)
+
+dfn dq_push_front(q: DequeInt, v: Int) -> Unit:
+    // No room before head: shift the live range right by one.
+    if q.head == 0:
+        var nb = make_array(len(q.buf) + 1, 0)
+        var i = 0
+        while i < len(q.buf):
+            nb[i + 1] = q.buf[i]
+            i = i + 1
+        q.buf = nb
+        q.head = 1
+    q.head = q.head - 1
+    q.buf[q.head] = v
+
+dfn dq_front(q: DequeInt) -> Int:
+    if dq_size(q) == 0:
+        panic("front of empty deque")
+    return q.buf[q.head]
+
+dfn dq_back(q: DequeInt) -> Int:
+    if dq_size(q) == 0:
+        panic("back of empty deque")
+    return q.buf[len(q.buf) - 1]
+
+dfn dq_pop_front(q: DequeInt) -> Int:
+    if dq_size(q) == 0:
+        panic("pop from empty deque")
+    var v = q.buf[q.head]
+    q.head = q.head + 1
+    if q.head == len(q.buf):
+        q.buf = make_array(0, 0)
+        q.head = 0
+    else:
+        _dqCompact(q)
+    return v
+
+dfn dq_pop_back(q: DequeInt) -> Int:
+    if dq_size(q) == 0:
+        panic("pop from empty deque")
+    var v = pop(q.buf)
+    if dq_size(q) == 0:
+        q.buf = make_array(0, 0)
+        q.head = 0
+    return v
+
+// dq_at indexes the live range from the front (0 = front).
+dfn dq_at(q: DequeInt, i: Int) -> Int:
+    if i < 0 or i >= dq_size(q):
+        panic("deque index out of bounds")
+    return q.buf[q.head + i]
+
+dfn dq_to_array(q: DequeInt) -> [Int]:
+    var out = make_array(0, 0)
+    var i = q.head
+    while i < len(q.buf):
+        push(out, q.buf[i])
+        i = i + 1
+    return out

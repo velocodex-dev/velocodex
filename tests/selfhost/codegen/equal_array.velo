@@ -1,0 +1,17 @@
+let ints1 = [1, 2, 3]
+let ints2 = [1, 2, 3]
+let ints3 = [1, 2]
+println(equal(ints1, ints2))
+println(equal(ints1, ints3))
+println(same(ints1, ints1))
+println(same(ints1, ints2))
+let strs1 = ["a", "b"]
+let strs2 = ["a", "b"]
+let strs3 = ["a", "c"]
+println(equal(strs1, strs2))
+println(equal(strs1, strs3))
+let bools1 = [true, false]
+let bools2 = [true, false]
+let bools3 = [true, true]
+println(equal(bools1, bools2))
+println(equal(bools1, bools3))

@@ -1,0 +1,14 @@
+// A helper that stores its argument into a caller container must block the
+// loop checkpoint through its escape summary. Addresses must differ and the
+// stashed values must survive.
+dfn stash(dst: [[Int]], src: [Int]) -> Unit:
+    push(dst, src)
+var keep = make_array(0, make_array(0, 0))
+var i = 0
+while i < 3:
+    let p = [i]
+    stash(keep, p)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+    i = i + 1
+println(str(keep[0][0]) + " " + str(keep[1][0]) + " " + str(keep[2][0]))

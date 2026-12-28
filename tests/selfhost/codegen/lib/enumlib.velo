@@ -1,0 +1,8 @@
+enum Color:
+    Red
+    Green
+
+dfn flip(c: Color) -> Color:
+    if c == Color.Red:
+        return Color.Green
+    return Color.Red

@@ -1,0 +1,7 @@
+// A zero divisor panics with a message instead of faulting inside idiv.
+println("before")
+var d = 5
+if len(args()) >= 0:
+    d = 0
+println(10 / d)
+println("unreachable")

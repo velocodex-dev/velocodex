@@ -1,0 +1,23 @@
+var a = make_array(0, 0)
+push(a, 10)
+push(a, 20)
+push(a, 30)
+a[1] = 99
+println(len(a))
+println(a[0] + a[1] + a[2])
+var b = [1, 2, 3]
+println(b[2])
+var s = make_array(0, "")
+push(s, "hi")
+push(s, "yo")
+println(s[1])
+println(pop(b))
+println(len(b))
+var c = ["a", "bb", "ccc"]
+println(c[0] + c[2])
+println(len(c))
+var d = make_array(3, 7)
+println(d[0] + d[1] + d[2])
+assert(len(a) == 3)
+assert(true)
+println("ok")

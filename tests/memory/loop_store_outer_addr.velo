@@ -1,0 +1,13 @@
+// Loop watermark must be refused: the fresh array is stored into an outer
+// container, so rewinding would leave keep[i] dangling. Addresses must differ
+// and the values must still read back correctly.
+var keep = make_array(0, make_array(0, 0))
+var i = 0
+while i < 3:
+    let p = [i]
+    push(keep, p)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+    i = i + 1
+println("len " + str(len(keep)))
+println(str(keep[0][0]) + " " + str(keep[1][0]) + " " + str(keep[2][0]))

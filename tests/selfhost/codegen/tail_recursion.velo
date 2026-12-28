@@ -1,0 +1,12 @@
+dfn count(n: Int, acc: Int) -> Int:
+    if n == 0:
+        return acc
+    return count(n - 1, acc + n)
+
+dfn loopu(n: Int) -> Unit:
+    if n > 0:
+        println(n)
+        loopu(n - 1)
+
+println(count(100000, 0))
+loopu(3)

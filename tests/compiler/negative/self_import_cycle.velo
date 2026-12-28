@@ -1,0 +1,2 @@
+import "self_import_cycle.velo"
+println(1)

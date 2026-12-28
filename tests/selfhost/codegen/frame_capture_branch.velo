@@ -1,0 +1,24 @@
+// Regression: a conditional strong update inside an if-branch must not
+// erase the pre-branch fresh flag in the frame walker (union merge at
+// block exit). The old truncation discipline marked this frame-ok and
+// the rewind corrupted arr[0] (segfault under churn).
+struct Wrap:
+    s: Str
+    n: Int
+
+dfn bad2(n: Int, p: [Wrap], q: Wrap) -> Int:
+    var w = Wrap("fresh-elem-" + str(7), 7)
+    if n > 100:
+        w = q
+    push(p, w)
+    return len(p)
+
+var arr = make_array(0, Wrap("", 0))
+println(bad2(0, arr, Wrap("q", 0)))
+var churn = ""
+var i = 0
+while i < 200000:
+    churn = "churn-churn-churn-" + str(i)
+    i = i + 1
+println(arr[0].s)
+println(arr[0].n)

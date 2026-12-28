@@ -1,0 +1,259 @@
+// Velocodex self-host: PE32+ executable writer for generated .text. Kernel32
+// imports back the runtime: GetStdHandle, WriteFile, and ExitProcess for
+// output; GetProcessHeap, HeapAlloc, and HeapReAlloc for the element
+// buffers behind ADR-016 array handles; CreateFileA, CloseHandle, ReadFile, and
+// GetFileSizeEx for read_file/write_file/write_bytes; GetCommandLineA for
+// args(). .rdata carries the static managed strings and .bss the arena for
+// handles and headers; both are optional, so a program that uses neither keeps
+// the two-section image it had. .idata sits on the page after the last
+// initialised section, and the recorded IAT, .rdata, and .bss call sites are
+// patched here because only now are those RVAs known.
+
+import "layout.velo"
+import "write.velo"
+import "../x64/bytes.velo"
+import "../x64/cg/state.velo"
+
+// A signed 32-bit displacement is the only addressing form the backend emits
+// for calls, .rdata loads, and .bss loads. Exceeding this range is a real
+// x86-64 code-model limit, not a source-size budget.
+dfn fitsLimit(v: Int, limit: Int) -> Bool:
+    if v < 0:
+        return false
+    return v <= limit
+
+dfn layoutErr(g: Cg) -> Unit:
+    cgerr(g, "VLE8003", "codegen: image layout exceeds the signed 32-bit range", 1)
+
+// buildExeImage lays out the complete PE32+ file image in an [Int] buffer.
+// emitExe writes that buffer to disk; the in-memory loader consumes it
+// directly without touching the filesystem.
+dfn buildExeImage(g: Cg) -> [Int]:
+    var peOff = 64
+    var optOff = 88
+    var secOff = 328
+    var n = bcur(g.code)
+    if not fitsLimit(n, REL32_MAX - TEXT_RVA):
+        layoutErr(g)
+        return make_array(0, 0)
+    var textRaw = textSize(n)
+    // File bytes for .text: only the code itself padded to FileAlignment.
+    // textRaw (page-rounded) remains the VirtualSize and drives every RVA;
+    // the loader zero-fills the rest of the page, so the file need not carry
+    // a blank tail page. All raw pointers below use textFile instead.
+    var textFile = textFileSize(n)
+    if not fitsLimit(textRaw, REL32_MAX - TEXT_RVA):
+        layoutErr(g)
+        return make_array(0, 0)
+    var roLen = bcur(g.ro)
+    if not fitsLimit(roLen, REL32_MAX - TEXT_RVA - textRaw):
+        layoutErr(g)
+        return make_array(0, 0)
+    var hasRo = roLen > 0
+    // The arena section exists only when a call site needs it, so an Int-only or
+    // string-only program keeps exactly the sections and size it had before.
+    var hasBss = len(g.dtAt) > 0
+    var roRaw = ((roLen + 511) / 512) * 512
+    if not fitsLimit(roRaw, REL32_MAX - TEXT_RVA - textRaw):
+        layoutErr(g)
+        return make_array(0, 0)
+    var roVirtual = ((roRaw + 4095) / 4096) * 4096
+    var roRva = TEXT_RVA + textRaw
+    if not fitsLimit(roRva, REL32_MAX - 4096):
+        layoutErr(g)
+        return make_array(0, 0)
+    var secs = 2
+    if hasRo:
+        secs = secs + 1
+    if hasBss:
+        secs = secs + 1
+    var idataRva = TEXT_RVA + textRaw
+    var idataRaw = 512 + textFile
+    if hasRo:
+        idataRva = roRva + roVirtual
+        idataRaw = 512 + textFile + roRaw
+    if not fitsLimit(idataRva, REL32_MAX - 4096):
+        layoutErr(g)
+        return make_array(0, 0)
+    if not fitsLimit(idataRaw, REL32_MAX - IDATA_RAW):
+        layoutErr(g)
+        return make_array(0, 0)
+    g.idataRva = idataRva
+    var bssRva = g.idataRva + 4096
+    // .bss must cover the globals region too: past ~130k globals (or a
+    // glOff pushed up by many externs) the fixed BSS_SIZE would map too
+    // little and global stores would fault past the section.
+    var bssSize = BSS_SIZE
+    var globEnd = g.glOff + 8 * len(g.glName)
+    if globEnd > bssSize:
+        bssSize = ((globEnd + 4095) / 4096) * 4096
+    var bssVirtual = 0
+    if hasBss:
+        bssVirtual = bssSize
+        if not fitsLimit(bssRva, REL32_MAX - bssSize):
+            layoutErr(g)
+            return make_array(0, 0)
+    var total = idataRaw + IDATA_RAW
+    if not fitsLimit(total, REL32_MAX):
+        layoutErr(g)
+        return make_array(0, 0)
+    // .idata is 1 KiB and the loader needs it mapped, so the image ends past
+    // IDATA_RAW, not at the next page: SizeOfImage smaller than the file makes
+    // the loader fail the import fixups with a bogus NTSTATUS.
+    var imageSize = g.idataRva + IDATA_SIZE
+    if hasBss:
+        imageSize = bssRva + bssSize
+    if not fitsLimit(imageSize, REL32_MAX):
+        layoutErr(g)
+        return make_array(0, 0)
+    var i = 0
+    while i < len(g.iatAt):
+        var at = g.iatAt[i]
+        patch(g.code, at, (g.idataRva + g.iatSlot[i]) - (TEXT_RVA + at + 4))
+        i = i + 1
+    i = 0
+    while i < len(g.roAt):
+        var rat = g.roAt[i]
+        patch(g.code, rat, (roRva + g.roSlot[i]) - (TEXT_RVA + rat + 4))
+        i = i + 1
+    i = 0
+    while i < len(g.dtAt):
+        var dat = g.dtAt[i]
+        patch(g.code, dat, (bssRva + g.dtSlot[i]) - (TEXT_RVA + dat + 4))
+        i = i + 1
+    var image = make_array(total, 0)
+    image[0] = 77
+    image[1] = 90
+    put32(image, 60, peOff)
+    image[peOff] = 80
+    image[peOff + 1] = 69
+    put16(image, peOff + 4, 34404)
+    put16(image, peOff + 6, secs)
+    put16(image, peOff + 20, 240)
+    put16(image, peOff + 22, 34)
+    // Optional header (PE32+).
+    put16(image, optOff, 523)
+    image[optOff + 2] = 14
+    put32(image, optOff + 4, textFile)
+    put32(image, optOff + 8, roRaw + IDATA_RAW)
+    put32(image, optOff + 12, bssVirtual)
+    put32(image, optOff + 16, TEXT_RVA + g.entry)
+    put32(image, optOff + 20, TEXT_RVA)
+    put64(image, optOff + 24, 5368709120)
+    put32(image, optOff + 32, 4096)
+    put32(image, optOff + 36, 512)
+    put16(image, optOff + 40, 6)
+    put16(image, optOff + 48, 6)
+    put32(image, optOff + 56, imageSize)
+    put32(image, optOff + 60, 512)
+    // Subsystem: 3 = console (default), 2 = windows GUI, requested by a
+    // [GUI-APP] prologue directive so no console is attached.
+    var subsystem = 3
+    if g.gui != 0:
+        subsystem = 2
+    put16(image, optOff + 68, subsystem)
+    put16(image, optOff + 70, 256)
+    // Stack policy: 8 MiB reserve, 1 MiB initial commit. The commit matters:
+    // Windows grows a stack only when the guard page itself is touched, and a
+    // prologue that does one `sub rsp, imm32` for a frame larger than the
+    // committed region jumps over that guard page and faults. agEmitRt (a
+    // ~29 KiB frame) used to crash this way on any build targeting ARM64.
+    // Committing 1 MiB up front keeps every realistic frame inside the
+    // committed region while the 8 MiB reserve keeps deep recursion working.
+    put64(image, optOff + 72, 8388608)
+    put64(image, optOff + 80, 1048576)
+    put64(image, optOff + 88, 1048576)
+    put64(image, optOff + 96, 4096)
+    put32(image, optOff + 108, 16)
+    put32(image, optOff + 120, g.idataRva)
+    put32(image, optOff + 124, 240)
+    put32(image, optOff + 208, g.idataRva + 368)
+    put32(image, optOff + 212, 120)
+    // Section table in layout order — .text, .rdata when present, .idata, and
+    // .bss when the program allocates — with no gap in between. Virtual sizes
+    // always reach the next section's page: a mapped section may not leave an
+    // unbacked hole inside its own page run.
+    var s = secOff
+    putStr(image, s, ".text")
+    put32(image, s + 8, textRaw)
+    put32(image, s + 12, TEXT_RVA)
+    put32(image, s + 16, textFile)
+    put32(image, s + 20, 512)
+    put32(image, s + 36, 1610612768)
+    s = s + 40
+    if hasRo:
+        putStr(image, s, ".rdata")
+        put32(image, s + 8, roVirtual)
+        put32(image, s + 12, roRva)
+        put32(image, s + 16, roRaw)
+        put32(image, s + 20, 512 + textFile)
+        put32(image, s + 36, 1073741888)
+        s = s + 40
+    putStr(image, s, ".idata")
+    put32(image, s + 8, IDATA_SIZE)
+    put32(image, s + 12, g.idataRva)
+    put32(image, s + 16, IDATA_RAW)
+    put32(image, s + 20, idataRaw)
+    put32(image, s + 36, 3221225536)
+    s = s + 40
+    if hasBss:
+        // Uninitialised: no file bytes, but the full bssSize is mapped writable.
+        putStr(image, s, ".bss")
+        put32(image, s + 8, bssSize)
+        put32(image, s + 12, bssRva)
+        put32(image, s + 16, 0)
+        put32(image, s + 20, 0)
+        put32(image, s + 36, 3221225600)
+    imgCopy(image, 512, g.code.b, 0, n)
+    imgCopy(image, 512 + textFile, g.ro.b, 0, roLen)
+    // Import directory: one kernel32 descriptor. The IAT comes first at 368
+    // so the call sites keep their fixed slots, then an ILT copy of it. Both
+    // lists need their own zero terminator: the loader walks the ILT until it
+    // reads zero, and a list that runs into the IAT makes it read an
+    // already-fixed-up kernel32 address as if it were an RVA, which faults
+    // inside the loader. Hint/name entries are packed, and the DLL name
+    // follows the last one; the whole block fits the 2 KiB IDATA_SIZE. The
+    // layout is one loop over impNames (IAT slot order) with the bases as
+    // locals, so adding an import is one array entry plus moved bases, not a
+    // chain of hand-written offsets.
+    var d = idataRaw
+    var iatBase = 368
+    // Hint/name entries are packed back to back (2-byte hint + name + NUL,
+    // each entry kept 2-aligned) instead of a fixed stride: the names range
+    // from 8 to 23 characters, so a uniform stride wasted ~250 bytes and
+    // pushed the import block into a second 512-byte file page. The DLL name
+    // follows the last entry, so dllOff is only known after the loop. A
+    // truncated name makes the loader fail with 0xC0000139, so every entry
+    // is written in full. The ILT and hint/name bases are derived from the
+    // import count so adding an entry never collides with the IAT copy.
+    var impNames = ["GetStdHandle", "WriteFile", "ExitProcess", "GetProcessHeap", "HeapAlloc", "HeapReAlloc", "CreateFileA", "CloseHandle", "ReadFile", "GetFileSizeEx", "GetCommandLineA", "CreateProcessA", "WaitForSingleObject", "GetExitCodeProcess", "DeleteFileA", "TerminateProcess", "GetTickCount64", "CreateThread", "LoadLibraryA", "GetProcAddress", "FindFirstFileA", "FindNextFileA", "FindClose", "GetEnvironmentVariableA", "GetCurrentDirectoryA", "CreatePipe", "SetHandleInformation", "GetModuleFileNameA", "MoveFileExA", "HeapFree"]
+    var iltBase = iatBase + 8 * (len(impNames) + 1)
+    var hnBase = iltBase + 8 * (len(impNames) + 1)
+    var hnOff = hnBase
+    put32(image, d, g.idataRva + iltBase)
+    put32(image, d + 16, g.idataRva + iatBase)
+    var slot = 0
+    while slot < len(impNames):
+        put64(image, d + iatBase + 8 * slot, g.idataRva + hnOff)
+        put64(image, d + iltBase + 8 * slot, g.idataRva + hnOff)
+        put16(image, d + hnOff, 0)
+        var hx = putStr(image, d + hnOff + 2, impNames[slot])
+        image[hx] = 0
+        hnOff = hnOff + 2 + len(impNames[slot]) + 1
+        if hnOff % 2 != 0:
+            hnOff = hnOff + 1
+        slot = slot + 1
+    put64(image, d + iatBase + 8 * slot, 0)
+    put64(image, d + iltBase + 8 * slot, 0)
+    var dllOff = ((hnOff + 7) / 8) * 8
+    put32(image, d + 12, g.idataRva + dllOff)
+    var dn = putStr(image, d + dllOff, "kernel32.dll")
+    image[dn] = 0
+    return image
+
+dfn emitExe(g: Cg, path: Str) -> Unit:
+    let image = buildExeImage(g)
+    if g.fail != 0 or len(image) == 0:
+        return
+    write_bytes(path, image)
+    stdEmbAppend(path, g.mod)

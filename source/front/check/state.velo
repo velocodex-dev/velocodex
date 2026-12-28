@@ -1,0 +1,395 @@
+// Velocodex self-host: checker state — scopes, variable tables, and lookups.
+
+import "../../core/diag.velo"
+import "../ast/arena.velo"
+import "../load/mod.velo"
+import "../parse/cursor.velo"
+
+struct Sym:
+    nsy: Int
+    syn: [Str]
+    syi: [Int]
+    syc: [Int]
+    syo: [Int]
+    syf: [Str]
+    syt: [Str]
+    nfn: Int
+    fnn: [Str]
+    fnc: [Int]
+    fno: [Int]
+    fnr: [Str]
+    fnp: [Str]
+    fnid: [Int]
+    ncn: Int
+    cnn: [Str]
+    cnt: [Str]
+    cni: [Int]
+    cns: [Str]
+    cnid: [Int]
+    nen: Int
+    enn: [Str]
+    eni: [Int]
+    eno: [Int]
+    envn: [Int]
+    env: [Str]
+    // envp runs parallel to env: one payload type per variant, "" for a unit
+    // variant. A fat enum (any non-empty entry) is a record [tag, payload].
+    envp: [Str]
+    hfHead: [Int]
+    hfNext: [Int]
+    hsHead: [Int]
+    hsNext: [Int]
+    heHead: [Int]
+    heNext: [Int]
+    hcHead: [Int]
+    hcNext: [Int]
+    hgHead: [Int]
+    hgNext: [Int]
+    fne: [Int]
+    // Top-level let/var (module globals). gn names, gt canonical types.
+    gn: [Str]
+    gt: [Str]
+
+struct Vars:
+    nv: Int
+    vn: [Str]
+    vty: [Str]
+    vb: [Int]
+    nvb: Int
+    // Lazy hash index over vn for varFind/varDecl, mirroring the backend
+    // locals hash: 8192-bucket chains of declaration-event nodes
+    // (hvIdx = vn index, hvNext = next node), newest first. Nodes are
+    // separate from vn because scope pops and slot reuse overwrite vn
+    // entries; a node is live only while its index is < nv and vn[index]
+    // still holds the declared name. Built only past 128 visible
+    // declarations (see varsPut) so small scopes keep the linear scan
+    // and never pay the 8192-bucket allocation per function.
+    hvHead: [Int]
+    hvIdx: [Int]
+    hvNext: [Int]
+
+struct Chk:
+    ast: Ast
+    diag: Diag
+    sym: Sym
+    vars: Vars
+    mod: Mod
+    nalias: Int
+    infn: Int
+    fret: Str
+    loopd: Int
+    inManual: Int
+    unlockCli: Int
+    manualMode: Int
+    // Names bound by top-level let/var: entry-script locals, not globals.
+    // Recorded only so the checker can explain the VLE3301 to the user.
+    topNames: [Str]
+    // Top-level `pub` declarations whose name still starts with `_`. The
+    // naming convention says private, the modifier says exported: pub wins,
+    // and this list is what privateVisible consults (it stays tiny -- only
+    // the contradictory spellings land here).
+    pubNames: [Str]
+    // Active closure checks: AST lambda node ids (innermost last) and the
+    // variable-table boundary at each lambda entry. A name below the top
+    // boundary is a capture candidate.
+    lamNodes: [Int]
+    lamStop: [Int]
+
+dfn newSym() -> Sym:
+    return Sym(0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""))
+
+dfn newVars() -> Vars:
+    return Vars(0, make_array(0, ""), make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0))
+dfn countAlias(m: Mod) -> Int:
+    var i = 0
+    var n = 0
+    while i < m.nimp:
+        if len(m.impa[i]) > 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+dfn newChk(p: Parse) -> Chk:
+    return Chk(p.ast, p.diag, newSym(), newVars(), p.mod, countAlias(p.mod), 0, "Unit", 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0))
+
+// nameIn reports whether xs contains s (linear; the lists are tiny).
+dfn nameIn(xs: [Str], s: Str) -> Bool:
+    var i = 0
+    while i < len(xs):
+        if xs[i] == s:
+            return true
+        i = i + 1
+    return false
+
+// The linker prefixes a top-level name with `_v<file>__` when it collides with
+// another module; strip that prefix before deciding whether it was private.
+dfn modCore(n: Str) -> Str:
+    if len(n) > 4 and n[0] == 95 and n[1] == 118:
+        var i = 2
+        while i < len(n) and n[i] >= 48 and n[i] <= 57:
+            i = i + 1
+        if i + 1 < len(n) and n[i] == 95 and n[i + 1] == 95:
+            return slice(n, i + 2, len(n))
+    return n
+
+// A leading underscore marks a module-private declaration. The file that owns
+// the declaration may use it; any other file may not, qualified or not.
+dfn namePrivate(n: Str) -> Bool:
+    var c = modCore(n)
+    return len(c) > 1 and c[0] == 95
+
+dfn privateVisible(k: Chk, name: Str, declLine: Int, useLine: Int) -> Bool:
+    if not namePrivate(name):
+        return true
+    // `pub` is the explicit export marker: it overrides the `_` convention.
+    if nameIn(k.pubNames, name):
+        return true
+    return diagFileIdx(k.diag, declLine) == diagFileIdx(k.diag, useLine)
+
+// An aliased import hides that module's declarations from unqualified use in
+// the importing file, which is exactly what the seed does: `import "a" as m`
+// makes `m.fn` legal and plain `fn` unknown. Files that import the same module
+// without an alias keep the flat namespace the rest of the subset relies on.
+dfn declVisible(k: Chk, declLine: Int, useLine: Int, name: Str) -> Bool:
+    if not privateVisible(k, name, declLine, useLine):
+        return false
+    // Fast path: without a single aliased import nothing can be hidden, and this
+    // runs on every name, type, and callee resolution in the program.
+    if k.nalias == 0:
+        return true
+    var df = diagFileIdx(k.diag, declLine)
+    var uf = diagFileIdx(k.diag, useLine)
+    if df == uf:
+        return true
+    var i = 0
+    var aliased = false
+    var plain = false
+    while i < k.mod.nimp:
+        if k.mod.impf[i] == uf:
+            if k.mod.impp[i] == k.diag.paths[df]:
+                if len(k.mod.impa[i]) > 0:
+                    aliased = true
+                else:
+                    plain = true
+        i = i + 1
+    if aliased and not plain:
+        return false
+    return true
+
+dfn cerr(k: Chk, code: Str, msg: Str, line: Int) -> Unit:
+    if k.diag.failed == 0:
+        k.diag.failed = 1
+        k.diag.code = code
+        k.diag.msg = msg
+        k.diag.line = line
+
+
+// Name hash tables: registration and call resolution are O(F^2) with linear
+// scans (50k functions took 26 s in check and crashed later stages). Each
+// name array gets a bucket-chain index maintained by registration hooks;
+// finds walk one bucket instead of the whole array. kind: 0 fn, 1 struct
+// type, 2 enum, 3 const, 4 global (top-level let/var).
+dfn nameHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+dfn symHashEnsure(k: Chk) -> Unit:
+    if len(k.sym.hfHead) == 0:
+        k.sym.hfHead = make_array(8192, 0 - 1)
+        k.sym.hsHead = make_array(8192, 0 - 1)
+        k.sym.heHead = make_array(8192, 0 - 1)
+        k.sym.hcHead = make_array(8192, 0 - 1)
+        k.sym.hgHead = make_array(8192, 0 - 1)
+        return
+
+dfn symHashHook(k: Chk, kind: Int, name: Str, idx: Int) -> Unit:
+    symHashEnsure(k)
+    var b = nameHash(name)
+    if kind == 0:
+        push(k.sym.hfNext, k.sym.hfHead[b])
+        k.sym.hfHead[b] = idx
+        return
+    if kind == 1:
+        push(k.sym.hsNext, k.sym.hsHead[b])
+        k.sym.hsHead[b] = idx
+        return
+    if kind == 2:
+        push(k.sym.heNext, k.sym.heHead[b])
+        k.sym.heHead[b] = idx
+        return
+    if kind == 4:
+        push(k.sym.hgNext, k.sym.hgHead[b])
+        k.sym.hgHead[b] = idx
+        return
+    push(k.sym.hcNext, k.sym.hcHead[b])
+    k.sym.hcHead[b] = idx
+    return
+
+dfn syFind(k: Chk, name: Str) -> Int:
+    if len(k.sym.hsHead) == 0:
+        var i = 0
+        while i < k.sym.nsy:
+            if k.sym.syn[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = k.sym.hsHead[nameHash(name)]
+    while i >= 0:
+        if k.sym.syn[i] == name:
+            return i
+        i = k.sym.hsNext[i]
+    return 0 - 1
+
+dfn fnFind(k: Chk, name: Str) -> Int:
+    if len(k.sym.hfHead) == 0:
+        var i = 0
+        while i < k.sym.nfn:
+            if k.sym.fnn[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = k.sym.hfHead[nameHash(name)]
+    while i >= 0:
+        if k.sym.fnn[i] == name:
+            return i
+        i = k.sym.hfNext[i]
+    return 0 - 1
+
+dfn cnFind(k: Chk, name: Str) -> Int:
+    if len(k.sym.hcHead) == 0:
+        var i = 0
+        while i < k.sym.ncn:
+            if k.sym.cnn[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = k.sym.hcHead[nameHash(name)]
+    while i >= 0:
+        if k.sym.cnn[i] == name:
+            return i
+        i = k.sym.hcNext[i]
+    return 0 - 1
+
+dfn globFind(k: Chk, name: Str) -> Int:
+    if len(k.sym.hgHead) == 0:
+        var i = 0
+        while i < len(k.sym.gn):
+            if k.sym.gn[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = k.sym.hgHead[nameHash(name)]
+    while i >= 0:
+        if k.sym.gn[i] == name:
+            return i
+        i = k.sym.hgNext[i]
+    return 0 - 1
+
+// varFind returns the vn index of the innermost visible declaration of
+// name, or -1. With the hash built, that is the newest live node for the
+// name: declaration events are chained newest-first, and the first live
+// node (index < nv, vn[index] still the name) is exactly the entry the
+// reverse scan of vn[0..<nv] would return -- a slot's current occupant
+// always has the newest event for that slot, and nodes left behind by
+// scope pops (index >= nv) or slot reuse (vn[index] renamed) are stale.
+dfn varFind(k: Chk, name: Str) -> Int:
+    if len(k.vars.hvHead) == 0:
+        var i = k.vars.nv - 1
+        while i >= 0:
+            if k.vars.vn[i] == name:
+                return i
+            i = i - 1
+        return 0 - 1
+    var node = k.vars.hvHead[nameHash(name)]
+    while node >= 0:
+        var idx = k.vars.hvIdx[node]
+        if idx < k.vars.nv and k.vars.vn[idx] == name:
+            return idx
+        node = k.vars.hvNext[node]
+    return 0 - 1
+
+dfn resetVars(k: Chk) -> Unit:
+    // nv/nvb are authoritative and varsPut/pushScope index-fill within
+    // capacity, so the arrays survive across functions instead of three
+    // fresh allocations per function checked.
+    k.vars.nv = 0
+    k.vars.nvb = 0
+    if len(k.vars.hvHead) > 0:
+        k.vars.hvHead = make_array(0, 0)
+        k.vars.hvIdx = make_array(0, 0)
+        k.vars.hvNext = make_array(0, 0)
+
+dfn pushScope(k: Chk) -> Unit:
+    if k.vars.nvb < len(k.vars.vb):
+        k.vars.vb[k.vars.nvb] = k.vars.nv
+    else:
+        push(k.vars.vb, k.vars.nv)
+    k.vars.nvb = k.vars.nvb + 1
+
+dfn popScope(k: Chk) -> Unit:
+    k.vars.nvb = k.vars.nvb - 1
+    k.vars.nv = k.vars.vb[k.vars.nvb]
+
+dfn varsPut(k: Chk, name: Str, ty: Str) -> Unit:
+    if k.vars.nv < len(k.vars.vn):
+        k.vars.vn[k.vars.nv] = name
+        k.vars.vty[k.vars.nv] = ty
+    else:
+        push(k.vars.vn, name)
+        push(k.vars.vty, ty)
+    // The hash index is built lazily only once the visible declarations
+    // grow past 128: below that the reverse scan in varFind and the
+    // duplicate scan in varDecl are a few steps, while allocating and
+    // filling an 8192-bucket head for every function measurably slowed
+    // self-compile when the backend did it eagerly. A function with
+    // thousands of locals crosses the threshold once and keeps the hash
+    // for the remaining declarations; resetVars drops it per function.
+    if len(k.vars.hvHead) > 0:
+        var vh = nameHash(name)
+        push(k.vars.hvIdx, k.vars.nv)
+        push(k.vars.hvNext, k.vars.hvHead[vh])
+        k.vars.hvHead[vh] = len(k.vars.hvIdx) - 1
+    elif k.vars.nv + 1 >= 128:
+        k.vars.hvHead = make_array(8192, 0 - 1)
+        var bi = 0
+        while bi <= k.vars.nv:
+            var bh = nameHash(k.vars.vn[bi])
+            push(k.vars.hvIdx, bi)
+            push(k.vars.hvNext, k.vars.hvHead[bh])
+            k.vars.hvHead[bh] = len(k.vars.hvIdx) - 1
+            bi = bi + 1
+    k.vars.nv = k.vars.nv + 1
+
+dfn varDecl(k: Chk, name: Str, ty: Str, line: Int) -> Unit:
+    var base = 0
+    if k.vars.nvb > 0:
+        base = k.vars.vb[k.vars.nvb - 1]
+    if len(k.vars.hvHead) > 0:
+        // Duplicate means a live declaration of name inside the current
+        // scope [base, nv). Current-scope declarations are the newest
+        // events, so the first live node for name decides: inside the
+        // scope is a duplicate, below base is an outer declaration this
+        // one legally shadows. Stale nodes are skipped as in varFind.
+        var node = k.vars.hvHead[nameHash(name)]
+        while node >= 0:
+            var idx = k.vars.hvIdx[node]
+            if idx < k.vars.nv and k.vars.vn[idx] == name:
+                if idx >= base:
+                    cerr(k, "VLE3201", "duplicate declaration of " + name, line)
+                    return
+                varsPut(k, name, ty)
+                return
+            node = k.vars.hvNext[node]
+        varsPut(k, name, ty)
+        return
+    var i = base
+    while i < k.vars.nv:
+        if k.vars.vn[i] == name:
+            cerr(k, "VLE3201", "duplicate declaration of " + name, line)
+            return
+        i = i + 1
+    varsPut(k, name, ty)

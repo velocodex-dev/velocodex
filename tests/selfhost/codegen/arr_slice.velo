@@ -1,0 +1,39 @@
+// Arrays: slice copies the range into a fresh payload, so writing into the copy
+// leaves the source alone, an empty range is legal, and a parameter slices the
+// same way a literal does.
+
+dfn middle(xs: [Int]) -> [Int]:
+    return slice(xs, 1, len(xs) - 1)
+
+dfn total(xs: [Int]) -> Int:
+    var s = 0
+    var i = 0
+    while i < len(xs):
+        s = s + xs[i]
+        i = i + 1
+    return s
+
+let a = [10, 20, 30, 40, 50]
+let b = slice(a, 1, 4)
+println(len(b))
+println(b[0])
+println(b[2])
+println(total(b))
+b[0] = 99
+println(a[1])
+println(b[0])
+println(total(middle(a)))
+let empty = slice(a, 2, 2)
+println(len(empty))
+let words = ["alpha", "beta", "gamma"]
+let part = slice(words, 0, 2)
+println(part[1])
+println(len(part))
+println(slice(a, 4, 5)[0])
+var i = 0
+var sum = 0
+while i < len(a):
+    sum = sum + total(slice(a, i, i + 1))
+    i = i + 1
+println(sum)
+exit(0)

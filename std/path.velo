@@ -1,0 +1,131 @@
+// Velocodex standard library: path manipulation (spec section 10.3,
+// std:path). Semantics are lexical and separator-based: both '/'
+// and '\' count as separators and results always use '/'. No filesystem
+// access happens here.
+
+dfn _isSep(c: Int) -> Bool:
+    return c == 47 or c == 92
+
+dfn is_abs(p: Str) -> Bool:
+    if len(p) == 0:
+        return false
+    if _isSep(p[0]):
+        return true
+    if len(p) >= 3 and p[1] == 58 and _isSep(p[2]):
+        var c = p[0]
+        if (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+            return true
+    return false
+
+dfn _parts(p: Str) -> [Str]:
+    var out = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i <= len(p):
+        if i == len(p) or _isSep(p[i]):
+            if i > start:
+                push(out, slice(p, start, i))
+            start = i + 1
+        i = i + 1
+    return out
+
+// _drive returns "C:" for a drive-qualified path, else "".
+dfn _drive(p: Str) -> Str:
+    if len(p) >= 2 and p[1] == 58:
+        var c = p[0]
+        if (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+            return slice(p, 0, 2)
+    return ""
+
+dfn normalize(p: Str) -> Str:
+    var drv = _drive(p)
+    var body = p
+    if drv != "":
+        body = slice(p, 2, len(p))
+    var abs = is_abs(p)
+    var parts = _parts(body)
+    var out = make_array(0, "")
+    var i = 0
+    while i < len(parts):
+        var part = parts[i]
+        if part == ".":
+            i = i + 1
+            continue
+        if part == "..":
+            if len(out) > 0 and out[len(out) - 1] != "..":
+                pop(out)
+            else:
+                if not abs:
+                    push(out, "..")
+            i = i + 1
+            continue
+        push(out, part)
+        i = i + 1
+    var joined = ""
+    var j = 0
+    while j < len(out):
+        if j > 0:
+            joined = joined + "/"
+        joined = joined + out[j]
+        j = j + 1
+    if drv != "":
+        if abs:
+            return drv + "/" + joined
+        return drv + joined
+    if abs:
+        return "/" + joined
+    if len(joined) == 0:
+        return "."
+    return joined
+
+dfn join(a: Str, b: Str) -> Str:
+    if is_abs(b):
+        return normalize(b)
+    if a == "":
+        return normalize(b)
+    return normalize(a + "/" + b)
+
+dfn base(p: Str) -> Str:
+    var parts = _parts(p)
+    if len(parts) == 0:
+        if is_abs(p):
+            return "/"
+        return ""
+    return parts[len(parts) - 1]
+
+dfn dir(p: Str) -> Str:
+    var drv = _drive(p)
+    var body = p
+    if drv != "":
+        body = slice(p, 2, len(p))
+    var parts = _parts(body)
+    if len(parts) <= 1:
+        if drv != "":
+            return drv + "/"
+        if is_abs(p):
+            return "/"
+        return "."
+    var out = ""
+    var i = 0
+    while i < len(parts) - 1:
+        if i > 0:
+            out = out + "/"
+        out = out + parts[i]
+        i = i + 1
+    if drv != "":
+        return drv + "/" + out
+    if is_abs(p):
+        return "/" + out
+    return out
+
+dfn ext(p: Str) -> Str:
+    var b = base(p)
+    var dot = 0 - 1
+    var i = 0
+    while i < len(b):
+        if b[i] == 46:
+            dot = i
+        i = i + 1
+    if dot < 0:
+        return ""
+    return slice(b, dot + 1, len(b))

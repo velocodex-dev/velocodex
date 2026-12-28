@@ -1,0 +1,54 @@
+// Velocodex standard library: safe FFI string helpers (std:bridge).
+// Import with: import "std:bridge" as bridge
+//
+// Raw extern stays explicit (Ptr + len). These helpers copy at the boundary:
+// - str_from_bytes / take_str: copy native pointer bytes into an owned Str
+// - str_borrow: borrow a Str as (ptr, len) for the duration of a call
+// - cstr_borrow: allocate a temporary NUL-terminated copy; free with free_cstr
+//   or use with_cstr so the buffer is always released after the callback
+// - with_str: run a callback with borrowed (ptr, len) for one call
+
+dfn _native_bytes_to_str(ptr: Ptr, len: Int) -> Str:
+    if len <= 0:
+        return ""
+    var bytes = make_array(0, 0)
+    var i = 0
+    while i < len:
+        [unlock-memory-partial]:
+            push(bytes, @load_u8(@pfrombits(@pbits(ptr) + i)))
+        i = i + 1
+    return str_from_bytes(bytes)
+
+dfn str_from_bytes(ptr: Ptr, len: Int) -> Str:
+    return _native_bytes_to_str(ptr, len)
+
+dfn take_str(ptr: Ptr, len: Int) -> Str:
+    return _native_bytes_to_str(ptr, len)
+
+dfn str_borrow(s: Str) -> (Ptr, Int):
+    return (@str_ptr(s), @str_len(s))
+
+dfn cstr_borrow(s: Str) -> Ptr:
+    var n = @str_len(s)
+    var p = @alloc(n + 1)
+    [unlock-memory-partial]:
+        @memcpy(p, @str_ptr(s), n)
+        @store_u8(@pfrombits(@pbits(p) + n), 0)
+    return p
+
+dfn free_cstr(p: Ptr) -> Unit:
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    if bits != 0:
+        @free(p)
+    return
+
+dfn with_str(s: Str, callback: dfn(Ptr, Int) -> Int) -> Int:
+    return callback(@str_ptr(s), @str_len(s))
+
+dfn with_cstr(s: Str, callback: dfn(Ptr) -> Int) -> Int:
+    let p = cstr_borrow(s)
+    var r = callback(p)
+    free_cstr(p)
+    return r

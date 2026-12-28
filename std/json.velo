@@ -1,0 +1,550 @@
+// Velocodex standard library: JSON parsing and serialization (std:json).
+// Pure native port -- a small recursive-descent parser over Str bytes, no
+// compiler or runtime services involved. Numbers split into Int and
+// Float by shape (a token with `.`/`e`/`E` is a Float). Objects are
+// Obj([Json]) holding alternating key/value entries: Json.Str(key),
+// value, Json.Str(key), value, ... in insertion order. parse panics
+// with exit 70 on malformed input (the stdlib convention, like
+// std:encoding decoders); accessors panic on kind mismatch, except
+// obj_get which returns Null for a missing key (and on Null itself).
+// Parser state rides in a one-element Int array inside JParser because
+// scalar struct fields do not survive by-value struct copies.
+//
+// Known limitation: recursive enum-in-array values such as Json documents
+// depend on the arena tier's escape summaries; they are the stress case
+// for reclaim (see design/10-checklist-kelengkapan.md).
+
+struct JParser:
+    s: Str
+    i: [Int]
+
+enum Json:
+    Null
+    Bool(Bool)
+    Int(Int)
+    Float(Float)
+    Str(Str)
+    Arr([Json])
+    Obj([Json])
+
+const JSON_MAX_DEPTH = 512
+
+dfn jsonSkipWs(s: Str, i: Int) -> Int:
+    while i < len(s) and (s[i] == 32 or s[i] == 9 or s[i] == 10 or s[i] == 13):
+        i = i + 1
+    return i
+
+dfn jsonIsDigit(c: Int) -> Bool:
+    return c >= 48 and c <= 57
+
+dfn jsonHexVal(c: Int) -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    panic("json: bad hex escape")
+    return 0
+
+dfn jsonPushUtf8(b: [Int], cp: Int) -> Unit:
+    if cp < 128:
+        push(b, cp)
+    else:
+        if cp < 2048:
+            push(b, 192 + cp / 64)
+            push(b, 128 + cp % 64)
+        else:
+            if cp < 65536:
+                push(b, 224 + cp / 4096)
+                push(b, 128 + (cp / 64) % 64)
+                push(b, 128 + cp % 64)
+            else:
+                push(b, 240 + cp / 262144)
+                push(b, 128 + (cp / 4096) % 64)
+                push(b, 128 + (cp / 64) % 64)
+                push(b, 128 + cp % 64)
+
+// jsonReadString reads the string at the cursor (must be `"`), advances
+// past the closing quote, and returns the decoded text.
+dfn jsonReadString(p: JParser) -> Str:
+    var s = p.s
+    var b: [Int] = make_array(0, 0)
+    var j = p.i[0] + 1
+    while j < len(s):
+        var c = s[j]
+        if c == 34:
+            p.i[0] = j + 1
+            return str_from_bytes(b)
+        if c == 92:
+            if j + 1 >= len(s):
+                panic("json: unterminated escape")
+            var e = s[j + 1]
+            if e == 34:
+                push(b, 34)
+                j = j + 2
+                continue
+            if e == 92:
+                push(b, 92)
+                j = j + 2
+                continue
+            if e == 47:
+                push(b, 47)
+                j = j + 2
+                continue
+            if e == 98:
+                push(b, 8)
+                j = j + 2
+                continue
+            if e == 102:
+                push(b, 12)
+                j = j + 2
+                continue
+            if e == 110:
+                push(b, 10)
+                j = j + 2
+                continue
+            if e == 114:
+                push(b, 13)
+                j = j + 2
+                continue
+            if e == 116:
+                push(b, 9)
+                j = j + 2
+                continue
+            if e == 117:
+                if j + 5 >= len(s):
+                    panic("json: truncated unicode escape")
+                var cp = jsonHexVal(s[j + 2]) * 4096 + jsonHexVal(s[j + 3]) * 256 + jsonHexVal(s[j + 4]) * 16 + jsonHexVal(s[j + 5])
+                var adv = 6
+                if cp >= 55296 and cp <= 56319 and j + 11 < len(s) and s[j + 6] == 92 and s[j + 7] == 117:
+                    var lo = jsonHexVal(s[j + 8]) * 4096 + jsonHexVal(s[j + 9]) * 256 + jsonHexVal(s[j + 10]) * 16 + jsonHexVal(s[j + 11])
+                    if lo >= 56320 and lo <= 57343:
+                        cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                        adv = 12
+                jsonPushUtf8(b, cp)
+                j = j + adv
+                continue
+            panic("json: invalid escape")
+        if c < 32:
+            panic("json: control character in string")
+        push(b, c)
+        j = j + 1
+    panic("json: unterminated string")
+    return ""
+
+// jsonScale10 multiplies or divides x by 10^e by repeated steps. It is
+// recursive (no Float locals) because the self-host backend does not
+// implement Float local variables yet.
+dfn jsonScale10(x: Float, e: Int) -> Float:
+    if e > 0:
+        return jsonScale10(x * 10.0, e - 1)
+    if e < 0:
+        return jsonScale10(x / 10.0, e + 1)
+    return x
+
+// jsonFloatOf converts a validated number token slice to Float keeping
+// at most 15 significant digits in an Int mantissa (extra integer digits
+// fold into the decimal exponent, extra fraction digits are dropped).
+dfn jsonFloatOf(s: Str, a: Int, b: Int) -> Float:
+    var i = a
+    var neg = false
+    if i < b and s[i] == 45:
+        neg = true
+        i = i + 1
+    var mant = 0
+    var e10 = 0
+    while i < b and jsonIsDigit(s[i]):
+        if mant < 100000000000000:
+            mant = mant * 10 + s[i] - 48
+        else:
+            e10 = e10 + 1
+        i = i + 1
+    if i < b and s[i] == 46:
+        i = i + 1
+        while i < b and jsonIsDigit(s[i]):
+            if mant < 100000000000000:
+                mant = mant * 10 + s[i] - 48
+                e10 = e10 - 1
+            i = i + 1
+    if i < b and (s[i] == 101 or s[i] == 69):
+        i = i + 1
+        var eneg = false
+        if i < b and s[i] == 45:
+            eneg = true
+            i = i + 1
+        else:
+            if i < b and s[i] == 43:
+                i = i + 1
+        var exp = 0
+        while i < b and jsonIsDigit(s[i]):
+            exp = exp * 10 + s[i] - 48
+            i = i + 1
+        if eneg:
+            e10 = e10 - exp
+        else:
+            e10 = e10 + exp
+    if neg:
+        return 0.0 - jsonScale10(float(mant), e10)
+    return jsonScale10(float(mant), e10)
+
+dfn jsonReadNumber(p: JParser) -> Json:
+    var s = p.s
+    var i = p.i[0]
+    var j = i
+    if j < len(s) and s[j] == 45:
+        j = j + 1
+    var anyDigit = false
+    var isFloat = false
+    while j < len(s) and jsonIsDigit(s[j]):
+        anyDigit = true
+        j = j + 1
+    if j < len(s) and s[j] == 46:
+        isFloat = true
+        j = j + 1
+        while j < len(s) and jsonIsDigit(s[j]):
+            anyDigit = true
+            j = j + 1
+    if j < len(s) and (s[j] == 101 or s[j] == 69):
+        isFloat = true
+        j = j + 1
+        if j < len(s) and (s[j] == 45 or s[j] == 43):
+            j = j + 1
+        while j < len(s) and jsonIsDigit(s[j]):
+            j = j + 1
+    if not anyDigit:
+        panic("json: invalid number")
+    p.i[0] = j
+    if isFloat:
+        return Json.Float(jsonFloatOf(s, i, j))
+    var neg = false
+    var k = i
+    if s[k] == 45:
+        neg = true
+        k = k + 1
+    var v = 0
+    while k < j:
+        v = v * 10 + s[k] - 48
+        k = k + 1
+    if neg:
+        v = 0 - v
+    return Json.Int(v)
+
+dfn jsonReadLiteral(p: JParser, word: Str, v: Json) -> Json:
+    if slice(p.s, p.i[0], p.i[0] + len(word)) != word:
+        panic("json: invalid literal")
+    p.i[0] = p.i[0] + len(word)
+    return v
+
+dfn jsonReadValue(p: JParser, depth: Int) -> Json:
+    if depth > JSON_MAX_DEPTH:
+        panic("json: nesting too deep")
+    p.i[0] = jsonSkipWs(p.s, p.i[0])
+    if p.i[0] >= len(p.s):
+        panic("json: unexpected end of input")
+    var c = p.s[p.i[0]]
+    if c == 123:
+        var entries: [Json] = make_array(0, Json.Null)
+        p.i[0] = jsonSkipWs(p.s, p.i[0] + 1)
+        if p.i[0] < len(p.s) and p.s[p.i[0]] == 125:
+            p.i[0] = p.i[0] + 1
+            return Json.Obj(entries)
+        while true:
+            p.i[0] = jsonSkipWs(p.s, p.i[0])
+            if p.i[0] >= len(p.s) or p.s[p.i[0]] != 34:
+                panic("json: expected object key")
+            push(entries, Json.Str(jsonReadString(p)))
+            p.i[0] = jsonSkipWs(p.s, p.i[0])
+            if p.i[0] >= len(p.s) or p.s[p.i[0]] != 58:
+                panic("json: expected ':' after object key")
+            p.i[0] = p.i[0] + 1
+            push(entries, jsonReadValue(p, depth + 1))
+            p.i[0] = jsonSkipWs(p.s, p.i[0])
+            if p.i[0] < len(p.s) and p.s[p.i[0]] == 44:
+                p.i[0] = p.i[0] + 1
+                continue
+            if p.i[0] < len(p.s) and p.s[p.i[0]] == 125:
+                p.i[0] = p.i[0] + 1
+                return Json.Obj(entries)
+            panic("json: expected ',' or '}' in object")
+    if c == 91:
+        var elems: [Json] = make_array(0, Json.Null)
+        p.i[0] = jsonSkipWs(p.s, p.i[0] + 1)
+        if p.i[0] < len(p.s) and p.s[p.i[0]] == 93:
+            p.i[0] = p.i[0] + 1
+            return Json.Arr(elems)
+        while true:
+            push(elems, jsonReadValue(p, depth + 1))
+            p.i[0] = jsonSkipWs(p.s, p.i[0])
+            if p.i[0] < len(p.s) and p.s[p.i[0]] == 44:
+                p.i[0] = p.i[0] + 1
+                continue
+            if p.i[0] < len(p.s) and p.s[p.i[0]] == 93:
+                p.i[0] = p.i[0] + 1
+                return Json.Arr(elems)
+            panic("json: expected ',' or ']' in array")
+    if c == 34:
+        return Json.Str(jsonReadString(p))
+    if c == 116:
+        return jsonReadLiteral(p, "true", Json.Bool(true))
+    if c == 102:
+        return jsonReadLiteral(p, "false", Json.Bool(false))
+    if c == 110:
+        return jsonReadLiteral(p, "null", Json.Null)
+    if c == 45 or jsonIsDigit(c):
+        return jsonReadNumber(p)
+    panic("json: unexpected character")
+    return Json.Null
+
+// parse reads one JSON value from text. Trailing non-whitespace after
+// the value is an error.
+dfn parse(text: Str) -> Json:
+    var box: [Int] = make_array(0, 0)
+    push(box, 0)
+    var p = JParser(text, box)
+    var v = jsonReadValue(p, 0)
+    var tail = jsonSkipWs(text, p.i[0])
+    if tail < len(text):
+        panic("json: trailing characters")
+    return v
+
+// kind names the variant: "null", "bool", "int", "float", "string",
+// "array" or "object".
+dfn kind(v: Json) -> Str:
+    match v:
+        case Json.Null:
+            return "null"
+        case Json.Bool(xb):
+            return "bool"
+        case Json.Int(xn):
+            return "int"
+        case Json.Float(xf):
+            return "float"
+        case Json.Str(xs):
+            return "string"
+        case Json.Arr(xa):
+            return "array"
+        case Json.Obj(xo):
+            return "object"
+    return ""
+
+dfn is_null(v: Json) -> Bool:
+    match v:
+        case Json.Null:
+            return true
+        case _:
+            return false
+
+dfn is_bool(v: Json) -> Bool:
+    match v:
+        case Json.Bool(x):
+            return true
+        case _:
+            return false
+
+dfn is_int(v: Json) -> Bool:
+    match v:
+        case Json.Int(x):
+            return true
+        case _:
+            return false
+
+dfn is_float(v: Json) -> Bool:
+    match v:
+        case Json.Float(x):
+            return true
+        case _:
+            return false
+
+dfn is_str(v: Json) -> Bool:
+    match v:
+        case Json.Str(x):
+            return true
+        case _:
+            return false
+
+dfn is_arr(v: Json) -> Bool:
+    match v:
+        case Json.Arr(x):
+            return true
+        case _:
+            return false
+
+dfn is_obj(v: Json) -> Bool:
+    match v:
+        case Json.Obj(x):
+            return true
+        case _:
+            return false
+
+dfn as_bool(v: Json) -> Bool:
+    match v:
+        case Json.Bool(b):
+            return b
+        case _:
+            panic("json: not a bool")
+    return false
+
+dfn as_int(v: Json) -> Int:
+    match v:
+        case Json.Int(n):
+            return n
+        case Json.Float(f):
+            return int(f)
+        case _:
+            panic("json: not a number")
+    return 0
+
+dfn as_float(v: Json) -> Float:
+    match v:
+        case Json.Float(f):
+            return f
+        case Json.Int(n):
+            return float(n)
+        case _:
+            panic("json: not a number")
+    return 0.0
+
+dfn as_str(v: Json) -> Str:
+    match v:
+        case Json.Str(s):
+            return s
+        case _:
+            panic("json: not a string")
+    return ""
+
+dfn arr_len(v: Json) -> Int:
+    match v:
+        case Json.Arr(a):
+            return len(a)
+        case _:
+            panic("json: not an array")
+    return 0
+
+dfn arr_at(v: Json, i: Int) -> Json:
+    match v:
+        case Json.Arr(a):
+            return a[i]
+        case _:
+            panic("json: not an array")
+    return Json.Null
+
+// obj_get returns the value for key, or Null when the key is absent
+// (or when v itself is Null, so chains are safe).
+dfn obj_get(v: Json, key: Str) -> Json:
+    match v:
+        case Json.Null:
+            return Json.Null
+        case Json.Obj(entries):
+            var i = 0
+            while i + 1 < len(entries):
+                if as_str(entries[i]) == key:
+                    return entries[i + 1]
+                i = i + 2
+            return Json.Null
+        case _:
+            panic("json: not an object")
+    return Json.Null
+
+// obj_keys returns the object's keys in insertion order.
+dfn obj_keys(v: Json) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    match v:
+        case Json.Obj(entries):
+            var i = 0
+            while i < len(entries):
+                push(out, as_str(entries[i]))
+                i = i + 2
+            return out
+        case _:
+            panic("json: not an object")
+    return out
+
+dfn jsonHex2(c: Int) -> Str:
+    var h = "0123456789abcdef"
+    return slice(h, c / 16, c / 16 + 1) + slice(h, c % 16, c % 16 + 1)
+
+dfn jsonEscapeStr(s: Str) -> Str:
+    var out = "\""
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c == 34:
+            out = out + "\\\""
+        else:
+            if c == 92:
+                out = out + "\\\\"
+            else:
+                if c == 10:
+                    out = out + "\\n"
+                else:
+                    if c == 13:
+                        out = out + "\\r"
+                    else:
+                        if c == 9:
+                            out = out + "\\t"
+                        else:
+                            if c < 32:
+                                out = out + "\\u00" + jsonHex2(c)
+                            else:
+                                out = out + slice(s, i, i + 1)
+        i = i + 1
+    return out + "\""
+
+// jsonFracTail emits up to 15 fractional digits of frac (0 <= frac < 1)
+// by recursion, again without Float locals.
+dfn jsonFracTail(frac: Float, k: Int, acc: Str) -> Str:
+    if k >= 15 or frac == 0.0:
+        return acc
+    var d = int(frac * 10.0)
+    if d > 9:
+        d = 9
+    return jsonFracTail(frac * 10.0 - float(d), k + 1, acc + str(d))
+
+dfn jsonFormatFloat(x: Float) -> Str:
+    if float(int(x)) == x:
+        return str(int(x)) + ".0"
+    if x < 0.0:
+        return "-" + jsonFormatFloat(0.0 - x)
+    var ip = int(x)
+    var tail = jsonFracTail(x - float(ip), 0, "")
+    while len(tail) > 0 and tail[len(tail) - 1] == 48:
+        tail = slice(tail, 0, len(tail) - 1)
+    if tail == "":
+        return str(ip) + ".0"
+    return str(ip) + "." + tail
+
+// stringify renders v as compact JSON text.
+dfn stringify(v: Json) -> Str:
+    match v:
+        case Json.Null:
+            return "null"
+        case Json.Bool(b):
+            if b:
+                return "true"
+            return "false"
+        case Json.Int(n):
+            return str(n)
+        case Json.Float(f):
+            return jsonFormatFloat(f)
+        case Json.Str(s):
+            return jsonEscapeStr(s)
+        case Json.Arr(a):
+            var out = "["
+            var i = 0
+            while i < len(a):
+                if i > 0:
+                    out = out + ","
+                out = out + stringify(a[i])
+                i = i + 1
+            return out + "]"
+        case Json.Obj(entries):
+            var out2 = "{"
+            var j = 0
+            while j + 1 < len(entries):
+                if j > 0:
+                    out2 = out2 + ","
+                out2 = out2 + jsonEscapeStr(as_str(entries[j])) + ":" + stringify(entries[j + 1])
+                j = j + 2
+            return out2 + "}"
+    return ""

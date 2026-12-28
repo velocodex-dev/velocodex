@@ -1,0 +1,18 @@
+struct Wrap:
+    s: Str
+    n: Int
+
+dfn wrap(x: Int) -> Wrap:
+    var t = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" + str(x)
+    return Wrap(t, x)
+
+dfn drive(x: Int) -> Int:
+    var w = wrap(x)
+    return len(w.s) + w.n
+
+var s = 0
+var i = 0
+while i < 8000000:
+    s = s + drive(i)
+    i = i + 1
+println(s)

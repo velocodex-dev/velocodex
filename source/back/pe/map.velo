@@ -1,0 +1,23 @@
+// Velocodex self-host: deterministic .velomap sidecar. The x64 backend supplies
+// its function spans; the record format lives in back/common/sidecar.velo.
+import "../../core/hex.velo"
+import "../../core/str.velo"
+import "../common/sidecar.velo"
+import "../x64/cg/state.velo"
+import "layout.velo"
+
+dfn renderMap(g: Cg, textSize: Int) -> Str:
+    var fns = make_array(0, SideFn("", 0, 0, 0))
+    var i = 0
+    while i < len(g.fnName):
+        if g.fnOff[i] != 0:
+            var fend = g.entry
+            var j = i + 1
+            while j < len(g.fnName):
+                if g.fnOff[j] != 0:
+                    fend = g.fnOff[j]
+                    break
+                j = j + 1
+            push(fns, SideFn(g.fnName[i], g.fnOff[i], fend - g.fnOff[i], diagLineAt(g.diag, g.fnLine[i])))
+        i = i + 1
+    return sideMap(TEXT_RVA, textSize, fns, g.entry)

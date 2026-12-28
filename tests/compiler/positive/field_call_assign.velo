@@ -1,0 +1,9 @@
+struct Holder:
+    text: Str
+    n: Int
+
+let h = Holder("", 0)
+h.text = read_file("tests/compiler/positive/hello.velo")
+assert(len(h.text) > 0)
+h.n = len(h.text)
+println(h.n > 0)

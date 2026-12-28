@@ -1,0 +1,410 @@
+// A64 instruction encoders for the linux_arm64 backend. Every helper appends
+// one 32-bit instruction to a Bytes buffer. Register numbers are the A64
+// numbers (x0=0 .. x30=30, xzr/sp=31 depending on the instruction).
+import "../x64/bytes.velo"
+
+dfn aRet(x: Bytes) -> Unit:
+    bdword(x, 0xD65F03C0)
+
+dfn aSvc(x: Bytes) -> Unit:
+    bdword(x, 0xD4000001)
+
+dfn aBlr(x: Bytes, rn: Int) -> Unit:
+    bdword(x, 0xD63F0000 | (rn << 5))
+
+// aChunks counts the nonzero 16-bit chunks of v taken as u64.
+dfn aChunks(v: Int) -> Int:
+    var n = 0
+    var k = 0
+    while k < 4:
+        if ((v >> (k * 16)) & 65535) != 0:
+            n = n + 1
+        k = k + 1
+    return n
+
+// aMovImm materializes any i64 in rd with movz/movk, or movn when the
+// inverted value needs fewer chunks (notably -1 and small negatives).
+dfn aMovImm(x: Bytes, rd: Int, v: Int) -> Unit:
+    var nv = 0 - v - 1
+    var useN = 0
+    if v < 0 and aChunks(nv) < aChunks(v):
+        useN = 1
+    if v == -1:
+        useN = 1
+    var src = v
+    if useN != 0:
+        src = nv
+    if src == 0 and useN == 0:
+        bdword(x, 0xD2800000 | rd)
+        return
+    if src == 0 and useN != 0:
+        bdword(x, 0x92800000 | rd)
+        return
+    var placed = 0
+    var k = 0
+    while k < 4:
+        var c = (src >> (k * 16)) & 65535
+        if c != 0 or (placed == 0 and k == 3):
+            var base = 0xF2800000
+            var enc = c
+            if placed == 0:
+                if useN != 0:
+                    base = 0x92800000
+                else:
+                    base = 0xD2800000
+            else:
+                if useN != 0:
+                    // MOVN complemented the first chunk and left every
+                    // other chunk all-ones; a later MOVK must insert the
+                    // complement of the inverted chunk, not the chunk
+                    // itself. Inserting c verbatim corrupted every
+                    // negative value below -65536 (frame slot disp
+                    // -65544 became a huge negative address: the
+                    // >=8191-locals ARM64 segfault, and any large
+                    // negative literal such as the -4190209 patch mask
+                    // inside the compiler itself).
+                    enc = 65535 - c
+            bdword(x, base | (k << 21) | (enc << 5) | rd)
+            placed = 1
+        k = k + 1
+    if placed == 0:
+        bdword(x, 0xD2800000 | rd)
+
+dfn aMovReg(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0xAA000000 | (rn << 16) | (31 << 5) | rd)
+
+// aImm12 packs an add/sub/compare immediate: imm12 at bits 21:10, shift at 22.
+// Values >= 4096 that are multiples of 4096 use the shifted form; smaller
+// values are plain imm12. (4096 << 10 alone would encode imm12=0,sh=1 == 0.)
+dfn aImm12(imm: Int) -> Int:
+    if imm >= 4096 and imm % 4096 == 0:
+        return (1 << 22) | ((imm / 4096) << 10)
+    return imm << 10
+
+// aAddImm/aSubImm accept any non-negative immediate: values that fit one
+// imm12 (plain or shifted) emit the historical single instruction, larger
+// values decompose into imm12 pieces. Previously a value like 4112 (stack
+// space for 257 stack arguments) overflowed imm12 into the shift/Rn bits
+// and silently encoded a different instruction.
+dfn aAddImm(x: Bytes, rd: Int, rn: Int, imm: Int) -> Unit:
+    if imm < 0:
+        aSubImm(x, rd, rn, 0 - imm)
+        return
+    var rest = imm
+    var src = rn
+    if rest == 0:
+        bdword(x, 0x91000000 | (rn << 5) | rd)
+        return
+    while rest > 0:
+        var piece = rest
+        if piece > 4095:
+            if rest % 4096 == 0 and rest / 4096 <= 4095:
+                piece = rest
+            else:
+                if rest >= 16773120:
+                    piece = 16773120
+                else:
+                    piece = rest % 4096
+                    if piece == 0:
+                        piece = rest
+        bdword(x, 0x91000000 | aImm12(piece) | (src << 5) | rd)
+        rest = rest - piece
+        src = rd
+
+dfn aSubImm(x: Bytes, rd: Int, rn: Int, imm: Int) -> Unit:
+    if imm < 0:
+        aAddImm(x, rd, rn, 0 - imm)
+        return
+    var rest = imm
+    var src = rn
+    if rest == 0:
+        bdword(x, 0xD1000000 | (rn << 5) | rd)
+        return
+    while rest > 0:
+        var piece = rest
+        if piece > 4095:
+            if rest % 4096 == 0 and rest / 4096 <= 4095:
+                piece = rest
+            else:
+                if rest >= 16773120:
+                    piece = 16773120
+                else:
+                    piece = rest % 4096
+                    if piece == 0:
+                        piece = rest
+        bdword(x, 0xD1000000 | aImm12(piece) | (src << 5) | rd)
+        rest = rest - piece
+        src = rd
+
+dfn aAddReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x8B000000 | (rm << 16) | (rn << 5) | rd)
+
+dfn aSubReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0xCB000000 | (rm << 16) | (rn << 5) | rd)
+
+dfn aCmpReg(x: Bytes, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0xEB000000 | (rm << 16) | (rn << 5) | 31)
+
+dfn aCmpImm(x: Bytes, rn: Int, imm: Int) -> Unit:
+    bdword(x, 0xF1000000 | aImm12(imm) | (rn << 5) | 31)
+
+dfn aNeg(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0xCB000000 | (rn << 16) | (31 << 5) | rd)
+
+dfn aMul(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x9B000000 | (rm << 16) | (31 << 10) | (rn << 5) | rd)
+
+dfn aMsub(x: Bytes, rd: Int, rn: Int, rm: Int, ra: Int) -> Unit:
+    bdword(x, 0x9B000000 | 32768 | (rm << 16) | (ra << 10) | (rn << 5) | rd)
+
+dfn aSdiv(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x9AC00C00 | (rm << 16) | (rn << 5) | rd)
+
+dfn aUdiv(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x9AC00800 | (rm << 16) | (rn << 5) | rd)
+
+dfn aLslReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x9AC02000 | (rm << 16) | (rn << 5) | rd)
+
+dfn aLsrReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x9AC02400 | (rm << 16) | (rn << 5) | rd)
+
+dfn aAsrReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x9AC02800 | (rm << 16) | (rn << 5) | rd)
+
+dfn aLslImm(x: Bytes, rd: Int, rn: Int, sh: Int) -> Unit:
+    bdword(x, 0xD3400000 | ((64 - sh) << 16) | ((63 - sh) << 10) | (rn << 5) | rd)
+
+dfn aLsrImm(x: Bytes, rd: Int, rn: Int, sh: Int) -> Unit:
+    bdword(x, 0xD3400000 | (sh << 16) | (63 << 10) | (rn << 5) | rd)
+
+dfn aAsrImm(x: Bytes, rd: Int, rn: Int, sh: Int) -> Unit:
+    bdword(x, 0x93400000 | (sh << 16) | (63 << 10) | (rn << 5) | rd)
+
+dfn aAndReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x8A000000 | (rm << 16) | (rn << 5) | rd)
+
+dfn aOrrReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0xAA000000 | (rm << 16) | (rn << 5) | rd)
+
+// FP scalar double helpers (type=01). FMOV Dn,Xn = 0x9E670000, FMOV Xn,Dn
+// = 0x9E660000, SCVTF Dn,Xn = 0x9E620000, FCVTZS Xn,Dn = 0x9E780000,
+// 2-source base 0x1E600800 (FMUL opc 0, FDIV 1, FADD 2, FSUB 3 in bits
+// 15:12), FCMP Dn,Dm = 0x1E602000. VSIL decodes all of these.
+dfn aFmovG2F(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x9E670000 | (rn << 5) | rd)
+
+dfn aFmovF2G(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x9E660000 | (rn << 5) | rd)
+
+dfn aScvtf(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x9E620000 | (rn << 5) | rd)
+
+dfn aFcvtzs(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x9E780000 | (rn << 5) | rd)
+
+dfn aFadd(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x1E602800 | (rm << 16) | (rn << 5) | rd)
+
+dfn aFsub(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x1E603800 | (rm << 16) | (rn << 5) | rd)
+
+dfn aFmul(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x1E600800 | (rm << 16) | (rn << 5) | rd)
+
+dfn aFdiv(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x1E601800 | (rm << 16) | (rn << 5) | rd)
+
+dfn aFcmp(x: Bytes, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x1E602000 | (rm << 16) | (rn << 5))
+
+// Register-register FMOV Dd,Dn = 0x1E604000 and FNEG Dd,Dn = 0x1E614000
+// (clang-assembler verified). The 64-bit FP load/store forms below are the
+// double counterparts of the S forms: STR Dt,[Xn,#off] = 0xFD000000 and
+// LDR Dt,[Xn,#off] = 0xFD400000 with off scaled by 8; the unscaled pair
+// STUR/LDUR Dt,[Xn,#off] = 0xFC000000/0xFC400000 with a signed 9-bit off.
+// These serve Float register promotion (d8-d15) and the task-switch FP
+// context save.
+dfn aFmovDD(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x1E604000 | (rn << 5) | rd)
+
+dfn aFneg(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x1E614000 | (rn << 5) | rd)
+
+dfn aStrDImm(x: Bytes, rt: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xFD000000 | ((off >> 3) << 10) | (rn << 5) | rt)
+
+dfn aLdrDImm(x: Bytes, rt: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xFD400000 | ((off >> 3) << 10) | (rn << 5) | rt)
+
+dfn aSturD(x: Bytes, rt: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xFC000000 | ((off & 511) << 12) | (rn << 5) | rt)
+
+dfn aLdurD(x: Bytes, rt: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xFC400000 | ((off & 511) << 12) | (rn << 5) | rt)
+
+// FP 1-source double: FSQRT = 0x1E61C000, FRINTP = 0x1E64C000,
+// FRINTM = 0x1E654000, FRINTZ = 0x1E65C000 (capstone-verified).
+dfn aFsqrt(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x1E61C000 | (rn << 5) | rd)
+
+// FP precision conversion: FCVT Dd, Sn = 0x1E22C000, FCVT Sd, Dn = 0x1E624000.
+dfn aFcvtDfromS(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x1E22C000 | (rn << 5) | rd)
+
+dfn aFcvtSfromD(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x1E624000 | (rn << 5) | rd)
+
+// 32-bit float load/store (SIMD&FP): LDR St, [Xn] = 0xBD400000, STR St = 0xBD000000.
+dfn aLdrF32Imm(x: Bytes, rt: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xBD400000 | ((off >> 2) << 10) | (rn << 5) | rt)
+
+dfn aStrF32Imm(x: Bytes, rt: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xBD000000 | ((off >> 2) << 10) | (rn << 5) | rt)
+
+dfn aLdaxr(x: Bytes, rt: Int, rn: Int) -> Unit:
+    bdword(x, 0xC85FFC00 | (rn << 5) | rt)
+
+dfn aStlxr(x: Bytes, rs: Int, rn: Int, rt: Int) -> Unit:
+    bdword(x, 0xC800FC00 | (rs << 16) | (rn << 5) | rt)
+
+dfn aDmbIsh(x: Bytes) -> Unit:
+    bdword(x, 0xD5033BBF)
+
+dfn aEorReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0xCA000000 | (rm << 16) | (rn << 5) | rd)
+
+// CSET rd, cond is CSINC rd, xzr, xzr, invert(cond); invert flips bit 0
+// (EQ<->NE, LT<->GE, LE<->GT), it does not complement the whole field.
+dfn aCset(x: Bytes, rd: Int, cond: Int) -> Unit:
+    bdword(x, 0x9A9F07E0 | ((cond ^ 1) << 12) | rd)
+
+dfn aLdrImm(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xF9400000 | ((off >> 3) << 10) | (rn << 5) | rd)
+
+dfn aStrImm(x: Bytes, rs: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xF9000000 | ((off >> 3) << 10) | (rn << 5) | rs)
+
+// str rt, [rn, rm, lsl #3]: element store at a word index (push fast path).
+dfn aStrRegLsl3(x: Bytes, rt: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0xF8207800 | (rm << 16) | (rn << 5) | rt)
+
+dfn aLdrbImm(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0x39400000 | (off << 10) | (rn << 5) | rd)
+
+dfn aStrbImm(x: Bytes, rs: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0x39000000 | (off << 10) | (rn << 5) | rs)
+
+dfn aLdUn(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xF8400000 | ((off & 511) << 12) | (rn << 5) | rd)
+
+dfn aStUn(x: Bytes, rs: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xF8000000 | ((off & 511) << 12) | (rn << 5) | rs)
+
+// Byte load/store with register offset. NOTE: this intentionally keeps the
+// historical shift #2 encoding (option=011, S=0, amount=2) that every call
+// site in this backend was written against; the ARM ARM only allows LSL #0
+// here, so it is a quirk qemu tolerates. Do not "fix" it to shift #0 without
+// re-validating the whole ARM64 suite - doing so broke self-compilation.
+dfn aLdrbReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x38600000 | (1 << 21) | (3 << 13) | (1 << 11) | (rm << 16) | (rn << 5) | rd)
+
+dfn aStrbReg(x: Bytes, rt: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x38206800 | (rm << 16) | (rn << 5) | rt)
+
+dfn aB(x: Bytes) -> Int:
+    var at = bcur(x)
+    bdword(x, 0x14000000)
+    return at
+
+dfn aBl(x: Bytes) -> Int:
+    var at = bcur(x)
+    bdword(x, 0x94000000)
+    return at
+
+dfn aBcond(x: Bytes, cond: Int) -> Int:
+    var at = bcur(x)
+    bdword(x, 0x54000000 | cond)
+    return at
+
+dfn aCbz(x: Bytes, reg: Int) -> Int:
+    var at = bcur(x)
+    bdword(x, 0xB4000000 | reg)
+    return at
+
+dfn aCbnz(x: Bytes, reg: Int) -> Int:
+    var at = bcur(x)
+    bdword(x, 0xB5000000 | reg)
+    return at
+
+dfn aAdrp(x: Bytes, rd: Int) -> Int:
+    var at = bcur(x)
+    bdword(x, 0x90000000 | rd)
+    return at
+
+dfn aStpPre(x: Bytes, ra: Int, rb: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xA9800000 | (((off >> 3) & 127) << 15) | (rb << 10) | (rn << 5) | ra)
+
+dfn aLdpPost(x: Bytes, ra: Int, rb: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xA8C00000 | (((off >> 3) & 127) << 15) | (rb << 10) | (rn << 5) | ra)
+
+dfn aPush16(x: Bytes, rs: Int) -> Unit:
+    aSubImm(x, 31, 31, 16)
+    aStrImm(x, rs, 31, 0)
+
+dfn aPop16(x: Bytes, rd: Int) -> Unit:
+    aLdrImm(x, rd, 31, 0)
+    aAddImm(x, 31, 31, 16)
+
+// Halfword and word scaled-immediate loads/stores (unsigned offset).
+dfn aLdrhImm(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0x79400000 | ((off >> 1) << 10) | (rn << 5) | rd)
+
+dfn aLdrsbImm(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0x39800000 | (off << 10) | (rn << 5) | rd)
+
+dfn aLdrshImm(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0x79800000 | ((off >> 1) << 10) | (rn << 5) | rd)
+
+dfn aLdrswImm(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xB9800000 | ((off >> 2) << 10) | (rn << 5) | rd)
+
+dfn aStrhImm(x: Bytes, rs: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0x79000000 | ((off >> 1) << 10) | (rn << 5) | rs)
+
+dfn aLdrwImm(x: Bytes, rd: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xB9400000 | ((off >> 2) << 10) | (rn << 5) | rd)
+
+dfn aStrwImm(x: Bytes, rs: Int, rn: Int, off: Int) -> Unit:
+    bdword(x, 0xB9000000 | ((off >> 2) << 10) | (rn << 5) | rs)
+
+// ---- NEON two-lane double + masked-gather helpers (dot/gather fusion) ----
+// Encodings clang-assembler verified: FMUL Vd.2D = 0x6E60DC00, FADD
+// Vd.2D = 0x4E60D400 (rm<<16 | rn<<5 | rd), DUP Dd,Vn.D[1] (mov alias)
+// = 0x5E180400, INS Vd.D[lane],Xn = 0x4E081C00 | lane<<20, LDR Qt,[Xn],#16
+// = 0x3CC00400 | imm9<<12, LDR Xt,[Xn,Xm,LSL#3] = 0xF8607800. The dot
+// fusion deliberately uses FMUL+FADD, never FMLA, so each product and
+// each lane sum rounds exactly like the x64 mulpd/addpd pair.
+dfn aFmul2d(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x6E60DC00 | (rm << 16) | (rn << 5) | rd)
+dfn aFadd2d(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0x4E60D400 | (rm << 16) | (rn << 5) | rd)
+dfn aDupD1(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x5E180400 | (rn << 5) | rd)
+dfn aInsDLane(x: Bytes, rd: Int, lane: Int, rn: Int) -> Unit:
+    bdword(x, 0x4E081C00 | (lane << 20) | (rn << 5) | rd)
+dfn aLdrQPost16(x: Bytes, rt: Int, rn: Int) -> Unit:
+    bdword(x, 0x3CC10400 | (rn << 5) | rt)
+dfn aLdrRegLsl3(x: Bytes, rt: Int, rn: Int, rm: Int) -> Unit:
+    bdword(x, 0xF8607800 | (rm << 16) | (rn << 5) | rt)
+
+// AND immediate for a low mask 2^k-1 (1<=k<=63): logical-imm N=1,
+// immr=0, imms=k-1. aAndImmNeg2 is the k=63,immr=1 form (mask ~1).
+dfn aAndImmLowMask(x: Bytes, rd: Int, rn: Int, k: Int) -> Unit:
+    bdword(x, 0x92400000 | ((k - 1) << 10) | (rn << 5) | rd)
+dfn aAndImmNeg2(x: Bytes, rd: Int, rn: Int) -> Unit:
+    bdword(x, 0x927FF800 | (rn << 5) | rd)
+
+// FMOV Dd, #imm8 (FP immediate): 0x1E601000 | imm8<<13 | rd.
+dfn aFmovImm(x: Bytes, rd: Int, imm8: Int) -> Unit:
+    bdword(x, 0x1E601000 | (imm8 << 13) | rd)

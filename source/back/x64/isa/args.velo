@@ -1,0 +1,41 @@
+// Velocodex self-host: byte-oriented instructions used by the command-line
+// tokenizer. They stay here instead of isa.velo so the args scanner does not
+// enlarge the general instruction table.
+
+import "../bytes.velo"
+import "slot.velo"
+
+// mov [rbp+d], rdi / mov rdi, [rbp+d]
+dfn iStoreRbpRdi(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 137)
+    iSlotDisp(x, 125, d)
+
+dfn iLoadRbpRdi(x: Bytes, d: Int) -> Unit:
+    bseq2(x, 72, 139)
+    iSlotDisp(x, 125, d)
+
+dfn iMovRdxRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 202)
+
+// al <- [rdi]; test al, al; cmp al, imm8
+dfn iLoadAlRdi(x: Bytes) -> Unit:
+    bseq2(x, 138, 7)
+
+dfn iTestAl(x: Bytes) -> Unit:
+    bseq2(x, 132, 192)
+
+dfn iCmpAlImm(x: Bytes, v: Int) -> Unit:
+    bbyte(x, 60)
+    bbyte(x, v)
+
+dfn iIncRdi(x: Bytes) -> Unit:
+    bseq3(x, 72, 255, 199)
+
+dfn iMovRdxRdi(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 250)
+
+dfn iMovRcxRdi(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 249)
+
+dfn iSubRcxRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 41, 209)

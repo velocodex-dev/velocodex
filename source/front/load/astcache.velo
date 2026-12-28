@@ -1,0 +1,2813 @@
+// Velocodex self-host: per-module AST slice cache for incremental edits.
+//
+// Editing one module used to re-lex and re-parse the whole module graph;
+// only codegen had per-module reuse (the VELOUNIT cache). This module
+// stores each module's own AST slice -- the arena nodes its items created,
+// captured at module completion, before linking/scalar/inline/check mutate
+// the arena -- in the same cache directory as the units, and reloads the
+// slice instead of lexing/parsing when the module is unchanged.
+//
+// Correctness strategy: reconstruct exactly the arena a fresh parse would
+// build (same node ids, order, and fields), so every later stage behaves
+// identically. A slice is only reused when all of these hold, and any
+// doubt falls back to parsing the module's own items (its imports are
+// already loaded either way):
+//   - the module source hash matches (the record filename carries it);
+//   - the parse-environment fingerprint matches: a running fold, in module
+//     completion order, of every earlier module's path and interface
+//     (declaration names/kinds/signatures, const values, const-array
+//     contents). Parsing a module can observe earlier modules only through
+//     const folding, const-array substitution, and alias declaration
+//     resolution, so an unchanged fingerprint means those observations
+//     replay identically. A body-only edit leaves interfaces unchanged, so
+//     later modules still hit; a signature/const edit changes the
+//     fingerprint and every module completed after it re-parses
+//     (conservative: the flat namespace makes them all potential readers);
+//   - the resolved import paths match the ones recorded in the slice;
+//   - every foreign reference resolves: the only cross-module node
+//     reference a slice may carry is an alias-resolved declaration
+//     (N_ID.nd), stored symbolically as (module path, name) and resolved
+//     against the current graph. A foreign const-array reference makes the
+//     module uncacheable instead: the shared array node's sibling link is
+//     mutated by callers, so replaying it could not reproduce the arena;
+//   - the record passes magic/version/checksum and full bounds validation
+//     while decoding; a corrupt or partial record is a cache miss, never
+//     a crash (the partially appended slice is rolled back).
+//
+// Node fields are relocated by classification (astcRefField): reference
+// fields store module-local offsets, value fields (literal values, counts,
+// operators, pattern bounds) store the value itself. Lines are stored
+// local to the module and rebased onto the current flat line space, so an
+// edit that shifts later modules' line starts stays correct.
+//
+// Records are written only after a successful build (pending records are
+// flushed by buildFileOut), so a failed check never poisons the cache.
+// The cache is active only for incremental builds; check/LSP/doc parses
+// never touch it.
+//
+// On top of the slice cache sits a per-module check cache (the astcChk*
+// functions at the end of this file). Checking a module is a pure
+// function of its own source, the whole graph's interface fingerprint
+// (every module's path, file index, imports with aliases, and interface
+// digest, folded in completion order), the unlock flags, and the
+// pre-check transforms. Link renaming is determined by that fingerprint,
+// scalar lowering by the signatures in it, and inline expansion is
+// tracked per file: a module the inline pass touched in this build is
+// always rechecked, and a record is only written for a module it did not
+// touch, so budget-driven inline changes in other modules can never make
+// a replay stale. The checker itself only mutates the arena in five
+// ways -- lambda captures, fn-as-value desugaring (which appends nodes),
+// match-expression type stamps, global type stamps, and the enum-ctor
+// argument link -- plus top-level tuple bindings leaking into the shared
+// top scope. A check record stores exactly those mutation events, split
+// by checker phase (globals, function bodies, top-level statements), and
+// replaying them in the same item order the checker would have visited
+// reproduces the arena a full check builds, node ids and capture order
+// included. Any doubt -- fingerprint change, corrupt record, a mutation
+// landing outside the module's own node range, manual mode, a volatile
+// interface digest -- falls back to checking the module in full.
+
+import "../ast/arena.velo"
+import "../ast/tags.velo"
+import "../parse/cursor.velo"
+import "mod.velo"
+
+var _acOn: Int = 0
+var _acDir: Str = ""
+var _acSkipImp: Int = 0
+// Running parse-environment fingerprint (two independent 32-bit folds)
+// and a poison flag: once an interface cannot be digested faithfully,
+// every later module in this parse bypasses the cache.
+var _acEnv1: Int = 2166136261
+var _acEnv2: Int = 5381
+var _acVolatile: Int = 0
+// Module frames, one per module currently loading (parallel arrays).
+// frOwnStart stays -1 until the module's own items begin (after its
+// imports complete); the environment snapshot is taken at that moment.
+var _acFrFile: [Int] = make_array(0, 0)
+var _acFrPath: [Str] = make_array(0, "")
+var _acFrHash: [Str] = make_array(0, "")
+var _acFrOwnStart: [Int] = make_array(0, 0)
+var _acFrItail: [Int] = make_array(0, 0)
+var _acFrScal: [Int] = make_array(0, 0)
+var _acFrConst0: [Int] = make_array(0, 0)
+var _acFrPrange0: [Int] = make_array(0, 0)
+var _acFrEnv1: [Int] = make_array(0, 0)
+var _acFrEnv2: [Int] = make_array(0, 0)
+var _acFrVol: [Int] = make_array(0, 0)
+var _acFrLineStart: [Int] = make_array(0, 0)
+var _acFrLineCnt: [Int] = make_array(0, 0)
+var _acFrParsed: [Int] = make_array(0, 0)
+var _acFrIface1: [Int] = make_array(0, 0)
+var _acFrIface2: [Int] = make_array(0, 0)
+// Rollback state captured before a slice append.
+var _acFrRbNode: [Int] = make_array(0, 0)
+var _acFrRbIhead: [Int] = make_array(0, 0)
+var _acFrRbItail: [Int] = make_array(0, 0)
+var _acFrRbNitem: [Int] = make_array(0, 0)
+var _acFrRbConst: [Int] = make_array(0, 0)
+var _acFrRbPrange: [Int] = make_array(0, 0)
+var _acFrRbScal: [Int] = make_array(0, 0)
+// Declaration registry per file index, for resolving foreign alias
+// references: rgStart/rgCount index into rgName/rgNode.
+var _acRgName: [Str] = make_array(0, "")
+var _acRgNode: [Int] = make_array(0, 0)
+var _acRgStart: [Int] = make_array(0, 0)
+var _acRgCount: [Int] = make_array(0, 0)
+// Defining-module path per const-array registration, parallel to
+// Parse.constNames (which resets with every parse).
+var _acCstPaths: [Str] = make_array(0, "")
+// Pending records, flushed after a successful build.
+var _acPdPath: [Str] = make_array(0, "")
+var _acPdBytes: [Str] = make_array(0, "")
+var _acPdForce: [Int] = make_array(0, 0)
+// Import scanner output.
+var _acScSpec: [Str] = make_array(0, "")
+var _acScAlias: [Str] = make_array(0, "")
+var _acScLine: [Int] = make_array(0, 0)
+// Encode buffer and decode cursor.
+var _acBuf: [Int] = make_array(0, 0)
+var _acData: Str = ""
+var _acPos: Int = 0
+var _acLimit: Int = 0
+var _acErr: Int = 0
+// Per-tag reference-field mask, built once per parse from astcRefField
+// so the codec loops never call it per field.
+var _acRefMask: [Int] = make_array(0, 0)
+var _acIfaceVol: Int = 0
+// Statistics for --stats=time.
+var _acStHit: Int = 0
+var _acStParsed: Int = 0
+var _acStUncache: Int = 0
+var _acStRead: Int = 0
+var _acStWritten: Int = 0
+var _acTmLoad: Int = 0
+var _acTmSer: Int = 0
+var _acTmReadFile: Int = 0
+var _acTmSum: Int = 0
+var _acTmNodes: Int = 0
+var _acTmComplete: Int = 0
+// Per-file resolved imports (paths and aliases in note order), filled
+// by astcNoteImport from modNoteImport. Scanning the whole import table
+// per module made load and completion O(modules x imports).
+var _acImpPaths: [[Str]] = make_array(0, make_array(0, ""))
+var _acImpAliases: [[Str]] = make_array(0, make_array(0, ""))
+// Path -> file index hash registry for foreign declaration resolution,
+// first registration wins, mirroring the diag.paths first-match rule.
+var _acPathHead: [Int] = make_array(0, 0)
+var _acPathNext: [Int] = make_array(0, 0)
+var _acPathName: [Str] = make_array(0, "")
+var _acPathFile: [Int] = make_array(0, 0)
+// Slice pack: every record also lives in one pack file, read once per
+// build instead of opening one file per module. The pack is only a
+// read-through accelerator over the per-record files, which remain the
+// fallback and are still written for every parsed module: a missing,
+// torn, or corrupt pack (checksum, bounds, or a bad entry) is dropped
+// and the build falls back to record files, then to parsing. The pack
+// is rebuilt only when it was absent/corrupt and enough records were
+// seen, or when many modules were parsed in one build, so a one-module
+// edit never rewrites megabytes to save one file open. Entries are
+// keyed by record name, which already carries source hash and parse
+// environment, so a stale entry is simply never looked up.
+var _acSpData: Str = ""
+var _acSpLoaded: Int = 0
+var _acSpName: [Str] = make_array(0, "")
+var _acSpOff: [Int] = make_array(0, 0)
+var _acSpLen: [Int] = make_array(0, 0)
+var _acSpHead: [Int] = make_array(0, 0)
+var _acSpNext: [Int] = make_array(0, 0)
+var _acSpSegName: [Str] = make_array(0, "")
+var _acSpSegBytes: [Str] = make_array(0, "")
+var _acStSpHit: Int = 0
+var _acSerScalBit: Int = 0
+// Check-cache module registry, in completion order. Own node ranges
+// partition the parse arena in this order: a module's imports complete
+// before its own items begin, and no module loads while another module's
+// items are being parsed.
+var _acCmFile: [Int] = make_array(0, 0)
+var _acCmPath: [Str] = make_array(0, "")
+var _acCmHash: [Str] = make_array(0, "")
+var _acCmOwn0: [Int] = make_array(0, 0)
+var _acCmOwn1: [Int] = make_array(0, 0)
+var _acCmLine0: [Int] = make_array(0, 0)
+var _acCmLineCnt: [Int] = make_array(0, 0)
+// Running whole-graph interface fingerprint for the check cache and a
+// poison flag (a volatile interface digest or lost frame sync makes the
+// fingerprint untrustworthy, so no module may skip).
+var _acChkFp1: Int = 2166136261
+var _acChkFp2: Int = 5381
+var _acChkPoison: Int = 0
+var _acChkEnabled: Int = 0
+var _acChkReady: Int = 0
+var _acChkFin1: Int = 0
+var _acChkFin2: Int = 0
+var _acInlFiles: [Int] = make_array(0, 0)
+var _acCmSkip: [Int] = make_array(0, 0)
+var _acCmPoison: [Int] = make_array(0, 0)
+var _acCmInline: [Int] = make_array(0, 0)
+// Global-declaration item offsets per module (flattened, with slices),
+// collected at prepare time to validate stamp events in a record.
+var _acCmGlobOff: [Int] = make_array(0, 0)
+var _acCmGlobStart: [Int] = make_array(0, 0)
+var _acCmGlobCnt: [Int] = make_array(0, 0)
+// Mutation events, decoded from records for skipped modules and captured
+// live for checked ones. Kinds: 1 capture, 2 match stamp, 3 global
+// stamp, 4 fn-as-value desugar, 5 enum-ctor link, 6 top tuple binding.
+var _acEvKind: [Int] = make_array(0, 0)
+var _acEvOff: [Int] = make_array(0, 0)
+var _acEvAux: [Int] = make_array(0, 0)
+var _acEvAux2: [Int] = make_array(0, 0)
+var _acEvS1: [Str] = make_array(0, "")
+var _acEvS2: [Str] = make_array(0, "")
+var _acEvParams: [[Str]] = make_array(0, make_array(0, ""))
+// Event slice per module and checker phase (index module*3+phase).
+var _acCmEvStart: [Int] = make_array(0, 0)
+var _acCmEvCnt: [Int] = make_array(0, 0)
+var _acCapMod: Int = 0 - 1
+var _acCapPhase: Int = 0
+var _acCmCacheMod: Int = 0 - 1
+// Top tuple bindings collected by a replay, for the checker to declare
+// into the shared top scope.
+var _acRbName: [Str] = make_array(0, "")
+var _acRbTy: [Str] = make_array(0, "")
+var _acRbLine: [Int] = make_array(0, 0)
+var _acStChkHit: Int = 0
+var _acStChkChecked: Int = 0
+var _acStChkInline: Int = 0
+var _acStChkPoison: Int = 0
+var _acStChkCorrupt: Int = 0
+var _acTmChkLoad: Int = 0
+var _acTmChkReplay: Int = 0
+// Check records are packed one file per graph fingerprint: opening a
+// file per module cost more than the replay it enabled. The pack index
+// maps module path to its entry segment in the raw pack bytes.
+var _acPkData: Str = ""
+var _acPkLoaded: Int = 0
+var _acPkDirty: Int = 0
+var _acPkPath: [Str] = make_array(0, "")
+var _acPkHash: [Str] = make_array(0, "")
+var _acPkSegOff: [Int] = make_array(0, 0)
+var _acPkSegLen: [Int] = make_array(0, 0)
+var _acPkBodyOff: [Int] = make_array(0, 0)
+var _acPkBodyLen: [Int] = make_array(0, 0)
+var _acPkUsed: [Int] = make_array(0, 0)
+var _acPkHead: [Int] = make_array(0, 0)
+var _acPkNext: [Int] = make_array(0, 0)
+
+dfn astcConfigure(dir: Str) -> Unit:
+    _acDir = dir
+    if len(dir) > 0:
+        _acOn = 1
+    else:
+        _acOn = 0
+
+dfn astcOn() -> Bool:
+    return _acOn != 0
+
+dfn astcReset() -> Unit:
+    _acSkipImp = 0
+    _acEnv1 = 2166136261
+    _acEnv2 = 5381
+    _acVolatile = 0
+    _acFrFile = make_array(0, 0)
+    _acFrPath = make_array(0, "")
+    _acFrHash = make_array(0, "")
+    _acFrOwnStart = make_array(0, 0)
+    _acFrItail = make_array(0, 0)
+    _acFrScal = make_array(0, 0)
+    _acFrConst0 = make_array(0, 0)
+    _acFrPrange0 = make_array(0, 0)
+    _acFrEnv1 = make_array(0, 0)
+    _acFrEnv2 = make_array(0, 0)
+    _acFrVol = make_array(0, 0)
+    _acFrLineStart = make_array(0, 0)
+    _acFrLineCnt = make_array(0, 0)
+    _acFrParsed = make_array(0, 0)
+    _acFrIface1 = make_array(0, 0)
+    _acFrIface2 = make_array(0, 0)
+    _acFrRbNode = make_array(0, 0)
+    _acFrRbIhead = make_array(0, 0)
+    _acFrRbItail = make_array(0, 0)
+    _acFrRbNitem = make_array(0, 0)
+    _acFrRbConst = make_array(0, 0)
+    _acFrRbPrange = make_array(0, 0)
+    _acFrRbScal = make_array(0, 0)
+    _acRgName = make_array(0, "")
+    _acRgNode = make_array(0, 0)
+    _acRgStart = make_array(0, 0)
+    _acRgCount = make_array(0, 0)
+    _acCstPaths = make_array(0, "")
+    _acPdPath = make_array(0, "")
+    _acPdBytes = make_array(0, "")
+    _acStHit = 0
+    _acStParsed = 0
+    _acStUncache = 0
+    _acStRead = 0
+    _acStWritten = 0
+    _acTmLoad = 0
+    _acTmSer = 0
+    _acTmReadFile = 0
+    _acTmSum = 0
+    _acTmNodes = 0
+    _acTmComplete = 0
+    _acImpPaths = make_array(0, make_array(0, ""))
+    _acImpAliases = make_array(0, make_array(0, ""))
+    _acPathHead = make_array(8192, 0 - 1)
+    _acPathNext = make_array(0, 0)
+    _acPathName = make_array(0, "")
+    _acPathFile = make_array(0, 0)
+    _acSpData = ""
+    _acSpLoaded = 0
+    _acSpName = make_array(0, "")
+    _acSpOff = make_array(0, 0)
+    _acSpLen = make_array(0, 0)
+    _acSpHead = make_array(0, 0)
+    _acSpNext = make_array(0, 0)
+    _acSpSegName = make_array(0, "")
+    _acSpSegBytes = make_array(0, "")
+    _acStSpHit = 0
+    _acCmFile = make_array(0, 0)
+    _acCmPath = make_array(0, "")
+    _acCmHash = make_array(0, "")
+    _acCmOwn0 = make_array(0, 0)
+    _acCmOwn1 = make_array(0, 0)
+    _acCmLine0 = make_array(0, 0)
+    _acCmLineCnt = make_array(0, 0)
+    _acChkFp1 = 2166136261
+    _acChkFp2 = 5381
+    _acChkPoison = 0
+    _acChkEnabled = 0
+    _acChkReady = 0
+    _acChkFin1 = 0
+    _acChkFin2 = 0
+    _acInlFiles = make_array(0, 0)
+    _acCmSkip = make_array(0, 0)
+    _acCmPoison = make_array(0, 0)
+    _acCmInline = make_array(0, 0)
+    _acCmGlobOff = make_array(0, 0)
+    _acCmGlobStart = make_array(0, 0)
+    _acCmGlobCnt = make_array(0, 0)
+    _acEvKind = make_array(0, 0)
+    _acEvOff = make_array(0, 0)
+    _acEvAux = make_array(0, 0)
+    _acEvAux2 = make_array(0, 0)
+    _acEvS1 = make_array(0, "")
+    _acEvS2 = make_array(0, "")
+    _acEvParams = make_array(0, make_array(0, ""))
+    _acCmEvStart = make_array(0, 0)
+    _acCmEvCnt = make_array(0, 0)
+    _acCapMod = 0 - 1
+    _acCapPhase = 0
+    _acCmCacheMod = 0 - 1
+    _acRbName = make_array(0, "")
+    _acRbTy = make_array(0, "")
+    _acRbLine = make_array(0, 0)
+    _acStChkHit = 0
+    _acStChkChecked = 0
+    _acStChkInline = 0
+    _acStChkPoison = 0
+    _acStChkCorrupt = 0
+    _acTmChkLoad = 0
+    _acTmChkReplay = 0
+    _acPkData = ""
+    _acPkLoaded = 0
+    _acPkDirty = 0
+    _acPkPath = make_array(0, "")
+    _acPkHash = make_array(0, "")
+    _acPkSegOff = make_array(0, 0)
+    _acPkSegLen = make_array(0, 0)
+    _acPkBodyOff = make_array(0, 0)
+    _acPkBodyLen = make_array(0, 0)
+    _acPkUsed = make_array(0, 0)
+    _acPkHead = make_array(0, 0)
+    _acPkNext = make_array(0, 0)
+    _acRefMask = make_array(61, 0)
+    var tg = 0
+    while tg <= 60:
+        var rm = 0
+        var f = 0
+        while f < 5:
+            if astcRefField(tg, f):
+                rm = rm | (1 << f)
+            f = f + 1
+        _acRefMask[tg] = rm
+        tg = tg + 1
+
+dfn astcSetSkipImp(v: Int) -> Unit:
+    _acSkipImp = v
+
+dfn astcSkipImp() -> Bool:
+    return _acSkipImp != 0
+
+dfn astcConstPathNote(path: Str) -> Unit:
+    push(_acCstPaths, path)
+
+// astcNoteImport mirrors modNoteImport into the per-file registry when
+// the slice cache is on. The import table in Mod remains authoritative;
+// this is only an index over the same notes, in the same order.
+dfn astcNoteImport(fileIdx: Int, path: Str, alias: Str) -> Unit:
+    if _acOn == 0 or fileIdx < 0:
+        return
+    while len(_acImpPaths) <= fileIdx:
+        push(_acImpPaths, make_array(0, ""))
+        push(_acImpAliases, make_array(0, ""))
+    push(_acImpPaths[fileIdx], path)
+    push(_acImpAliases[fileIdx], alias)
+
+dfn astcPathRegister(path: Str, fileIdx: Int) -> Unit:
+    if len(_acPathHead) == 0:
+        return
+    var b = modPathHash(path)
+    var i = _acPathHead[b]
+    while i >= 0:
+        if _acPathName[i] == path:
+            return
+        i = _acPathNext[i]
+    push(_acPathNext, _acPathHead[b])
+    _acPathHead[b] = len(_acPathName)
+    push(_acPathName, path)
+    push(_acPathFile, fileIdx)
+
+dfn astcPathLookup(path: Str) -> Int:
+    if len(_acPathHead) == 0:
+        return 0 - 1
+    var i = _acPathHead[modPathHash(path)]
+    while i >= 0:
+        if _acPathName[i] == path:
+            return _acPathFile[i]
+        i = _acPathNext[i]
+    return 0 - 1
+
+// astcChecksum folds eight bytes per multiply instead of one: the
+// per-byte FNV loop over every record cost milliseconds at scale for
+// the same torn-write detection. The tail keeps the byte fold, and the
+// length is folded in so a truncated record cannot alias a shorter one
+// with the same words. This is an integrity check, not a MAC: every
+// field is still bounds-validated during decode.
+dfn astcChecksum(data: Str, n: Int) -> Int:
+    var h = 2166136261
+    var i = 0
+    var lim = n - 7
+    while i < lim:
+        var w = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24) | (data[i + 4] << 32) | (data[i + 5] << 40) | (data[i + 6] << 48) | (data[i + 7] << 56)
+        // Fold both halves: masking after the multiply would discard
+        // the high four bytes of every word entirely.
+        h = ((h ^ (w & 4294967295) ^ ((w >> 32) & 4294967295)) * 16777619) & 4294967295
+        i = i + 8
+    while i < n:
+        h = ((h ^ data[i]) * 16777619) & 4294967295
+        i = i + 1
+    h = ((h ^ n) * 16777619) & 4294967295
+    return h
+
+dfn astcStatsText() -> Str:
+    return "ast-detail: hit=" + str(_acStHit) + " parsed=" + str(_acStParsed) + " uncacheable=" + str(_acStUncache) + " read=" + str(_acStRead) + " written=" + str(_acStWritten) + " load=" + msText(_acTmLoad) + " loadread=" + msText(_acTmReadFile) + " loadsum=" + msText(_acTmSum) + " loadnodes=" + msText(_acTmNodes) + " complete=" + msText(_acTmComplete) + " packhit=" + str(_acStSpHit) + " ser=" + msText(_acTmSer) + " (ms)"
+
+
+// ---- Slice pack ----
+//
+// Layout: magic "VASTPK1\n", entry count, then per entry the record
+// name string, a byte length, and the record bytes verbatim; word
+// checksum of every preceding byte, little-endian u32. An entry is
+// only ever trusted after the record's own checksum and full decode
+// validation, exactly as a record file is.
+
+dfn astcSpPath() -> Str:
+    return _acDir + "/astpack1.veloastpack"
+
+dfn astcSpDrop() -> Unit:
+    _acSpData = ""
+    _acSpName = make_array(0, "")
+    _acSpOff = make_array(0, 0)
+    _acSpLen = make_array(0, 0)
+    _acSpHead = make_array(0, 0)
+    _acSpNext = make_array(0, 0)
+    _acSpLoaded = 2
+    if len(_acDir) > 0 and file_exists(astcSpPath()):
+        remove_file(astcSpPath())
+
+dfn astcSpLoad() -> Unit:
+    if _acSpLoaded != 0 or _acOn == 0:
+        return
+    _acSpLoaded = 2
+    var path = astcSpPath()
+    if not file_exists(path):
+        return
+    var t0 = @time_ns()
+    var raw = read_file(path)
+    _acTmReadFile = _acTmReadFile + @time_ns() - t0
+    if len(raw) < 16 or slice(raw, 0, 8) != "VASTPK1\n":
+        astcSpDrop()
+        return
+    var ts0 = @time_ns()
+    var h = astcChecksum(raw, len(raw) - 4)
+    _acTmSum = _acTmSum + @time_ns() - ts0
+    var stored = raw[len(raw) - 4] | (raw[len(raw) - 3] << 8) | (raw[len(raw) - 2] << 16) | (raw[len(raw) - 1] << 24)
+    if h != stored:
+        astcSpDrop()
+        return
+    _acData = raw
+    _acLimit = len(raw) - 4
+    _acPos = 8
+    _acErr = 0
+    var count = astcGetVar()
+    if _acErr != 0 or count < 0 or count > len(raw):
+        _acData = ""
+        astcSpDrop()
+        return
+    var head = make_array(8192, 0 - 1)
+    var names = make_array(0, "")
+    var offs = make_array(0, 0)
+    var lens = make_array(0, 0)
+    var next = make_array(0, 0)
+    var i = 0
+    while i < count and _acErr == 0:
+        var name = astcGetStr()
+        var n = astcGetVar()
+        if _acErr != 0 or len(name) == 0 or n < 16 or _acPos + n > _acLimit:
+            _acErr = 1
+            break
+        var b = modPathHash(name)
+        push(next, head[b])
+        head[b] = len(names)
+        push(names, name)
+        push(offs, _acPos)
+        push(lens, n)
+        _acPos = _acPos + n
+        i = i + 1
+    if _acErr != 0 or _acPos != _acLimit:
+        _acData = ""
+        astcSpDrop()
+        return
+    _acData = ""
+    _acSpData = raw
+    _acSpName = names
+    _acSpOff = offs
+    _acSpLen = lens
+    _acSpHead = head
+    _acSpNext = next
+    _acSpLoaded = 1
+
+dfn astcSpLookup(name: Str) -> Str:
+    astcSpLoad()
+    if _acSpLoaded != 1:
+        return ""
+    var i = _acSpHead[modPathHash(name)]
+    while i >= 0:
+        if _acSpName[i] == name:
+            return slice(_acSpData, _acSpOff[i], _acSpOff[i] + _acSpLen[i])
+        i = _acSpNext[i]
+    return ""
+
+// Balanced pairwise join: repeated concatenation copies the growing
+// prefix per part, and a byte loop is slower than native string copy.
+dfn astcJoinParts(parts: [Str]) -> Str:
+    var cur = parts
+    while len(cur) > 1:
+        var nxt = make_array(0, "")
+        var i = 0
+        while i < len(cur):
+            if i + 1 < len(cur):
+                push(nxt, cur[i] + cur[i + 1])
+            else:
+                push(nxt, cur[i])
+            i = i + 2
+        cur = nxt
+    if len(cur) == 0:
+        return ""
+    return cur[0]
+
+// astcSpRebuild merges the current pack (when valid), record files
+// seen while the pack was absent, and this build's pending records
+// into a fresh pack, pending winning on a name clash. Written via a
+// temp file and rename so a concurrent reader sees a whole pack or
+// the previous one; a torn pack fails its checksum and is dropped.
+dfn astcSpRebuild(pdName: [Str], pdBytes: [Str]) -> Unit:
+    var names = make_array(0, "")
+    var bytes = make_array(0, "")
+    var head = make_array(8192, 0 - 1)
+    var next = make_array(0, 0)
+    var srcName = make_array(0, "")
+    var srcBytes = make_array(0, "")
+    if _acSpLoaded == 1:
+        var i = 0
+        while i < len(_acSpName):
+            push(srcName, _acSpName[i])
+            push(srcBytes, slice(_acSpData, _acSpOff[i], _acSpOff[i] + _acSpLen[i]))
+            i = i + 1
+    var si = 0
+    while si < len(_acSpSegName):
+        push(srcName, _acSpSegName[si])
+        push(srcBytes, _acSpSegBytes[si])
+        si = si + 1
+    var pi = 0
+    while pi < len(pdName):
+        push(srcName, pdName[pi])
+        push(srcBytes, pdBytes[pi])
+        pi = pi + 1
+    var k = 0
+    while k < len(srcName):
+        var b = modPathHash(srcName[k])
+        var found = 0 - 1
+        var j = head[b]
+        while j >= 0 and found < 0:
+            if names[j] == srcName[k]:
+                found = j
+            j = next[j]
+        if found >= 0:
+            bytes[found] = srcBytes[k]
+        else:
+            push(next, head[b])
+            head[b] = len(names)
+            push(names, srcName[k])
+            push(bytes, srcBytes[k])
+        k = k + 1
+    if len(names) == 0:
+        return
+    // Cap growth: stale variants accumulate one per edit; past the cap
+    // the oldest entries (front of the merge order) are dropped. A
+    // dropped entry is only a future record-file hit or re-parse.
+    var start = 0
+    if len(names) > 8192:
+        start = len(names) - 8192
+    var hdr = make_array(0, 0)
+    var magic = "VASTPK1\n"
+    var mi = 0
+    while mi < len(magic):
+        push(hdr, magic[mi])
+        mi = mi + 1
+    astcPutVarTo(hdr, len(names) - start)
+    var parts = make_array(0, "")
+    var e = start
+    while e < len(names):
+        var eh = make_array(0, 0)
+        astcPutStrTo(eh, names[e])
+        astcPutVarTo(eh, len(bytes[e]))
+        if e == start:
+            push(parts, str_from_bytes(hdr) + str_from_bytes(eh))
+        else:
+            push(parts, str_from_bytes(eh))
+        push(parts, bytes[e])
+        e = e + 1
+    var body = astcJoinParts(parts)
+    var h = astcChecksum(body, len(body))
+    var tail = str_from_bytes([h & 255, (h >> 8) & 255, (h >> 16) & 255, (h >> 24) & 255])
+    var tmp = astcSpPath() + ".tmp"
+    write_file(tmp, body + tail)
+    rename_file(tmp, astcSpPath())
+    _acStWritten = _acStWritten + len(body) + 4
+    // Do not reload the pack just written: flush is the last cache
+    // operation of a build, and re-reading megabytes to refresh the
+    // index would tax every cold build. Marking it unloaded means a
+    // hypothetical later lookup in this process reads it from disk.
+    _acSpLoaded = 0
+    _acSpData = ""
+    _acSpName = make_array(0, "")
+    _acSpOff = make_array(0, 0)
+    _acSpLen = make_array(0, 0)
+    _acSpHead = make_array(0, 0)
+    _acSpNext = make_array(0, 0)
+
+// astcFlushPending writes pending records that are not on disk yet. It
+// runs only after a successful build; an existing record is never
+// rewritten, so concurrent readers see either the old record or a
+// complete new one (a torn write fails the checksum and is a miss).
+dfn astcFlushPending() -> Unit:
+    var pdName = make_array(0, "")
+    var pdBytes = make_array(0, "")
+    var i = 0
+    while i < len(_acPdPath):
+        if _acPdForce[i] != 0 or not file_exists(_acPdPath[i]):
+            write_file(_acPdPath[i], _acPdBytes[i])
+            _acStWritten = _acStWritten + len(_acPdBytes[i])
+        // Collect slice records (not the check pack) for a pack rebuild.
+        var base = _acPdPath[i]
+        var slash = 0 - 1
+        var ci = 0
+        while ci < len(base):
+            if base[ci] == 47:
+                slash = ci
+            ci = ci + 1
+        if slash >= 0:
+            base = slice(base, slash + 1, len(base))
+        if len(base) > 5 and slice(base, 0, 5) == "ast5-":
+            push(pdName, base)
+            push(pdBytes, _acPdBytes[i])
+        i = i + 1
+    _acPdPath = make_array(0, "")
+    _acPdBytes = make_array(0, "")
+    _acPdForce = make_array(0, 0)
+    if _acOn == 0:
+        return
+    astcSpLoad()
+    var rebuild = false
+    if _acSpLoaded == 2 and len(_acSpSegName) + len(pdName) >= 8:
+        rebuild = true
+    if len(pdName) >= 16:
+        rebuild = true
+    if _acSpLoaded == 1 and len(_acSpName) > 8192:
+        rebuild = true
+    if rebuild:
+        astcSpRebuild(pdName, pdBytes)
+    _acSpSegName = make_array(0, "")
+    _acSpSegBytes = make_array(0, "")
+
+// Two independent 32-bit folds over the same bytes: FNV-1a and a djb2
+// xor variant. hs is a two-element array mutated in place.
+dfn astcFoldByte(hs: [Int], b: Int) -> Unit:
+    hs[0] = ((hs[0] ^ b) * 16777619) & 4294967295
+    hs[1] = (((hs[1] * 33) & 4294967295) ^ b) & 4294967295
+
+dfn astcFoldStr(hs: [Int], s: Str) -> Unit:
+    var h1 = hs[0]
+    var h2 = hs[1]
+    var i = 0
+    while i < len(s):
+        var b = s[i]
+        h1 = ((h1 ^ b) * 16777619) & 4294967295
+        h2 = (((h2 * 33) & 4294967295) ^ b) & 4294967295
+        i = i + 1
+    hs[0] = ((h1 ^ 124) * 16777619) & 4294967295
+    hs[1] = (((h2 * 33) & 4294967295) ^ 124) & 4294967295
+
+dfn astcFoldInt(hs: [Int], v: Int) -> Unit:
+    hs[0] = ((hs[0] ^ (v & 4294967295)) * 16777619) & 4294967295
+    hs[1] = (((hs[1] * 33) & 4294967295) ^ (v & 4294967295) ^ ((v >> 32) & 4294967295)) & 4294967295
+
+dfn astcHex8(v: Int) -> Str:
+    var d = "0123456789abcdef"
+    var s = ""
+    var i = 0
+    while i < 8:
+        let nib = (v >> ((7 - i) * 4)) & 15
+        s = s + slice(d, nib, nib + 1)
+        i = i + 1
+    return s
+
+dfn astcRecordName(srcHash: Str, env1: Int, env2: Int) -> Str:
+    return "ast5-" + srcHash + "-" + astcHex8(env1) + astcHex8(env2) + ".veloast"
+
+dfn astcRecordPath(srcHash: Str, env1: Int, env2: Int) -> Str:
+    return _acDir + "/" + astcRecordName(srcHash, env1, env2)
+
+// ---- Import scanner ----
+//
+// The slice for a module can only be considered after its imports are
+// loaded (the environment fingerprint is taken then), so the loader needs
+// the import list without lexing the module. Imports must precede all
+// declarations, which makes a strict line scanner possible: it accepts
+// only the plain shapes the parser accepts at column 0 and reports
+// failure on anything else, in which case the module takes the ordinary
+// lex+parse path. A line that starts with the word `import` but does not
+// match the strict shape is a scanner failure, never silently treated as
+// a declaration, because the fallback parse skips import loading.
+
+dfn astcIdentChar(c: Int) -> Bool:
+    if c >= 65 and c <= 90:
+        return true
+    if c >= 97 and c <= 122:
+        return true
+    if c >= 48 and c <= 57:
+        return true
+    return c == 95
+
+dfn astcSpecChar(c: Int) -> Bool:
+    if astcIdentChar(c):
+        return true
+    return c == 46 or c == 47 or c == 58 or c == 45 or c == 43 or c == 126
+
+// astcScanImports fills _acScSpec/_acScAlias/_acScLine and returns true
+// when the import header was scanned strictly. Scanning stops at the
+// first declaration line; the rest of the file is not inspected.
+dfn astcScanImports(src: Str) -> Bool:
+    _acScSpec = make_array(0, "")
+    _acScAlias = make_array(0, "")
+    _acScLine = make_array(0, 0)
+    var n = len(src)
+    var pos = 0
+    var lineNo = 1
+    while pos < n:
+        var eol = pos
+        while eol < n and src[eol] != 10:
+            eol = eol + 1
+        var end = eol
+        if end > pos and src[end - 1] == 13:
+            end = end - 1
+        var i = pos
+        var sp = 0
+        while i < end and src[i] == 32:
+            i = i + 1
+            sp = sp + 1
+        if i < end and src[i] == 9:
+            // Tab indentation is a lexer error; let the real path say so.
+            return false
+        if i >= end:
+            pos = eol + 1
+            lineNo = lineNo + 1
+            continue
+        // Comment lines and the two prologue directives the lexer skips.
+        if i + 1 < end and src[i] == 47 and src[i + 1] == 47:
+            pos = eol + 1
+            lineNo = lineNo + 1
+            continue
+        if lineNo <= 2 and sp == 0 and src[i] == 35:
+            pos = eol + 1
+            lineNo = lineNo + 1
+            continue
+        if lineNo <= 2 and src[i] == 91:
+            if (end - i >= 9 and slice(src, i, i + 9) == "[GUI-APP]") or (end - i >= 15 and slice(src, i, i + 15) == "[unlock-memory]"):
+                pos = eol + 1
+                lineNo = lineNo + 1
+                continue
+        if sp > 0:
+            // Indented content: the parser errors or starts a block; it is
+            // never an import. Stop with the imports found so far.
+            return true
+        // Column 0 content. An `import` word must match the strict shape.
+        var isImport = false
+        if end - i >= 6 and slice(src, i, i + 6) == "import":
+            if end - i == 6 or not astcIdentChar(src[i + 6]):
+                isImport = true
+        if not isImport:
+            return true
+        var j = i + 6
+        while j < end and (src[j] == 32 or src[j] == 9):
+            j = j + 1
+        if j >= end or src[j] != 34:
+            return false
+        j = j + 1
+        var specStart = j
+        while j < end and src[j] != 34:
+            if not astcSpecChar(src[j]):
+                return false
+            j = j + 1
+        if j >= end or j == specStart:
+            return false
+        var spec = slice(src, specStart, j)
+        j = j + 1
+        while j < end and (src[j] == 32 or src[j] == 9):
+            j = j + 1
+        var alias = ""
+        if j < end and src[j] != 47:
+            if end - j < 2 or slice(src, j, j + 2) != "as":
+                return false
+            j = j + 2
+            if j < end and astcIdentChar(src[j]):
+                return false
+            while j < end and (src[j] == 32 or src[j] == 9):
+                j = j + 1
+            var aStart = j
+            if j < end and src[j] >= 48 and src[j] <= 57:
+                return false
+            while j < end and astcIdentChar(src[j]):
+                j = j + 1
+            if j == aStart:
+                return false
+            alias = slice(src, aStart, j)
+            while j < end and (src[j] == 32 or src[j] == 9):
+                j = j + 1
+        if j < end:
+            if not (j + 1 < end and src[j] == 47 and src[j + 1] == 47):
+                return false
+        push(_acScSpec, spec)
+        push(_acScAlias, alias)
+        push(_acScLine, lineNo)
+        pos = eol + 1
+        lineNo = lineNo + 1
+    return true
+
+dfn astcScanCount() -> Int:
+    return len(_acScSpec)
+
+dfn astcScanSpec(i: Int) -> Str:
+    return _acScSpec[i]
+
+dfn astcScanAlias(i: Int) -> Str:
+    return _acScAlias[i]
+
+dfn astcScanLine(i: Int) -> Int:
+    return _acScLine[i]
+
+// ---- Module frames ----
+
+dfn astcFramePush(fileIdx: Int, path: Str, srcHash: Str, lineStart: Int, lineCnt: Int) -> Unit:
+    astcPathRegister(path, fileIdx)
+    push(_acFrFile, fileIdx)
+    push(_acFrPath, path)
+    push(_acFrHash, srcHash)
+    push(_acFrOwnStart, 0 - 1)
+    push(_acFrItail, 0)
+    push(_acFrScal, 0)
+    push(_acFrConst0, 0)
+    push(_acFrPrange0, 0)
+    push(_acFrEnv1, 0)
+    push(_acFrEnv2, 0)
+    push(_acFrVol, 0)
+    push(_acFrLineStart, lineStart)
+    push(_acFrLineCnt, lineCnt)
+    push(_acFrParsed, 1)
+    push(_acFrIface1, 0)
+    push(_acFrIface2, 0)
+    push(_acFrRbNode, 0 - 1)
+    push(_acFrRbIhead, 0)
+    push(_acFrRbItail, 0)
+    push(_acFrRbNitem, 0)
+    push(_acFrRbConst, 0)
+    push(_acFrRbPrange, 0)
+    push(_acFrRbScal, 0)
+
+dfn astcFramePop() -> Unit:
+    pop(_acFrFile)
+    pop(_acFrPath)
+    pop(_acFrHash)
+    pop(_acFrOwnStart)
+    pop(_acFrItail)
+    pop(_acFrScal)
+    pop(_acFrConst0)
+    pop(_acFrPrange0)
+    pop(_acFrEnv1)
+    pop(_acFrEnv2)
+    pop(_acFrVol)
+    pop(_acFrLineStart)
+    pop(_acFrLineCnt)
+    pop(_acFrParsed)
+    pop(_acFrIface1)
+    pop(_acFrIface2)
+    pop(_acFrRbNode)
+    pop(_acFrRbIhead)
+    pop(_acFrRbItail)
+    pop(_acFrRbNitem)
+    pop(_acFrRbConst)
+    pop(_acFrRbPrange)
+    pop(_acFrRbScal)
+
+dfn astcFrameTop() -> Int:
+    return len(_acFrFile) - 1
+
+// astcBeginItems snapshots the parse environment at the moment the
+// module's own items begin: its imports (and everything they pulled in)
+// have completed and folded into the fingerprint, and no own node exists
+// yet. Called explicitly on the scanner path and from pfile on the
+// ordinary path; the second call for a frame is a no-op.
+dfn astcBeginItems(p: Parse) -> Unit:
+    if _acOn == 0:
+        return
+    var fi = astcFrameTop()
+    if fi < 0:
+        _acVolatile = 1
+        return
+    if _acFrFile[fi] != p.curf:
+        _acVolatile = 1
+        return
+    if _acFrOwnStart[fi] >= 0:
+        return
+    _acFrOwnStart[fi] = p.ast.nnode
+    _acFrItail[fi] = p.ast.itail
+    // The scalar-spelling flag is a global OR over modules. Reset it so
+    // the module's own contribution is captured exactly; astcComplete
+    // ORs the saved value back. Recording the accumulated flag instead
+    // would let an edit that removes scalar use from an earlier module
+    // silently skip scalar lowering in a slice-loaded later module.
+    _acFrScal[fi] = p.ast.scal[0]
+    p.ast.scal[0] = 0
+    _acFrConst0[fi] = len(p.constNames)
+    _acFrPrange0[fi] = len(p.mod.pranges)
+    _acFrEnv1[fi] = _acEnv1
+    _acFrEnv2[fi] = _acEnv2
+    _acFrVol[fi] = _acVolatile
+
+// astcItemsOf collects the top-level items appended since itailBefore.
+dfn astcItemsOf(p: Parse, itailBefore: Int) -> [Int]:
+    var items = make_array(0, 0)
+    var it = 0
+    if itailBefore == 0:
+        it = p.ast.ihead
+    else:
+        it = p.ast.nn[itailBefore - 1]
+    while it != 0:
+        push(items, it)
+        it = p.ast.nn[it - 1]
+    return items
+
+// astcRefField reports whether field f (0 na, 1 nb, 2 nc, 3 nd, 4 nn) of
+// a node with this tag holds a node reference in parser state. The value
+// fields are literal values (N_INT/N_CONST/PAT_LIT/PAT_RANGE), element
+// counts (N_ARRAY/N_TUPLE), the block statement count, the let name
+// column and tuple flag, and the nd operator/kind words. Only N_ID (alias
+// declaration), N_CALL (argument tail), and N_CASE (payload binding)
+// carry a reference in nd. This classification is the relocation
+// contract; a new parser field meaning must be added here or slices
+// would silently relocate a value as a node id.
+dfn astcRefField(tag: Int, f: Int) -> Bool:
+    if f == 4:
+        return true
+    if f == 0:
+        return tag != PAT_RANGE and tag != N_LET
+    if f == 1:
+        return tag != N_INT and tag != N_CONST and tag != N_ARRAY and tag != N_TUPLE and tag != PAT_LIT and tag != PAT_RANGE
+    if f == 2:
+        return tag != N_BLOCK and tag != N_LET
+    return tag == N_ID or tag == N_CALL or tag == N_CASE
+
+dfn astcTagOk(tag: Int) -> Bool:
+    if tag >= 1 and tag <= 41:
+        return true
+    return tag == N_FLOAT
+
+dfn astcFieldOf(a: Ast, id: Int, f: Int) -> Int:
+    if f == 0:
+        return a.na[id - 1]
+    if f == 1:
+        return a.nb[id - 1]
+    if f == 2:
+        return a.nc[id - 1]
+    if f == 3:
+        return a.nd[id - 1]
+    return a.nn[id - 1]
+
+// ---- Interface digest ----
+//
+// The interface is everything about a module that a later module's parse
+// can observe, plus signatures a future check-skip would need: item
+// kinds/names/visibility, function parameter and return types, struct
+// fields, enum variants, const values, top-level let/var names and types,
+// and const-array names with a digest of their literal subtree. Bodies
+// are deliberately excluded: a body-only edit must not invalidate later
+// modules.
+
+dfn astcFoldSubtree(p: Parse, hs: [Int], id: Int, depth: Int, budget: [Int]) -> Unit:
+    if id == 0:
+        astcFoldByte(hs, 0)
+        return
+    if depth > 128 or budget[0] <= 0:
+        _acIfaceVol = 1
+        return
+    budget[0] = budget[0] - 1
+    var tag = p.ast.ntag[id - 1]
+    astcFoldInt(hs, tag)
+    astcFoldStr(hs, p.ast.nx[id - 1])
+    astcFoldStr(hs, p.ast.nt[id - 1])
+    // A declaration reached through an alias reference is a leaf: its
+    // identity is what the referencing expression observes, while its
+    // body and its item siblings belong to the defining module (whose
+    // own interface digest covers the signature). Following them would
+    // fold whole modules into one initializer and blow the budget.
+    // A lambda (N_FN with no name) is not a declaration and folds fully.
+    if tag == N_STRUCT or tag == N_ENUM or tag == N_CONST or tag == N_EXTERN:
+        return
+    if tag == N_FN and len(p.ast.nx[id - 1]) > 0:
+        return
+    var f = 0
+    while f < 5:
+        var v = astcFieldOf(p.ast, id, f)
+        if astcRefField(tag, f):
+            astcFoldSubtree(p, hs, v, depth + 1, budget)
+        else:
+            astcFoldInt(hs, v)
+        f = f + 1
+
+dfn astcIface(p: Parse, items: [Int], const0: Int) -> [Int]:
+    // Digest from fixed seeds, not the running environment: the stored
+    // record compares it after a slice load, when the environment is the
+    // snapshot, and the fold into the environment happens separately.
+    var hs = [2166136261, 5381]
+    _acIfaceVol = 0
+    var i = 0
+    while i < len(items):
+        var it = items[i]
+        var tag = p.ast.ntag[it - 1]
+        astcFoldInt(hs, tag)
+        astcFoldStr(hs, p.ast.nx[it - 1])
+        astcFoldInt(hs, (p.ast.ncol[it - 1] >> 32) & 1)
+        if tag == N_FN or tag == N_STRUCT or tag == N_ENUM or tag == N_EXTERN:
+            astcFoldStr(hs, p.ast.nt[it - 1])
+            var ch = p.ast.na[it - 1]
+            while ch != 0:
+                astcFoldInt(hs, p.ast.ntag[ch - 1])
+                astcFoldStr(hs, p.ast.nx[ch - 1])
+                astcFoldStr(hs, p.ast.nt[ch - 1])
+                if tag == N_EXTERN:
+                    var ep = p.ast.na[ch - 1]
+                    while ep != 0:
+                        astcFoldStr(hs, p.ast.nx[ep - 1])
+                        astcFoldStr(hs, p.ast.nt[ep - 1])
+                        ep = p.ast.nn[ep - 1]
+                ch = p.ast.nn[ch - 1]
+            if tag == N_FN and p.ast.nc[it - 1] == 0:
+                astcFoldByte(hs, 69)
+        elif tag == N_CONST:
+            astcFoldInt(hs, p.ast.nd[it - 1])
+            astcFoldInt(hs, p.ast.nb[it - 1])
+            astcFoldStr(hs, p.ast.nt[it - 1])
+        elif tag == N_LET or tag == N_VAR:
+            astcFoldStr(hs, p.ast.nt[it - 1])
+            astcFoldInt(hs, p.ast.nd[it - 1])
+            astcFoldInt(hs, p.ast.na[it - 1])
+            // The initializer decides the global's type when there is no
+            // annotation (and a tuple binding's types in the shared top
+            // scope), so its subtree is interface, not body: editing
+            // `var g = 1` to `var g = "x"` must invalidate every module
+            // that reads g, which neither the name nor the empty
+            // annotation would catch.
+            var gbudget = make_array(1, 20000)
+            astcFoldSubtree(p, hs, p.ast.nb[it - 1], 0, gbudget)
+        i = i + 1
+    var ci = const0
+    while ci < len(p.constNames):
+        astcFoldByte(hs, 67)
+        astcFoldStr(hs, p.constNames[ci])
+        var budget = make_array(1, 20000)
+        astcFoldSubtree(p, hs, p.constNodes[ci], 0, budget)
+        ci = ci + 1
+    return [hs[0], hs[1], _acIfaceVol]
+
+// astcResolveDecl finds the declaration node an alias reference named in
+// module path, replicating the parser's pdeclIn first-match rule against
+// the registry of completed modules. Returns 0 when unresolved.
+dfn astcResolveDecl(p: Parse, path: Str, name: Str) -> Int:
+    var fi = astcPathLookup(path)
+    if fi < 0 or fi >= len(p.diag.paths) or p.diag.paths[fi] != path:
+        // Registry miss or disagreement: the linear first-match scan is
+        // the authoritative rule, so fall back to it unchanged.
+        fi = 0 - 1
+        var i = 0
+        while i < len(p.diag.paths):
+            if p.diag.paths[i] == path and fi < 0:
+                fi = i
+            i = i + 1
+    if fi < 0 or fi >= len(_acRgStart):
+        return 0
+    var start = _acRgStart[fi]
+    var count = _acRgCount[fi]
+    var j = 0
+    while j < count:
+        if _acRgName[start + j] == name:
+            return _acRgNode[start + j]
+        j = j + 1
+    return 0
+
+// astcResolvedImports collects the resolved import paths recorded for a
+// file, in record order. Slices store them so a resolution change (a
+// std/ tree appearing, a package manifest edit) invalidates the slice
+// even when the environment fingerprint happens to match.
+dfn astcResolvedImports(p: Parse, fileIdx: Int) -> [Str]:
+    if fileIdx >= 0 and fileIdx < len(_acImpPaths):
+        return _acImpPaths[fileIdx]
+    var out = make_array(0, "")
+    var i = 0
+    while i < p.mod.nimp:
+        if p.mod.impf[i] == fileIdx:
+            push(out, p.mod.impp[i])
+        i = i + 1
+    return out
+
+// ---- Serialization ----
+//
+// Record layout (all integers signed LEB128 unless noted):
+//   magic "VAST5\n"
+//   nodeCount, dictCount, foreignCount, itemCount, constCount,
+//   prangeCount, importCount, scalBit, iface1, iface2
+//   dictionary strings (dict[0] is "" and not stored): len + bytes each
+//   foreign declarations: path string, name string each
+//   item offsets, const registrations (name dict id, node offset),
+//   prange offset pairs, resolved import path strings
+//   node payload: tag byte, mask byte, line-delta, column-1, then the
+//     masked fields in na/nb/nc/nd/nn/nx/nt order. Reference fields store
+//     the signed delta from the node's own index to the target (children
+//     and siblings are near, so this is usually one byte), 0 for null
+//     (mask bit clear), and nodeCount+1+index for a foreign declaration.
+//     Value fields and
+//     string dictionary ids store the value itself.
+//   checksum: FNV-1a 32 of every preceding byte, little-endian u32
+//
+// The encode/decode loops are deliberately unrolled with inlined
+// single-byte varints: a function call per field made the codec slower
+// than the parser it replaces (404 ms load vs 281 ms lex+parse at
+// 100k lines). Keep them that way.
+
+dfn astcPutVar(v: Int) -> Unit:
+    var x = v
+    var done = false
+    while not done:
+        var b = x & 127
+        x = x >> 7
+        if (x == 0 and (b & 64) == 0) or (x == 0 - 1 and (b & 64) != 0):
+            push(_acBuf, b)
+            done = true
+        else:
+            push(_acBuf, b | 128)
+
+dfn astcPutVarTo(buf: [Int], v: Int) -> Unit:
+    var x = v
+    var done = false
+    while not done:
+        var b = x & 127
+        x = x >> 7
+        if (x == 0 and (b & 64) == 0) or (x == 0 - 1 and (b & 64) != 0):
+            push(buf, b)
+            done = true
+        else:
+            push(buf, b | 128)
+
+dfn astcPutStrTo(buf: [Int], s: Str) -> Unit:
+    astcPutVarTo(buf, len(s))
+    var i = 0
+    while i < len(s):
+        push(buf, s[i])
+        i = i + 1
+
+dfn astcDictId(dict: [Str], head: [Int], next: [Int], s: Str) -> Int:
+    var b = modPathHash(s) & (len(head) - 1)
+    var i = head[b]
+    while i >= 0:
+        if dict[i] == s:
+            return i
+        i = next[i]
+    var id = len(dict)
+    push(dict, s)
+    push(next, head[b])
+    head[b] = id
+    return id
+
+// astcSerialize captures the top frame's module slice as a pending
+// record in one pass over its nodes (the header is assembled afterwards
+// from the dictionary/foreign tables the pass collected). Returns false
+// when the module is uncacheable: a foreign reference that is not an
+// alias declaration, an out-of-range line, or a const registration
+// pointing outside the module. The build proceeds exactly as before;
+// the module simply re-parses on the next edit.
+dfn astcSerialize(p: Parse, items: [Int], iface: [Int]) -> Bool:
+    var t0 = @time_ns()
+    var fi = astcFrameTop()
+    var ownStart = _acFrOwnStart[fi]
+    var count = p.ast.nnode - ownStart
+    if ownStart < 0 or count < 0 or _acFrVol[fi] != 0:
+        return false
+    var ownEnd = ownStart + count
+    var lastItem = 0
+    if len(items) > 0:
+        lastItem = items[len(items) - 1]
+    var ii = 0
+    while ii < len(items):
+        if items[ii] <= ownStart or items[ii] > ownEnd:
+            return false
+        ii = ii + 1
+    // String dictionary sized to the module, not a fixed bucket array:
+    // a fixed 8192-bucket head per module cost more than it saved in the
+    // unit cache, and the same applies here.
+    var cap = 64
+    while cap < count and cap < 8192:
+        cap = cap * 2
+    var dict = make_array(1, "")
+    var dhead = make_array(cap, 0 - 1)
+    var dnext = make_array(1, 0 - 1)
+    var const0 = _acFrConst0[fi]
+    var nconst = len(p.constNames) - const0
+    var ci = 0
+    while ci < nconst:
+        var cn = p.constNodes[const0 + ci]
+        if cn <= ownStart or cn > ownEnd:
+            return false
+        astcDictId(dict, dhead, dnext, p.constNames[const0 + ci])
+        ci = ci + 1
+    var prange0 = _acFrPrange0[fi]
+    var nprange = (len(p.mod.pranges) - prange0) / 2
+    var pri = 0
+    while pri < nprange:
+        var ps = p.mod.pranges[prange0 + pri * 2] - ownStart - 1
+        var pe = p.mod.pranges[prange0 + pri * 2 + 1] - ownStart - 1
+        if ps < 0 - 1 or ps > count or pe < 0 - 1 or pe > count:
+            return false
+        pri = pri + 1
+    var imports = astcResolvedImports(p, _acFrFile[fi])
+    var fgnPath = make_array(0, "")
+    var fgnName = make_array(0, "")
+    var a = p.ast
+    var na = a.na
+    var nb = a.nb
+    var nc = a.nc
+    var nd = a.nd
+    var nn = a.nn
+    var nx = a.nx
+    var nt = a.nt
+    var nl = a.nl
+    var ntag = a.ntag
+    var ncol = a.ncol
+    _acBuf = make_array(0, 0)
+    var buf = _acBuf
+    var lastX = ""
+    var lastXid = 0
+    var lastT = ""
+    var lastTid = 0
+    var prevLocal = 1
+    var id = ownStart + 1
+    while id <= ownEnd:
+        var ix = id - 1
+        var tag = ntag[ix]
+        if tag < 1 or tag > 60 or (tag > 41 and tag != N_FLOAT):
+            return false
+        var local = nl[ix] - _acFrLineStart[fi] + 1
+        if local < 1 or local > _acFrLineCnt[fi] + 1 or (ncol[ix] & 4294967295) < 1:
+            return false
+        // Packed flag/capture bits must be zero at slice capture time
+        // (stamp and checker run later); pub is mask bit 128.
+        if (ncol[ix] & (0 - 8589934592)) != 0:
+            return false
+        var va = na[ix]
+        var vb = nb[ix]
+        var vc = nc[ix]
+        var vd = nd[ix]
+        var vn = nn[ix]
+        var sx0 = nx[ix]
+        var st0 = nt[ix]
+        var rm = _acRefMask[tag]
+        if va == id or vb == id or vc == id or vd == id or vn == id:
+            // A self-reference would encode as delta 0 and be dropped
+            // by the mask; the parser never creates one.
+            if (rm & 1) != 0 and va == id:
+                return false
+            if (rm & 2) != 0 and vb == id:
+                return false
+            if (rm & 4) != 0 and vc == id:
+                return false
+            if (rm & 8) != 0 and vd == id:
+                return false
+            if vn == id:
+                return false
+        var cna = 0
+        if (rm & 1) != 0:
+            if va > ownStart and va <= ownEnd:
+                cna = va - id
+            elif va != 0:
+                return false
+        else:
+            cna = va
+        var cnb = 0
+        if (rm & 2) != 0:
+            if vb > ownStart and vb <= ownEnd:
+                cnb = vb - id
+            elif vb != 0:
+                return false
+        else:
+            cnb = vb
+        var cnc = 0
+        if (rm & 4) != 0:
+            if vc > ownStart and vc <= ownEnd:
+                cnc = vc - id
+            elif vc != 0:
+                return false
+        else:
+            cnc = vc
+        var cnd = 0
+        if (rm & 8) != 0:
+            if vd > ownStart and vd <= ownEnd:
+                cnd = vd - id
+            elif vd != 0:
+                if tag != N_ID or vd < 1 or vd > p.ast.nnode:
+                    return false
+                var dtag = p.ast.ntag[vd - 1]
+                if (dtag != N_FN and dtag != N_STRUCT and dtag != N_CONST and dtag != N_ENUM) or p.ast.nx[vd - 1] != sx0:
+                    return false
+                var dpath = p.diag.paths[diagFileIdx(p.diag, p.ast.nl[vd - 1])]
+                var fidx = 0 - 1
+                var gi = 0
+                while gi < len(fgnPath):
+                    if fgnPath[gi] == dpath and fgnName[gi] == sx0:
+                        fidx = gi
+                    gi = gi + 1
+                if fidx < 0:
+                    fidx = len(fgnPath)
+                    push(fgnPath, dpath)
+                    push(fgnName, sx0)
+                cnd = count + 1 + fidx
+        else:
+            cnd = vd
+        var cnn = 0
+        if vn > ownStart and vn <= ownEnd:
+            cnn = vn - id
+        elif vn != 0 and id != lastItem:
+            return false
+        var xid = 0
+        if len(sx0) > 0:
+            if sx0 == lastX:
+                xid = lastXid
+            else:
+                xid = astcDictId(dict, dhead, dnext, sx0)
+                lastX = sx0
+                lastXid = xid
+        var tid = 0
+        if len(st0) > 0:
+            if st0 == lastT:
+                tid = lastTid
+            else:
+                tid = astcDictId(dict, dhead, dnext, st0)
+                lastT = st0
+                lastTid = tid
+        var mask = 0
+        if cna != 0:
+            mask = mask | 1
+        if cnb != 0:
+            mask = mask | 2
+        if cnc != 0:
+            mask = mask | 4
+        if cnd != 0:
+            mask = mask | 8
+        if cnn != 0:
+            mask = mask | 16
+        if xid != 0:
+            mask = mask | 32
+        if tid != 0:
+            mask = mask | 64
+        if (ncol[ix] & 4294967296) != 0:
+            mask = mask | 128
+        push(buf, tag)
+        push(buf, mask)
+        var ldelta = local - prevLocal
+        prevLocal = local
+        if ldelta >= 0 - 64 and ldelta <= 63:
+            push(buf, ldelta & 127)
+        else:
+            astcPutVar(ldelta)
+        var colm1 = (ncol[ix] & 4294967295) - 1
+        if colm1 >= 0 - 64 and colm1 <= 63:
+            push(buf, colm1 & 127)
+        else:
+            astcPutVar(colm1)
+        if cna != 0:
+            if cna >= 0 - 64 and cna <= 63:
+                push(buf, cna & 127)
+            else:
+                astcPutVar(cna)
+        if cnb != 0:
+            if cnb >= 0 - 64 and cnb <= 63:
+                push(buf, cnb & 127)
+            else:
+                astcPutVar(cnb)
+        if cnc != 0:
+            if cnc >= 0 - 64 and cnc <= 63:
+                push(buf, cnc & 127)
+            else:
+                astcPutVar(cnc)
+        if cnd != 0:
+            if cnd >= 0 - 64 and cnd <= 63:
+                push(buf, cnd & 127)
+            else:
+                astcPutVar(cnd)
+        if cnn != 0:
+            if cnn >= 0 - 64 and cnn <= 63:
+                push(buf, cnn & 127)
+            else:
+                astcPutVar(cnn)
+        if xid != 0:
+            if xid >= 0 - 64 and xid <= 63:
+                push(buf, xid & 127)
+            else:
+                astcPutVar(xid)
+        if tid != 0:
+            if tid >= 0 - 64 and tid <= 63:
+                push(buf, tid & 127)
+            else:
+                astcPutVar(tid)
+        id = id + 1
+    var hdr = make_array(0, 0)
+    var magic = "VAST5\n"
+    var mi = 0
+    while mi < len(magic):
+        push(hdr, magic[mi])
+        mi = mi + 1
+    astcPutVarTo(hdr, count)
+    astcPutVarTo(hdr, len(dict) - 1)
+    astcPutVarTo(hdr, len(fgnPath))
+    astcPutVarTo(hdr, len(items))
+    astcPutVarTo(hdr, nconst)
+    astcPutVarTo(hdr, nprange)
+    astcPutVarTo(hdr, len(imports))
+    astcPutVarTo(hdr, _acSerScalBit)
+    astcPutVarTo(hdr, iface[0])
+    astcPutVarTo(hdr, iface[1])
+    var di = 1
+    while di < len(dict):
+        astcPutStrTo(hdr, dict[di])
+        di = di + 1
+    var gi2 = 0
+    while gi2 < len(fgnPath):
+        astcPutStrTo(hdr, fgnPath[gi2])
+        astcPutStrTo(hdr, fgnName[gi2])
+        gi2 = gi2 + 1
+    ii = 0
+    while ii < len(items):
+        astcPutVarTo(hdr, items[ii] - ownStart - 1)
+        ii = ii + 1
+    ci = 0
+    while ci < nconst:
+        astcPutVarTo(hdr, astcDictId(dict, dhead, dnext, p.constNames[const0 + ci]))
+        astcPutVarTo(hdr, p.constNodes[const0 + ci] - ownStart - 1)
+        ci = ci + 1
+    pri = 0
+    while pri < nprange:
+        astcPutVarTo(hdr, p.mod.pranges[prange0 + pri * 2] - ownStart - 1)
+        astcPutVarTo(hdr, p.mod.pranges[prange0 + pri * 2 + 1] - ownStart - 1)
+        pri = pri + 1
+    var imi = 0
+    while imi < len(imports):
+        astcPutStrTo(hdr, imports[imi])
+        imi = imi + 1
+    var body = str_from_bytes(hdr) + str_from_bytes(_acBuf)
+    _acBuf = make_array(0, 0)
+    var h = astcChecksum(body, len(body))
+    var tail = str_from_bytes([h & 255, (h >> 8) & 255, (h >> 16) & 255, (h >> 24) & 255])
+    push(_acPdPath, astcRecordPath(_acFrHash[fi], _acFrEnv1[fi], _acFrEnv2[fi]))
+    push(_acPdBytes, body + tail)
+    push(_acPdForce, 0)
+    _acTmSer = _acTmSer + @time_ns() - t0
+    return true
+
+// ---- Decoding ----
+
+// astcGetVarSlow finishes a multi-byte signed LEB128 whose first byte
+// (with the continuation bit set) was already consumed.
+dfn astcGetVarSlow(first: Int) -> Int:
+    var result = first & 127
+    var shift = 7
+    var done = false
+    while not done:
+        if _acPos >= _acLimit or shift > 63:
+            _acErr = 1
+            return 0
+        var b = _acData[_acPos]
+        _acPos = _acPos + 1
+        result = result | ((b & 127) << shift)
+        shift = shift + 7
+        if (b & 128) == 0:
+            if (b & 64) != 0 and shift < 64:
+                result = result | (0 - (1 << shift))
+            done = true
+    return result
+
+dfn astcGetVar() -> Int:
+    if _acPos >= _acLimit:
+        _acErr = 1
+        return 0
+    var b = _acData[_acPos]
+    _acPos = _acPos + 1
+    if b >= 128:
+        return astcGetVarSlow(b)
+    if b >= 64:
+        return b - 128
+    return b
+
+dfn astcGetStr() -> Str:
+    var n = astcGetVar()
+    if _acErr != 0 or n < 0 or _acPos + n > _acLimit:
+        _acErr = 1
+        return ""
+    var s = slice(_acData, _acPos, _acPos + n)
+    _acPos = _acPos + n
+    return s
+
+dfn astcRollback(p: Parse) -> Unit:
+    var fi = astcFrameTop()
+    var base = _acFrRbNode[fi]
+    if base < 0:
+        return
+    var a = p.ast
+    // Column lengths differ mid-decode (sparse columns are bulk
+    // extended up front, pushed columns catch up node by node), so
+    // truncate each column to base on its own.
+    while len(a.na) > base:
+        pop(a.na)
+    while len(a.nb) > base:
+        pop(a.nb)
+    while len(a.nc) > base:
+        pop(a.nc)
+    while len(a.nd) > base:
+        pop(a.nd)
+    while len(a.nn) > base:
+        pop(a.nn)
+    while len(a.nx) > base:
+        pop(a.nx)
+    while len(a.nt) > base:
+        pop(a.nt)
+    while len(a.nl) > base:
+        pop(a.nl)
+    while len(a.ntag) > base:
+        pop(a.ntag)
+    while len(a.ncol) > base:
+        pop(a.ncol)
+    a.nnode = base
+    a.ihead = _acFrRbIhead[fi]
+    a.itail = _acFrRbItail[fi]
+    a.nitem = _acFrRbNitem[fi]
+    while len(p.constNames) > _acFrRbConst[fi]:
+        pop(p.constNames)
+        pop(p.constNodes)
+        if len(_acCstPaths) > 0:
+            pop(_acCstPaths)
+    while len(p.mod.pranges) > _acFrRbPrange[fi]:
+        pop(p.mod.pranges)
+    a.scal[0] = _acFrRbScal[fi]
+    _acFrParsed[fi] = 1
+    _acFrRbNode[fi] = 0 - 1
+
+
+// astcRecordDrop discards a corrupt record's source so it cannot block
+// its own repair: a record file is removed (the pending flush skips
+// existing files), a pack entry drops the whole pack and the build
+// falls back to record files for the remaining modules.
+dfn astcRecordDrop(path: Str, fromPack: Bool) -> Unit:
+    if fromPack:
+        astcSpDrop()
+    else:
+        remove_file(path)
+
+// astcTryLoad appends the cached slice for the top frame's module when a
+// valid record exists. Any inconsistency is a miss: the caller parses
+// the module's own items instead, with imports already loaded.
+dfn astcTryLoad(p: Parse) -> Bool:
+    var fi = astcFrameTop()
+    if fi < 0 or _acFrVol[fi] != 0 or _acFrOwnStart[fi] < 0:
+        return false
+    if len(p.ast.na) != p.ast.nnode:
+        return false
+    var recName = astcRecordName(_acFrHash[fi], _acFrEnv1[fi], _acFrEnv2[fi])
+    var path = _acDir + "/" + recName
+    var t0 = @time_ns()
+    var raw = astcSpLookup(recName)
+    var fromPack = len(raw) > 0
+    if fromPack:
+        _acStSpHit = _acStSpHit + 1
+    else:
+        if not file_exists(path):
+            return false
+        var tr0 = @time_ns()
+        raw = read_file(path)
+        _acTmReadFile = _acTmReadFile + @time_ns() - tr0
+    _acStRead = _acStRead + len(raw)
+    if len(raw) < 16 or slice(raw, 0, 6) != "VAST5\n":
+        astcRecordDrop(path, fromPack)
+        return false
+    // A pack entry's bytes already passed the pack checksum; checking
+    // the record checksum again would fold the same bytes twice. The
+    // full decode validation below still applies either way.
+    var h = 0
+    var stored = 0
+    if not fromPack:
+        var ts0 = @time_ns()
+        h = astcChecksum(raw, len(raw) - 4)
+        _acTmSum = _acTmSum + @time_ns() - ts0
+        stored = raw[len(raw) - 4] | (raw[len(raw) - 3] << 8) | (raw[len(raw) - 2] << 16) | (raw[len(raw) - 1] << 24)
+    if h != stored:
+        // A torn or corrupt record must not block its own repair: the
+        // pending flush skips existing files, so drop it here and the
+        // freshly parsed slice is written back after the build.
+        astcRecordDrop(path, fromPack)
+        return false
+    // Pad with zero bytes so the unrolled node loop can read a varint
+    // first byte without a bounds check per field: a truncated record
+    // decodes zeros, fails tag/line validation within one node, and the
+    // exact-consumption check below rejects it. The pad is longer than
+    // one node's maximum fast-path reads.
+    var data = raw + "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    _acData = data
+    _acLimit = len(raw) - 4
+    _acPos = 6
+    _acErr = 0
+    var count = astcGetVar()
+    var ndict = astcGetVar()
+    var nfgn = astcGetVar()
+    var nitems = astcGetVar()
+    var nconst = astcGetVar()
+    var nprange = astcGetVar()
+    var nimport = astcGetVar()
+    var scalBit = astcGetVar()
+    var iface1 = astcGetVar()
+    var iface2 = astcGetVar()
+    if _acErr != 0 or count < 0 or ndict < 0 or nfgn < 0 or nitems < 0 or nconst < 0 or nprange < 0 or nimport < 0:
+        astcRecordDrop(path, fromPack)
+        return false
+    if scalBit != 0 and scalBit != 1:
+        astcRecordDrop(path, fromPack)
+        return false
+    // Every node needs at least tag+mask+line+column bytes, and every
+    // header entry at least one byte; reject counts the file cannot hold
+    // before allocating anything sized by them.
+    if count > len(raw) or ndict > len(raw) or nfgn > len(raw) or nitems > len(raw) or nconst > len(raw) or nprange > len(raw) or nimport > len(raw):
+        astcRecordDrop(path, fromPack)
+        return false
+    if count * 4 > len(raw) or nfgn * 2 > len(raw) or nconst * 2 > len(raw) or nprange * 2 > len(raw):
+        astcRecordDrop(path, fromPack)
+        return false
+    var dict = make_array(1, "")
+    var di = 0
+    while di < ndict:
+        push(dict, astcGetStr())
+        di = di + 1
+    var fgnPath = make_array(0, "")
+    var fgnName = make_array(0, "")
+    var gi = 0
+    while gi < nfgn:
+        push(fgnPath, astcGetStr())
+        push(fgnName, astcGetStr())
+        gi = gi + 1
+    var items = make_array(0, 0)
+    var ii = 0
+    var prevItem = 0 - 1
+    while ii < nitems:
+        var off = astcGetVar()
+        if off <= prevItem or off >= count:
+            _acErr = 1
+        prevItem = off
+        push(items, off)
+        ii = ii + 1
+    var constName = make_array(0, 0)
+    var constOff = make_array(0, 0)
+    var ci = 0
+    while ci < nconst:
+        var nid = astcGetVar()
+        var coff = astcGetVar()
+        if nid < 0 or nid > ndict or coff < 0 or coff >= count:
+            _acErr = 1
+        push(constName, nid)
+        push(constOff, coff)
+        ci = ci + 1
+    var prStart = make_array(0, 0)
+    var prEnd = make_array(0, 0)
+    var pri = 0
+    while pri < nprange:
+        var ps = astcGetVar()
+        var pe = astcGetVar()
+        if ps < 0 - 1 or ps > count or pe < 0 - 1 or pe > count:
+            _acErr = 1
+        push(prStart, ps)
+        push(prEnd, pe)
+        pri = pri + 1
+    var imports = astcResolvedImports(p, _acFrFile[fi])
+    if len(imports) != nimport:
+        astcRecordDrop(path, fromPack)
+        return false
+    var imi = 0
+    while imi < nimport:
+        var imp = astcGetStr()
+        if imp != imports[imi]:
+            _acErr = 1
+        imi = imi + 1
+    if _acErr != 0:
+        astcRecordDrop(path, fromPack)
+        return false
+    var fgnNode = make_array(0, 0)
+    gi = 0
+    while gi < nfgn:
+        var dn = astcResolveDecl(p, fgnPath[gi], fgnName[gi])
+        if dn == 0:
+            astcRecordDrop(path, fromPack)
+            return false
+        push(fgnNode, dn)
+        gi = gi + 1
+    // Capture rollback state, then append. Decoding writes directly into
+    // the arena columns; a validation failure pops back to base.
+    var a = p.ast
+    var base = a.nnode
+    _acFrRbNode[fi] = base
+    _acFrRbIhead[fi] = a.ihead
+    _acFrRbItail[fi] = a.itail
+    _acFrRbNitem[fi] = a.nitem
+    _acFrRbConst[fi] = len(p.constNames)
+    _acFrRbPrange[fi] = len(p.mod.pranges)
+    _acFrRbScal[fi] = a.scal[0]
+    var na = a.na
+    var nb = a.nb
+    var nc = a.nc
+    var nd = a.nd
+    var nn = a.nn
+    var nx = a.nx
+    var nt = a.nt
+    var nl = a.nl
+    var ntag = a.ntag
+    var ncol = a.ncol
+    var lineStart = _acFrLineStart[fi]
+    var lineCnt = _acFrLineCnt[fi]
+    var refMask = _acRefMask
+    var limit = _acLimit
+    var pos = _acPos
+    var err = 0
+    var tn0 = @time_ns()
+    // The decode cursor and error flag stay in locals for the whole
+    // node loop; the globals are only synced around the multi-byte
+    // varint slow path. A single-byte varint sign-extends branchlessly:
+    // bytes 64..127 mean value-128, bytes 0..63 mean themselves.
+    // Bulk-extend the sparse columns once per module: the mask
+    // carries only ~2.3 of the 7 sparse fields per node, so pushing
+    // every column per node paid 10 appends for mostly zeros and
+    // empty strings. Extended columns start at their default
+    // (0 / "") and the loop stores only present fields; tag/line/
+    // column are always present and keep the push path (the pub bit
+    // rides in the packed column word). A validation failure rolls
+    // every column back to base.
+    arr_extend(na, count, 0)
+    arr_extend(nb, count, 0)
+    arr_extend(nc, count, 0)
+    arr_extend(nd, count, 0)
+    arr_extend(nn, count, 0)
+    arr_extend(nx, count, "")
+    arr_extend(nt, count, "")
+    var prevLocal = 1
+    var ni = 0
+    while ni < count and err == 0:
+        if pos > limit:
+            err = 1
+            break
+        var tag = data[pos]
+        var mask = data[pos + 1]
+        pos = pos + 2
+        if tag < 1 or tag > 60 or ((1152925902653358078 >> tag) & 1) == 0:
+            err = 1
+            break
+        var bl = data[pos]
+        pos = pos + 1
+        var ldelta = bl - ((bl & 64) << 1)
+        if bl >= 128:
+            _acPos = pos
+            ldelta = astcGetVarSlow(bl)
+            pos = _acPos
+            if _acErr != 0:
+                err = 1
+        var local = prevLocal + ldelta
+        prevLocal = local
+        var bc0 = data[pos]
+        pos = pos + 1
+        var col = bc0 - ((bc0 & 64) << 1)
+        if bc0 >= 128:
+            _acPos = pos
+            col = astcGetVarSlow(bc0)
+            pos = _acPos
+            if _acErr != 0:
+                err = 1
+        col = col + 1
+        if local < 1 or local > lineCnt + 1 or col < 1 or col > 2147483647:
+            err = 1
+            break
+        var rm = refMask[tag]
+        var va = 0
+        if (mask & 1) != 0:
+            var ba = data[pos]
+            pos = pos + 1
+            var cna = ba - ((ba & 64) << 1)
+            if ba >= 128:
+                _acPos = pos
+                cna = astcGetVarSlow(ba)
+                pos = _acPos
+                if _acErr != 0:
+                    err = 1
+            if (rm & 1) != 0:
+                var ta = ni + cna
+                if cna != 0 and (ta | (count - 1 - ta)) >= 0:
+                    va = base + ta + 1
+                else:
+                    err = 1
+            else:
+                va = cna
+        var vb = 0
+        if (mask & 2) != 0:
+            var bb = data[pos]
+            pos = pos + 1
+            var cnb = bb - ((bb & 64) << 1)
+            if bb >= 128:
+                _acPos = pos
+                cnb = astcGetVarSlow(bb)
+                pos = _acPos
+                if _acErr != 0:
+                    err = 1
+            if (rm & 2) != 0:
+                var tb = ni + cnb
+                if cnb != 0 and (tb | (count - 1 - tb)) >= 0:
+                    vb = base + tb + 1
+                else:
+                    err = 1
+            else:
+                vb = cnb
+        var vc = 0
+        if (mask & 4) != 0:
+            var bc = data[pos]
+            pos = pos + 1
+            var cnc = bc - ((bc & 64) << 1)
+            if bc >= 128:
+                _acPos = pos
+                cnc = astcGetVarSlow(bc)
+                pos = _acPos
+                if _acErr != 0:
+                    err = 1
+            if (rm & 4) != 0:
+                var tc = ni + cnc
+                if cnc != 0 and (tc | (count - 1 - tc)) >= 0:
+                    vc = base + tc + 1
+                else:
+                    err = 1
+            else:
+                vc = cnc
+        var vd = 0
+        if (mask & 8) != 0:
+            var bd = data[pos]
+            pos = pos + 1
+            var cnd = bd - ((bd & 64) << 1)
+            if bd >= 128:
+                _acPos = pos
+                cnd = astcGetVarSlow(bd)
+                pos = _acPos
+                if _acErr != 0:
+                    err = 1
+            if (rm & 8) != 0:
+                var td = ni + cnd
+                if cnd != 0 and (td | (count - 1 - td)) >= 0:
+                    vd = base + td + 1
+                elif cnd > count and cnd <= count + nfgn and tag == N_ID:
+                    vd = fgnNode[cnd - count - 1]
+                else:
+                    err = 1
+            else:
+                vd = cnd
+        var vn = 0
+        if (mask & 16) != 0:
+            var bn = data[pos]
+            pos = pos + 1
+            var cnn = bn - ((bn & 64) << 1)
+            if bn >= 128:
+                _acPos = pos
+                cnn = astcGetVarSlow(bn)
+                pos = _acPos
+                if _acErr != 0:
+                    err = 1
+            if (rm & 16) != 0:
+                var tn = ni + cnn
+                if cnn != 0 and (tn | (count - 1 - tn)) >= 0:
+                    vn = base + tn + 1
+                else:
+                    err = 1
+            else:
+                vn = cnn
+        var sx = ""
+        if (mask & 32) != 0:
+            var bx = data[pos]
+            pos = pos + 1
+            var xid = bx - ((bx & 64) << 1)
+            if bx >= 128:
+                _acPos = pos
+                xid = astcGetVarSlow(bx)
+                pos = _acPos
+                if _acErr != 0:
+                    err = 1
+            if xid < 0 or xid > ndict:
+                err = 1
+            else:
+                sx = dict[xid]
+        var st = ""
+        if (mask & 64) != 0:
+            var bt = data[pos]
+            pos = pos + 1
+            var tid = bt - ((bt & 64) << 1)
+            if bt >= 128:
+                _acPos = pos
+                tid = astcGetVarSlow(bt)
+                pos = _acPos
+                if _acErr != 0:
+                    err = 1
+            if tid < 0 or tid > ndict:
+                err = 1
+            else:
+                st = dict[tid]
+        if err != 0:
+            break
+        var ix = base + ni
+        if (mask & 1) != 0:
+            na[ix] = va
+        if (mask & 2) != 0:
+            nb[ix] = vb
+        if (mask & 4) != 0:
+            nc[ix] = vc
+        if (mask & 8) != 0:
+            nd[ix] = vd
+        if (mask & 16) != 0:
+            nn[ix] = vn
+        if (mask & 32) != 0:
+            nx[ix] = sx
+        if (mask & 64) != 0:
+            nt[ix] = st
+        push(nl, lineStart + local - 1)
+        push(ntag, tag)
+        if (mask & 128) != 0:
+            push(ncol, col | 4294967296)
+        else:
+            push(ncol, col)
+        ni = ni + 1
+    _acTmNodes = _acTmNodes + @time_ns() - tn0
+    _acPos = pos
+    if err != 0 or _acErr != 0 or pos != limit:
+        astcRollback(p)
+        astcRecordDrop(path, fromPack)
+        return false
+    a.nnode = base + count
+    ii = 0
+    while ii < nitems:
+        var itId = base + items[ii] + 1
+        if a.ihead == 0:
+            a.ihead = itId
+        else:
+            nn[a.itail - 1] = itId
+        a.itail = itId
+        a.nitem = a.nitem + 1
+        ii = ii + 1
+    ci = 0
+    while ci < nconst:
+        push(p.constNames, dict[constName[ci]])
+        push(p.constNodes, base + constOff[ci] + 1)
+        push(_acCstPaths, _acFrPath[fi])
+        ci = ci + 1
+    pri = 0
+    while pri < nprange:
+        push(p.mod.pranges, base + 1 + prStart[pri])
+        push(p.mod.pranges, base + 1 + prEnd[pri])
+        pri = pri + 1
+    a.scal[0] = scalBit
+    _acFrParsed[fi] = 0
+    _acFrIface1[fi] = iface1
+    _acFrIface2[fi] = iface2
+    if not fromPack and _acSpLoaded == 2:
+        // Remember file-sourced records so the flush can seed a pack.
+        push(_acSpSegName, recName)
+        push(_acSpSegBytes, raw)
+    _acStHit = _acStHit + 1
+    _acTmLoad = _acTmLoad + @time_ns() - t0
+    _acData = ""
+    return true
+
+// astcComplete finishes the top frame's module: it verifies a loaded
+// slice's interface against the record, registers declarations for later
+// alias resolution, serializes a freshly parsed slice, and folds the
+// module into the environment fingerprint. It returns false only when a
+// loaded slice's interface disagrees with its record; the caller then
+// rolls the slice back and parses the module instead.
+dfn astcComplete(p: Parse) -> Bool:
+    var tc0 = @time_ns()
+    var done = astcCompleteInner(p)
+    _acTmComplete = _acTmComplete + @time_ns() - tc0
+    return done
+
+dfn astcCompleteInner(p: Parse) -> Bool:
+    var fi = astcFrameTop()
+    if fi < 0:
+        return true
+    if _acFrOwnStart[fi] < 0:
+        // Frame tracking lost sync; poison the environment so no later
+        // module trusts a slice from this parse.
+        _acVolatile = 1
+        _acChkPoison = 1
+        astcFramePop()
+        return true
+    var items = astcItemsOf(p, _acFrItail[fi])
+    var iface = astcIface(p, items, _acFrConst0[fi])
+    if _acFrParsed[fi] == 0:
+        if iface[0] != _acFrIface1[fi] or iface[1] != _acFrIface2[fi]:
+            return false
+    var ownScal = p.ast.scal[0]
+    p.ast.scal[0] = _acFrScal[fi]
+    if ownScal != 0:
+        p.ast.scal[0] = 1
+    var fileIdx = _acFrFile[fi]
+    while len(_acRgStart) <= fileIdx:
+        push(_acRgStart, 0 - 1)
+        push(_acRgCount, 0)
+    _acRgStart[fileIdx] = len(_acRgName)
+    var ndecl = 0
+    var i = 0
+    while i < len(items):
+        var tag = p.ast.ntag[items[i] - 1]
+        if tag == N_FN or tag == N_STRUCT or tag == N_CONST or tag == N_ENUM:
+            push(_acRgName, p.ast.nx[items[i] - 1])
+            push(_acRgNode, items[i])
+            ndecl = ndecl + 1
+        i = i + 1
+    _acRgCount[fileIdx] = ndecl
+    if _acFrParsed[fi] != 0:
+        _acStParsed = _acStParsed + 1
+        _acSerScalBit = ownScal
+        if not astcSerialize(p, items, iface):
+            _acStUncache = _acStUncache + 1
+    var hs = [_acEnv1, _acEnv2]
+    astcFoldStr(hs, _acFrPath[fi])
+    astcFoldInt(hs, iface[0])
+    astcFoldInt(hs, iface[1])
+    _acEnv1 = hs[0]
+    _acEnv2 = hs[1]
+    if iface[2] != 0:
+        _acVolatile = 1
+        _acChkPoison = 1
+    // Check-cache registry and whole-graph fingerprint: everything the
+    // checker can observe about this module from another module. The
+    // file index is folded because link prefixes duplicate names with
+    // it; imports with their aliases because visibility depends on them.
+    // Line starts and node offsets are deliberately absent: a body edit
+    // that adds lines in one module must not invalidate the rest.
+    push(_acCmFile, fileIdx)
+    push(_acCmPath, _acFrPath[fi])
+    push(_acCmHash, _acFrHash[fi])
+    push(_acCmOwn0, _acFrOwnStart[fi])
+    push(_acCmOwn1, p.ast.nnode)
+    push(_acCmLine0, _acFrLineStart[fi])
+    push(_acCmLineCnt, _acFrLineCnt[fi])
+    var cs = [_acChkFp1, _acChkFp2]
+    astcFoldStr(cs, _acFrPath[fi])
+    astcFoldInt(cs, fileIdx)
+    astcFoldInt(cs, iface[0])
+    astcFoldInt(cs, iface[1])
+    if fileIdx >= 0 and fileIdx < len(_acImpPaths):
+        var imi = 0
+        while imi < len(_acImpPaths[fileIdx]):
+            astcFoldByte(cs, 73)
+            astcFoldStr(cs, _acImpPaths[fileIdx][imi])
+            astcFoldStr(cs, _acImpAliases[fileIdx][imi])
+            imi = imi + 1
+    else:
+        var imi2 = 0
+        while imi2 < p.mod.nimp:
+            if p.mod.impf[imi2] == fileIdx:
+                astcFoldByte(cs, 73)
+                astcFoldStr(cs, p.mod.impp[imi2])
+                astcFoldStr(cs, p.mod.impa[imi2])
+            imi2 = imi2 + 1
+    _acChkFp1 = cs[0]
+    _acChkFp2 = cs[1]
+    astcFramePop()
+    return true
+
+// ---- Per-module check cache ----
+//
+// Records are packed one file per graph fingerprint (opening a file
+// per module cost more than the replay). Pack layout:
+//   magic "VCHKPK1\n", entry count, then per entry the module path and
+//   source hash as strings, a body length, and the record body;
+//   checksum: FNV-1a 32 of every preceding byte, little-endian u32.
+// Record body layout (signed LEB128 unless noted):
+//   event counts for the three checker phases (globals, fn bodies, top)
+//   events in phase order: kind, node offset in the module's own range
+//     (-1 for a top tuple binding), aux, aux2, two strings, and for a
+//     desugar event a parameter count plus that many type strings.
+//     capture:    off=lambda, s1=name, s2=type
+//     match:      off=match node, s1=result type
+//     global:     off=declaration, s1=stamped type (phase 0 only)
+//     desugar:    off=fn-as-value node, aux=local line, aux2=column,
+//                 s1=function name, s2=return type, params=param types
+//     enum link:  off=member node, aux=argument head offset or -1
+//     top bind:   aux=local line, s1=name, s2=type (phase 2 only)
+//
+// The pack filename carries the whole-graph
+// interface fingerprint, so a signature/const/struct/enum/global edit
+// anywhere, an import or alias change, a file-index shift, or an unlock
+// flag change simply names a different record. A body-only edit leaves
+// the fingerprint unchanged: the edited module misses on its source hash
+// and is checked (writing a fresh record), every other module replays.
+
+dfn astcChkEnable(v: Int) -> Unit:
+    _acChkEnabled = v
+
+dfn astcChkNoteInline(fileIdx: Int) -> Unit:
+    push(_acInlFiles, fileIdx)
+
+dfn astcChkModCount() -> Int:
+    return len(_acCmFile)
+
+dfn astcChkSkip(mi: Int) -> Bool:
+    if _acChkReady == 0 or mi < 0 or mi >= len(_acCmSkip):
+        return false
+    return _acCmSkip[mi] != 0
+
+dfn astcChkStatsText() -> Str:
+    return "chk-detail: hit=" + str(_acStChkHit) + " checked=" + str(_acStChkChecked) + " inline=" + str(_acStChkInline) + " poison=" + str(_acStChkPoison) + " corrupt=" + str(_acStChkCorrupt) + " load=" + msText(_acTmChkLoad) + " replay=" + msText(_acTmChkReplay) + " (ms)"
+
+dfn astcChkPackPath() -> Str:
+    return _acDir + "/chkpk1-" + astcHex8(_acChkFin1) + astcHex8(_acChkFin2) + ".velochkpack"
+
+// astcChkLoadPack reads and indexes the pack for the current graph
+// fingerprint. A corrupt pack is deleted and every module misses; the
+// pack is rewritten after a successful build.
+dfn astcChkLoadPack() -> Unit:
+    _acPkData = ""
+    _acPkLoaded = 0
+    _acPkDirty = 0
+    _acPkPath = make_array(0, "")
+    _acPkHash = make_array(0, "")
+    _acPkSegOff = make_array(0, 0)
+    _acPkSegLen = make_array(0, 0)
+    _acPkBodyOff = make_array(0, 0)
+    _acPkBodyLen = make_array(0, 0)
+    _acPkUsed = make_array(0, 0)
+    _acPkHead = make_array(0, 0)
+    _acPkNext = make_array(0, 0)
+    var path = astcChkPackPath()
+    if not file_exists(path):
+        return
+    var raw = read_file(path)
+    if len(raw) < 17 or slice(raw, 0, 8) != "VCHKPK1\n":
+        remove_file(path)
+        _acStChkCorrupt = _acStChkCorrupt + 1
+        _acPkDirty = 1
+        return
+    var h = 2166136261
+    var i = 0
+    while i < len(raw) - 4:
+        h = ((h ^ raw[i]) * 16777619) & 4294967295
+        i = i + 1
+    var stored = raw[len(raw) - 4] | (raw[len(raw) - 3] << 8) | (raw[len(raw) - 2] << 16) | (raw[len(raw) - 1] << 24)
+    if h != stored:
+        remove_file(path)
+        _acStChkCorrupt = _acStChkCorrupt + 1
+        _acPkDirty = 1
+        return
+    _acData = raw
+    _acLimit = len(raw) - 4
+    _acPos = 8
+    _acErr = 0
+    var count = astcGetVar()
+    if count < 0 or count > len(raw):
+        _acErr = 1
+    var ei = 0
+    while ei < count and _acErr == 0:
+        var segOff = _acPos
+        var mpath = astcGetStr()
+        var mhash = astcGetStr()
+        var blen = astcGetVar()
+        if _acErr != 0 or blen < 3 or _acPos + blen > _acLimit or len(mpath) == 0 or len(mhash) == 0:
+            _acErr = 1
+        else:
+            push(_acPkPath, mpath)
+            push(_acPkHash, mhash)
+            push(_acPkSegOff, segOff)
+            push(_acPkBodyOff, _acPos)
+            push(_acPkBodyLen, blen)
+            push(_acPkSegLen, _acPos + blen - segOff)
+            push(_acPkUsed, 0)
+            _acPos = _acPos + blen
+        ei = ei + 1
+    if _acErr == 0 and _acPos != _acLimit:
+        _acErr = 1
+    _acData = ""
+    if _acErr != 0:
+        remove_file(path)
+        _acStChkCorrupt = _acStChkCorrupt + 1
+        _acPkDirty = 1
+        _acPkPath = make_array(0, "")
+        return
+    _acPkData = raw
+    _acPkLoaded = 1
+    var cap = 64
+    while cap < count * 2 and cap < 65536:
+        cap = cap * 2
+    _acPkHead = make_array(cap, 0 - 1)
+    _acPkNext = make_array(count, 0 - 1)
+    ei = 0
+    while ei < count:
+        var b = modPathHash(_acPkPath[ei]) & (cap - 1)
+        _acPkNext[ei] = _acPkHead[b]
+        _acPkHead[b] = ei
+        ei = ei + 1
+
+dfn astcChkFindEntry(mi: Int) -> Int:
+    if _acPkLoaded == 0 or len(_acPkHead) == 0:
+        return 0 - 1
+    var b = modPathHash(_acCmPath[mi]) & (len(_acPkHead) - 1)
+    var ei = _acPkHead[b]
+    while ei >= 0:
+        if _acPkPath[ei] == _acCmPath[mi] and _acPkHash[ei] == _acCmHash[mi]:
+            return ei
+        ei = _acPkNext[ei]
+    return 0 - 1
+
+// astcChkModOf finds the module owning a node id. Checker dispatch asks
+// in item order, so a one-entry cache plus a forward scan keeps it
+// amortized O(1).
+dfn astcChkModOf(nodeId: Int) -> Int:
+    if _acChkReady == 0:
+        return 0 - 1
+    var nmod = len(_acCmFile)
+    var mi = _acCmCacheMod
+    if mi >= 0 and mi < nmod and nodeId > _acCmOwn0[mi] and nodeId <= _acCmOwn1[mi]:
+        return mi
+    var start = 0
+    if mi >= 0 and mi < nmod:
+        start = mi
+    var step = 0
+    while step < nmod:
+        var cand = start + step
+        if cand >= nmod:
+            cand = cand - nmod
+        if nodeId > _acCmOwn0[cand] and nodeId <= _acCmOwn1[cand]:
+            _acCmCacheMod = cand
+            return cand
+        step = step + 1
+    return 0 - 1
+
+dfn astcChkContext(mi: Int, phase: Int) -> Unit:
+    if _acChkReady != 0 and mi >= 0 and mi < len(_acCmSkip) and _acCmSkip[mi] == 0:
+        _acCapMod = mi
+        _acCapPhase = phase
+    else:
+        _acCapMod = 0 - 1
+
+dfn astcChkContextOff() -> Unit:
+    _acCapMod = 0 - 1
+
+// A mutation outside the module being checked cannot be replayed from
+// that module's record, and the owning module's record would not carry
+// it either: poison both so neither record is written this build. The
+// mutation itself still happens, so this build stays exact; the next
+// build rechecks the poisoned modules and reapplies it.
+dfn astcChkPoisonFor(nodeId: Int) -> Unit:
+    if _acCapMod >= 0:
+        _acCmPoison[_acCapMod] = 1
+    var mi = 0
+    while mi < len(_acCmFile):
+        if nodeId > _acCmOwn0[mi] and nodeId <= _acCmOwn1[mi]:
+            _acCmPoison[mi] = 1
+        mi = mi + 1
+
+// astcChkHookOff converts a node id to a module-local offset for the
+// capture context, or returns -1 when capture is inactive or the node
+// is foreign (poisoning as above).
+dfn astcChkHookOff(nodeId: Int) -> Int:
+    if _acCapMod < 0:
+        return 0 - 1
+    var off = nodeId - _acCmOwn0[_acCapMod] - 1
+    if off < 0 or nodeId > _acCmOwn1[_acCapMod]:
+        astcChkPoisonFor(nodeId)
+        return 0 - 1
+    return off
+
+dfn astcChkCapAppend(kind: Int, off: Int, aux: Int, aux2: Int, s1: Str, s2: Str, params: [Str]) -> Unit:
+    if _acCapMod < 0 or _acCmPoison[_acCapMod] != 0:
+        return
+    var idx = len(_acEvKind)
+    push(_acEvKind, kind)
+    push(_acEvOff, off)
+    push(_acEvAux, aux)
+    push(_acEvAux2, aux2)
+    push(_acEvS1, s1)
+    push(_acEvS2, s2)
+    push(_acEvParams, params)
+    var si = _acCapMod * 3 + _acCapPhase
+    if _acCmEvStart[si] < 0:
+        _acCmEvStart[si] = idx
+    _acCmEvCnt[si] = _acCmEvCnt[si] + 1
+
+dfn astcChkEvCapture(nodeId: Int, name: Str, ty: Str) -> Unit:
+    var off = astcChkHookOff(nodeId)
+    if off >= 0:
+        astcChkCapAppend(1, off, 0, 0, name, ty, make_array(0, ""))
+
+dfn astcChkEvMatch(nodeId: Int, result: Str) -> Unit:
+    var off = astcChkHookOff(nodeId)
+    if off >= 0:
+        astcChkCapAppend(2, off, 0, 0, result, "", make_array(0, ""))
+
+dfn astcChkEvGlobal(nodeId: Int, ty: Str) -> Unit:
+    var off = astcChkHookOff(nodeId)
+    if off >= 0:
+        astcChkCapAppend(3, off, 0, 0, ty, "", make_array(0, ""))
+
+dfn astcChkEvDesugar(nodeId: Int, name: Str, ret: Str, params: [Str], line: Int, col: Int) -> Unit:
+    var off = astcChkHookOff(nodeId)
+    if off >= 0:
+        var local = line - _acCmLine0[_acCapMod] + 1
+        if local < 1 or local > _acCmLineCnt[_acCapMod] + 1 or col < 1:
+            _acCmPoison[_acCapMod] = 1
+            return
+        astcChkCapAppend(4, off, local, col, name, ret, params)
+
+dfn astcChkEvEnumNc(calleeId: Int, argHeadId: Int) -> Unit:
+    var off = astcChkHookOff(calleeId)
+    if off < 0:
+        return
+    var aux = 0 - 1
+    if argHeadId != 0:
+        aux = astcChkHookOff(argHeadId)
+        if aux < 0:
+            return
+    astcChkCapAppend(5, off, aux, 0, "", "", make_array(0, ""))
+
+dfn astcChkEvTopBind(name: Str, ty: Str, line: Int) -> Unit:
+    if _acCapMod < 0 or _acCapPhase != 2:
+        return
+    var local = line - _acCmLine0[_acCapMod] + 1
+    if local < 1 or local > _acCmLineCnt[_acCapMod] + 1:
+        _acCmPoison[_acCapMod] = 1
+        return
+    astcChkCapAppend(6, 0 - 1, local, 0, name, ty, make_array(0, ""))
+
+// astcChkEvTruncate rolls the event store back to a previous length
+// after a failed record decode.
+dfn astcChkEvTruncate(base: Int) -> Unit:
+    while len(_acEvKind) > base:
+        pop(_acEvKind)
+        pop(_acEvOff)
+        pop(_acEvAux)
+        pop(_acEvAux2)
+        pop(_acEvS1)
+        pop(_acEvS2)
+        pop(_acEvParams)
+
+// astcChkTryLoad decodes and validates one module's check record from
+// the pack. Anything inconsistent reports a miss and marks the pack
+// dirty: the module is checked in full and the pack is rewritten after
+// a successful build.
+dfn astcChkTryLoad(a: Ast, mi: Int) -> Bool:
+    var entry = astcChkFindEntry(mi)
+    if entry < 0:
+        return false
+    _acData = _acPkData
+    _acPos = _acPkBodyOff[entry]
+    _acLimit = _acPos + _acPkBodyLen[entry]
+    _acErr = 0
+    var counts = make_array(3, 0)
+    var ph = 0
+    var total = 0
+    while ph < 3:
+        counts[ph] = astcGetVar()
+        if counts[ph] < 0 or counts[ph] > _acPkBodyLen[entry]:
+            _acErr = 1
+        total = total + counts[ph]
+        ph = ph + 1
+    var own0 = _acCmOwn0[mi]
+    var ownCnt = _acCmOwn1[mi] - own0
+    var evBase = len(_acEvKind)
+    ph = 0
+    while ph < 3 and _acErr == 0:
+        var si = mi * 3 + ph
+        if counts[ph] > 0:
+            _acCmEvStart[si] = len(_acEvKind)
+        _acCmEvCnt[si] = counts[ph]
+        var ei = 0
+        while ei < counts[ph] and _acErr == 0:
+            var kind = astcGetVar()
+            var off = astcGetVar()
+            var aux = astcGetVar()
+            var aux2 = astcGetVar()
+            var s1 = astcGetStr()
+            var s2 = astcGetStr()
+            var params: [Str] = make_array(0, "")
+            if kind == 4:
+                var np = astcGetVar()
+                if np < 0 or np > 256:
+                    _acErr = 1
+                var pi = 0
+                while pi < np and _acErr == 0:
+                    var pty = astcGetStr()
+                    if len(pty) == 0:
+                        _acErr = 1
+                    push(params, pty)
+                    pi = pi + 1
+            if kind < 1 or kind > 6:
+                _acErr = 1
+            elif kind == 6:
+                if ph != 2 or off != 0 - 1 or aux < 1 or aux > _acCmLineCnt[mi] + 1 or len(s1) == 0 or len(s2) == 0:
+                    _acErr = 1
+            elif off < 0 or off >= ownCnt:
+                _acErr = 1
+            elif kind == 1:
+                if a.ntag[own0 + off] != N_FN or len(s1) == 0 or len(s2) == 0:
+                    _acErr = 1
+            elif kind == 2:
+                if a.ntag[own0 + off] != N_MATCH:
+                    _acErr = 1
+            elif kind == 3:
+                if ph != 0 or len(s1) == 0:
+                    _acErr = 1
+            elif kind == 4:
+                if a.ntag[own0 + off] != N_ID or aux < 1 or aux > _acCmLineCnt[mi] + 1 or aux2 < 1 or len(s1) == 0 or len(s2) == 0:
+                    _acErr = 1
+            elif kind == 5:
+                if a.ntag[own0 + off] != N_FIELD or aux < 0 - 1 or aux >= ownCnt:
+                    _acErr = 1
+            if _acErr == 0:
+                push(_acEvKind, kind)
+                push(_acEvOff, off)
+                push(_acEvAux, aux)
+                push(_acEvAux2, aux2)
+                push(_acEvS1, s1)
+                push(_acEvS2, s2)
+                push(_acEvParams, params)
+            ei = ei + 1
+        ph = ph + 1
+    if _acErr == 0 and _acPos != _acLimit:
+        _acErr = 1
+    // Global stamp events must name exactly this module's global
+    // declarations, in item order: registration replays types from them.
+    if _acErr == 0:
+        var gi = 0
+        var si0 = mi * 3
+        var e0 = _acCmEvStart[si0]
+        var ei2 = 0
+        while ei2 < _acCmEvCnt[si0]:
+            if _acEvKind[e0 + ei2] == 3:
+                if gi >= _acCmGlobCnt[mi] or _acEvOff[e0 + ei2] != _acCmGlobOff[_acCmGlobStart[mi] + gi]:
+                    _acErr = 1
+                gi = gi + 1
+            ei2 = ei2 + 1
+        if gi != _acCmGlobCnt[mi]:
+            _acErr = 1
+    _acData = ""
+    if _acErr != 0:
+        astcChkEvTruncate(evBase)
+        var ph2 = 0
+        while ph2 < 3:
+            _acCmEvStart[mi * 3 + ph2] = 0 - 1
+            _acCmEvCnt[mi * 3 + ph2] = 0
+            ph2 = ph2 + 1
+        _acPkDirty = 1
+        _acStChkCorrupt = _acStChkCorrupt + 1
+        return false
+    _acPkUsed[entry] = 1
+    return true
+
+// astcChkPrepare validates the registry against the arena, finishes the
+// fingerprint, and decides per module whether its check replays or
+// runs. It returns false (full check, no capture) on any doubt.
+dfn astcChkPrepare(a: Ast, d: Diag, m: Mod, unlockCli: Int, manualMode: Int) -> Bool:
+    _acChkReady = 0
+    _acCapMod = 0 - 1
+    if _acOn == 0 or _acChkEnabled == 0 or manualMode != 0 or _acChkPoison != 0:
+        return false
+    var nmod = len(_acCmFile)
+    if nmod == 0 or _acCmOwn0[0] != 0:
+        return false
+    var i = 1
+    while i < nmod:
+        if _acCmOwn0[i] != _acCmOwn1[i - 1]:
+            return false
+        i = i + 1
+    if _acCmOwn1[nmod - 1] > a.nnode:
+        return false
+    _acCmSkip = make_array(nmod, 0)
+    _acCmPoison = make_array(nmod, 0)
+    _acCmInline = make_array(nmod, 0)
+    _acCmGlobOff = make_array(0, 0)
+    _acCmGlobStart = make_array(nmod, 0)
+    _acCmGlobCnt = make_array(nmod, 0)
+    _acCmEvStart = make_array(nmod * 3, 0 - 1)
+    _acCmEvCnt = make_array(nmod * 3, 0)
+    _acCmCacheMod = 0 - 1
+    i = 0
+    while i < len(_acInlFiles):
+        var mi = 0
+        while mi < nmod:
+            if _acCmFile[mi] == _acInlFiles[i]:
+                _acCmInline[mi] = 1
+            mi = mi + 1
+        i = i + 1
+    // One item walk: every item must belong to the module the registry
+    // says, in completion order, and global declarations are indexed
+    // for stamp validation.
+    var mi2 = 0
+    var it = a.ihead
+    while it != 0:
+        while mi2 < nmod and it > _acCmOwn1[mi2]:
+            mi2 = mi2 + 1
+        if mi2 >= nmod or it <= _acCmOwn0[mi2]:
+            return false
+        var tag = a.ntag[it - 1]
+        if (tag == N_LET or tag == N_VAR) and a.na[it - 1] != 1:
+            if _acCmGlobCnt[mi2] == 0:
+                _acCmGlobStart[mi2] = len(_acCmGlobOff)
+            push(_acCmGlobOff, it - _acCmOwn0[mi2] - 1)
+            _acCmGlobCnt[mi2] = _acCmGlobCnt[mi2] + 1
+        it = a.nn[it - 1]
+    var hs = [_acChkFp1, _acChkFp2]
+    astcFoldInt(hs, unlockCli)
+    astcFoldInt(hs, a.scal[0])
+    astcFoldInt(hs, nmod)
+    i = 0
+    while i + 2 < len(m.uranges):
+        astcFoldInt(hs, m.uranges[i + 2])
+        i = i + 3
+    i = 0
+    while i < len(d.paths):
+        astcFoldStr(hs, d.paths[i])
+        i = i + 1
+    _acChkFin1 = hs[0]
+    _acChkFin2 = hs[1]
+    _acChkReady = 1
+    var t0 = @time_ns()
+    astcChkLoadPack()
+    var mi3 = 0
+    while mi3 < nmod:
+        if _acCmInline[mi3] != 0:
+            _acStChkInline = _acStChkInline + 1
+            _acStChkChecked = _acStChkChecked + 1
+        elif astcChkTryLoad(a, mi3):
+            _acCmSkip[mi3] = 1
+            _acStChkHit = _acStChkHit + 1
+        else:
+            _acStChkChecked = _acStChkChecked + 1
+        mi3 = mi3 + 1
+    _acTmChkLoad = _acTmChkLoad + @time_ns() - t0
+    return true
+
+// astcChkReplay applies one phase of a skipped module's mutation
+// events. Global stamps and top tuple bindings are collected for the
+// checker instead of applied here: registration and scope declaration
+// belong to the checker, and neither appends arena nodes, so applying
+// the arena mutations first keeps node and capture order exact.
+dfn astcChkReplay(a: Ast, mi: Int, phase: Int) -> Unit:
+    var t0 = @time_ns()
+    _acRbName = make_array(0, "")
+    _acRbTy = make_array(0, "")
+    _acRbLine = make_array(0, 0)
+    var si = mi * 3 + phase
+    var start = _acCmEvStart[si]
+    var cnt = _acCmEvCnt[si]
+    var own0 = _acCmOwn0[mi]
+    var line0 = _acCmLine0[mi]
+    var ei = 0
+    while ei < cnt:
+        var e = start + ei
+        var kind = _acEvKind[e]
+        var node = own0 + _acEvOff[e] + 1
+        if kind == 1:
+            var dup = false
+            var ce = a.nd[node - 1]
+            while ce != 0:
+                if a.capName[ce - 1] == _acEvS1[e]:
+                    dup = true
+                ce = a.capNext[ce - 1]
+            if not dup:
+                var ni = len(a.capName)
+                push(a.capName, _acEvS1[e])
+                push(a.capTy, _acEvS2[e])
+                push(a.capNext, a.nd[node - 1])
+                a.nd[node - 1] = ni + 1
+                a.ncol[node - 1] = a.ncol[node - 1] + 34359738368
+        elif kind == 2:
+            a.nt[node - 1] = _acEvS1[e]
+        elif kind == 3:
+            push(_acRbTy, _acEvS1[e])
+            push(_acRbLine, _acEvOff[e])
+        elif kind == 4:
+            // Recreate the fn-as-value desugaring exactly as checkExpr
+            // builds it, in the same node creation order.
+            var fl = line0 + _acEvAux[e] - 1
+            var fc = _acEvAux2[e]
+            var params = _acEvParams[e]
+            var aph = 0
+            var apt = 0
+            var aah = 0
+            var aat = 0
+            var pj = 0
+            while pj < len(params):
+                var pnm = "a" + str(pj)
+                var pn = nnode(a, N_PARAM, fl, fc)
+                a.nx[pn - 1] = pnm
+                a.nt[pn - 1] = params[pj]
+                if aph == 0:
+                    aph = pn
+                else:
+                    a.nn[apt - 1] = pn
+                apt = pn
+                var an = nnode(a, N_ID, fl, fc)
+                a.nx[an - 1] = pnm
+                if aah == 0:
+                    aah = an
+                else:
+                    a.nn[aat - 1] = an
+                aat = an
+                pj = pj + 1
+            var fnode = nnode(a, N_ID, fl, fc)
+            a.nx[fnode - 1] = _acEvS1[e]
+            var fcall = nnode(a, N_CALL, fl, fc)
+            a.na[fcall - 1] = fnode
+            a.nc[fcall - 1] = aah
+            a.nd[fcall - 1] = aat
+            var fret = nnode(a, N_RETURN, fl, fc)
+            a.na[fret - 1] = fcall
+            var fblk = nnode(a, N_BLOCK, fl, fc)
+            a.na[fblk - 1] = fret
+            a.nb[fblk - 1] = fret
+            a.nc[fblk - 1] = 1
+            a.ntag[node - 1] = N_FN
+            a.nx[node - 1] = ""
+            a.nt[node - 1] = _acEvS2[e]
+            a.na[node - 1] = aph
+            a.nb[node - 1] = apt
+            a.nc[node - 1] = fblk
+            a.nd[node - 1] = 0
+            a.ncol[node - 1] = a.ncol[node - 1] & 34359738367
+        elif kind == 5:
+            if _acEvAux[e] < 0:
+                a.nc[node - 1] = 0
+            else:
+                a.nc[node - 1] = own0 + _acEvAux[e] + 1
+        elif kind == 6:
+            push(_acRbName, _acEvS1[e])
+            push(_acRbTy, _acEvS2[e])
+            push(_acRbLine, line0 + _acEvAux[e] - 1)
+        ei = ei + 1
+    _acTmChkReplay = _acTmChkReplay + @time_ns() - t0
+
+dfn astcChkRbCount() -> Int:
+    return len(_acRbTy)
+
+dfn astcChkRbName(i: Int) -> Str:
+    return _acRbName[i]
+
+dfn astcChkRbTy(i: Int) -> Str:
+    return _acRbTy[i]
+
+dfn astcChkRbLine(i: Int) -> Int:
+    return _acRbLine[i]
+
+// astcChkFinish rewrites the pack when this build checked modules the
+// pack did not cover (or the pack was missing/corrupt): skipped modules
+// keep their entry bytes, freshly checked modules contribute new
+// entries, and an inline-touched module keeps its old entry for a later
+// untouched build. A poisoned module's entry is dropped. It runs only
+// when the check succeeded; the pending pack flushes with the AST
+// records after a successful build, so a failed build never poisons
+// either cache.
+dfn astcChkFinish(failed: Int) -> Unit:
+    _acCapMod = 0 - 1
+    if _acChkReady == 0 or failed != 0:
+        return
+    var needWrite = _acPkDirty
+    if _acPkLoaded == 0:
+        needWrite = 1
+    var mi = 0
+    while mi < len(_acCmFile):
+        if _acCmPoison[mi] != 0 and _acCmSkip[mi] == 0:
+            _acStChkPoison = _acStChkPoison + 1
+        if _acCmSkip[mi] == 0 and _acCmPoison[mi] == 0 and _acCmInline[mi] == 0:
+            needWrite = 1
+        mi = mi + 1
+    if needWrite == 0:
+        return
+    var segs: [Str] = make_array(0, "")
+    mi = 0
+    while mi < len(_acCmFile):
+        if _acCmSkip[mi] != 0:
+            var entry = astcChkFindEntry(mi)
+            if entry >= 0:
+                push(segs, slice(_acPkData, _acPkSegOff[entry], _acPkSegOff[entry] + _acPkSegLen[entry]))
+        elif _acCmPoison[mi] == 0 and _acCmInline[mi] != 0:
+            var entry2 = astcChkFindEntry(mi)
+            if entry2 >= 0:
+                push(segs, slice(_acPkData, _acPkSegOff[entry2], _acPkSegOff[entry2] + _acPkSegLen[entry2]))
+        elif _acCmPoison[mi] == 0:
+            var bodyBuf = make_array(0, 0)
+            var ph = 0
+            while ph < 3:
+                astcPutVarTo(bodyBuf, _acCmEvCnt[mi * 3 + ph])
+                ph = ph + 1
+            ph = 0
+            while ph < 3:
+                var si = mi * 3 + ph
+                var start = _acCmEvStart[si]
+                var ei = 0
+                while ei < _acCmEvCnt[si]:
+                    var e = start + ei
+                    astcPutVarTo(bodyBuf, _acEvKind[e])
+                    astcPutVarTo(bodyBuf, _acEvOff[e])
+                    astcPutVarTo(bodyBuf, _acEvAux[e])
+                    astcPutVarTo(bodyBuf, _acEvAux2[e])
+                    astcPutStrTo(bodyBuf, _acEvS1[e])
+                    astcPutStrTo(bodyBuf, _acEvS2[e])
+                    if _acEvKind[e] == 4:
+                        var params = _acEvParams[e]
+                        astcPutVarTo(bodyBuf, len(params))
+                        var pi = 0
+                        while pi < len(params):
+                            astcPutStrTo(bodyBuf, params[pi])
+                            pi = pi + 1
+                    ei = ei + 1
+                ph = ph + 1
+            var body = str_from_bytes(bodyBuf)
+            var segBuf = make_array(0, 0)
+            astcPutStrTo(segBuf, _acCmPath[mi])
+            astcPutStrTo(segBuf, _acCmHash[mi])
+            astcPutVarTo(segBuf, len(body))
+            push(segs, str_from_bytes(segBuf) + body)
+        mi = mi + 1
+    var buf = make_array(0, 0)
+    var magic = "VCHKPK1\n"
+    var i = 0
+    while i < len(magic):
+        push(buf, magic[i])
+        i = i + 1
+    astcPutVarTo(buf, len(segs))
+    var packed = str_from_bytes(buf)
+    i = 0
+    while i < len(segs):
+        packed = packed + segs[i]
+        i = i + 1
+    var h = 2166136261
+    i = 0
+    while i < len(packed):
+        h = ((h ^ packed[i]) * 16777619) & 4294967295
+        i = i + 1
+    var tail = str_from_bytes([h & 255, (h >> 8) & 255, (h >> 16) & 255, (h >> 24) & 255])
+    push(_acPdPath, astcChkPackPath())
+    push(_acPdBytes, packed + tail)
+    push(_acPdForce, 1)

@@ -1,0 +1,42 @@
+// Return-field handle summaries (retHs): mkTok's tv field is a fresh
+// array in every return, so fillVia can push fresh values into it
+// under frame reclaim; mkBad's tv is the caller's array, so useBad
+// stays retained and arr survives churn intact.
+struct Tok:
+    src: Str
+    base: Int
+    tv: [Str]
+
+dfn mkTok(src: Str, base: Int) -> Tok:
+    return Tok(src, base, make_array(0, ""))
+
+dfn fillVia(s: Str) -> Int:
+    var t = mkTok(s, 3)
+    push(t.tv, "v-" + str(7))
+    push(t.tv, s)
+    return len(t.tv)
+
+dfn mkBad(arr: [Str]) -> Tok:
+    return Tok("x", 0, arr)
+
+dfn useBad(p: [Str]) -> Int:
+    var t = mkBad(p)
+    push(t.tv, "w-" + str(1))
+    return len(t.tv)
+
+var total = 0
+var i = 0
+while i < 20000:
+    total = total + fillVia("s")
+    i = i + 1
+println(total)
+var arr = make_array(0, "")
+push(arr, "a0")
+println(useBad(arr))
+var churn = ""
+var k = 0
+while k < 200000:
+    churn = "churn-churn-churn-" + str(k)
+    k = k + 1
+println(arr[0])
+println(arr[1])

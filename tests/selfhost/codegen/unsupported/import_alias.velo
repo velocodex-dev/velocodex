@@ -1,0 +1,4 @@
+// An aliased import hides that module's names from unqualified use.
+import "../lib/inner.velo" as m
+
+println(bump(3))

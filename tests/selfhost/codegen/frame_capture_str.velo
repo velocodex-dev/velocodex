@@ -1,0 +1,14 @@
+dfn grab(a: [Str]) -> Str:
+    var t = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + "!"
+    push(a, t)
+    return t
+
+dfn caller2() -> Int:
+    var arr = make_array(0, "")
+    var r = grab(arr)
+    println(r)
+    println(arr[0])
+    println(len(arr))
+    return 0
+
+println(caller2())

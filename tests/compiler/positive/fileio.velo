@@ -1,0 +1,5 @@
+write_file("velo_fileio_tmp.txt", "alpha\nbeta")
+let s = read_file("velo_fileio_tmp.txt")
+print(s)
+println(len(s))
+println(len(s) == 10)

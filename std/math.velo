@@ -1,0 +1,591 @@
+// Velocodex standard library: math helpers (spec section 10.3, std:math).
+// Integer helpers are plain functions; Float operations wrap the compiler
+// intrinsics (@sqrt/@floor/@ceil/@trunc/@fabs/@copysign) and use @fbits for
+// exact IEEE-754 inspection where comparisons are not enough.
+
+dfn sqrt(x: Float) -> Float:
+    return @sqrt(x)
+
+dfn floor(x: Float) -> Float:
+    return @floor(x)
+
+dfn ceil(x: Float) -> Float:
+    return @ceil(x)
+
+dfn trunc(x: Float) -> Float:
+    return @trunc(x)
+
+dfn fabs(x: Float) -> Float:
+    return @ffrombits(@fbits(x) & 9223372036854775807)
+
+dfn copysign(x: Float, y: Float) -> Float:
+    var mag = @fbits(x) & 9223372036854775807
+    var sgn = @fbits(y) & (0 - 9223372036854775807 - 1)
+    return @ffrombits(mag | sgn)
+
+dfn abs(x: Int) -> Int:
+    if x < 0:
+        return 0 - x
+    return x
+
+dfn min(a: Int, b: Int) -> Int:
+    if a < b:
+        return a
+    return b
+
+dfn max(a: Int, b: Int) -> Int:
+    if a > b:
+        return a
+    return b
+
+// mod is the remainder of truncating division (the % operator); a zero
+// divisor yields 0 instead of trapping.
+dfn mod(a: Int, b: Int) -> Int:
+    if b == 0:
+        return 0
+    return a % b
+
+dfn nan() -> Float:
+    return @ffrombits(9221120237041090560)
+
+dfn inf() -> Float:
+    return @ffrombits(9218868437227405312)
+
+dfn is_nan(x: Float) -> Bool:
+    var b = @fbits(x)
+    return (b & 9218868437227405312) == 9218868437227405312 and (b & 4503599627370495) != 0
+
+dfn is_inf(x: Float) -> Bool:
+    return (@fbits(x) & 9223372036854775807) == 9218868437227405312
+
+dfn is_finite(x: Float) -> Bool:
+    return (@fbits(x) & 9223372036854775807) < 9218868437227405312
+
+dfn is_zero(x: Float) -> Bool:
+    return (@fbits(x) & 9223372036854775807) == 0
+
+// signbit reports the raw IEEE sign bit, so -0.0 is negative and NaN keeps
+// its sign bit.
+dfn signbit(x: Float) -> Bool:
+    return @fbits(x) < 0
+
+// fmin/fmax propagate NaN and pick the signed zero according to IEEE minNum /
+// maxNum: fmin(-0.0, +0.0) is -0.0 and fmax is +0.0.
+dfn fmin(a: Float, b: Float) -> Float:
+    if is_nan(a):
+        return a
+    if is_nan(b):
+        return b
+    if a < b:
+        return a
+    if b < a:
+        return b
+    if signbit(a) and not signbit(b):
+        return a
+    if signbit(b) and not signbit(a):
+        return b
+    return a
+
+dfn fmax(a: Float, b: Float) -> Float:
+    if is_nan(a):
+        return a
+    if is_nan(b):
+        return b
+    if a > b:
+        return a
+    if b > a:
+        return b
+    if signbit(a) and not signbit(b):
+        return b
+    if signbit(b) and not signbit(a):
+        return a
+    return a
+
+// round is half away from zero (2.5 -> 3.0, -2.5 -> -3.0).
+dfn round(x: Float) -> Float:
+    if x < 0.0:
+        return @ceil(x - 0.5)
+    return @floor(x + 0.5)
+
+// fmod is the C fmod remainder: x - trunc(x / y) * y, with a zero divisor or
+// infinite x yielding NaN.
+dfn fmod(x: Float, y: Float) -> Float:
+    if is_nan(x) or is_nan(y):
+        return nan()
+    if is_inf(x) or y == 0.0:
+        return nan()
+    if is_inf(y):
+        return x
+    return x - @trunc(x / y) * y
+
+dfn clamp(x: Int, lo: Int, hi: Int) -> Int:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+dfn fclamp(x: Float, lo: Float, hi: Float) -> Float:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+dfn sign(x: Int) -> Int:
+    if x < 0:
+        return 0 - 1
+    if x > 0:
+        return 1
+    return 0
+
+dfn sign_f(x: Float) -> Int:
+    if is_nan(x):
+        return 0
+    if x < 0.0:
+        return 0 - 1
+    if x > 0.0:
+        return 1
+    return 0
+
+dfn gcd(a: Int, b: Int) -> Int:
+    var x = a
+    var y = b
+    if x < 0:
+        x = 0 - x
+    if y < 0:
+        y = 0 - y
+    while y != 0:
+        var t = x % y
+        x = y
+        y = t
+    return x
+
+dfn lcm(a: Int, b: Int) -> Int:
+    if a == 0 or b == 0:
+        return 0
+    var x = a
+    var y = b
+    var g = gcd(x, y)
+    if x < 0:
+        x = 0 - x
+    if y < 0:
+        y = 0 - y
+    return (x / g) * y
+
+// isqrt returns floor(sqrt(n)) for n >= 0 (0 for negative inputs and 0).
+dfn isqrt(n: Int) -> Int:
+    if n <= 0:
+        return 0
+    var bit = 1
+    while bit <= n / 4:
+        bit = bit * 4
+    var res = 0
+    var rem = n
+    while bit > 0:
+        if rem >= res + bit:
+            rem = rem - res - bit
+            res = res / 2 + bit
+        else:
+            res = res / 2
+        bit = bit / 4
+    return res
+
+dfn is_pow2(n: Int) -> Bool:
+    if n <= 0:
+        return false
+    return (n & (n - 1)) == 0
+
+// pow_int uses exponentiation by squaring; negative exponents return 0
+// (use powi for Float negative exponents). 0^0 is 1.
+dfn pow_int(base: Int, exp: Int) -> Int:
+    if exp < 0:
+        return 0
+    var res = 1
+    var b = base
+    var e = exp
+    while e > 0:
+        if e % 2 == 1:
+            res = res * b
+        e = e / 2
+        if e > 0:
+            b = b * b
+    return res
+
+// powi raises a Float to an integer power by squaring; MIN_INT exponent is
+// clamped to 0.0 instead of overflowing the positive negation.
+dfn powi(base: Float, exp: Int) -> Float:
+    if exp == 0:
+        return 1.0
+    var e = exp
+    var neg = false
+    if e < 0:
+        neg = true
+        if e == 0 - 9223372036854775807 - 1:
+            return 0.0
+        e = 0 - e
+    var res = 1.0
+    var b = base
+    while e > 0:
+        if e % 2 == 1:
+            res = res * b
+        e = e / 2
+        if e > 0:
+            b = b * b
+    if neg:
+        return 1.0 / res
+    return res
+
+// hypot scales by the larger magnitude so x*x + y*y cannot overflow early.
+dfn hypot(x: Float, y: Float) -> Float:
+    if is_nan(x) or is_nan(y):
+        return nan()
+    if is_inf(x) or is_inf(y):
+        return inf()
+    var ax = fabs(x)
+    var ay = fabs(y)
+    var m = ax
+    if ay > m:
+        m = ay
+    if m == 0.0:
+        return 0.0
+    var rx = ax / m
+    var ry = ay / m
+    return m * @sqrt(rx * rx + ry * ry)
+
+dfn deg_to_rad(x: Float) -> Float:
+    return x * (3.141592653589793 / 180.0)
+
+dfn rad_to_deg(x: Float) -> Float:
+    return x * (180.0 / 3.141592653589793)
+
+dfn pi() -> Float:
+    return 3.141592653589793
+
+dfn tau() -> Float:
+    return 6.283185307179586
+
+dfn e() -> Float:
+    return 2.718281828459045
+
+dfn sqrt2() -> Float:
+    return 1.4142135623730951
+
+dfn ln2() -> Float:
+    return 0.6931471805599453
+
+dfn ln10() -> Float:
+    return 2.302585092994046
+
+dfn max_int() -> Int:
+    return 9223372036854775807
+
+dfn min_int() -> Int:
+    return 0 - 9223372036854775807 - 1
+
+// Transcendental helpers are pure Velocodex: range reduction around ln2 and
+// 2*pi, then short Taylor/atanh series. They keep the same binary on all
+// targets (no libm dependency) and are accurate to a few ulps for the
+// finite range; huge/NaN/Inf inputs follow the documented edge cases.
+
+dfn exp(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if is_inf(x):
+        if x < 0.0:
+            return 0.0
+        return inf()
+    if x > 709.782712893384:
+        return inf()
+    if x < -745.1332191019411:
+        return 0.0
+    var k = int(round(x / 0.6931471805599453))
+    var r = x - float(k) * 0.6931471805599453
+    var term = 1.0
+    var sum = 1.0
+    var i = 1
+    while i <= 14:
+        term = term * r / float(i)
+        sum = sum + term
+        i = i + 1
+    return sum * powi(2.0, k)
+
+dfn ln(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if is_zero(x):
+        return 0.0 - inf()
+    if x < 0.0:
+        return nan()
+    if is_inf(x):
+        return x
+    var e = 0 - 1023
+    var b = @fbits(x)
+    var raw = (b >> 52) & 2047
+    var v = x
+    if raw == 0:
+        // subnormal: scale by 2^54 into the normal range
+        v = v * 18014398509481984.0
+        raw = (@fbits(v) >> 52) & 2047
+        e = e - 54
+    e = e + raw
+    var m = @ffrombits((@fbits(v) & 4503599627370495) | 4607182418800017408)
+    if m > 1.4142135623730951:
+        m = m * 0.5
+        e = e + 1
+    var u = (m - 1.0) / (m + 1.0)
+    var u2 = u * u
+    var term = u
+    var sum = 0.0
+    var i = 1
+    while i <= 25:
+        sum = sum + term / float(i)
+        term = term * u2
+        i = i + 2
+    return 2.0 * sum + float(e) * 0.6931471805599453
+
+dfn log(x: Float) -> Float:
+    return ln(x)
+
+dfn log10(x: Float) -> Float:
+    return ln(x) / 2.302585092994046
+
+dfn log2(x: Float) -> Float:
+    return ln(x) / 0.6931471805599453
+
+dfn _sin_kernel(r: Float) -> Float:
+    var r2 = r * r
+    var term = r
+    var sum = r
+    var i = 1
+    while i <= 9:
+        term = 0.0 - term * r2 / float((2 * i) * (2 * i + 1))
+        sum = sum + term
+        i = i + 1
+    return sum
+
+dfn _cos_kernel(r: Float) -> Float:
+    var r2 = r * r
+    var term = 1.0
+    var sum = 1.0
+    var i = 1
+    while i <= 9:
+        term = 0.0 - term * r2 / float((2 * i - 1) * (2 * i))
+        sum = sum + term
+        i = i + 1
+    return sum
+
+dfn sin(x: Float) -> Float:
+    if is_nan(x) or is_inf(x):
+        return nan()
+    if fabs(x) > 1000000000000000.0:
+        return nan()
+    var k = int(round(x / 1.5707963267948966))
+    var kf = float(k)
+    var r = (x - kf * 1.5707963267948966) - kf * 6.123233995736766e-17
+    var q = k - (k / 4) * 4
+    if q < 0:
+        q = q + 4
+    if q == 0:
+        return _sin_kernel(r)
+    if q == 1:
+        return _cos_kernel(r)
+    if q == 2:
+        return 0.0 - _sin_kernel(r)
+    return 0.0 - _cos_kernel(r)
+
+dfn cos(x: Float) -> Float:
+    if is_nan(x) or is_inf(x):
+        return nan()
+    if fabs(x) > 1000000000000000.0:
+        return nan()
+    var k = int(round(x / 1.5707963267948966))
+    var kf = float(k)
+    var r = (x - kf * 1.5707963267948966) - kf * 6.123233995736766e-17
+    var q = k - (k / 4) * 4
+    if q < 0:
+        q = q + 4
+    if q == 0:
+        return _cos_kernel(r)
+    if q == 1:
+        return 0.0 - _sin_kernel(r)
+    if q == 2:
+        return 0.0 - _cos_kernel(r)
+    return _sin_kernel(r)
+
+dfn tan(x: Float) -> Float:
+    if is_nan(x) or is_inf(x):
+        return nan()
+    return sin(x) / cos(x)
+
+// pow is real-valued pow for non-negative bases; negative bases accept only
+// integer exponents (handled with powi so odd powers keep the sign).
+dfn pow(base: Float, exponent: Float) -> Float:
+    if is_nan(base) or is_nan(exponent):
+        return nan()
+    if exponent == 0.0:
+        return 1.0
+    if base == 1.0:
+        return 1.0
+    if base == 0.0:
+        if exponent < 0.0:
+            return inf()
+        return 0.0
+    if base < 0.0:
+        if exponent < -9007199254740992.0 or exponent > 9007199254740992.0:
+            return nan()
+        if @trunc(exponent) != exponent:
+            return nan()
+        var ip = int(exponent)
+        var mag = powi(0.0 - base, ip)
+        if ip % 2 != 0:
+            return 0.0 - mag
+        return mag
+    return exp(exponent * ln(base))
+dfn atan(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if is_inf(x):
+        return copysign(1.5707963267948966, x)
+    var neg = x < 0.0
+    var z = x
+    if neg:
+        z = 0.0 - z
+    var base = 0.0
+    var flipped = false
+    if z > 1.0:
+        z = 1.0 / z
+        base = 1.5707963267948966
+        flipped = true
+    var n = 0
+    while z > 0.2:
+        z = z / (1.0 + @sqrt(1.0 + z * z))
+        n = n + 1
+    var z2 = z * z
+    var term = z
+    var sum = z
+    var i = 1
+    while i <= 8:
+        term = 0.0 - term * z2
+        sum = sum + term / float(2 * i + 1)
+        i = i + 1
+    while n > 0:
+        sum = sum * 2.0
+        n = n - 1
+    var r = sum
+    if flipped:
+        r = base - sum
+    if neg:
+        return 0.0 - r
+    return r
+
+dfn atan2(y: Float, x: Float) -> Float:
+    if is_nan(x) or is_nan(y):
+        return nan()
+    if y == 0.0:
+        if signbit(x):
+            return copysign(3.141592653589793, y)
+        return copysign(0.0, y)
+    if x == 0.0:
+        return copysign(1.5707963267948966, y)
+    if is_inf(y):
+        if is_inf(x):
+            if signbit(x):
+                if y > 0.0:
+                    return 2.356194490192345
+                return 0.0 - 2.356194490192345
+            if y > 0.0:
+                return 0.7853981633974483
+            return 0.0 - 0.7853981633974483
+        return copysign(1.5707963267948966, y)
+    if is_inf(x):
+        if x > 0.0:
+            return copysign(0.0, y)
+        return copysign(3.141592653589793, y)
+    var r = atan(y / x)
+    if x < 0.0:
+        if y >= 0.0:
+            r = r + 3.141592653589793
+        else:
+            r = r - 3.141592653589793
+    return r
+
+dfn asin(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if x > 1.0 or x < 0.0 - 1.0:
+        return nan()
+    if x == 1.0:
+        return 1.5707963267948966
+    if x == 0.0 - 1.0:
+        return 0.0 - 1.5707963267948966
+    return atan2(x, @sqrt(1.0 - x * x))
+
+dfn acos(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if x > 1.0 or x < 0.0 - 1.0:
+        return nan()
+    return 1.5707963267948966 - asin(x)
+
+dfn sinh(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if is_inf(x):
+        return x
+    if x > 710.0:
+        return inf()
+    if x < 0.0 - 710.0:
+        return 0.0 - inf()
+    var e = exp(x)
+    return (e - 1.0 / e) * 0.5
+
+dfn cosh(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if is_inf(x):
+        return inf()
+    if fabs(x) > 710.0:
+        return inf()
+    var e = exp(x)
+    return (e + 1.0 / e) * 0.5
+
+dfn tanh(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if is_inf(x):
+        return copysign(1.0, x)
+    if x > 20.0:
+        return 1.0
+    if x < 0.0 - 20.0:
+        return 0.0 - 1.0
+    var e = exp(2.0 * x)
+    return (e - 1.0) / (e + 1.0)
+
+dfn cbrt(x: Float) -> Float:
+    if is_nan(x) or is_zero(x) or is_inf(x):
+        return x
+    var a = fabs(x)
+    var y = exp(ln(a) / 3.0)
+    y = y - (y * y * y - a) / (3.0 * y * y)
+    y = y - (y * y * y - a) / (3.0 * y * y)
+    y = y - (y * y * y - a) / (3.0 * y * y)
+    return copysign(y, x)
+
+dfn expm1(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if fabs(x) < 0.00001:
+        return x + x * x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x / 120.0)))
+    return exp(x) - 1.0
+
+dfn log1p(x: Float) -> Float:
+    if is_nan(x):
+        return x
+    if x < 0.0 - 1.0:
+        return nan()
+    if x == 0.0 - 1.0:
+        return 0.0 - inf()
+    if fabs(x) < 0.00001:
+        return x * (1.0 - x * (0.5 - x * (1.0 / 3.0 - x * (0.25 - x * 0.2))))
+    return ln(1.0 + x)

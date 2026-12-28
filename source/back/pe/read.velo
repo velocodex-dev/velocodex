@@ -1,0 +1,123 @@
+// Velocodex self-host: locate the .text section in a PE32/PE32+ image. The
+// disassembler and the ASM listing both need the same offsets, so this module
+// owns the header walk instead of duplicating it in the CLI.
+//
+// A failed lookup reports why through Pe.err; callers turn that into VLE1004
+// with exit 65, matching the seed's dis handling.
+
+struct Pe:
+    ok: Int
+    err: Str
+    base: Int
+    textOff: Int
+    textRva: Int
+    textSize: Int
+    entryRva: Int
+
+dfn newPe() -> Pe:
+    return Pe(0, "", 0, 0, 0, 0, 0)
+
+dfn peU16(s: Str, o: Int) -> Int:
+    return s[o] + s[o + 1] * 256
+
+dfn peU32(s: Str, o: Int) -> Int:
+    return s[o] + s[o + 1] * 256 + s[o + 2] * 65536 + s[o + 3] * 16777216
+
+dfn peU64(s: Str, o: Int) -> Int:
+    var lo = peU32(s, o)
+    var hi = peU32(s, o + 4)
+    return lo + hi * 4294967296
+
+dfn peFail(p: Pe, why: Str) -> Unit:
+    p.ok = 0
+    p.err = why
+
+// peLoc parses only the headers needed by the listings. It accepts both PE32+
+// (0x20b) and PE32 (0x10b), although the backend emits PE32+.
+dfn peLoc(s: Str, p: Pe) -> Unit:
+    if len(s) < 64:
+        peFail(p, "not a PE image")
+        return
+    if s[0] != 77 or s[1] != 90:
+        peFail(p, "not a PE image")
+        return
+    var pe = peU32(s, 60)
+    if pe + 24 > len(s):
+        peFail(p, "truncated DOS header")
+        return
+    if s[pe] != 80 or s[pe + 1] != 69:
+        peFail(p, "missing PE signature")
+        return
+    var coff = pe + 4
+    var nsec = peU16(s, coff + 2)
+    var optsz = peU16(s, coff + 16)
+    var opt = coff + 20
+    if optsz < 32 or opt + optsz > len(s):
+        peFail(p, "truncated optional header")
+        return
+    var magic = peU16(s, opt)
+    if magic == 523:
+        p.base = peU64(s, opt + 24)
+    else:
+        if magic == 267:
+            p.base = peU32(s, opt + 28)
+        else:
+            peFail(p, "bad optional header magic")
+            return
+    p.entryRva = peU32(s, opt + 16)
+    var sect = opt + optsz
+    var i = 0
+    while i < nsec:
+        var off = sect + i * 40
+        if off + 40 > len(s):
+            peFail(p, "truncated section table")
+            return
+        if s[off] == 46 and s[off + 1] == 116 and s[off + 2] == 101 and s[off + 3] == 120 and s[off + 4] == 116:
+            var vsize = peU32(s, off + 8)
+            var va = peU32(s, off + 12)
+            var rawsz = peU32(s, off + 16)
+            var raw = peU32(s, off + 20)
+            var size = vsize
+            if rawsz < size:
+                size = rawsz
+            if raw < 0 or raw + size > len(s):
+                peFail(p, ".text section outside file")
+                return
+            p.textOff = raw
+            p.textRva = va
+            p.textSize = size
+            p.ok = 1
+            return
+        i = i + 1
+    peFail(p, "no .text section")
+
+// hexNum parses an optional 0x prefix and returns -1 on bad input.
+dfn hexNum(s: Str) -> Int:
+    if len(s) == 0:
+        return 0 - 1
+    var i = 0
+    if len(s) > 2:
+        if s[0] == 48:
+            if s[1] == 120 or s[1] == 88:
+                i = 2
+    var v = 0
+    var any = 0
+    while i < len(s):
+        var c = s[i]
+        var d = 0 - 1
+        if c >= 48 and c <= 57:
+            d = c - 48
+        else:
+            if c >= 65 and c <= 70:
+                d = c - 55
+            else:
+                if c >= 97 and c <= 102:
+                    d = c - 87
+        if d < 0:
+            return 0 - 1
+        v = v * 16 + d
+        any = 1
+        i = i + 1
+    if any == 0:
+        return 0 - 1
+    return v

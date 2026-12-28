@@ -1,0 +1,67 @@
+// Velocodex self-host: the static data pool. Literals live in .rdata behind a
+// 24-byte header identical to the runtime one (metadata 0, length at +8,
+// capacity at +16) followed by the payload and a NUL. Text is deduplicated so a
+// repeated literal costs one block, and every RIP-relative reference is
+// recorded here so the PE writer can patch it once the .rdata RVA is known.
+
+import "../bytes.velo"
+import "state.velo"
+
+dfn cgLit(g: Cg, text: Str) -> Int:
+    // Counting (sink) pass: the returned offset only feeds cgRoFix, which
+    // is itself sink-skipped, and the emit pass re-interns in the same
+    // order, so interning here would be pure waste -- worse, every new
+    // literal interned in the sink is rolled back by cgRestore while
+    // roHashNext is not, so the next real cgLit rebuilt the whole hash
+    // index (8192 buckets + rehash of every live literal). On the
+    // self-compile that was 405 rebuilds rehashing 521,753 literals.
+    // Return a dummy offset and touch nothing.
+    if g.code.cnt[1] != 0:
+        return 0
+    // Interned through a hash index: a linear scan over every literal made
+    // codegen quadratic in the number of distinct literals (the self-compile
+    // has thousands). The index is rebuilt whenever roText shrank under it
+    // (a CgSav rollback), so a chain never points past the live list.
+    if len(g.roHashHead) == 0 or len(g.roHashNext) != len(g.roText):
+        g.roHashHead = make_array(8192, 0 - 1)
+        g.roHashNext = make_array(0, 0)
+        var r = 0
+        while r < len(g.roText):
+            var rh = cgNameHash(g.roText[r])
+            push(g.roHashNext, g.roHashHead[rh])
+            g.roHashHead[rh] = r
+            r = r + 1
+    var h = cgNameHash(text)
+    var e = g.roHashHead[h]
+    while e >= 0:
+        if g.roText[e] == text:
+            return g.roOff[e]
+        e = g.roHashNext[e]
+    bqword(g.ro, 0)
+    bqword(g.ro, len(text))
+    bqword(g.ro, len(text))
+    var k = 0
+    while k < len(text):
+        bbyte(g.ro, text[k])
+        k = k + 1
+    bbyte(g.ro, 0)
+    var off = bcur(g.ro) - len(text) - 1
+    push(g.roText, text)
+    push(g.roOff, off)
+    push(g.roHashNext, g.roHashHead[h])
+    g.roHashHead[h] = len(g.roText) - 1
+    return off
+
+// cgLeaRax loads a payload address with lea rax, [rip + disp32]; the image
+// writer patches the displacement once the .rdata RVA is known.
+dfn cgLeaRax(g: Cg, off: Int) -> Unit:
+    bseq3(g.code, 72, 141, 5)
+    cgRoFix(g, bcur(g.code), off)
+    bdword(g.code, 0)
+
+// cgLeaRcx is cgLeaRax for rcx (right-operand loads in cgBin keep the
+// left operand live in rax).
+dfn cgLeaRcx(g: Cg, off: Int) -> Unit:
+    bseq3(g.code, 72, 141, 13)
+    cgRoFix(g, bcur(g.code), off)
+    bdword(g.code, 0)

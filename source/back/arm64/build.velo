@@ -1,0 +1,30 @@
+// Velocodex self-host: linux_arm64 backend build adapter.
+//
+// Same BuildOut -> codegen/image/sidecar/report contract as the x64 adapter.
+
+import "../../core/diag.velo"
+import "../../front/host.velo"
+import "../../front/parse/cursor.velo"
+import "../common/build.velo"
+import "../common/report.velo"
+import "../common/sidecar.velo"
+import "../x64/bytes.velo"
+import "cg.velo"
+import "program.velo"
+import "reclaim.velo"
+import "report.velo"
+import "sidecar.velo"
+
+dfn agBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t4: Int) -> Unit:
+    var ag = agProgram(p, bo.exe, bo.checkMem, bo.interp)
+    if ag.fail != 0:
+        die(ag.diag)
+    var t5 = @time_ns()
+    var asize = textFileSize(bcur(ag.code))
+    var sc = agSidecars(ag, asize, sidecarWanted(bo.map), sidecarWanted(bo.src), sidecarWanted(bo.bytes), sidecarWanted(bo.asm))
+    sidecarWrite(bo.map, bo.src, bo.bytes, bo.asm, sc)
+    makeExec(bo.exe)
+    var t6 = @time_ns()
+    if bo.statsTime != 0:
+        timeReport(t0, t1, t2, t3, t4, t5, t6, t6)
+    bo.report = agBuildReport(ag, bo.needExplain)

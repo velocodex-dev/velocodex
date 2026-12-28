@@ -1,0 +1,8 @@
+println("hello wasm")
+println(1 + 2 * 3)
+var x = 9
+while x > 0:
+    println(x)
+    x = x - 3
+if x == 0:
+    println("done")

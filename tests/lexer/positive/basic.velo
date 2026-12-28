@@ -1,0 +1,9 @@
+// hello
+dfn main():
+    x = 1 + 2
+    if x > 2:
+        print("hi")
+    else:
+        print("lo")
+
+print(f"{x}")

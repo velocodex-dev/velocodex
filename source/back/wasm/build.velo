@@ -1,0 +1,13 @@
+// Velocodex self-host: wasm32 backend build adapter.
+
+import "../../core/diag.velo"
+import "../../front/parse/cursor.velo"
+import "../common/build.velo"
+import "../common/report.velo"
+import "module.velo"
+
+dfn wgBuildBackend(p: Parse, bo: BuildOut) -> Unit:
+    var wr = wgProgram(p, bo.exe, bo.checkMem)
+    if wr != 0:
+        die(p.diag)
+    bo.report = reportNew()

@@ -1,0 +1,9 @@
+let t = (10, "ab", 2.5)
+println(t.0)
+println(t.1)
+println(t.2)
+let u = (1, (2, 3))
+let v = u.1
+println(v.0 + v.1)
+let (a, b) = (40, 2)
+println(a + b)

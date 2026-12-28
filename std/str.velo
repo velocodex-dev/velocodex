@@ -1,0 +1,431 @@
+// Velocodex standard library: string helpers (spec section 10.3, std:str).
+// Pure functions over Str values; import as `import "std:str"` (alias it,
+// e.g. `as st`, when bare names would collide with your own).
+
+dfn _findFrom(s: Str, sub: Str, start: Int) -> Int:
+    var n = len(s)
+    var m = len(sub)
+    if m == 0:
+        return start
+    var first = sub[0]
+    var last = n - m
+    var i = start
+    while i <= last:
+        if s[i] == first:
+            var j = 1
+            var ok = true
+            while j < m:
+                if s[i + j] != sub[j]:
+                    ok = false
+                    j = m
+                else:
+                    j = j + 1
+            if ok:
+                return i
+        i = i + 1
+    return 0 - 1
+
+dfn _isSpace(c: Int) -> Bool:
+    return c == 32 or c == 9 or c == 10 or c == 13
+
+dfn trim(s: Str) -> Str:
+    var a = 0
+    var b = len(s)
+    while a < b and _isSpace(s[a]):
+        a = a + 1
+    while b > a and _isSpace(s[b - 1]):
+        b = b - 1
+    return slice(s, a, b)
+
+// upper/lower are the str_upper/str_lower builtins: one exact-size
+// allocation and a word-at-a-time ASCII transform in the runtime
+// (SSE2/NEON), replacing the per-byte [Int] push loop that cost
+// ~35 ns/byte. Bytes >= 0x80 never match, so UTF-8 passes through.
+dfn upper(s: Str) -> Str:
+    return str_upper(s)
+
+dfn lower(s: Str) -> Str:
+    return str_lower(s)
+
+// split is the str_split builtin: two passes in the runtime (SSE2
+// scan for a one-byte separator on x64), every segment carved from one
+// allocation instead of a slice allocation per field. Empty separator
+// gives [s]; empty segments are kept; matches never overlap.
+dfn split(s: Str, sep: Str) -> [Str]:
+    return str_split(s, sep)
+
+// join is the str_join builtin: exact total computed once, one
+// allocation, bulk copy per part.
+dfn join(parts: [Str], sep: Str) -> Str:
+    return str_join(parts, sep)
+
+dfn contains(s: Str, sub: Str) -> Bool:
+    return _findFrom(s, sub, 0) >= 0
+
+dfn starts_with(s: Str, pre: Str) -> Bool:
+    return _findFrom(s, pre, 0) == 0
+
+dfn ends_with(s: Str, suf: Str) -> Bool:
+    if len(suf) > len(s):
+        return false
+    return _findFrom(s, suf, len(s) - len(suf)) == len(s) - len(suf)
+
+dfn replace(s: Str, old: Str, new: Str) -> Str:
+    if len(old) == 0:
+        return s
+    var parts = make_array(0, "")
+    var start = 0
+    while true:
+        var at = _findFrom(s, old, start)
+        if at < 0:
+            push(parts, slice(s, start, len(s)))
+            return str_join(parts, new)
+        push(parts, slice(s, start, at))
+        start = at + len(old)
+    return str_join(parts, new)
+
+dfn find(s: Str, sub: Str) -> Int:
+    return _findFrom(s, sub, 0)
+
+// parse_int parses a decimal integer and returns (ok, value).
+// Surrounding whitespace is trimmed, one optional '+' or '-' sign is
+// allowed, and the rest must be one or more decimal digits and nothing
+// else. Any other text - empty, a bare sign, embedded junk like "12x" -
+// yields (false, 0). Overflow of the i64 range also yields (false, 0)
+// instead of wrapping: "-9223372036854775808" is valid, while
+// "9223372036854775808" and "-9223372036854775809" are not.
+dfn parse_int(s: Str) -> (Bool, Int):
+    var t = trim(s)
+    if len(t) == 0:
+        return (false, 0)
+    var i = 0
+    var neg = false
+    if t[0] == 45 or t[0] == 43:
+        neg = t[0] == 45
+        i = 1
+    if i >= len(t):
+        return (false, 0)
+    // Accumulate as a non-positive value so the magnitude of the most
+    // negative Int is representable during the scan.
+    var v = 0
+    while i < len(t):
+        var c = t[i]
+        if c < 48 or c > 57:
+            return (false, 0)
+        var d = c - 48
+        if v < 0 - 922337203685477580:
+            return (false, 0)
+        if v == 0 - 922337203685477580 and d > 8:
+            return (false, 0)
+        v = v * 10 - d
+        i = i + 1
+    if neg:
+        return (true, v)
+    if v == 0 - 9223372036854775807 - 1:
+        return (false, 0)
+    return (true, 0 - v)
+
+dfn _digitStr(d: Int) -> Str:
+    return slice("0123456789", d, d + 1)
+
+dfn _expSuffix(e: Int) -> Str:
+    var sign = "+"
+    var a = e
+    if e < 0:
+        sign = "-"
+        a = 0 - e
+    if a < 10:
+        return "e" + sign + "0" + str(a)
+    return "e" + sign + str(a)
+
+// format_float formats x the way C's %g does with six significant
+// digits, in pure Velocodex: "nan", "inf"/"-inf" and "0.0"/"-0.0" are
+// words, the exponential form d[.ddddd]e+XX (trailing zeros trimmed, at
+// least two exponent digits) is used when the decimal exponent is
+// below -4 or at least 6, and the fixed form (trailing zeros trimmed)
+// otherwise. Normalisation scales by 1e16 chunks, so the full finite
+// range from the smallest subnormal to 1e308 formats without hanging
+// or overflowing. This differs from str(Float), which keeps the full
+// integer part in the middle range.
+dfn format_float(x: Float) -> Str:
+    if x != x:
+        return "nan"
+    if x == 0.0:
+        if 1.0 / x < 0.0:
+            return "-0.0"
+        return "0.0"
+    var neg = x < 0.0
+    var a = x
+    if neg:
+        a = 0.0 - x
+    if a * 2.0 == a:
+        if neg:
+            return "-inf"
+        return "inf"
+    var e = 0
+    while a >= 10000000000000000.0:
+        a = a / 10000000000000000.0
+        e = e + 16
+    while a >= 10.0:
+        a = a / 10.0
+        e = e + 1
+    while a < 1.0:
+        if a < 0.000000000000001:
+            a = a * 10000000000000000.0
+            e = e - 16
+        else:
+            a = a * 10.0
+            e = e - 1
+    // Six significant digits as an integer in [100000, 999999], rounded
+    // at the seventh digit; a round-up to 1000000 renormalises.
+    var n = int(a * 100000.0 + 0.500000001)
+    if n >= 1000000:
+        n = 100000
+        e = e + 1
+    var digs = make_array(6, 0)
+    var k = 5
+    while k >= 0:
+        digs[k] = n % 10
+        n = n / 10
+        k = k - 1
+    var sign = ""
+    if neg:
+        sign = "-"
+    if e < 0 - 4 or e >= 6:
+        var last = 5
+        while last > 0 and digs[last] == 0:
+            last = last - 1
+        var out = sign + _digitStr(digs[0])
+        if last > 0:
+            out = out + "."
+            var j = 1
+            while j <= last:
+                out = out + _digitStr(digs[j])
+                j = j + 1
+        return out + _expSuffix(e)
+    if e >= 0:
+        var out2 = sign
+        var j2 = 0
+        while j2 <= e:
+            out2 = out2 + _digitStr(digs[j2])
+            j2 = j2 + 1
+        var last2 = 5
+        while last2 > e and digs[last2] == 0:
+            last2 = last2 - 1
+        if last2 > e:
+            out2 = out2 + "."
+            var j3 = e + 1
+            while j3 <= last2:
+                out2 = out2 + _digitStr(digs[j3])
+                j3 = j3 + 1
+        return out2
+    var last3 = 5
+    while last3 > 0 and digs[last3] == 0:
+        last3 = last3 - 1
+    var out3 = sign + "0."
+    var zeros = 0 - e - 1
+    while zeros > 0:
+        out3 = out3 + "0"
+        zeros = zeros - 1
+    var j4 = 0
+    while j4 <= last3:
+        out3 = out3 + _digitStr(digs[j4])
+        j4 = j4 + 1
+    return out3
+
+// parse_float parses a decimal prefix: leading whitespace, one
+// optional sign, digits with an optional '.' fraction, and an optional
+// exponent 'e'/'E' with optional sign and at least one digit (so the
+// output of format_float round-trips). Parsing stops at the first
+// character that does not fit, exactly like the float(Str) builtin it
+// extends; an exponent marker with no digits after it is not consumed
+// ("1e" and "1e+" both parse as 1.0). A text with no digits yields 0.0
+// (or -0.0 with a '-' sign) - there is no error sentinel because every
+// Float bit pattern is a value. Overflow yields inf/-inf and
+// underflow yields 0.0/-0.0. Digits beyond Float precision are folded
+// into the exponent instead of wrapping, so very long digit strings
+// keep their magnitude.
+dfn parse_float(s: Str) -> Float:
+    var n = len(s)
+    var i = 0
+    while i < n and _isSpace(s[i]):
+        i = i + 1
+    var neg = false
+    if i < n and (s[i] == 45 or s[i] == 43):
+        neg = s[i] == 45
+        i = i + 1
+    var v = 0.0
+    var digits = 0
+    var fracDigits = 0
+    var extraExp = 0
+    while i < n and s[i] >= 48 and s[i] <= 57:
+        if v < 10000000000000000.0:
+            v = v * 10.0 + float(s[i] - 48)
+        else:
+            extraExp = extraExp + 1
+        digits = digits + 1
+        i = i + 1
+    if i < n and s[i] == 46:
+        i = i + 1
+        while i < n and s[i] >= 48 and s[i] <= 57:
+            if v < 10000000000000000.0:
+                v = v * 10.0 + float(s[i] - 48)
+                fracDigits = fracDigits + 1
+            digits = digits + 1
+            i = i + 1
+    var exp = 0
+    if digits > 0 and i < n and (s[i] == 101 or s[i] == 69):
+        var j = i + 1
+        var eneg = false
+        if j < n and (s[j] == 45 or s[j] == 43):
+            eneg = s[j] == 45
+            j = j + 1
+        if j < n and s[j] >= 48 and s[j] <= 57:
+            while j < n and s[j] >= 48 and s[j] <= 57:
+                if exp < 100000:
+                    exp = exp * 10 + (s[j] - 48)
+                j = j + 1
+            if eneg:
+                exp = 0 - exp
+    var e = exp + extraExp - fracDigits
+    while e >= 16 and v != 0.0 and v * 2.0 != v:
+        v = v * 10000000000000000.0
+        e = e - 16
+    while e <= 0 - 16 and v != 0.0:
+        v = v / 10000000000000000.0
+        e = e + 16
+    while e > 0 and v != 0.0 and v * 2.0 != v:
+        v = v * 10.0
+        e = e - 1
+    while e < 0 and v != 0.0:
+        v = v / 10.0
+        e = e + 1
+    if neg:
+        v = (0.0 - 1.0) * v
+    return v
+
+// repeat concatenates n copies (n <= 0 gives the empty string) by
+// binary doubling: O(log n) bulk concatenations copying O(total)
+// bytes, instead of n builder appends.
+dfn repeat(s: Str, n: Int) -> Str:
+    if n <= 0 or len(s) == 0:
+        return ""
+    var out = ""
+    var chunk = s
+    var k = n
+    while k > 0:
+        if k % 2 == 1:
+            out = out + chunk
+        k = k / 2
+        if k > 0:
+            chunk = chunk + chunk
+    return out
+
+// pad_left/pad_right pad with `fill` until the width is reached; a string
+// already at least w bytes long is returned unchanged. `fill` is repeated
+// as needed and truncated, so multi-byte fills still hit exactly w.
+dfn pad_left(s: Str, w: Int, fill: Str) -> Str:
+    if len(s) >= w or len(fill) == 0:
+        return s
+    var need = w - len(s)
+    var copies = (need + len(fill) - 1) / len(fill)
+    var out = repeat(fill, copies) + s
+    return slice(out, len(out) - w, len(out))
+
+dfn pad_right(s: Str, w: Int, fill: Str) -> Str:
+    if len(s) >= w or len(fill) == 0:
+        return s
+    var need = w - len(s)
+    var copies = (need + len(fill) - 1) / len(fill)
+    var out = s + repeat(fill, copies)
+    return slice(out, 0, w)
+
+// split_lines splits on '\n' and strips one trailing '\r' per line, so
+// CRLF text yields clean lines. A trailing newline does not produce a
+// final empty element (like file iteration, not like split).
+dfn split_lines(s: Str) -> [Str]:
+    var n = len(s)
+    if n == 0:
+        return make_array(0, "")
+    var cnt = 0
+    var i = 0
+    while i < n:
+        if s[i] == 10:
+            cnt = cnt + 1
+        i = i + 1
+    var cap = cnt
+    if s[n - 1] != 10:
+        cap = cnt + 1
+    var out = make_array(cap, "")
+    var start = 0
+    var k = 0
+    i = 0
+    while i < n:
+        if s[i] == 10:
+            var lineEnd = i
+            if lineEnd > start and s[lineEnd - 1] == 13:
+                lineEnd = lineEnd - 1
+            out[k] = slice(s, start, lineEnd)
+            k = k + 1
+            start = i + 1
+        i = i + 1
+    if start < n:
+        var last = n
+        if last > start and s[last - 1] == 13:
+            last = last - 1
+        out[k] = slice(s, start, last)
+    return out
+
+// StrBuilder accumulates text in a packed byte buffer plus a list of
+// referenced parts, and joins them in bulk. Appends of at most eight
+// bytes and single bytes copy into the packed buffer (the
+// str_buf_append/str_buf_append_byte builtins: buf[0] is the byte
+// length, following [Int] words hold the payload at one byte per byte
+// instead of one 8-byte [Int] element per byte, with an inline fast
+// path when capacity covers the append). Longer appends are
+// referenced as parts with no copy until sb_str, which is the
+// str_join builtin: exact total, one allocation, bulk copies. The
+// eight-byte split is measured: below it a part pointer plus the
+// per-part join work costs more than copying the bytes, above it
+// referencing the part wins. Mixed use keeps its order: the buffer
+// flushes as one part before a referenced part or sb_str.
+// Construct with sb_new().
+struct StrBuilder:
+    parts: [Str]
+    buf: [Int]
+    total: Int
+
+dfn sb_new() -> StrBuilder:
+    return StrBuilder(make_array(0, ""), make_array(1, 0), 0)
+
+dfn _sb_flush(b: StrBuilder) -> Unit:
+    if b.buf[0] > 0:
+        push(b.parts, str_buf_str(b.buf))
+        b.buf = make_array(1, 0)
+    return
+
+dfn sb_append(b: StrBuilder, s: Str) -> Unit:
+    if len(s) <= 8:
+        str_buf_append(b.buf, s)
+    else:
+        if b.buf[0] > 0:
+            _sb_flush(b)
+        push(b.parts, s)
+    b.total = b.total + len(s)
+    return
+
+dfn sb_append_byte(b: StrBuilder, c: Int) -> Unit:
+    str_buf_append_byte(b.buf, c)
+    b.total = b.total + 1
+    return
+
+dfn sb_len(b: StrBuilder) -> Int:
+    return b.total
+
+dfn sb_str(b: StrBuilder) -> Str:
+    _sb_flush(b)
+    if len(b.parts) == 0:
+        return ""
+    if len(b.parts) == 1:
+        return b.parts[0]
+    return str_join(b.parts, "")

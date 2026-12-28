@@ -1,0 +1,7 @@
+struct P:
+    x: Int
+
+let p = P { x: 1 }
+match p:
+    case _:
+        println("p")

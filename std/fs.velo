@@ -1,0 +1,76 @@
+// Velocodex standard library: filesystem helpers (spec section 10.3,
+// std:fs). Subset saat ini: the text/byte whole-file helpers wrap the
+// compiler builtins, and open/close/read/write wrap the raw descriptor
+// intrinsics.
+
+dfn read_text(path: Str) -> Str:
+    return read_file(path)
+
+dfn write_text(path: Str, text: Str) -> Unit:
+    write_file(path, text)
+
+dfn read_bytes(path: Str) -> [Int]:
+    var s = read_file(path)
+    var out = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        push(out, s[i])
+        i = i + 1
+    return out
+
+dfn write_bytes(path: Str, data: [Int]) -> Unit:
+    write_text(path, str_from_bytes(data))
+
+dfn exists(path: Str) -> Bool:
+    return file_exists(path)
+
+dfn remove(path: Str) -> Unit:
+    remove_file(path)
+
+// rename moves a file or directory from `from` to `to`, replacing an
+// existing destination file, and returns true when the OS accepted the move.
+dfn rename(from: Str, to: Str) -> Bool:
+    return rename_file(from, to)
+
+// open flags mirror @open: 0 read, 1 write (create/truncate), 2 read+write.
+// @open takes a C string; append the NUL explicitly instead of relying on
+// the native Str payload terminator, which wasm Str does not have.
+dfn open(path: Str, flags: Int) -> Int:
+    var fd = 0
+    var term = path + str_from_bytes(make_array(1, 0))
+    [unlock-memory-partial]:
+        fd = @open(@str_ptr(term), flags)
+    return fd
+
+dfn close(fd: Int) -> Int:
+    var r = 0
+    [unlock-memory-partial]:
+        r = @close(fd)
+    return r
+
+dfn read(fd: Int, buf: Ptr, n: Int) -> Int:
+    var r = 0
+    [unlock-memory-partial]:
+        r = @read(fd, buf, n)
+    return r
+
+dfn write(fd: Int, buf: Ptr, n: Int) -> Int:
+    var r = 0
+    [unlock-memory-partial]:
+        r = @write(fd, buf, n)
+    return r
+
+// entries returns the names inside dir (files and subdirectories, "." and
+// ".." excluded), unsorted. It is named entries, not list_dir, because a
+// module-level list_dir would shadow the builtin this wraps. The builtin
+// takes a search pattern, so the wildcard is appended here - a caller that
+// already passes one keeps it. Both backends implement list_dir now (Win32
+// find on PE, getdents64 on ELF), so this works on every target.
+dfn entries(dir: Str) -> [Str]:
+    if len(dir) > 0:
+        var last = dir[len(dir) - 1]
+        if last == 42:
+            return list_dir(dir)
+        if last == 47 or last == 92:
+            return list_dir(dir + "*")
+    return list_dir(dir + "\\*")

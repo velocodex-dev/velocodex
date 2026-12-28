@@ -1,0 +1,6 @@
+let a = [10, 20, 30]
+var s = 0
+for x in a:
+    println(x)
+    s = s + x
+println(s)

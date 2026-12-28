@@ -1,0 +1,4 @@
+[unlock-memory]
+
+dfn poke(p: Ptr, v: Int) -> Unit:
+    @store_u64(p, v)

@@ -1,0 +1,10 @@
+var n = 4
+var s = 0
+for i in 0..n:
+    n = 0
+    s = s + i
+println(s)
+println(n)
+let a = [10, 20, 30]
+for i in 0..<len(a):
+    println(a[i])

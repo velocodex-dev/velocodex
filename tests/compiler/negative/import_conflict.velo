@@ -1,0 +1,3 @@
+import "dupmods/a"
+import "dupmods/b"
+println(value())

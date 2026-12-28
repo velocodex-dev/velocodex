@@ -1,0 +1,6 @@
+let x = 1
+match x:
+    case "a":
+        println(1)
+    case _:
+        println(2)

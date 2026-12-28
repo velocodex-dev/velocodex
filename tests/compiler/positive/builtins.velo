@@ -1,0 +1,17 @@
+let a = make_array(3, 7)
+a[1] = 9
+push(a, 11)
+println(len(a))
+println(a[0])
+println(a[1])
+println(a[2])
+println(a[3])
+let b = slice(a, 1, 3)
+println(len(b))
+println(b[0])
+println(b[1])
+let c = [1, 2]
+push(c, 3)
+println(len(c))
+println(pop(c))
+println(len(c))

@@ -1,0 +1,9 @@
+// Region checkpoint: two sibling regions must reuse the same arena address.
+region:
+    let p = ["a"]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+region:
+    let q = ["b"]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(q))))

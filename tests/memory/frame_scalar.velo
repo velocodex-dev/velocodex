@@ -1,0 +1,11 @@
+// Frame reclaim: f returns Int and allocates an array locally. The two calls
+// are separated by no allocating statement, so the second call must reuse the
+// first call's arena address (the runner normalizes addresses to ranks).
+dfn f(n: Int) -> Int:
+    let p = [n]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+    return n
+let v1 = f(1)
+let v2 = f(2)
+println(str(v1) + " " + str(v2))

@@ -1,0 +1,255 @@
+// linux_arm64 ELF image writer: a section-free two-segment ELF64 with code and
+// rodata in the RX segment and globals/heap in the RW segment. Split from
+// cg.velo; it takes the completed AGCg state and writes the file.
+
+import "cg.velo"
+import "rt/layout.velo"
+
+dfn agP16(img: [Int], off: Int, v: Int) -> Unit:
+    img[off] = v & 255
+    img[off + 1] = (v >> 8) & 255
+
+dfn agP32(img: [Int], off: Int, v: Int) -> Unit:
+    img[off] = v & 255
+    img[off + 1] = (v >> 8) & 255
+    img[off + 2] = (v >> 16) & 255
+    img[off + 3] = (v >> 24) & 255
+
+dfn agP64(img: [Int], off: Int, v: Int) -> Unit:
+    agP32(img, off, v)
+    agP32(img, off + 4, v >> 32)
+
+dfn agElfHashStr(name: Str) -> Int:
+    var h = 0
+    var i = 0
+    while i < len(name):
+        h = (h << 4) + name[i]
+        var gg = h & 4026531840
+        if gg != 0:
+            h = h ^ (gg >> 24)
+            h = h ^ gg
+        i = i + 1
+    return h & 4294967295
+
+dfn agWriteElf(g: AGCg, out: Str) -> Unit:
+    var codeLen = bcur(g.code)
+    var roLen = bcur(g.ro)
+    var roPad = agAlignUp(codeLen, 8)
+    var dynMeta = agDynMeta(g)
+    var dynMode = dynMeta[0] > 0
+    var extCount = dynMeta[9]
+    var hasDyn = dynMeta[10]
+    var nsymTot = dynMeta[11]
+    var payloadLen = dynMeta[1]
+    var hdrSize = agTextRva(g)
+    var seg1Size = hdrSize + roPad + roLen
+    var payloadBase = 0
+    if dynMode:
+        payloadBase = agAlignUp(seg1Size, 8)
+        seg1Size = payloadBase + payloadLen
+    var seg2Off = agAlignUp(seg1Size, 4096)
+    var globVa = 4194304 + seg2Off
+    var entry = 4194304 + hdrSize + g.labPos[g.startLab - 1]
+    var img = make_array(seg2Off, 0)
+    img[0] = 127
+    img[1] = 69
+    img[2] = 76
+    img[3] = 70
+    img[4] = 2
+    img[5] = 1
+    img[6] = 1
+    agP16(img, 16, 2)
+    agP16(img, 18, 183)
+    agP32(img, 20, 1)
+    agP64(img, 24, entry)
+    agP64(img, 32, 64)
+    agP16(img, 52, 64)
+    agP16(img, 54, 56)
+    if dynMode:
+        agP16(img, 56, 4)
+    else:
+        agP16(img, 56, 2)
+    agP32(img, 64, 1)
+    agP32(img, 68, 5)
+    agP64(img, 72, 0)
+    agP64(img, 80, 4194304)
+    agP64(img, 88, 4194304)
+    agP64(img, 96, seg1Size)
+    agP64(img, 104, seg1Size)
+    agP64(img, 112, 4096)
+    agP32(img, 120, 1)
+    agP32(img, 124, 6)
+    agP64(img, 128, seg2Off)
+    agP64(img, 136, globVa)
+    agP64(img, 144, globVa)
+    agP64(img, 152, 0)
+    var msz = (g.heapIdx + H_SLOT_BIN_BASE + H_SLOT_BIN_COUNT + nsymTot) * 8 + 4096
+    agP64(img, 160, msz)
+    agP64(img, 168, 4096)
+    imgCopy(img, hdrSize, g.code.b, 0, codeLen)
+    // rodata follows the code in the same RX segment, padded to 8.
+    imgCopy(img, hdrSize + roPad, g.ro.b, 0, roLen)
+    if dynMode:
+        var symNames = make_array(nsymTot, "")
+        var qi = 0
+        while qi < len(g.fnExt):
+            if g.fnExt[qi] > 0:
+                var oi = g.fnExt[qi] - 1
+                symNames[oi] = g.fnName[qi]
+            qi = qi + 1
+        if hasDyn != 0:
+            symNames[extCount] = "dlopen"
+            symNames[extCount + 1] = "dlsym"
+        var libList = agDynLibList(g)
+        var dstrOff = dynMeta[2]
+        var hashOff = dynMeta[3]
+        var symOff = dynMeta[4]
+        var relaOff = dynMeta[5]
+        var dynOff = dynMeta[6]
+        var interpRel = dynMeta[7]
+        var dstrLen = dynMeta[8]
+        var dstrBase = payloadBase + dstrOff
+        var dp = dstrBase + 1
+        var libOff = make_array(len(libList), 0)
+        qi = 0
+        while qi < len(libList):
+            libOff[qi] = dp - dstrBase
+            var ki = 0
+            while ki < len(libList[qi]):
+                img[dp] = libList[qi][ki]
+                dp = dp + 1
+                ki = ki + 1
+            img[dp] = 0
+            dp = dp + 1
+            qi = qi + 1
+        var symStrOff = make_array(nsymTot, 0)
+        qi = 0
+        while qi < nsymTot:
+            symStrOff[qi] = dp - dstrBase
+            var ks = 0
+            while ks < len(symNames[qi]):
+                img[dp] = symNames[qi][ks]
+                dp = dp + 1
+                ks = ks + 1
+            img[dp] = 0
+            dp = dp + 1
+            qi = qi + 1
+        // .dynsym: null then one undefined GLOBAL FUNC per extern.
+        var symBase = payloadBase + symOff
+        qi = 0
+        while qi < nsymTot:
+            var se = symBase + 24 * (qi + 1)
+            agP32(img, se, symStrOff[qi])
+            img[se + 4] = 18
+            qi = qi + 1
+        // SysV hash table (16 buckets), same shape as the x64 writer.
+        var hashBase = payloadBase + hashOff
+        var nsym = 1 + nsymTot
+        agP32(img, hashBase, 16)
+        agP32(img, hashBase + 4, nsym)
+        var buckets = make_array(16, 0)
+        var chains = make_array(nsym, 0)
+        qi = 0
+        while qi < nsymTot:
+            var hb = agElfHashStr(symNames[qi]) % 16
+            if buckets[hb] == 0:
+                buckets[hb] = qi + 1
+            else:
+                var hc = buckets[hb]
+                while chains[hc] != 0:
+                    hc = chains[hc]
+                chains[hc] = qi + 1
+            qi = qi + 1
+        qi = 0
+        while qi < 16:
+            agP32(img, hashBase + 8 + qi * 4, buckets[qi])
+            qi = qi + 1
+        qi = 0
+        while qi < nsym:
+            agP32(img, hashBase + 72 + qi * 4, chains[qi])
+            qi = qi + 1
+        // .rela.dyn: one R_AARCH64_GLOB_DAT (1025) per extern slot.
+        var relaBase = payloadBase + relaOff
+        qi = 0
+        while qi < nsymTot:
+            var re = relaBase + 24 * qi
+            var slotIdx = g.heapIdx + H_SLOT_BIN_BASE + H_SLOT_BIN_COUNT + qi
+            agP64(img, re, globVa + slotIdx * 8)
+            agP64(img, re + 8, (qi + 1) * 4294967296 + 1025)
+            qi = qi + 1
+        // .dynamic
+        var dynBase2 = payloadBase + dynOff
+        var de = dynBase2
+        qi = 0
+        while qi < len(libList):
+            agP64(img, de, 1)
+            agP64(img, de + 8, libOff[qi])
+            de = de + 16
+            qi = qi + 1
+        agP64(img, de, 4)
+        agP64(img, de + 8, 4194304 + hashBase)
+        de = de + 16
+        agP64(img, de, 5)
+        agP64(img, de + 8, 4194304 + dstrBase)
+        de = de + 16
+        agP64(img, de, 10)
+        agP64(img, de + 8, dstrLen)
+        de = de + 16
+        agP64(img, de, 6)
+        agP64(img, de + 8, 4194304 + symBase)
+        de = de + 16
+        agP64(img, de, 11)
+        agP64(img, de + 8, 24)
+        de = de + 16
+        agP64(img, de, 7)
+        agP64(img, de + 8, 4194304 + relaBase)
+        de = de + 16
+        agP64(img, de, 8)
+        agP64(img, de + 8, 24 * nsymTot)
+        de = de + 16
+        agP64(img, de, 9)
+        agP64(img, de + 8, 24)
+        de = de + 16
+        agP64(img, de, 24)
+        agP64(img, de + 8, 0)
+        de = de + 16
+        agP64(img, de, 1879048187)
+        agP64(img, de + 8, 1)
+        de = de + 16
+        agP64(img, de, 0)
+        agP64(img, de + 8, 0)
+        // Program header 3: PT_DYNAMIC.
+        var dynSize = 16 * (len(libList) + 11)
+        agP32(img, 176, 2)
+        agP32(img, 180, 4)
+        agP64(img, 184, dynBase2)
+        agP64(img, 192, 4194304 + dynBase2)
+        agP64(img, 200, 4194304 + dynBase2)
+        agP64(img, 208, dynSize)
+        agP64(img, 216, dynSize)
+        agP64(img, 224, 8)
+        // Program header 4: PT_INTERP.
+        var interpStr = agInterpPath(g.interp)
+        var interpBase = payloadBase + interpRel
+        var ip = 0
+        while ip < len(interpStr):
+            img[interpBase + ip] = interpStr[ip]
+            ip = ip + 1
+        agP32(img, 232, 3)
+        agP32(img, 236, 4)
+        agP64(img, 240, interpBase)
+        agP64(img, 248, 4194304 + interpBase)
+        agP64(img, 256, 4194304 + interpBase)
+        agP64(img, 264, len(interpStr) + 1)
+        agP64(img, 272, len(interpStr) + 1)
+        agP64(img, 280, 1)
+    write_bytes(out, img)
+
+// agDFEReach (ARM64 port of x64 cgDFEReach): marks AST nodes reachable
+// from the entry chunk. Declaration nodes are traversed by their nn link
+// only, and generic edges are never followed into a fnBody node (chunk
+// BLOCKs chain across bodies in parse order), so function bodies are
+// entered solely through call/@addr name resolution; a function whose
+// body stays unmarked is dead and never emitted. Extern functions point
+// fnBody at their declaration node so a call keeps them reachable, and
+// agProgram skips emitting a body for them.

@@ -1,0 +1,90 @@
+// Velocodex self-host: the diagnostic sink. Every stage reports into the same
+// Diag instance, so the first error wins and nobody invents a second format.
+
+struct Diag:
+    failed: Int
+    code: Str
+    msg: Str
+    line: Int
+    path: Str
+    starts: [Int]
+    paths: [Str]
+    next: Int
+    json: Int
+    quiet: Int
+
+dfn newDiag() -> Diag:
+    return Diag(0, "", "", 1, "", make_array(0, 0), make_array(0, ""), 1, 0, 0)
+
+// Every module owns a disjoint line range in one flat line space (the same idea
+// as the seed's srcSpan map), so a node needs only its line to name its file.
+dfn diagFile(d: Diag) -> Str:
+    var i = len(d.starts) - 1
+    while i >= 0:
+        if d.line >= d.starts[i]:
+            return d.paths[i]
+        i = i - 1
+    return d.path
+
+// Index of the file that owns a line in the flat line space. The parser records
+// every module's start line in load order, so starts is non-decreasing and
+// the owner is the rightmost entry <= line (empty modules share a start with
+// their successor; the later file wins, matching the old from-the-end scan).
+dfn diagFileIdxOf(d: Diag, line: Int) -> Int:
+    var lo = 0
+    var hi = len(d.starts)
+    while lo < hi:
+        var mid = lo + (hi - lo) / 2
+        if d.starts[mid] <= line:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo - 1
+
+dfn diagFileIdx(d: Diag, line: Int) -> Int:
+    var i = diagFileIdxOf(d, line)
+    if i < 0:
+        return 0
+    return i
+
+dfn diagLineAt(d: Diag, line: Int) -> Int:
+    var i = diagFileIdxOf(d, line)
+    if i < 0:
+        return line
+    return line - d.starts[i] + 1
+
+dfn diagLine(d: Diag) -> Int:
+    return diagLineAt(d, d.line)
+
+dfn diagHex(c: Int) -> Str:
+    var h = "0123456789abcdef"
+    return slice(h, c, c + 1)
+
+dfn diagJsonEsc(s: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c == 34:
+            out = out + "\\\""
+        elif c == 92:
+            out = out + "\\\\"
+        elif c == 10:
+            out = out + "\\n"
+        elif c == 13:
+            out = out + "\\r"
+        elif c == 9:
+            out = out + "\\t"
+        elif c < 32:
+            out = out + "\\u00" + diagHex(c / 16) + diagHex(c % 16)
+        else:
+            out = out + slice(s, i, i + 1)
+        i = i + 1
+    return out
+
+dfn die(d: Diag) -> Unit:
+    if d.json != 0:
+        println("{\"ok\":false,\"diags\":[{\"path\":\"" + diagJsonEsc(diagFile(d)) + "\",\"line\":" + str(diagLine(d)) + ",\"col\":0,\"code\":\"" + diagJsonEsc(d.code) + "\",\"msg\":\"" + diagJsonEsc(d.msg) + "\"}]}")
+        exit(1)
+    eprintln(diagFile(d) + ":" + str(diagLine(d)) + ": error[" + d.code + "]: " + d.msg)
+    exit(1)

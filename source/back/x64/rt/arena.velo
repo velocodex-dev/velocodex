@@ -1,0 +1,334 @@
+// Velocodex self-host: the bump arena behind every dynamically sized managed
+// value. .arena_alloc hands out a payload with the 24-byte header behind it:
+// rcx carries the payload bytes and rax returns the handle, so arrays and
+// strings share one allocator instead of encoding the bump pointer twice. The
+// arena lives in an uninitialised .bss section, so every RIP-relative access is
+// recorded in dtAt/dtSlot for the PE writer to patch once the RVA is known.
+
+import "../../common/runtime.velo"
+import "../bytes.velo"
+import "../cg/rodata.velo"
+import "../cg/state.velo"
+import "../isa.velo"
+import "../isa/arr.velo"
+import "../isa/str.velo"
+import "../../pe/layout.velo"
+
+// emitArenaRt emits the allocator and its trap when a call site asks for them,
+// then patches those sites. The trap is emitted as part of the allocator
+// because it is reached by a local jump, not by a recorded call.
+dfn emitArenaRt(g: Cg) -> Unit:
+    if len(g.fxAt) == 0:
+        return
+    var start = len(g.pAt)
+    var need = 0
+    var needEnsure = 0
+    var off = 0
+    var eoff = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 5:
+            need = 1
+        if g.fxK[i] == 30:
+            needEnsure = 1
+        i = i + 1
+    if need == 0 and needEnsure == 0:
+        return
+    if need != 0:
+        off = bcur(g.code)
+        emitArenaAlloc(g)
+        i = 0
+        while i < len(g.fxAt):
+            if g.fxK[i] == 5:
+                patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
+            i = i + 1
+    // The allocator's own grow path is a kind-30 site recorded while
+    // emitArenaAlloc runs, after the scan above, so PE builds that emit
+    // the allocator always emit .arena_ensure too.
+    if (needEnsure != 0 or need != 0) and g.elf == 0:
+        eoff = bcur(g.code)
+        emitArenaEnsurePE(g)
+        i = 0
+        while i < len(g.fxAt):
+            if g.fxK[i] == 30:
+                patch(g.code, g.fxAt[i], eoff - (g.fxAt[i] + 4))
+            i = i + 1
+    cgResolve(g, start)
+
+// .arena_alloc returns a fresh payload in rax. The request counts payload
+// bytes but not the header, which the caller fills in at -24, -16, and -8.
+// There is no frame here: the trap is a jump, so rsp is left untouched.
+// cgArenaMeta zeroes the refcount word at -24 in the default tier
+// (the word is part of the shared block header layout).
+dfn cgArenaMeta(g: Cg) -> Unit:
+    iMovQwordRaxNeg24Zero(g.code)
+
+// emitArenaAlloc dispatches on target: ELF bumps inside its load2 .bss
+// arena; PE bumps inside a VirtualAlloc reservation (emitArenaAllocPE).
+dfn emitArenaAlloc(g: Cg) -> Unit:
+    if g.elf != 0:
+        emitArenaAllocElf(g)
+        return
+    emitArenaAllocPE(g)
+
+// emitArenaAllocElf is the load2 bump: CAS against the cursor, limit at
+// ARENA_BASE + ARENA_LIMIT (the ELF writer reserves both). The payload
+// base comes from the ARENA_PTR cell (initialised at entry to the load2
+// arena, swapped per task to its mmap chunk by the scheduler), exactly
+// like PE: hardcoding globVa+ARENA_BASE here made every ELF task bump
+// the PROGRAM arena from its own reset cursor, so concurrent tasks'
+// allocations (spawn arg copies first) overwrote each other.
+dfn emitArenaAllocElf(g: Cg) -> Unit:
+    var retry = cgLab(g)
+    var fail = cgLabSet(g, 0)
+    // The bump is a CAS loop so concurrent worker threads can allocate
+    // without handing out the same block twice: load the cursor, check
+    // the limit against the would-be top, then publish the top only if
+    // the cursor still holds the loaded value, else retry. The checkpoint
+    // saves/restores are not part of this protocol and stay
+    // single-threaded by contract.
+    cgSet(g, retry)
+    push(g.dtAt, iRipLoadRdx(g.code))
+    push(g.dtSlot, ARENA_OFF)
+    iLeaR8RdxRcxBytes24(g.code)
+    // The limit lives in a cell (initialised at entry, swapped by the
+    // task scheduler) so one allocator serves the program arena and
+    // every per-task arena (ADR-017 Fase B).
+    push(g.dtAt, iRipLoadR9(g.code))
+    push(g.dtSlot, ARENA_LIM_OFF)
+    iCmpR8R9(g.code)
+    cgPatch(g, iJae(g.code), fail)
+    iMovRaxRdx(g.code)
+    push(g.dtAt, iLockCmpxchgR8Rip(g.code))
+    push(g.dtSlot, ARENA_OFF)
+    cgPatch(g, iJne(g.code), retry)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, ARENA_PTR_OFF)
+    iAddRaxRdx(g.code)
+    iAddRax24(g.code)
+    iRet(g.code)
+    cgSet(g, fail)
+    emitArenaFail(g)
+
+// emitArenaAllocPE is the Windows allocator: the same CAS bump, but the
+// arena lives in a VirtualAlloc reservation (ARENA_VIRT_SIZE) whose pages
+// commit 64 KiB at a time as the bump grows, so the image needs no giant
+// .bss section (see layout.velo BSS_SIZE). The fast path is the ELF bump
+// plus one committed-limit compare; on a miss (rare: first allocation and
+// each 64 KiB crossing) the allocator calls .arena_ensure (fixup kind 30,
+// emitArenaEnsurePE below) to commit up to the would-be top, then retries
+// the bump. Checkpoint compaction calls the same helper before copying
+// to base + cursor, because that copy does not go through the bump (see
+// cgArenaEnsureTo in cg/stmt.velo). The request size rides the stack
+// across the ensure call (rcx is a VirtualAlloc argument register inside
+// it), which also realigns rsp for the calls inside it. VirtualAlloc is
+// resolved through
+// LoadLibraryA/GetProcAddress and cached in ARENA_VAPTR_OFF: the fixed
+// .idata import table has no free slot, and growing is too rare to pay
+// the lookup per commit. A thread that loses the CAS race while another
+// commits simply re-reads the (now larger) committed limit on retry; a
+// thread whose new top still exceeds it commits the next chunk itself.
+dfn emitArenaAllocPE(g: Cg) -> Unit:
+    var retry = cgLab(g)
+    var docas = cgLab(g)
+    var fail = cgLabSet(g, 0)
+    cgSet(g, retry)
+    push(g.dtAt, iRipLoadRdx(g.code))
+    push(g.dtSlot, ARENA_OFF)
+    iLeaR8RdxRcxBytes24(g.code)
+    push(g.dtAt, iRipLoadR9(g.code))
+    push(g.dtSlot, ARENA_LIM_OFF)
+    iCmpR8R9(g.code)
+    cgPatch(g, iJae(g.code), fail)
+    push(g.dtAt, iRipLoadR9(g.code))
+    push(g.dtSlot, ARENA_COMMIT_OFF)
+    iCmpR8R9(g.code)
+    cgPatch(g, iJbe(g.code), docas)
+    // Grow: commit pages up to the would-be top via .arena_ensure
+    // (fixup kind 30), then retry the bump. The request size rides the
+    // stack across the call; r8 already holds the new top.
+    iPushRcx(g.code)
+    cgFix(g, 30)
+    iPopRcx(g.code)
+    cgPatch(g, iJmp(g.code), retry)
+    cgSet(g, docas)
+    iMovRaxRdx(g.code)
+    push(g.dtAt, iLockCmpxchgR8Rip(g.code))
+    push(g.dtSlot, ARENA_OFF)
+    cgPatch(g, iJne(g.code), retry)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, ARENA_PTR_OFF)
+    iAddRaxRdx(g.code)
+    iAddRax24(g.code)
+    iRet(g.code)
+    cgSet(g, fail)
+    emitArenaFail(g)
+
+// emitArenaEnsurePE is .arena_ensure (fixup kind 30): commit arena pages
+// until at least r8 bytes from the base are committed. Input r8 = needed
+// top. Clobbers rax, rcx, rdx, r8, r9, r11; preserves rbx (saved on the
+// slow path) and every other register, so callers only save the clobbered
+// set they hold live (compaction saves rcx/rdx/r10 around the call). Two
+// callers: the allocator fast path above, and checkpoint compaction
+// (cgArenaEnsureTo in cg/stmt.velo), whose copies target base + cursor
+// directly and can step past the committed frontier that the CAS bump
+// alone maintains. The commit target is the 64 KiB aligned need plus one
+// spare chunk, so a copy landing exactly on the frontier still fits. The
+// grow serialises on a spinlock: reserve the arena once (VirtualAlloc
+// resolved through LoadLibraryA/GetProcAddress and cached, the fixed
+// .idata table has no free slot), then commit up to the target.
+dfn emitArenaEnsurePE(g: Cg) -> Unit:
+    var spin = cgLab(g)
+    var acq = cgLab(g)
+    var haveptr = cgLab(g)
+    var unlock = cgLab(g)
+    var done = cgLab(g)
+    var fail = cgLabSet(g, 0)
+    push(g.dtAt, iRipLoadR9(g.code))
+    push(g.dtSlot, ARENA_COMMIT_OFF)
+    iCmpR8R9(g.code)
+    cgPatch(g, iJbe(g.code), done)
+    // The grow target rides in rbx: callee-saved, so the
+    // resolve/reserve/commit calls below cannot clobber it. (r8 is
+    // overwritten by the VirtualAlloc argument setup, and r10 by the
+    // commit call itself; storing either made the committed frontier
+    // read back as garbage and the retry/grow loop never converged.)
+    // The caller's rbx is saved: a generated caller may hold a live
+    // value there across the call. The one push also realigns rsp for
+    // the calls below (entered at 8 mod 16, after the push aligned).
+    iPushRbx(g.code)
+    iMovRegReg(g.code, 3, 8)
+    iAddRegImm(g.code, 3, 65535)
+    iAndRegImm(g.code, 3, 0 - 65536)
+    iAddRegImm(g.code, 3, 65536)
+    iXorEaxEax(g.code)
+    iMovR11One(g.code)
+    cgSet(g, spin)
+    push(g.dtAt, iLockCmpxchgR11Rip(g.code))
+    push(g.dtSlot, ARENA_LOCK_OFF)
+    cgPatch(g, iJe(g.code), acq)
+    iPause(g.code)
+    iXorEaxEax(g.code)
+    cgPatch(g, iJmp(g.code), spin)
+    cgSet(g, acq)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, ARENA_PTR_OFF)
+    cgTestJnz(g, haveptr)
+    iSubRsp(g.code, 32)
+    var libOff = cgLit(g, "kernel32.dll")
+    bseq3(g.code, 72, 141, 13)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, libOff)
+    bdword(g.code, 0)
+    cgCallIat(g, IAT_LOADLIB)
+    iMovRcxRax(g.code)
+    var vaOff = cgLit(g, "VirtualAlloc")
+    bseq3(g.code, 72, 141, 21)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, vaOff)
+    bdword(g.code, 0)
+    cgCallIat(g, IAT_GETPROC)
+    push(g.dtAt, iRipStoreRax(g.code))
+    push(g.dtSlot, ARENA_VAPTR_OFF)
+    iXorEcxEcx(g.code)
+    iMovRegImm64(g.code, 2, ARENA_VIRT_SIZE)
+    iMovRegImm64(g.code, 8, 8192)
+    iMovRegImm64(g.code, 9, 4)
+    iCallRax(g.code)
+    iAddRsp(g.code, 32)
+    cgTestJz(g, fail)
+    push(g.dtAt, iRipStoreRax(g.code))
+    push(g.dtSlot, ARENA_PTR_OFF)
+    cgSet(g, haveptr)
+    push(g.dtAt, iRipLoadR9(g.code))
+    push(g.dtSlot, ARENA_COMMIT_OFF)
+    iCmpRegReg(g.code, 3, 9)
+    cgPatch(g, iJbe(g.code), unlock)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, ARENA_PTR_OFF)
+    iMovRegReg(g.code, 1, 0)
+    push(g.dtAt, iRipLoadRdx(g.code))
+    push(g.dtSlot, ARENA_COMMIT_OFF)
+    iAddRegReg(g.code, 1, 2)
+    iMovRegReg(g.code, 0, 3)
+    iSubRegReg(g.code, 0, 2)
+    iMovRegReg(g.code, 2, 0)
+    iMovRegImm64(g.code, 8, 4096)
+    iMovRegImm64(g.code, 9, 4)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, ARENA_VAPTR_OFF)
+    iSubRsp(g.code, 32)
+    iCallRax(g.code)
+    iAddRsp(g.code, 32)
+    cgTestJz(g, fail)
+    push(g.dtAt, iRipStoreRbx(g.code))
+    push(g.dtSlot, ARENA_COMMIT_OFF)
+    cgSet(g, unlock)
+    iXorEdxEdx(g.code)
+    push(g.dtAt, iRipStoreRdx(g.code))
+    push(g.dtSlot, ARENA_LOCK_OFF)
+    iPopRbx(g.code)
+    cgSet(g, done)
+    iRet(g.code)
+    cgSet(g, fail)
+    emitArenaFail(g)
+
+// .arena_fail reports an exhausted arena on stderr and exits with 70, the
+// status the seed runtime uses for a failed allocation.
+dfn emitArenaFail(g: Cg) -> Unit:
+    emitPanicMsg(g, RT_PANIC_ARENA)
+
+// emitPanicMsg panics with one static message through .panic_rt (fixup
+// kind 60, back/x64/rt/task.velo): inside a task the helper stores the
+// message in the task handle, converts the task to panicked and switches
+// away, so task_join re-raises it in the joiner (ADR-017); anywhere else
+// it writes the message to stderr and exits 70 exactly as the old inline
+// sequence did. The frame below only aligns rsp for the call: emitPanicMsg
+// is reached from leaf helpers (pop) as well as framed ones, and the
+// helper realigns again on entry, so caller alignment never matters.
+dfn emitPanicMsg(g: Cg, msg: Str) -> Unit:
+    var off = cgLit(g, msg)
+    var n = len(msg)
+    iPushRbp(g.code)
+    iMovRbpRsp(g.code)
+    iAndRspNeg16(g.code)
+    iSubRsp(g.code, 32)
+    bseq3(g.code, 72, 141, 13)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, off)
+    bdword(g.code, 0)
+    iMovEdxImm(g.code, n)
+    bseq3(g.code, 69, 49, 192)
+    bseq3(g.code, 69, 49, 201)
+    bseq3(g.code, 69, 49, 210)
+    bseq3(g.code, 69, 49, 219)
+    cgFix(g, 60)
+    iAddRsp(g.code, 32)
+    cgLeaveFrame(g)
+    return
+
+// emitPanicMsgHard is the pre-kind-60 inline sequence: write one static
+// message to stderr and terminate with exit 70, unconditionally. Reserved
+// for scheduler-internal fatals (task deadlock) where converting the
+// current task would just re-enter the scheduler that just failed.
+dfn emitPanicMsgHard(g: Cg, msg: Str) -> Unit:
+    var off = cgLit(g, msg)
+    var n = len(msg)
+    iPushRbp(g.code)
+    iMovRbpRsp(g.code)
+    iAndRspNeg16(g.code)
+    iSubRsp(g.code, 112)
+    iMovRcx(g.code, 0 - 12)
+    cgCallIat(g, IAT_GETSTD)
+    iMovRcxRax(g.code)
+    bseq3(g.code, 72, 141, 21)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, off)
+    bdword(g.code, 0)
+    iMovR8d(g.code, n)
+    iLeaR9Rbp(g.code, 0 - 40)
+    iRsp32Zero(g.code)
+    cgCallIat(g, IAT_WRITE)
+    iMovRcx(g.code, 70)
+    cgCallIat(g, IAT_EXIT)
+    cgLeaveFrame(g)

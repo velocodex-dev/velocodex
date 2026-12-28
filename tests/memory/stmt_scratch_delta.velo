@@ -1,0 +1,15 @@
+// Statement scratch: if a discarded expression statement reclaimed its own
+// allocation, q would land where the discarded literal was (one block after
+// p). Without statement scratch q is three blocks after p after the second
+// discard, keeping the target block sizes (x64 56, ARM64 24) distinguishable.
+let p = [1]
+discard [2]
+discard [3]
+let q = [4]
+[unlock-memory-partial]:
+    let d = @pbits(@addr(q)) - @pbits(@addr(p))
+    println("delta " + str(d))
+    if d <= 56:
+        println("stmt-scratch yes")
+    else:
+        println("stmt-scratch no")

@@ -1,0 +1,12 @@
+var p = @alloc(16)
+[unlock-memory-partial]:
+    @store_i8(p, 255)
+    println(@load_i8(p))
+    @store_u16(p, 65535)
+    println(@load_u16(p))
+    @store_i16(p, 65535)
+    println(@load_i16(p))
+    @store_i32(p, 4294967295)
+    println(@load_i32(p))
+    @store_i8(p, 128)
+    println(@load_i8(p))

@@ -1,0 +1,6 @@
+enum Color:
+    Red
+
+let c = Color.Red
+if c == 0:
+    println(1)

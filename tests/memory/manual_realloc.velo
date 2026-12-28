@@ -1,0 +1,10 @@
+// unlock-memory
+// realloc keeps the old payload (min(old, new) bytes) for grow and shrink.
+var p = @alloc(8)
+[unlock-memory-partial]:
+    @store_u64(p, 111)
+    var q = @realloc(p, 64)
+    println("grow " + str(@load_u64(q)))
+    @store_u64(q, 222)
+    var r = @realloc(q, 8)
+    println("shrink " + str(@load_u64(r)))

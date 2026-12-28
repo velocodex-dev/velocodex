@@ -1,0 +1,3 @@
+println("lambda: λ")
+println("smile: 😀")
+println("bytes: " + str(len("λ")))

@@ -1,0 +1,14 @@
+dfn inner(s: Str) -> Bool:
+    return file_exists(s)
+
+dfn pick(a: Int, b: Bool, c: Int, d: Int) -> Bool:
+    return b
+
+dfn len2(b: Bool) -> Int:
+    if b:
+        return 2
+    return 0
+
+println(pick(1, inner("std/str.velo"), 3, 4))
+println(1 + len2(inner("std/str.velo")))
+println("end")

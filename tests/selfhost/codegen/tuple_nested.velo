@@ -1,0 +1,5 @@
+let t = ((1, 2), (3, 4))
+println((t.0).1)
+let (a, b) = t
+println(a.0)
+println(b.1)

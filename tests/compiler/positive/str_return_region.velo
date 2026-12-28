@@ -1,0 +1,21 @@
+dfn repeat(n: Int) -> Str:
+    let acc = ""
+    let i = 0
+    while i < n:
+        acc = acc + "ab"
+        i = i + 1
+    return acc
+
+dfn label(i: Int) -> Str:
+    return f"item-{i}-{i * 2}"
+
+let out = make_array(0, "")
+let k = 0
+while k < 200:
+    push(out, repeat(100))
+    k = k + 1
+println(len(out))
+println(len(out[0]))
+println(out[199] == repeat(100))
+println(label(7))
+println(label(7) == "item-7-14")

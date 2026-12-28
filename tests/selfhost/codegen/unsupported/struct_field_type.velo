@@ -1,0 +1,6 @@
+// Field values are type-checked against the declaration.
+
+struct P:
+    x: Int
+
+let p = P("no")

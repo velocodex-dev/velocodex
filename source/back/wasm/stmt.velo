@@ -1,0 +1,766 @@
+// Velocodex self-host: wasm32 statement and control-flow codegen.
+import "state.velo"
+import "bytes.velo"
+import "isa.velo"
+import "expr.velo"
+import "agg.velo"
+import "../../front/ast/tags.velo"
+import "../../front/tokens.velo"
+import "../common/reclaim.velo"
+import "../common/panloc.velo"
+
+dfn wgCallArgs(g: WG, head: Int, argv: [Int]) -> Unit:
+    var a = head
+    while a != 0:
+        push(argv, a)
+        a = g.ast.nn[a - 1]
+
+dfn wgI32(g: WG, v: Int) -> Unit:
+    append(g.code, i32const(v))
+
+dfn wgI64(g: WG, v: Int) -> Unit:
+    append(g.code, i64const(v))
+
+dfn wgLGet(g: WG, slot: Int) -> Unit:
+    push(g.code, 32)
+    uleb(slot, g.code)
+
+dfn wgLSet(g: WG, slot: Int) -> Unit:
+    push(g.code, 33)
+    uleb(slot, g.code)
+
+dfn wgStore32(g: WG, off: Int) -> Unit:
+    push(g.code, 54)
+    uleb(2, g.code)
+    uleb(off, g.code)
+
+dfn wgStore8(g: WG, off: Int) -> Unit:
+    push(g.code, 58)
+    uleb(0, g.code)
+    uleb(off, g.code)
+
+// wgIovec stores one {ptr,len} pair at addr (scratch below the data segment).
+dfn wgIovec(g: WG, addr: Int, ptr: Int, ln: Int) -> Unit:
+    wgI32(g, addr)
+    wgI32(g, ptr)
+    wgStore32(g, 0)
+    wgI32(g, addr + 4)
+    wgI32(g, ln)
+    wgStore32(g, 0)
+
+dfn wgIovecDyn(g: WG, addr: Int, ptrSlot: Int, lenSlot: Int, baseLen: Int) -> Unit:
+    wgI32(g, addr)
+    wgLGet(g, ptrSlot)
+    push(g.code, 167)
+    wgStore32(g, 0)
+    wgI32(g, addr + 4)
+    wgI64(g, baseLen)
+    wgLGet(g, lenSlot)
+    push(g.code, 125)
+    push(g.code, 167)
+    wgStore32(g, 0)
+
+dfn wgFdWriteFd(g: WG, fd: Int, count: Int) -> Unit:
+    wgI32(g, fd)
+    wgI32(g, 512)
+    wgI32(g, count)
+    wgI32(g, 528)
+    wgCallImp(g, 0)
+    push(g.code, 26)
+
+dfn wgFdWrite(g: WG, count: Int) -> Unit:
+    wgFdWriteFd(g, 1, count)
+
+// wgPanicSuffix is the location tail baked into a panic site: wasm
+// has no frame chain to walk, so the site itself carries file:line.
+dfn wgPanicSuffix(g: WG, line: Int) -> Str:
+    if line <= 0:
+        return "\n"
+    return "\n at " + diagLocStr(g.diag, line) + "\n"
+
+dfn wgPanicStr(g: WG, e: Int, line: Int) -> Unit:
+    var sp = wgTmp(g)
+    var pre = wgLit(g, "panic: ")
+    var sfx = wgPanicSuffix(g, line)
+    var nl = wgLit(g, sfx)
+    wgExpr(g, e)
+    wgLSet(g, sp)
+    wgIovec(g, 512, pre, 7)
+    wgI32(g, 520)
+    wgLGet(g, sp)
+    append(g.code, i64const(4))
+    push(g.code, 124)
+    push(g.code, 167)
+    wgStore32(g, 0)
+    wgI32(g, 524)
+    wgLGet(g, sp)
+    push(g.code, 167)
+    push(g.code, 40)
+    uleb(2, g.code)
+    uleb(0, g.code)
+    wgStore32(g, 0)
+    wgIovec(g, 528, nl, len(sfx))
+    wgI32(g, 2)
+    wgI32(g, 512)
+    wgI32(g, 3)
+    wgI32(g, 540)
+    wgCallImp(g, 0)
+    push(g.code, 26)
+    wgI32(g, 70)
+    wgCallImp(g, 1)
+    push(g.code, 0)
+dfn wgPanicLit(g: WG, text: Str, line: Int) -> Unit:
+    var pre = wgLit(g, "panic: ")
+    var msg = wgLit(g, text)
+    var sfx = wgPanicSuffix(g, line)
+    var nl = wgLit(g, sfx)
+    wgIovec(g, 512, pre, 7)
+    wgIovec(g, 520, msg, len(text))
+    wgIovec(g, 528, nl, len(sfx))
+    wgFdWriteFd(g, 2, 3)
+    wgI32(g, 70)
+    wgCallImp(g, 1)
+    push(g.code, 0)     // unreachable
+
+dfn wgPrintStrSlot(g: WG, sp: Int, newline: Int, nlOff: Int) -> Unit:
+    wgI32(g, 512)
+    wgLGet(g, sp)
+    append(g.code, i64const(4))
+    push(g.code, 124)
+    push(g.code, 167)
+    wgStore32(g, 0)
+    wgI32(g, 516)
+    wgLGet(g, sp)
+    push(g.code, 167)
+    push(g.code, 40)
+    uleb(2, g.code)
+    uleb(0, g.code)
+    wgStore32(g, 0)
+    wgFdWrite(g, 1)
+    if newline != 0:
+        var nlSp = wgTmp(g)
+        wrI64(g, wrStrLit(g, "\n"))
+        wrLSet(g, nlSp)
+        wgPrintStrSlot(g, nlSp, 0, 0)
+dfn wgPrintIntSlot(g: WG, valSlot: Int, newline: Int) -> Unit:
+    var val = wgTmp(g)
+    var neg = wgTmp(g)
+    var pos = wgTmp(g)
+    var q = wgTmp(g)
+    var rem = wgTmp(g)
+    var nlOff = wgLit(g, "\n")
+    wrLGet(g, valSlot)
+    wgLSet(g, val)    // neg = val < 0
+    wgLGet(g, val)
+    wgI64(g, 0)
+    push(g.code, 83)      // i64.lt_s
+    push(g.code, 173)     // i64.extend_i32_u
+    wgLSet(g, neg)
+    // if neg: val = 0 - val
+    wgLGet(g, neg)
+    wgI64(g, 0)
+    push(g.code, 82)      // i64.ne
+    push(g.code, 4)
+    push(g.code, 64)
+    wgI64(g, 0)
+    wgLGet(g, val)
+    push(g.code, 125)     // i64.sub
+    wgLSet(g, val)
+    push(g.code, 11)
+    // pos = 832
+    wgI64(g, 832)
+    wgLSet(g, pos)
+    // loop: divide by 10, store digit backwards, until val==0
+    push(g.code, 3)
+    push(g.code, 64)
+    wgLGet(g, val)
+    wgI64(g, 10)
+    push(g.code, 128)     // i64.div_u
+    wgLSet(g, q)
+    wgLGet(g, val)
+    wgI64(g, 10)
+    push(g.code, 130)     // i64.rem_u
+    wgLSet(g, rem)
+    wgLGet(g, pos)
+    wgI64(g, 1)
+    push(g.code, 125)
+    wgLSet(g, pos)
+    wgLGet(g, pos)
+    push(g.code, 167)     // i32.wrap_i64
+    wgLGet(g, rem)
+    wgI64(g, 48)
+    push(g.code, 124)     // i64.add
+    push(g.code, 167)
+    wgStore8(g, 0)
+    wgLGet(g, q)
+    wgLSet(g, val)
+    wgLGet(g, val)
+    wgI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 13)
+    uleb(0, g.code)
+    push(g.code, 11)
+    // if neg: pos -= 1; store '-'
+    wgLGet(g, neg)
+    wgI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    wgLGet(g, pos)
+    wgI64(g, 1)
+    push(g.code, 125)
+    wgLSet(g, pos)
+    wgLGet(g, pos)
+    push(g.code, 167)
+    wgI32(g, 45)
+    wgStore8(g, 0)
+    push(g.code, 11)
+    wgIovecDyn(g, 512, pos, pos, 832)
+    wgFdWrite(g, 1)
+    if newline != 0:
+        var nlSp = wgTmp(g)
+        wrI64(g, wrStrLit(g, "\n"))
+        wrLSet(g, nlSp)
+        wgPrintStrSlot(g, nlSp, 0, 0)
+
+
+dfn wgPrint(g: WG, id: Int, newline: Int) -> Unit:
+    var argv: [Int] = make_array(0, 0)
+    wgCallArgs(g, g.ast.nc[id - 1], argv)
+    if len(argv) < 1:
+        wgErr(g, "wasm: print needs one argument", g.ast.nl[id - 1])
+        return
+    var e = argv[0]
+    var nlOff = wgLit(g, "\n")
+    var ety = wgTypeOf(g, e)
+    if ety == "Bool":
+        var bval = wgTmp(g)
+        wgExpr(g, e)
+        wgLSet(g, bval)
+        var tfOff = wgLit(g, "true")
+        var ffOff = wgLit(g, "false")
+        wgLGet(g, bval)
+        append(g.code, i64const(0))
+        push(g.code, 82)
+        push(g.code, 4)
+        push(g.code, 64)
+        wgIovec(g, 512, tfOff, 4)
+        push(g.code, 5)
+        wgIovec(g, 512, ffOff, 5)
+        push(g.code, 11)
+        wgFdWrite(g, 1)
+        if newline != 0:
+            var nlSp2 = wgTmp(g)
+            wrI64(g, wrStrLit(g, "\n"))
+            wrLSet(g, nlSp2)
+            wgPrintStrSlot(g, nlSp2, 0, 0)
+        return
+    if ety == "Str":
+        var sp = wgTmp(g)
+        wgExpr(g, e)
+        wgLSet(g, sp)
+        wgPrintStrSlot(g, sp, newline, nlOff)
+        return
+    if ety == "Float":
+        var fp = wgTmp(g)
+        wrFloatToStr(g, e)
+        wgLSet(g, fp)
+        wgPrintStrSlot(g, fp, newline, nlOff)
+        return
+    var val = wgTmp(g)
+    if wgEnFind(g, ety) >= 0:
+        var ep = wgTmp(g)
+        wgExpr(g, e)
+        wgLSet(g, ep)
+        wrLGet(g, ep)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wgLSet(g, val)
+    else:
+        wgExpr(g, e)
+        wgLSet(g, val)
+    var pfi = wgFnFind(g, "#rt_printint")
+    if pfi >= 0:
+        wgLGet(g, val)
+        wgI64(g, newline)
+        wgCallDef(g, pfi)
+        push(g.code, 26)
+    else:
+        wgPrintIntSlot(g, val, newline)
+// wgAccShape returns the right operand when assignment id has the
+// string accumulation shape `name = name + rhs`, else 0 (mirrors
+// x64/ARM64 cgAccShape/agAccShape).
+dfn wgAccShape(g: WG, id: Int, name: Str) -> Int:
+    var rhs = g.ast.nb[id - 1]
+    if rhs == 0 or g.ast.ntag[rhs - 1] != N_BIN or g.ast.nd[rhs - 1] != T_PLUS:
+        return 0
+    var bl = g.ast.nb[rhs - 1]
+    if bl == 0 or g.ast.ntag[bl - 1] != N_ID or g.ast.nx[bl - 1] != name:
+        return 0
+    return g.ast.nc[rhs - 1]
+
+// wgAccEligible runs (and caches) the accumulator uniqueness proof from
+// back/common/reclaim.velo, exactly as the native backends do: a global
+// is scanned at top level and in every function that does not shadow it
+// with a parameter, an entry local at top level only, and a function
+// local in its own function. The rcAcc walkers read only ast/fnBody/
+// fnPar from the context, so the remaining fields are empty tables.
+// Wasm has no threaded programs (task/thread intrinsics panic), so
+// there is no threaded gate. state[0] counts declarations of the name;
+// the verdict requires exactly one.
+dfn wgAccEligible(g: WG, name: Str, isGlobal: Int) -> Bool:
+    var key = ""
+    if isGlobal != 0:
+        key = "glob:" + name
+    else:
+        if g.curFn < 0:
+            key = "top:" + name
+        else:
+            key = str(g.curFn) + ":" + name
+    var i = 0
+    while i < len(g.accKey):
+        if g.accKey[i] == key:
+            return g.accVal[i] != 0
+        i = i + 1
+    var empty: [Int] = make_array(0, 0)
+    var emptyS: [Str] = make_array(0, "")
+    var cx = ReclaimCtx(g.ast, 2, 0, g.locName, g.locType, g.glName, g.glType, g.fnName, g.fnRet, empty, empty, g.fnNpar, g.fnBody, g.fnPar, emptyS, empty, empty, empty, g.glHashHead, g.glHashNext, empty, empty, empty, newStructs(), newEnums())
+    var state = make_array(2, 0)
+    state[1] = 1
+    var ok = false
+    if isGlobal != 0:
+        ok = rcAccScanTop(cx, name, 1, state)
+        state[1] = 0
+        var j = 0
+        while ok and j < len(g.fnName):
+            if g.fnBody[j] != 0:
+                var shadowed = false
+                var pr = g.fnPar[j]
+                while pr != 0:
+                    if g.ast.nx[pr - 1] == name:
+                        shadowed = true
+                    pr = g.ast.nn[pr - 1]
+                if not shadowed:
+                    ok = rcAccScanFn(cx, j, name, 1, state)
+            j = j + 1
+    else:
+        if g.curFn < 0:
+            ok = rcAccScanTop(cx, name, 0, state)
+        else:
+            ok = rcAccScanFn(cx, g.curFn, name, 0, state)
+    var verdict = 0
+    if ok and state[0] == 1:
+        verdict = 1
+    push(g.accKey, key)
+    push(g.accVal, verdict)
+    return verdict != 0
+
+dfn wgStmt(g: WG, id: Int) -> Unit:
+    var t = g.ast.ntag[id - 1]
+    if t == N_LET or t == N_VAR:
+        if t == N_LET and g.ast.na[id - 1] == 1:
+            wrTupleSplit(g, id)
+            return
+        var nm = g.ast.nx[id - 1]
+        var lty = g.ast.nt[id - 1]
+        if len(lty) == 0:
+            lty = wgTypeOf(g, g.ast.nb[id - 1])
+        // Evaluate the initializer before declaring the name, so
+        // `let g = g + 1` reads the outer local/global g (x64 semantics),
+        // not the uninitialised new slot.
+        var lv = wgTmp(g)
+        wgExpr(g, g.ast.nb[id - 1])
+        if g.ast.ntag[g.ast.nb[id - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[id - 1] - 1] != nm:
+            wrAccClearTransfer(g, g.ast.nb[id - 1], lty)
+        wgLSet(g, lv)
+        var l2 = wgDeclareTy(g, nm, lty)
+        wgLGet(g, lv)
+        wgLSet(g, l2)
+        return
+    if t == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        if g.ast.ntag[tgt - 1] == N_INDEX:
+            wrArraySet(g, id)
+            return
+        if g.ast.ntag[tgt - 1] == N_FIELD:
+            wrFieldWrite(g, id)
+            return
+        if g.ast.ntag[tgt - 1] != N_ID:
+            wgErr(g, "wasm: only local/array/field assignment", g.ast.nl[id - 1])
+            return
+        var tnm = g.ast.nx[tgt - 1]
+        if wgFind(g, tnm) < 0 and wgGlobFind(g, tnm) < 0 and wrShadowAny(g, tnm) < 0:
+            wgErr(g, "wasm: unknown local " + tnm, g.ast.nl[id - 1])
+            return
+        // String accumulator fast path: name = name + rhs with a
+        // uniqueness-proven Str variable appends in place through
+        // #rt_append instead of copying through #rt_concat every time.
+        // The current value is parked before rhs evaluates, preserving
+        // the generic cat's left-then-right order even if rhs reads or
+        // a call rewrites the variable. A shadow-cell variable (@addr
+        // taken) never takes the fast path: the proof does not model
+        // the cell, so it stays on the copying path.
+        var accGlob = 0
+        if wgFind(g, tnm) < 0:
+            accGlob = 1
+        if wgTypeOf(g, tgt) == "Str" and wrShadowAny(g, tnm) < 0:
+            var accRight = wgAccShape(g, id, tnm)
+            if accRight != 0 and wgAccEligible(g, tnm, accGlob):
+                var cur = wgTmp(g)
+                var rv2 = wgTmp(g)
+                wrVarRead(g, tnm)
+                wrLSet(g, cur)
+                wgExpr(g, accRight)
+                wrLSet(g, rv2)
+                var afi = wgFnFind(g, "#rt_append")
+                if afi >= 0:
+                    wrLGet(g, cur)
+                    wrLGet(g, rv2)
+                    wgCallDef(g, afi)
+                else:
+                    wrStrAppendSlots(g, cur, rv2)
+                var av2 = wgTmp(g)
+                wrLSet(g, av2)
+                wrVarWriteSlot(g, tnm, av2)
+                return
+        var av = wgTmp(g)
+        wgExpr(g, g.ast.nb[id - 1])
+        if g.ast.ntag[g.ast.nb[id - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[id - 1] - 1] != tnm:
+            wrAccClearTransfer(g, g.ast.nb[id - 1], wgTypeOf(g, g.ast.nb[id - 1]))
+        wgLSet(g, av)
+        wrVarWriteSlot(g, tnm, av)
+        return
+    if t == N_RETURN:
+        if g.curFn < 0:
+            var re0 = g.ast.na[id - 1]
+            if re0 != 0:
+                wgExpr(g, re0)
+                push(g.code, 26)
+            push(g.code, 15)   // return (entry is ()->())
+            return
+        var re = g.ast.na[id - 1]
+        // Self tail call: return <self>(args) reassigns the parameter
+        // slots and branches to the body loop head (see wgCompileUser),
+        // mirroring the native cgTailCall. The guard charge is neither
+        // refunded nor re-charged: the frame is replaced, not nested.
+        // A parameter or local shadowing the function name, a closure
+        // (no self name), or an arity mismatch falls through to the
+        // ordinary call path.
+        if re != 0 and g.fnLam[g.curFn] == 0 and g.ast.ntag[re - 1] == N_CALL:
+            var tcallee = g.ast.na[re - 1]
+            if g.ast.ntag[tcallee - 1] == N_ID and g.ast.nx[tcallee - 1] == g.fnName[g.curFn] and wgFind(g, g.ast.nx[tcallee - 1]) < 0:
+                var targv: [Int] = make_array(0, 0)
+                wgCallArgs(g, g.ast.nc[re - 1], targv)
+                if len(targv) == g.fnNpar[g.curFn]:
+                    var tslts: [Int] = make_array(0, 0)
+                    var ti = 0
+                    while ti < len(targv):
+                        var tv = wgTmp(g)
+                        wgExpr(g, targv[ti])
+                        wrAccClearTransfer(g, targv[ti], wgTypeOf(g, targv[ti]))
+                        wgLSet(g, tv)
+                        push(tslts, tv)
+                        ti = ti + 1
+                    var tj = 0
+                    while tj < len(tslts):
+                        wgLGet(g, tslts[tj])
+                        wgLSet(g, tj)
+                        tj = tj + 1
+                    push(g.code, 12)
+                    uleb(g.ctl - 2, g.code)
+                    return
+        var rv = wgTmp(g)
+        if re != 0:
+            wgExpr(g, re)
+            if g.curRetTy == "Str":
+                wrAccClearTransfer(g, re, g.curRetTy)
+        else:
+            append(g.code, i64const(0))
+        wgLSet(g, rv)
+        var rout = rv
+        if g.fnRestore != 0 and g.fnCp >= 0:
+            wrCursorRestore(g, g.fnCp)
+        elif g.fnManaged != 0 and g.fnCp >= 0:
+            wrI32(g, 16)
+            wrLGet(g, g.fnCp)
+            wrWrap(g)
+            wrStore32(g, 0)
+            rout = wgTmp(g)
+            wrCompactVal(g, g.curRetTy, rv, rout)
+        wrStackLeave(g)
+        wgLGet(g, rout)
+        push(g.code, 15)       // return (user functions return i64)
+        return
+    if t == N_BREAK:
+        if len(g.loopBr) == 0:
+            wgErr(g, "wasm: break outside loop", g.ast.nl[id - 1])
+            return
+        if len(g.loopCp) > 0:
+            var rb0 = g.loopReg[len(g.loopReg) - 1]
+            var rj0 = len(g.regCp) - 1
+            while rj0 >= rb0:
+                wrCursorRestore(g, g.regCp[rj0])
+                rj0 = rj0 - 1
+            if g.loopCp[len(g.loopCp) - 1] >= 0:
+                wrCursorRestore(g, g.loopCp[len(g.loopCp) - 1])
+        var bd = g.ctl - g.loopBr[len(g.loopBr) - 1] - 1
+        if bd < 0:
+            wgErr(g, "wasm: invalid break depth", g.ast.nl[id - 1])
+            return
+        push(g.code, 12)
+        uleb(bd, g.code)
+        return
+    if t == N_CONTINUE:
+        if len(g.loopCont) == 0:
+            wgErr(g, "wasm: continue outside loop", g.ast.nl[id - 1])
+            return
+        if len(g.loopCp) > 0:
+            var rb1 = g.loopReg[len(g.loopReg) - 1]
+            var rj1 = len(g.regCp) - 1
+            while rj1 >= rb1:
+                wrCursorRestore(g, g.regCp[rj1])
+                rj1 = rj1 - 1
+            if g.loopCp[len(g.loopCp) - 1] >= 0:
+                wrCursorRestore(g, g.loopCp[len(g.loopCp) - 1])
+        var cd = g.ctl - g.loopCont[len(g.loopCont) - 1]
+        if cd < 0:
+            wgErr(g, "wasm: invalid continue depth", g.ast.nl[id - 1])
+            return
+        push(g.code, 12)
+        uleb(cd, g.code)
+        return
+    if t == N_EXPR or t == N_DISCARD:
+        var e2 = g.ast.na[id - 1]
+        if g.ast.ntag[e2 - 1] == N_CALL:
+            var callee = g.ast.na[e2 - 1]
+            if g.ast.ntag[callee - 1] == N_ID:
+                var cn = g.ast.nx[callee - 1]
+                if cn == "println" or cn == "eprintln":
+                    wgPrint(g, e2, 1)
+                    return
+                if cn == "print" or cn == "eprint":
+                    wgPrint(g, e2, 0)
+                    return
+                if cn == "panic":
+                    var pa: [Int] = make_array(0, 0)
+                    wgCallArgs(g, g.ast.nc[e2 - 1], pa)
+                    if len(pa) > 0 and wgTypeOf(g, pa[0]) == "Str":
+                        wgPanicStr(g, pa[0], g.ast.nl[e2 - 1])
+                    else:
+                        wgPanicLit(g, "panic", g.ast.nl[e2 - 1])
+                    return
+                if cn == "assert":
+                    var aa: [Int] = make_array(0, 0)
+                    wgCallArgs(g, g.ast.nc[e2 - 1], aa)
+                    if len(aa) < 1:
+                        wgErr(g, "wasm: assert needs a condition", g.ast.nl[e2 - 1])
+                        return
+                    wgCond(g, aa[0])
+                    push(g.code, 69)    // eqz: true when assertion fails
+                    push(g.code, 4)
+                    push(g.code, 64)
+                    g.ctl = g.ctl + 1
+                    var am = "assertion failed"
+                    if len(aa) > 1 and g.ast.ntag[aa[1] - 1] == N_STR:
+                        am = g.ast.nx[aa[1] - 1]
+                    wgPanicLit(g, am, g.ast.nl[e2 - 1])
+                    push(g.code, 11)
+                    g.ctl = g.ctl - 1
+                    return
+                if cn == "exit":
+                    var av2: [Int] = make_array(0, 0)
+                    wgCallArgs(g, g.ast.nc[e2 - 1], av2)
+                    if len(av2) > 0:
+                        wgExpr(g, av2[0])
+                    else:
+                        append(g.code, i64const(0))
+                    push(g.code, 167)   // i32.wrap_i64
+                    wgCallImp(g, 1)
+                    push(g.code, 0)
+                    push(g.code, 15)
+                    return
+        wgExpr(g, e2)
+        push(g.code, 26)
+        return
+    if t == N_IF:
+        wgCond(g, g.ast.na[id - 1])
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wgBlock(g, g.ast.nb[id - 1])
+        var el = g.ast.nc[id - 1]
+        if el != 0:
+            push(g.code, 5)
+            if g.ast.ntag[el - 1] == N_IF:
+                wgStmt(g, el)
+            else:
+                wgBlock(g, el)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        return
+    if t == N_WHILE:
+        var wb = g.ctl
+        var wcp = 0 - 1
+        if not wgEscNode(g, g.ast.nb[id - 1]):
+            wcp = wrCursorSave(g)
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.code, 3)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.loopBr, wb)
+        push(g.loopCp, wcp)
+        push(g.loopReg, len(g.regCp))
+        push(g.loopCont, wb + 3)
+        wgCond(g, g.ast.na[id - 1])
+        push(g.code, 69)    // i32.eqz
+        push(g.code, 13)    // br_if exit block (depth 1)
+        uleb(1, g.code)
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wgBlock(g, g.ast.nb[id - 1])
+        pop(g.loopBr)
+        pop(g.loopCont)
+        pop(g.loopCp)
+        pop(g.loopReg)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        if wcp >= 0:
+            wrCursorRestore(g, wcp)
+        push(g.code, 12)
+        uleb(0, g.code)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        return
+    if t == N_MATCH:
+        wgEmitMatch(g, id)
+        return
+    if t == N_FOR:
+        var it = g.ast.nb[id - 1]
+        if wgIsArrTy(wgTypeOf(g, it)):
+            wgForArray(g, id)
+            return
+        if wgTypeOf(g, it) == "Str":
+            wgForStr(g, id)
+            return
+        if g.ast.ntag[it - 1] != N_BIN:
+            wgErr(g, "wasm: for-in currently supports only ranges", g.ast.nl[id - 1])
+            return
+        var iop = g.ast.nd[it - 1]
+        if iop != T_DOTDOT and iop != T_DOTDOTLT:
+            wgErr(g, "wasm: for-in currently supports only ranges", g.ast.nl[id - 1])
+            return
+        var lo = wgTmp(g)
+        var hi = wgTmp(g)
+        var cnt = wgTmp(g)
+        wgExpr(g, g.ast.nb[it - 1])
+        wgLSet(g, lo)
+        wgExpr(g, g.ast.nc[it - 1])
+        wgLSet(g, hi)
+        wgLGet(g, lo)
+        wgLSet(g, cnt)
+        var fsvLoc = len(g.locName)
+        var fsvSh = len(g.shName)
+        var fv = wgDeclare(g, g.ast.nx[id - 1])
+        var fb = g.ctl
+        var fcp = 0 - 1
+        if not wgEscNode(g, g.ast.nc[id - 1]):
+            fcp = wrCursorSave(g)
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.code, 3)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wgLGet(g, cnt)
+        wgLGet(g, hi)
+        if iop == T_DOTDOTLT:
+            push(g.code, 89)    // i64.ge_s -> exit when cnt >= hi
+        else:
+            push(g.code, 85)    // i64.gt_s -> exit when cnt > hi
+        push(g.code, 13)
+        uleb(g.ctl - fb - 1, g.code)
+        wgLGet(g, cnt)
+        wgLSet(g, fv)
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.loopBr, fb)
+        push(g.loopCont, fb + 3)
+        push(g.loopCp, fcp)
+        push(g.loopReg, len(g.regCp))
+        wgBlock(g, g.ast.nc[id - 1])
+        pop(g.loopBr)
+        pop(g.loopCont)
+        pop(g.loopCp)
+        pop(g.loopReg)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        if fcp >= 0:
+            wrCursorRestore(g, fcp)
+        wgLGet(g, cnt)
+        append(g.code, i64const(1))
+        push(g.code, 124)   // i64.add
+        wgLSet(g, cnt)
+        push(g.code, 12)
+        uleb(0, g.code)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wgScopeRestore(g, fsvLoc, fsvSh)
+        return
+    if t == N_CLEANUP:
+        if g.ast.na[id - 1] != 0:
+            wgExpr(g, g.ast.na[id - 1])
+            push(g.code, 26)
+        return
+    if t == N_REGION:
+        var rb = g.ast.na[id - 1]
+        if not wgEscNode(g, rb):
+            var rcp = wrCursorSave(g)
+            push(g.regCp, rcp)
+            wgBlock(g, rb)
+            pop(g.regCp)
+            wrCursorRestore(g, rcp)
+        else:
+            wgBlock(g, rb)
+        return
+    if t == N_MANUAL:
+        wgBlock(g, g.ast.na[id - 1])
+        return
+    if t == N_BLOCK:
+        wgBlock(g, id)
+        return
+    wgErr(g, "wasm: unsupported statement", g.ast.nl[id - 1])
+
+// wgCond leaves an i32 truth value from any i64 expression.
+dfn wgCond(g: WG, e: Int) -> Unit:
+    wgExpr(g, e)
+    append(g.code, i64const(0))
+    push(g.code, 82)    // i64.ne
+
+dfn wgBlock(g: WG, id: Int) -> Unit:
+    if id == 0:
+        return
+    if g.ast.ntag[id - 1] != N_BLOCK:
+        wgStmt(g, id)
+        return
+    // Block scope: declarations inside shadow outer locals/globals and
+    // cease to exist at block exit (slot indices are then reused).
+    var svLoc = len(g.locName)
+    var svSh = len(g.shName)
+    var s = g.ast.na[id - 1]
+    while s != 0:
+        wgStmt(g, s)
+        if g.fail != 0:
+            wgScopeRestore(g, svLoc, svSh)
+            return
+        s = g.ast.nn[s - 1]
+    wgScopeRestore(g, svLoc, svSh)
+
+// ---- module -----------------------------------------------------------------

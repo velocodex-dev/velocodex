@@ -1,0 +1,5 @@
+import "crc32x.velo"
+let s = "123456789"
+println(crc(@str_ptr(s), @str_len(s)))
+println(crc(@str_ptr(""), 0))
+println("end")

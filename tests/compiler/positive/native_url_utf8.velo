@@ -1,0 +1,20 @@
+import "std:utf8" as u
+import "std:encoding" as e
+
+println(u.is_valid("hello"))
+println(u.is_valid("café"))
+println(u.codepoints("café"))
+println(u.codepoints("a😀b"))
+println(u.decode_at("a😀b", 1))
+println(u.byte_len_at("a😀b", 1))
+println(len(u.decode_all("héllo")))
+println(u.encode(233))
+println(u.encode(128512))
+println(u.slice_cp("aé😀z", 1, 3))
+println(u.is_valid("\xc3\x28"))
+println(u.is_valid("\xed\xa0\x80"))
+println(u.codepoints("\xe0\x80\x80"))
+println(e.url_encode("a b+c/d?e=f&g"))
+println(e.url_encode("café"))
+println(e.url_decode("%41%42+%43"))
+println(e.url_decode(e.url_encode("héllo wörld")))

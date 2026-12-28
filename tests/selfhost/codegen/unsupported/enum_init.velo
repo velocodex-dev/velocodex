@@ -1,0 +1,5 @@
+enum Color:
+    Red
+
+let c: Color = 1
+println(int(c))

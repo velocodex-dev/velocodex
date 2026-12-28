@@ -1,0 +1,4 @@
+dfn f(n: Int) -> Int:
+    match n:
+        case 1:
+            return 1

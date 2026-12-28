@@ -1,0 +1,195 @@
+// std:net — TCP sockets (ADR-017 Fase C, x64 PE/ELF).
+//
+// Sockets are always non-blocking under the hood. Two surfaces
+// share that layer:
+//
+//  * Task-aware (needs std:task): net_accept / net_read /
+//    net_write_all suspend the calling task while the fd is not
+//    ready; the scheduler's idle path polls. One task per
+//    connection is the natural shape for ordinary servers
+//    (examples/net1000.velo).
+//
+//  * Reactor (no per-connection task): net_connect_start + net_poll
+//    over plain [Int] fd arrays. A connection is just an integer
+//    in an array — no task, no arena, no stack — which is how the
+//    runtime holds a million idle connections on one worker
+//    thread (examples/net1m.velo). The poll ceiling is 2,097,152
+//    fds; listen() raises the process fd limit automatically
+//    (ELF RLIMIT_NOFILE soft := hard; PE needs nothing).
+//
+// Raw non-blocking results: >= 0 is bytes transferred (read 0 =
+// EOF), -2 means would block (retry after the next poll), -1 is a
+// real error. net_poll writes raw revents words back per fd:
+// 1 readable (POLLIN, includes EOF/hangup), 4 writable (POLLOUT),
+// 16 error, 32 hangup. Interest is always readable; a writable
+// socket reads as readable too once the peer sends or closes, so
+// echo servers simply drain writes into kernel buffers.
+
+dfn net_raise_fd_limit() -> Bool:
+    var ok = 0
+    [unlock-memory-partial]:
+        ok = @net_raise_fd_limit()
+    return ok == 1
+
+// listen(port) -> fd or -1. Backlog 4096.
+dfn net_listen(port: Int) -> Int:
+    net_raise_fd_limit()
+    var fd = 0 - 1
+    [unlock-memory-partial]:
+        fd = @net_listen(port)
+    return fd
+
+// Blocking (task-aware) accept: suspends while no client waits.
+dfn net_accept(fd: Int) -> Int:
+    var f = fd
+    var c = 0 - 1
+    [unlock-memory-partial]:
+        c = @net_accept(f)
+    while c < 0:
+        [unlock-memory-partial]:
+            @io_wait(f, 0)
+        [unlock-memory-partial]:
+            c = @net_accept(f)
+    return c
+
+// Non-blocking accept: -1 when nobody is queued (reactor style).
+dfn net_accept_nb(fd: Int) -> Int:
+    var c = 0 - 1
+    [unlock-memory-partial]:
+        c = @net_accept(fd)
+    return c
+
+// Loopback connect (127.0.0.1:port): the connect itself completes
+// inline, the returned fd is non-blocking. -1 on failure.
+dfn net_connect(port: Int) -> Int:
+    var fd = 0 - 1
+    [unlock-memory-partial]:
+        fd = @net_connect(port)
+    return fd
+
+// Packed IPv4 for net_connect_start: ipv4(127, 0, 0, 2) etc.
+dfn ipv4(a: Int, b: Int, c: Int, d: Int) -> Int:
+    return a + b * 256 + c * 65536 + d * 16777216
+
+// Reactor connect: bind the source IPv4 (ephemeral port), start a
+// non-blocking connect and return the fd at once (-1 on immediate
+// failure). Cycle source addresses (127.0.0.1, 127.0.0.2, ...) to
+// multiply the ~16k ephemeral ports per source IP — that cycle is
+// what makes a million loopback connections possible at all.
+// Completion is observed with net_poll (writable/readable), and a
+// failed connect surfaces as an error revents word or a read EOF.
+dfn net_connect_start(srcIp: Int, port: Int) -> Int:
+    var fd = 0 - 1
+    [unlock-memory-partial]:
+        fd = @net_connect_start(srcIp, port)
+    return fd
+
+// Connect to an explicit destination IPv4 (see ipv4): the general form of
+// net_connect, which is hardwired to loopback. Blocking connect, the fd is
+// non-blocking afterwards. -1 on failure.
+dfn net_connect_to(dstIp: Int, port: Int) -> Int:
+    var fd = 0 - 1
+    [unlock-memory-partial]:
+        fd = @net_connect_to(dstIp, port)
+    return fd
+
+// net_setopt sets one socket option (level/optname as the OS numbers; the
+// common ones match on Windows and Linux). Returns 0 on success, -1 on
+// failure. The value is a 32-bit int.
+dfn net_setopt(fd: Int, level: Int, opt: Int, value: Int) -> Int:
+    var p = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(p, value)
+    var r = 0
+    [unlock-memory-partial]:
+        r = @net_setopt(fd, level, opt, p)
+    @free(p)
+    if r < 0:
+        return 0 - 1
+    return r
+
+// net_nodelay disables Nagle's algorithm on a TCP socket
+// (IPPROTO_TCP / TCP_NODELAY have the same numbers on Windows and Linux).
+dfn net_nodelay(fd: Int) -> Int:
+    return net_setopt(fd, 6, 1, 1)
+
+// net_udp returns a connected UDP socket to dstIp:port (see ipv4); the fd is
+// non-blocking and works with net_read/net_write_all/net_poll like any other.
+// Bind is implicit (ephemeral source port). -1 on failure.
+dfn net_udp(dstIp: Int, port: Int) -> Int:
+    var fd = 0 - 1
+    [unlock-memory-partial]:
+        fd = @net_udp(dstIp, port)
+    return fd
+
+// Task-aware read: suspends until data/EOF/error. Returns >= 0
+// bytes read (0 = EOF) or -1 on error.
+dfn net_read(fd: Int, buf: Ptr, len: Int) -> Int:
+    var f = fd
+    var b = buf
+    var ln = len
+    var n = 0 - 2
+    [unlock-memory-partial]:
+        n = @net_read(f, b, ln)
+    while n == 0 - 2:
+        [unlock-memory-partial]:
+            @io_wait(f, 0)
+        [unlock-memory-partial]:
+            n = @net_read(f, b, ln)
+    return n
+
+// Raw non-blocking read: >= 0 bytes, -2 would block, -1 error.
+dfn net_read_nb(fd: Int, buf: Ptr, len: Int) -> Int:
+    var n = 0 - 1
+    [unlock-memory-partial]:
+        n = @net_read(fd, buf, len)
+    return n
+
+// Task-aware write-all: suspends while the socket buffer is full.
+// Returns total bytes written, or -1 on error.
+dfn net_write_all(fd: Int, buf: Ptr, len: Int) -> Int:
+    var f = fd
+    var off = 0
+    while off < len:
+        var n = 0 - 2
+        [unlock-memory-partial]:
+            n = @net_write(f, @pfrombits(@pbits(buf) + off), len - off)
+        while n == 0 - 2:
+            [unlock-memory-partial]:
+                @io_wait(f, 1)
+            [unlock-memory-partial]:
+                n = @net_write(f, @pfrombits(@pbits(buf) + off), len - off)
+        if n < 0:
+            return 0 - 1
+        off = off + n
+    return off
+
+// Raw non-blocking write: >= 0 bytes, -2 would block, -1 error.
+dfn net_write_nb(fd: Int, buf: Ptr, len: Int) -> Int:
+    var n = 0 - 1
+    [unlock-memory-partial]:
+        n = @net_write(fd, buf, len)
+    return n
+
+dfn net_close(fd: Int) -> Int:
+    var r = 0 - 1
+    [unlock-memory-partial]:
+        r = @net_close(fd)
+    return r
+
+// Reactor poll: wait until any of fds is readable, up to
+// timeoutMs (-1 = forever, 0 = snapshot). rev[i] receives fd i's
+// revents word; returns the ready count, or -1 on error/bad args.
+// fds/rev must have equal length; the runtime ceiling is
+// 2,097,152 fds per call.
+dfn net_poll(fds: [Int], rev: [Int], timeoutMs: Int) -> Int:
+    if len(fds) != len(rev):
+        return 0 - 1
+    var n = 0 - 1
+    var fp: Ptr
+    var rp: Ptr
+    [unlock-memory-partial]:
+        fp = @pfrombits(@load_u64(@addr(fds)))
+        rp = @pfrombits(@load_u64(@addr(rev)))
+        n = @net_poll(fp, rp, len(fds), timeoutMs)
+    return n

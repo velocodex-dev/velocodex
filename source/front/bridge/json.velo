@@ -1,0 +1,123 @@
+// Velocodex bridge: a small JSON reader for .veloi manifests. It parses
+// the subset manifests use (objects, arrays, strings, integers, bools,
+// null) with a cursor over the source bytes, and skips unknown values
+// generically so newer manifest fields do not break older readers.
+
+struct JScan:
+    src: Str
+    pos: Int
+    failed: Bool
+
+dfn jWs(s: JScan) -> Unit:
+    while s.pos < len(s.src):
+        var c = s.src[s.pos]
+        if c == 32 or c == 9 or c == 10 or c == 13:
+            s.pos = s.pos + 1
+        else:
+            return
+
+dfn jString(s: JScan) -> Str:
+    jWs(s)
+    if s.pos >= len(s.src) or s.src[s.pos] != 34:
+        s.failed = true
+        return ""
+    s.pos = s.pos + 1
+    var out = ""
+    while s.pos < len(s.src):
+        var c = s.src[s.pos]
+        if c == 34:
+            s.pos = s.pos + 1
+            return out
+        if c == 92:
+            s.pos = s.pos + 1
+            if s.pos >= len(s.src):
+                s.failed = true
+                return out
+            var e = s.src[s.pos]
+            if e == 110:
+                out = out + "\n"
+            else:
+                out = out + slice(s.src, s.pos, s.pos + 1)
+            s.pos = s.pos + 1
+        else:
+            out = out + slice(s.src, s.pos, s.pos + 1)
+            s.pos = s.pos + 1
+    s.failed = true
+    return out
+
+dfn jNumber(s: JScan) -> Int:
+    jWs(s)
+    var neg = false
+    if s.pos < len(s.src) and s.src[s.pos] == 45:
+        neg = true
+        s.pos = s.pos + 1
+    var v = 0
+    var any = false
+    while s.pos < len(s.src):
+        var c = s.src[s.pos]
+        if c < 48 or c > 57:
+            return v
+        v = v * 10 + (c - 48)
+        any = true
+        s.pos = s.pos + 1
+    if not any:
+        s.failed = true
+    if neg:
+        return 0 - v
+    return v
+
+dfn jExpect(s: JScan, ch: Int) -> Bool:
+    jWs(s)
+    if s.pos < len(s.src) and s.src[s.pos] == ch:
+        s.pos = s.pos + 1
+        return true
+    s.failed = true
+    return false
+
+// jSkipValue consumes any JSON value (used for fields this reader ignores).
+dfn jSkipValue(s: JScan) -> Unit:
+    jWs(s)
+    if s.pos >= len(s.src):
+        s.failed = true
+        return
+    var c = s.src[s.pos]
+    if c == 34:
+        jString(s)
+        return
+    if c == 123:
+        s.pos = s.pos + 1
+        jWs(s)
+        if s.pos < len(s.src) and s.src[s.pos] == 125:
+            s.pos = s.pos + 1
+            return
+        while true:
+            jString(s)
+            jExpect(s, 58)
+            jSkipValue(s)
+            jWs(s)
+            if s.pos < len(s.src) and s.src[s.pos] == 44:
+                s.pos = s.pos + 1
+                continue
+            break
+        jExpect(s, 125)
+        return
+    if c == 91:
+        s.pos = s.pos + 1
+        jWs(s)
+        if s.pos < len(s.src) and s.src[s.pos] == 93:
+            s.pos = s.pos + 1
+            return
+        while true:
+            jSkipValue(s)
+            jWs(s)
+            if s.pos < len(s.src) and s.src[s.pos] == 44:
+                s.pos = s.pos + 1
+                continue
+            break
+        jExpect(s, 93)
+        return
+    while s.pos < len(s.src):
+        var d = s.src[s.pos]
+        if d == 44 or d == 93 or d == 125 or d == 32 or d == 10 or d == 13 or d == 9:
+            return
+        s.pos = s.pos + 1

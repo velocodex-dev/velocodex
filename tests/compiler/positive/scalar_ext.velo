@@ -1,0 +1,7 @@
+let a: Int8 = 1
+let b: UInt16 = 2
+let c: Byte = 3
+let d: Char = 65
+let e: Float32 = 1.5
+let f: UInt64 = 4
+println(a + b + c + int(d) + int(e) + int(f))

@@ -1,0 +1,4 @@
+// Velocodex: nested import fixture, flat-imported by lib/mathx.velo.
+
+dfn bump(x: Int) -> Int:
+    return x + 1

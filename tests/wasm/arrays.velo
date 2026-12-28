@@ -1,0 +1,29 @@
+let a = [10, 20, 30, 40]
+println(len(a))
+println(a[2])
+a[2] = a[0] + a[1]
+println(a[2])
+var sum = 0
+for x in a:
+    sum = sum + x
+println(sum)
+let b = make_array(1, 7)
+let c = b
+push(b, 8)
+println(len(b))
+println(len(c))
+println(c[0])
+c[0] = 9
+println(b[0])
+let d = slice(b, 0, 1)
+push(b, 10)
+println(len(d))
+println(d[0])
+var count = 0
+for x in d:
+    count = count + 1
+    push(d, x)
+println(count)
+println(len(d))
+println(pop(b))
+println(len(b))

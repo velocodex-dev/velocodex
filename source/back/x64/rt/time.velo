@@ -1,0 +1,348 @@
+// Velocodex self-host: .time_ns runtime helper behind @time_ns() (fixup
+// kind 31). Returns a monotonic nanosecond timestamp.
+//
+// PE: QueryPerformanceCounter scaled by 1e9 / QueryPerformanceFrequency.
+// Both entry points are resolved through LoadLibraryA/GetProcAddress and
+// cached (TIME_QPC_OFF / TIME_QPF_OFF / TIME_FREQ_OFF) because the fixed
+// .idata table has no free slot; the resolve race between threads is
+// benign (every resolver writes the same values). If resolution fails the
+// helper falls back to GetTickCount64 at millisecond granularity — it
+// never invents sub-millisecond precision it did not measure.
+// ticks * 1e9 cannot overflow i64 for any realistic uptime (at a 10 MHz
+// counter the product stays under 2^63 for ~29,000 years).
+//
+// ELF: one raw clock_gettime(CLOCK_MONOTONIC) syscall, seconds * 1e9 +
+// nanoseconds, hand-encoded like elfStubTick in back/elf/exe.velo.
+
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/slot.velo"
+import "../isa/str.velo"
+import "../cg/state.velo"
+import "../../pe/layout.velo"
+
+// emitTimeNsRt patches kind-31 call sites and emits the helper once.
+dfn emitTimeNsRt(g: Cg) -> Unit:
+    var need = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 31:
+            need = 1
+        i = i + 1
+    if need == 0:
+        return
+    var start = len(g.pAt)
+    var off = bcur(g.code)
+    if g.elf == 1:
+        emitTimeNsElf(g, 1)
+    else:
+        emitTimeNsPE(g)
+    i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 31:
+            patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
+        i = i + 1
+    cgResolve(g, start)
+
+// .time_ns frame: ticks at [rbp-8], saved kernel32 handle at [rbp-16];
+// the 48-byte frame leaves the usual 32-byte shadow space above rsp, and
+// rsp stays 16-byte aligned at every call.
+dfn emitTimeNsPE(g: Cg) -> Unit:
+    var have = cgLab(g)
+    var fail = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 48)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, TIME_FREQ_OFF)
+    cgTestJnz(g, have)
+    // Resolve QueryPerformanceFrequency, then QueryPerformanceCounter.
+    var libOff = cgLit(g, "kernel32.dll")
+    bseq3(g.code, 72, 141, 13)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, libOff)
+    bdword(g.code, 0)
+    cgCallIat(g, IAT_LOADLIB)
+    iStoreRbpRax(g.code, 0 - 16)
+    iMovRcxRax(g.code)
+    var qpfOff = cgLit(g, "QueryPerformanceFrequency")
+    bseq3(g.code, 72, 141, 21)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, qpfOff)
+    bdword(g.code, 0)
+    cgCallIat(g, IAT_GETPROC)
+    cgTestJz(g, fail)
+    push(g.dtAt, iRipStoreRax(g.code))
+    push(g.dtSlot, TIME_QPF_OFF)
+    bseq3(g.code, 72, 141, 13)
+    push(g.dtAt, bcur(g.code))
+    push(g.dtSlot, TIME_FREQ_OFF)
+    bdword(g.code, 0)
+    iCallRax(g.code)
+    iLoadRax(g.code, 0 - 16)
+    iMovRcxRax(g.code)
+    var qpcOff = cgLit(g, "QueryPerformanceCounter")
+    bseq3(g.code, 72, 141, 21)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, qpcOff)
+    bdword(g.code, 0)
+    cgCallIat(g, IAT_GETPROC)
+    cgTestJz(g, fail)
+    push(g.dtAt, iRipStoreRax(g.code))
+    push(g.dtSlot, TIME_QPC_OFF)
+    cgSet(g, have)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, TIME_QPC_OFF)
+    cgTestJz(g, fail)
+    iLeaR9Rbp(g.code, 0 - 8)
+    iMovRegReg(g.code, 1, 9)
+    iCallRax(g.code)
+    // Freq into rcx FIRST: loading it into rax after the multiply would
+    // clobber ticks * 1e9 and divide freq by itself (a constant 1).
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, TIME_FREQ_OFF)
+    iMovRcxRax(g.code)
+    iLoadRax(g.code, 0 - 8)
+    iImulRegImm(g.code, 0, 1000000000)
+    iXorEdxEdx(g.code)
+    iDivRcx(g.code)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    cgCallIat(g, IAT_TICK)
+    iImulRegImm(g.code, 0, 1000000)
+    cgSet(g, done)
+    cgLeaveFrame(g)
+
+// .time_ns / .wall_ns for ELF: clock_gettime(clockId, rsp) via syscall
+// 228; rax becomes sec * 1000000000 + nsec from the timespec at [rsp].
+// Encodings mirror elfStubTick (back/elf/exe.velo), with the
+// multiplication exact (no division), which is the whole point of the
+// nanosecond entry points. clockId 1 = MONOTONIC, 0 = REALTIME.
+dfn emitTimeNsElf(g: Cg, clockId: Int) -> Unit:
+    bbyte(g.code, 72)
+    bbyte(g.code, 131)
+    bbyte(g.code, 236)
+    bbyte(g.code, 16)
+    bbyte(g.code, 191)
+    bdword(g.code, clockId)
+    bbyte(g.code, 72)
+    bbyte(g.code, 141)
+    bbyte(g.code, 52)
+    bbyte(g.code, 36)
+    bbyte(g.code, 184)
+    bdword(g.code, 228)
+    bbyte(g.code, 15)
+    bbyte(g.code, 5)
+    bbyte(g.code, 72)
+    bbyte(g.code, 139)
+    bbyte(g.code, 4)
+    bbyte(g.code, 36)
+    // imul rax, rax, 1000000000 (imm32 form; a 48 B9 here would be
+    // mov rcx, imm64 and swallow the following bytes as the constant).
+    bbyte(g.code, 72)
+    bbyte(g.code, 105)
+    bbyte(g.code, 192)
+    bdword(g.code, 1000000000)
+    bbyte(g.code, 72)
+    bbyte(g.code, 139)
+    bbyte(g.code, 76)
+    bbyte(g.code, 36)
+    bbyte(g.code, 8)
+    bbyte(g.code, 72)
+    bbyte(g.code, 1)
+    bbyte(g.code, 200)
+    bbyte(g.code, 72)
+    bbyte(g.code, 131)
+    bbyte(g.code, 196)
+    bbyte(g.code, 16)
+    bbyte(g.code, 195)
+
+// emitSleepRt patches kind-32 call sites (@sleep_ms, arg ms in rax) and
+// emits the helper once. This is a REAL sleep, not a busy-wait: PE waits
+// on WaitForSingleObject((HANDLE)-1, remaining) in a deadline loop
+// against the QPC nanosecond clock (the pseudo-handle is never
+// signalled, so each wait runs its full timeout; the loop only
+// recomputes the remaining span after a wait returns). ELF loops on
+// nanosleep (syscall 35): the kernel writes the unslept remainder
+// back into the same timespec on interruption, so retrying while
+// rax == -EINTR sleeps the full span.
+dfn emitSleepRt(g: Cg) -> Unit:
+    var need = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 32:
+            need = 1
+        i = i + 1
+    if need == 0:
+        return
+    var start = len(g.pAt)
+    var off = bcur(g.code)
+    if g.elf == 1:
+        emitSleepElf(g)
+    else:
+        emitSleepPE(g)
+    i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 32:
+            patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
+        i = i + 1
+    cgResolve(g, start)
+
+// .sleep_ms frame (PE): QPC-nanosecond deadline at [rbp-8] (via the
+// kind-31 .time_ns helper, gcFix below — emitSleepRt therefore runs
+// BEFORE emitTimeNsRt in the chain so its sites get patched). The
+// deadline is nanosecond-based, not GetTickCount64-based: a tick
+// deadline quantises expiry to ~15.6 ms steps, while here each wait is
+// recomputed from the real remaining span, so wake-up lands within a
+// millisecond or two of the requested duration (a wait that returns a
+// hair early simply loops). Entered at rsp = 8 (mod 16); the push and
+// the 48-byte frame keep every call 16-byte aligned with shadow space.
+dfn emitSleepPE(g: Cg) -> Unit:
+    var loop = cgLab(g)
+    var epi = cgLab(g)
+    var have1 = cgLab(g)
+    cgEnterFrame(g, 48)
+    cgTestJle(g, epi)
+    iImulRegImm(g.code, 0, 1000000)
+    iStoreRbpRax(g.code, 0 - 8)
+    cgFix(g, 31)
+    iLoadRcx(g.code, 0 - 8)
+    iAddRaxReg(g.code, 1)
+    iStoreRbpRax(g.code, 0 - 8)
+    cgSet(g, loop)
+    cgFix(g, 31)
+    // remaining_ns = deadline - now (rax holds now after the call, so
+    // it must move to rcx and the deadline load into rax first).
+    iMovRcxRax(g.code)
+    iLoadRax(g.code, 0 - 8)
+    iSubRaxReg(g.code, 1)
+    cgTestJle(g, epi)
+    // Spin tail: below 2 ms remaining, re-reading the QPC clock costs
+    // ~100 ns per check and lands expiry within microseconds of the
+    // deadline, where a WaitForSingleObject timeout could overshoot
+    // by several milliseconds of timer granularity.
+    var dowait = cgLab(g)
+    iCmpRaxImm(g.code, 2000000)
+    cgPatch(g, iJa(g.code), dowait)
+    cgPatch(g, iJmp(g.code), loop)
+    cgSet(g, dowait)
+    iMovRegImm64(g.code, 1, 1000000)
+    iXorEdxEdx(g.code)
+    iDivRcx(g.code)
+    cgTestJnz(g, have1)
+    iMovRegImm64(g.code, 0, 1)
+    cgSet(g, have1)
+    iMovRdxRax(g.code)
+    iMovRegImm64(g.code, 1, 0 - 1)
+    cgCallIat(g, IAT_WAIT)
+    cgPatch(g, iJmp(g.code), loop)
+    cgSet(g, epi)
+    cgLeaveFrame(g)
+
+// .sleep_ms for ELF: nanosleep(req, req) with req built from the ms in
+// rax (sec = ms / 1000, nsec = (ms % 1000) * 1000000 at [rbp-16]).
+dfn emitSleepElf(g: Cg) -> Unit:
+    var retry = cgLab(g)
+    var epi = cgLab(g)
+    var eret = cgLab(g)
+    cgTestJle(g, eret)
+    cgEnterFrame(g, 32)
+    iMovRegImm64(g.code, 1, 1000)
+    iXorEdxEdx(g.code)
+    iDivRcx(g.code)
+    iStoreRbpRax(g.code, 0 - 16)
+    iImulRegImm(g.code, 2, 1000000)
+    iStoreRbpRdx(g.code, 0 - 8)
+    cgSet(g, retry)
+    iLeaR9Rbp(g.code, 0 - 16)
+    iMovRegReg(g.code, 7, 9)
+    iMovRegReg(g.code, 6, 7)
+    iMovRaxImm32(g.code, 35)
+    bbyte(g.code, 15)
+    bbyte(g.code, 5)
+    iCmpRaxImm(g.code, 0 - 4)
+    cgPatch(g, iJe(g.code), retry)
+    cgSet(g, epi)
+    cgLeaveFrame(g)
+    cgSet(g, eret)
+    iRet(g.code)
+
+// emitWallRt patches kind-33 call sites (@wall_ns) and emits the helper
+// once: nanoseconds since the Unix epoch (1970-01-01 UTC), from the
+// WALL clock, so it shares no origin with @time_ns and can jump when
+// the system clock is adjusted.
+dfn emitWallRt(g: Cg) -> Unit:
+    var need = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 33:
+            need = 1
+        i = i + 1
+    if need == 0:
+        return
+    var start = len(g.pAt)
+    var off = bcur(g.code)
+    if g.elf == 1:
+        emitTimeNsElf(g, 0)
+    else:
+        emitWallPE(g)
+    i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 33:
+            patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
+        i = i + 1
+    cgResolve(g, start)
+
+// .wall_ns frame (PE): FILETIME (100 ns ticks since 1601) at [rbp-8],
+// saved kernel32 handle at [rbp-16]. The conversion splits ticks into
+// seconds and a 100 ns remainder BEFORE scaling, because ticks * 100
+// would overflow i64 at the current epoch: unix_ns = (ticks / 10^7 -
+// 11644473600) * 10^9 + (ticks % 10^7) * 100. GetSystemTimeAsFileTime
+// is resolved through LoadLibraryA/GetProcAddress and cached in
+// TIME_WALL_OFF (the fixed .idata table has no free slot); if the
+// resolve ever failed the helper returns 0 rather than a monotonic
+// stand-in from a different epoch.
+dfn emitWallPE(g: Cg) -> Unit:
+    var have = cgLab(g)
+    var fail = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 48)
+    push(g.dtAt, iRipLoadRax(g.code))
+    push(g.dtSlot, TIME_WALL_OFF)
+    cgTestJnz(g, have)
+    var libOff = cgLit(g, "kernel32.dll")
+    bseq3(g.code, 72, 141, 13)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, libOff)
+    bdword(g.code, 0)
+    cgCallIat(g, IAT_LOADLIB)
+    iStoreRbpRax(g.code, 0 - 16)
+    iMovRcxRax(g.code)
+    var gstOff = cgLit(g, "GetSystemTimeAsFileTime")
+    bseq3(g.code, 72, 141, 21)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, gstOff)
+    bdword(g.code, 0)
+    cgCallIat(g, IAT_GETPROC)
+    cgTestJz(g, fail)
+    push(g.dtAt, iRipStoreRax(g.code))
+    push(g.dtSlot, TIME_WALL_OFF)
+    cgSet(g, have)
+    iLeaR9Rbp(g.code, 0 - 8)
+    iMovRegReg(g.code, 1, 9)
+    iCallRax(g.code)
+    iLoadRax(g.code, 0 - 8)
+    iMovRegImm64(g.code, 1, 10000000)
+    iXorEdxEdx(g.code)
+    iDivRcx(g.code)
+    iStoreRbpRdx(g.code, 0 - 16)
+    iMovRegImm64(g.code, 1, 11644473600)
+    iSubRegReg(g.code, 0, 1)
+    iImulRegImm(g.code, 0, 1000000000)
+    iLoadRcx(g.code, 0 - 16)
+    iImulRegImm(g.code, 1, 100)
+    iAddRaxReg(g.code, 1)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    iXorEaxEax(g.code)
+    cgSet(g, done)
+    cgLeaveFrame(g)

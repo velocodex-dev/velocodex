@@ -1,0 +1,110 @@
+// linux_arm64 sidecar renderers (.velomap/.velosrc/.velobytes/.veloasm) and
+// the listing helpers they share. Split from cg.velo; each renderer takes the
+// completed AGCg and the .text size.
+
+import "cg.velo"
+import "decode.velo"
+import "../../core/hex.velo"
+import "../common/listing.velo"
+import "../common/sidecar.velo"
+
+
+dfn agFnOff(g: AGCg, i: Int) -> Int:
+    return g.labPos[g.fnLab[i] - 1]
+
+dfn agEntryOff(g: AGCg) -> Int:
+    return g.labPos[g.startLab - 1]
+
+// A function is live (emitted) when its label got a position; DFE-skipped
+// functions keep labPos -1 and are omitted from every sidecar listing.
+dfn agFnLive(g: AGCg, i: Int) -> Bool:
+    return g.labPos[g.fnLab[i] - 1] >= 0
+
+dfn agFnEndOff(g: AGCg, i: Int) -> Int:
+    var j = i + 1
+    while j < len(g.fnName):
+        if agFnLive(g, j):
+            return agFnOff(g, j)
+        j = j + 1
+    return agEntryOff(g)
+
+dfn agRenderMap(g: AGCg, textSize: Int) -> Str:
+    var fns = make_array(0, SideFn("", 0, 0, 0))
+    var i = 0
+    while i < len(g.fnName):
+        if agFnLive(g, i):
+            var off = agFnOff(g, i)
+            push(fns, SideFn(g.fnName[i], off, agFnEndOff(g, i) - off, g.fnLine[i]))
+        i = i + 1
+    return sideMap(agTextRva(g), textSize, fns, agEntryOff(g))
+
+dfn agRenderSrc(g: AGCg, textSize: Int) -> Str:
+    var marks = make_array(0, SideSrc(0, 0, 0))
+    var i = 0
+    while i < len(g.srcOff):
+        push(marks, SideSrc(g.srcOff[i], g.srcLine[i], g.srcCol[i]))
+        i = i + 1
+    return sideSrc(agTextRva(g), textSize, marks, g.diag)
+
+dfn agRenderBytes(g: AGCg, textSize: Int) -> Str:
+    var fns = make_array(0, SideFn("", 0, 0, 0))
+    var i = 0
+    while i < len(g.fnName):
+        if agFnLive(g, i):
+            var off = agFnOff(g, i)
+            push(fns, SideFn(g.fnName[i], off, agFnEndOff(g, i) - off, g.fnLine[i]))
+        i = i + 1
+    var entry = agEntryOff(g)
+    var en = g.labPos[g.rtExit - 1] - entry
+    return sideBytes(agTextRva(g), 4194304, textSize, fns, entry, en, g.code.b)
+
+// .veloasm listing for linux_arm64 (--emit-asm): same row format as the
+// x86-64 renderer in back/asm.velo, decoded by back/arm64/decode.velo.
+// Every word of .text must decode; an unknown encoding aborts the build.
+dfn agAsmFail(p: Int) -> Unit:
+    println("velocodex: asm: undecodable at +0x" + hexStr(p))
+    exit(1)
+
+dfn agAsmEmit(buf: [Int], g: AGCg, lo: Int, hi: Int) -> Unit:
+    var p = lo
+    while p < hi:
+        var ins = agDecOne(g.code.b, p, 4194304 + agTextRva(g))
+        if ins.isrel == 0 and len(ins.text) == 0:
+            agAsmFail(p)
+        asmRow(buf, 4194304 + agTextRva(g) + p, g.code.b, p, 4, ins.text, ins.isrel, ins.mn, ins.rel)
+        p = p + 4
+dfn agSidecars(g: AGCg, textSize: Int, wantMap: Int, wantSrc: Int, wantBytes: Int, wantAsm: Int) -> SidecarTexts:
+    var t = sidecarNew()
+    if wantMap != 0:
+        t.map = agRenderMap(g, textSize)
+    if wantSrc != 0:
+        t.src = agRenderSrc(g, textSize)
+    if wantBytes != 0:
+        t.bytes = agRenderBytes(g, textSize)
+    if wantAsm != 0:
+        t.asm = agRenderAsm(g, textSize)
+    return t
+
+dfn agRenderAsm(g: AGCg, textSize: Int) -> Str:
+    var buf: [Int] = make_array(0, 0)
+    bufAppend(buf, "veloasm 1\n")
+    bufAppend(buf, "text rva 0x" + hexStr(agTextRva(g)) + " size 0x" + hexStr(textSize) + "\n")
+    var i = 0
+    while i < len(g.fnName):
+        if agFnLive(g, i):
+            var fend = agFnEndOff(g, i)
+            bufAppend(buf, "func " + g.fnName[i] + " rva 0x" + hexStr(agTextRva(g) + agFnOff(g, i)) + " size 0x" + hexStr(fend - agFnOff(g, i)) + " line " + str(g.fnLine[i]) + "\n")
+            agAsmEmit(buf, g, agFnOff(g, i), fend)
+        i = i + 1
+    var en = g.labPos[g.rtExit - 1] - agEntryOff(g)
+    bufAppend(buf, "entry rva 0x" + hexStr(agTextRva(g) + agEntryOff(g)) + " size 0x" + hexStr(en) + "\n")
+    agAsmEmit(buf, g, agEntryOff(g), agEntryOff(g) + en)
+    return str_from_bytes(buf)
+
+// agCwd compiles cwd() on linux_arm64: getcwd(2) (syscall 17) writes into a
+// 512-byte stack buffer, then the path is copied into a Str block
+// ([H+0]=len, bytes at H+8). A failing call yields "".
+// agExePath returns the path of the running image. The only arm64 target is
+// linux_arm64, where stdEmbOwnLoad already finds the compiler through
+// /proc/self/exe, so this returns an empty path rather than duplicating
+// readlink(2) here.

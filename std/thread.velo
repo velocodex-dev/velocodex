@@ -1,0 +1,88 @@
+// std:thread — sanctioned wrappers over @thread_spawn/@thread_join plus
+// the smallest synchronization set that stays safe without a GC: a spin
+// Mutex and atomic cells on the system heap (@alloc). See ADR-017.
+//
+// How to spawn (no closures / function values in v1.0):
+//   * the entry point is a TOP-LEVEL function; pass @addr(dfn) and pack
+//     every argument into ONE struct (its address from @addr(job)), both
+//     inside an `[unlock-memory-partial]:` block at the call site;
+//   * the worker receives that Ptr as its single argument and reads the
+//     fields back with @load_u64/@load_ptr at 8-byte offsets in
+//     declaration order, spelled @pfrombits(@pbits(arg) + 8) because
+//     `Ptr + Int` is not an operation in Velo (see parallel.velo).
+//
+// Concurrency contract, honestly:
+//   * ANY program using @thread_spawn anywhere disables AutoTier
+//     checkpointing program-wide (the shared arena bump is CAS-locked,
+//     but rollback is only sound single-threaded). Cross-thread state
+//     therefore lives in @alloc cells via Mutex/atomics only; do not
+//     exchange managed graphs between OS threads. Cooperative tasks in
+//     std:task (ADR-017 Fase B) use per-task arenas with copy-in/copy-out,
+//     but do not mix OS threads and tasks in the same program yet.
+//   * Data races on shared memory remain the caller's responsibility
+//     (the language prevents use-after-free, not races).
+
+struct Mutex:
+    cell: Ptr
+
+dfn thread_spawn(entry: Ptr, arg: Ptr) -> Ptr:
+    var h: Ptr
+    [unlock-memory-partial]:
+        h = @thread_spawn(entry, arg)
+    return h
+
+dfn thread_join(handle: Ptr) -> Unit:
+    [unlock-memory-partial]:
+        @thread_join(handle)
+    return
+
+// Spin hint for OS-thread loops. Deliberately NOT @sleep_ms: once
+// std:task exists, @sleep_ms is task-aware (it reads the scheduler's
+// current-task cell, which an OS worker thread must never touch).
+dfn thread_pause() -> Unit:
+    [unlock-memory-partial]:
+        @fence()
+    return
+
+dfn mutex_new() -> Mutex:
+    var p = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(p, 0)
+    return Mutex(p)
+
+dfn mutex_lock(m: Mutex) -> Unit:
+    [unlock-memory-partial]:
+        while not @cas(m.cell, 0, 1):
+            @fence()
+    return
+
+dfn mutex_unlock(m: Mutex) -> Unit:
+    [unlock-memory-partial]:
+        @fence()
+        @store_u64(m.cell, 0)
+        @fence()
+    return
+
+dfn atomic_new(value: Int) -> Ptr:
+    var p = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(p, value)
+    return p
+
+dfn atomic_add(p: Ptr, delta: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @atomic_add(p, delta)
+    return v
+
+dfn atomic_load(p: Ptr) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @atomic_add(p, 0)
+    return v
+
+dfn atomic_store(p: Ptr, value: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(p, value)
+        @fence()
+    return

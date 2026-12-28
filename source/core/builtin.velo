@@ -1,0 +1,74 @@
+// Velocodex self-host: builtin registry (plain calls without @).
+//
+// One list drives LSP completion and signature help. The checker still owns
+// the semantic type rules (array element compatibility, enum/struct matching,
+// etc.), but it must know the same builtin names; one registry replaces the
+// hand-maintained copies in the language server.
+
+dfn builtinNames() -> [Str]:
+    return ["len", "push", "pop", "println", "eprintln", "print", "eprint", "str", "int", "float", "slice", "make_array", "read_file", "write_file", "write_bytes", "str_from_bytes", "args", "exit", "panic", "assert", "equal", "same", "ticks", "env", "cwd", "list_dir", "file_exists", "remove_file", "rename_file", "run_wait", "run_wait_max"]
+
+dfn builtinSig(name: Str) -> Str:
+    if name == "len":
+        return "len(x) -> Int"
+    if name == "push":
+        return "push(a: [T], v: T) -> Unit"
+    if name == "pop":
+        return "pop(a: [T]) -> T"
+    if name == "println":
+        return "println(x) -> Unit"
+    if name == "eprintln":
+        return "eprintln(x) -> Unit"
+    if name == "print":
+        return "print(x) -> Unit"
+    if name == "eprint":
+        return "eprint(x) -> Unit"
+    if name == "str":
+        return "str(x) -> Str"
+    if name == "int":
+        return "int(x) -> Int"
+    if name == "float":
+        return "float(x) -> Float"
+    if name == "slice":
+        return "slice(x, start: Int, end: Int)"
+    if name == "make_array":
+        return "make_array(n: Int, v: T) -> [T]"
+    if name == "read_file":
+        return "read_file(path: Str) -> Str"
+    if name == "write_file":
+        return "write_file(path: Str, content: Str) -> Unit"
+    if name == "write_bytes":
+        return "write_bytes(path: Str, data: [Int]) -> Unit"
+    if name == "str_from_bytes":
+        return "str_from_bytes(b: [Int]) -> Str"
+    if name == "args":
+        return "args() -> [Str]"
+    if name == "exit":
+        return "exit(code: Int) -> Unit"
+    if name == "panic":
+        return "panic(msg: Str) -> Unit"
+    if name == "assert":
+        return "assert(cond: Bool) -> Unit"
+    if name == "equal":
+        return "equal(a, b) -> Bool"
+    if name == "same":
+        return "same(a, b) -> Bool"
+    if name == "ticks":
+        return "ticks() -> Int"
+    if name == "env":
+        return "env(name: Str) -> Str"
+    if name == "cwd":
+        return "cwd() -> Str"
+    if name == "list_dir":
+        return "list_dir(path: Str) -> [Str]"
+    if name == "file_exists":
+        return "file_exists(path: Str) -> Bool"
+    if name == "remove_file":
+        return "remove_file(path: Str) -> Bool"
+    if name == "rename_file":
+        return "rename_file(from: Str, to: Str) -> Bool"
+    if name == "run_wait":
+        return "run_wait(cmd: Str) -> Int"
+    if name == "run_wait_max":
+        return "run_wait_max(cmd: Str, ms: Int) -> Int"
+    return ""

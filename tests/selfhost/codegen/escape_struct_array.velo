@@ -1,0 +1,54 @@
+// Struct arrays escaping a function: an array element is an 8-byte word, so a
+// struct element is a handle to its arena payload even when every field is a
+// scalar. The frame-reclaim analysis must treat such an array as carrying
+// arena pointers, or the payloads are reclaimed at return and the caller reads
+// recycled memory (garbage fields, sometimes a Float that kills the print
+// runtime). The churn below forces the freed blocks to be reused.
+
+struct Pair:
+    lo: Int
+    hi: Int
+
+struct Mix:
+    f: Float
+    n: Int
+
+dfn pairs(n: Int) -> [Pair]:
+    var xs = make_array(0, Pair(0, 0))
+    var i = 0
+    while i < n:
+        var p = Pair(i * 10, i * 10 + 1)
+        push(xs, p)
+        i = i + 1
+    return xs
+
+dfn mixes(n: Int) -> [Mix]:
+    var xs = make_array(0, Mix(0.0, 0))
+    var i = 0
+    while i < n:
+        var m = Mix(float(i) + 0.5, i)
+        push(xs, m)
+        i = i + 1
+    return xs
+
+dfn churn(k: Int) -> Str:
+    var acc = ""
+    var i = 0
+    while i < k:
+        acc = acc + "abcdefghij" + str(i)
+        i = i + 1
+    return acc
+
+var p = pairs(4)
+var m = mixes(4)
+var junk = churn(64)
+println("junk=" + str(len(junk)))
+var i = 0
+while i < len(p):
+    println("p " + str(p[i].lo) + " " + str(p[i].hi))
+    i = i + 1
+i = 0
+while i < len(m):
+    println("m " + str(m[i].f) + " " + str(m[i].n))
+    i = i + 1
+exit(0)

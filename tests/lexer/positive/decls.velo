@@ -1,0 +1,14 @@
+import "std:io"
+import "std:math" as m
+const LIMIT: Int = 100
+struct Pair:
+    left: Int
+    right: Str
+enum Mode:
+    Fast
+    Slow
+extern "kernel32.dll":
+    dfn Sleep(ms: Int)
+dfn id(x: Int) -> Int:
+    x
+dfn twice(x: Int) = x * 2

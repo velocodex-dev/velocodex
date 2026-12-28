@@ -1,0 +1,415 @@
+// Velocodex self-host: instruction encodings for managed arrays and for the
+// .bss arena they allocate from. Element slots are 8 bytes, so one pair of
+// instructions serves [Int], [Bool], and [Str] alike; the header layout is the
+// same one strings use, which is why the length load lives in isa/str.velo.
+
+import "../bytes.velo"
+
+// iRipLoadRdx loads the arena offset global: mov rdx, [rip + disp32]. The
+// displacement is patched once the .bss RVA is known, like .rdata sites.
+dfn iRipLoadRdx(x: Bytes) -> Int:
+    bseq3(x, 72, 139, 21)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iRipStoreR8 stores it back: mov [rip + disp32], r8.
+dfn iRipStoreRdx(x: Bytes) -> Int:
+    bseq3(x, 72, 137, 21)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iLockCmpxchgR8Rip swaps the bump cursor atomically: lock cmpxchg
+// [rip + disp32], r8 (rax carries the expected value, ZF reports success).
+dfn iLockCmpxchgR8Rip(x: Bytes) -> Int:
+    bbyte(x, 240)
+    bseq2(x, 76, 15)
+    bseq2(x, 177, 5)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iRipLeaRax materialises the arena base: lea rax, [rip + disp32].
+dfn iRipLeaRax(x: Bytes) -> Int:
+    bseq3(x, 72, 141, 5)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iLeaR8RdxRcx24 computes the next free offset: lea r8, [rdx + rcx*8 + 24].
+dfn iRipLoadRax(x: Bytes) -> Int:
+    bseq3(x, 72, 139, 5)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iRipLoadR9 loads a .bss global: mov r9, [rip + disp32].
+dfn iRipLoadR9(x: Bytes) -> Int:
+    bbyte(x, 76)
+    bseq2(x, 139, 13)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iRipStoreRax stores rax to a .bss global: mov [rip + disp32], rax.
+dfn iRipStoreRax(x: Bytes) -> Int:
+    bseq3(x, 72, 137, 5)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iRipStoreR10 stores r10 to a .bss global: mov [rip + disp32], r10.
+dfn iRipStoreRbx(x: Bytes) -> Int:
+    bseq3(x, 72, 137, 29)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iLockCmpxchgR11Rip swaps a .bss word atomically: lock cmpxchg
+// [rip + disp32], r11. Backs the PE arena grow spinlock: rax carries the
+// expected value (0 = free), r11 the desired value (1 = held), ZF the win.
+dfn iLockCmpxchgR11Rip(x: Bytes) -> Int:
+    bseq2(x, 240, 76)
+    bseq3(x, 15, 177, 29)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// iRipStoreImm0 clears a .bss dword: mov dword [rip + disp32], 0. There is
+// deliberately no emitter for it: the PE writer computes rip-relative
+// disp32 as target - (dtAt + 4), which assumes the instruction ends at
+// the disp32; a trailing imm32 would shift the effective target 4 bytes
+// past the slot (and pointing dtAt at the imm32 makes the writer patch
+// the imm32 itself). Clearing a word uses xor + register store instead
+// (iXorEdxEdx + iRipStoreRdx), whose length the writer model matches.
+
+// iCallRax calls through a register: call rax. The PE arena grow path calls
+// the cached VirtualAlloc pointer through it.
+dfn iCallRax(x: Bytes) -> Unit:
+    bseq2(x, 255, 208)
+
+// iPushRcx / iPopRcx preserve the arena request size across the grow path.
+// The push also realigns rsp for the Windows calls inside it (arena_alloc
+// is entered with rsp at 8 mod 16, so after the push calls are aligned).
+dfn iPushRcx(x: Bytes) -> Unit:
+    bbyte(x, 81)
+
+dfn iPopRcx(x: Bytes) -> Unit:
+    bbyte(x, 89)
+
+// iPushRbx / iPopRbx save the caller's rbx around the PE arena grow path:
+// the grow target rides in rbx (callee-saved, so the VirtualAlloc calls
+// preserve it), but the caller may itself hold a live value there.
+dfn iPushRbx(x: Bytes) -> Unit:
+    bbyte(x, 83)
+
+dfn iPopRbx(x: Bytes) -> Unit:
+    bbyte(x, 91)
+
+// iMovR9dImm loads an imm32: mov r9d, imm32.
+dfn iPause(x: Bytes) -> Unit:
+    bseq2(x, 243, 144)
+
+// iAddRaxRdx adds the arena base to the offset: add rax, rdx.
+dfn iAddRaxRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 1, 208)
+
+// iAddRax24 steps over the 24-byte header: add rax, 24.
+dfn iAddRax24(x: Bytes) -> Unit:
+    bseq2(x, 72, 131)
+    bseq2(x, 192, 24)
+
+// iMovQwordRaxZero writes the static metadata word: mov qword [rax], 0.
+dfn iLeaR8RdxRcxBytes24(x: Bytes) -> Unit:
+    bseq2(x, 76, 141)
+    bseq3(x, 68, 10, 24)
+
+// lea rcx, [rcx*8]: element count to payload bytes in .array_new.
+dfn iLeaRcxRcx8(x: Bytes) -> Unit:
+    bseq3(x, 72, 141, 12)
+    bbyte(x, 205)
+    bdword(x, 0)
+
+// Header writes once the payload is in rax and its length in rcx.
+dfn iStoreRaxRcxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 65)
+    bbyte(x, 240)
+
+dfn iStoreRcxRaxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 72)
+    bbyte(x, 240)
+
+dfn iStoreRcxRaxNeg8(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 72)
+    bbyte(x, 248)
+
+// mov qword [rax-24], 0: the metadata slot of a fresh arena block.
+dfn iMovQwordRaxNeg24Zero(x: Bytes) -> Unit:
+    bseq3(x, 72, 199, 64)
+    bbyte(x, 232)
+    bdword(x, 0)
+
+// iArrElemRaxRcx loads one element: mov rax, [rax + rcx*8].
+dfn iArrElemRaxRcx(x: Bytes) -> Unit:
+    bseq2(x, 72, 139)
+    bseq2(x, 4, 200)
+
+// iArrStoreDisp stores the element in rax: mov [rcx + disp32], rax. The array
+// literal builder walks the payload forward with a constant displacement.
+dfn iArrStoreDisp(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 137, 129)
+    bdword(x, d)
+
+// iArrStoreRdxRcxRax stores through a computed slot: mov [rdx + rcx*8], rax.
+// The SIB byte is scale=11 (8 bytes), index=001 (rcx), base=010 (rdx).
+dfn iArrStoreRdxRcxRax(x: Bytes) -> Unit:
+    bseq2(x, 72, 137)
+    bseq2(x, 4, 202)
+
+// iArrStoreImmRdxRcx stores a sign-extended imm32 element:
+// mov qword [rdx + rcx*8], imm32 (rdx already dereferenced).
+dfn iArrStoreImmRdxRcx(x: Bytes, imm: Int) -> Unit:
+    bseq2(x, 72, 199)
+    bseq2(x, 4, 202)
+    bdword(x, imm)
+
+// iPaddqXmmXmm: packed 64-bit integer add (SSE2), dst += src lanes.
+dfn iPaddqXmmXmm(x: Bytes, dst: Int, src: Int) -> Unit:
+    bbyte(x, 102)
+    bbyte(x, 15)
+    bbyte(x, 212)
+    bbyte(x, 192 + (dst * 8) + src)
+
+// iArrElemRaxDisp loads the word at a constant payload displacement:
+// mov rax, [rax + disp32]. Struct fields use the same encoding as array
+// elements because both payloads are plain sequences of 8-byte words.
+dfn iArrElemRaxDisp(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 139, 128)
+    bdword(x, d)
+
+// ADR-016 stable handles: the payload word at [handle] is the element buffer,
+// so every indexed access adds one dereference. Struct payloads stay inline and
+// use the raw forms above; arrays use these.
+dfn iLoadRaxRax0(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 0)
+
+// mov rax, [rax-16] (str_len: the length word below the payload)
+dfn iLoadRcxRcxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 73)
+    bbyte(x, 240)
+
+dfn iLoadRaxRaxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 64)
+    bbyte(x, 240)
+
+dfn iLoadRcxRcx0(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 9)
+
+dfn iLoadRdxRdx0(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 18)
+
+// mov rax, r11 / shl rax, 3 / mov rcx, 3: growth converts the new element count
+// to bytes. The heap imports preserve no caller registers, so the helpers reload
+// both values from their frame slots.
+dfn iMovRaxR11(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 216)
+
+dfn iShlRax3(x: Bytes) -> Unit:
+    bseq3(x, 72, 193, 224)
+    bbyte(x, 3)
+
+dfn iShlRcx3(x: Bytes) -> Unit:
+    bseq3(x, 72, 193, 225)
+    bbyte(x, 3)
+
+dfn iTestRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 133, 210)
+
+
+dfn iTestRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 133, 201)
+
+dfn iTestR10(x: Bytes) -> Unit:
+    bseq3(x, 77, 133, 210)
+
+// Growth and allocation bookkeeping: one-word handle fields, the r11 capacity
+// doubling, the overflow trap, and the rep stosq fill used by make_array.
+dfn iStoreRcxRax0(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 1)
+
+// mov [rax], rcx
+dfn iStoreRaxRcx0(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 8)
+
+// mov qword [rcx+8], 0: the reserved word of a fresh 32-byte handle.
+dfn iStoreQwordRcx8Zero(x: Bytes) -> Unit:
+    bseq3(x, 72, 199, 65)
+    bbyte(x, 8)
+    bdword(x, 0)
+
+dfn iStoreRdxRaxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 80)
+    bbyte(x, 240)
+
+dfn iLoadR10RcxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 76, 139, 81)
+    bbyte(x, 240)
+
+dfn iLoadR11RcxNeg8(x: Bytes) -> Unit:
+    bseq3(x, 76, 139, 89)
+    bbyte(x, 248)
+
+dfn iStoreR10RcxNeg8(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 81)
+    bbyte(x, 248)
+
+dfn iStoreR10RcxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 81)
+    bbyte(x, 240)
+
+dfn iLoadR11Rcx0(x: Bytes) -> Unit:
+    bseq3(x, 76, 139, 25)
+
+dfn iStoreRaxR11R10(x: Bytes) -> Unit:
+    bseq3(x, 75, 137, 4)
+    bbyte(x, 211)
+
+dfn iMovR11One(x: Bytes) -> Unit:
+    bseq2(x, 65, 187)
+    bdword(x, 1)
+
+dfn iAddR11R11(x: Bytes) -> Unit:
+    bseq3(x, 77, 1, 219)
+
+dfn iCmpR10R11(x: Bytes) -> Unit:
+    bseq3(x, 77, 57, 218)
+
+dfn iJo(x: Bytes) -> Int:
+    bseq2(x, 15, 128)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iRepStosq(x: Bytes) -> Unit:
+    bseq3(x, 243, 72, 171)
+
+// Slice bounds compare a 64-bit start, end, and header length directly.
+dfn iCmpRcxRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 57, 209)
+
+dfn iCmpRdxR10(x: Bytes) -> Unit:
+    bseq3(x, 76, 57, 210)
+
+dfn iLoadR10R8Neg16(x: Bytes) -> Unit:
+    bseq3(x, 77, 139, 80)
+    bbyte(x, 240)
+
+dfn iLoadRdxRcx0(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 17)
+
+dfn iLoadRaxRdxR10(x: Bytes) -> Unit:
+    bseq3(x, 74, 139, 4)
+    bbyte(x, 210)
+
+// Inline array-push fast path (handle in rcx, value in rax): compare the
+// length against the capacity and, when there is room, store in place.
+// The slow path falls through to the shared .array_push helper.
+dfn iPushFastCmpCap(x: Bytes) -> Unit:
+    bseq3(x, 76, 59, 145)
+    bdword(x, 0 - 8)
+
+dfn iPushFastIncLen(x: Bytes) -> Unit:
+    bseq3(x, 73, 255, 194)
+
+dfn iPushFastStoreLen(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 145)
+    bdword(x, 0 - 16)
+
+// Parameterized push fast path: handle already in a promoted register
+// (rbx/r12-r14), so no copy into rcx is needed before the length load.
+// cmp r10, [hreg-8] (capacity word behind the handle).
+dfn iPushCmpCapReg(x: Bytes, hreg: Int) -> Unit:
+    var rex = 76
+    if hreg >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 59)
+    bbyte(x, 128 + 16 + (hreg & 7))
+    if (hreg & 7) == 4:
+        bbyte(x, 36)
+    bdword(x, 0 - 8)
+
+// mov [r11+r10*8], vreg: store the value word (rax or a promoted
+// register) at the append position.
+dfn iPushStoreValReg(x: Bytes, vreg: Int) -> Unit:
+    var rex = 75
+    if vreg >= 8:
+        rex = rex + 4
+    bbyte(x, rex)
+    bbyte(x, 137)
+    bbyte(x, 4 + ((vreg & 7) * 8))
+    bbyte(x, 211)
+
+// mov dst, [base+disp32] / mov [base+disp32], src for any base register,
+// including r12 (needs a SIB byte) and r13 (disp32 form is unambiguous).
+dfn iMovRegMemDisp(x: Bytes, dst: Int, base: Int, d: Int) -> Unit:
+    var rex = 72
+    if dst >= 8:
+        rex = rex + 4
+    if base >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 139)
+    bbyte(x, 128 + ((dst & 7) * 8) + (base & 7))
+    if (base & 7) == 4:
+        bbyte(x, 36)
+    bdword(x, d)
+
+// cmp reg, [base+disp32] for any base register (see iMovRegMemDisp).
+dfn iCmpRegMemDisp(x: Bytes, reg: Int, base: Int, d: Int) -> Unit:
+    var rex = 72
+    if reg >= 8:
+        rex = rex + 4
+    if base >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 59)
+    bbyte(x, 128 + ((reg & 7) * 8) + (base & 7))
+    if (base & 7) == 4:
+        bbyte(x, 36)
+    bdword(x, d)
+
+dfn iMovMemDispReg(x: Bytes, src: Int, base: Int, d: Int) -> Unit:
+    var rex = 72
+    if src >= 8:
+        rex = rex + 4
+    if base >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 137)
+    bbyte(x, 128 + ((src & 7) * 8) + (base & 7))
+    if (base & 7) == 4:
+        bbyte(x, 36)
+    bdword(x, d)
+
+// mov rax, [rcx+reg*8]: element load with the index already in a
+// promoted register (base handle dereferenced into rcx by the caller).
+dfn iArrElemRaxRcxReg(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 2
+    bbyte(x, rex)
+    bseq2(x, 139, 4)
+    bbyte(x, 192 + ((r & 7) * 8) + 1)
+
+// mov [rdx], rax: manual-mode free list links a freed block through its
+// first payload word.
+dfn iStoreRaxRdx0(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 2)
+
+// lea r8, [r10 + rcx*8]: address of one exact-size bin in the reserved
+// .bss table (index in rcx, table base in r10).
+dfn iLeaR8R10Rcx8(x: Bytes) -> Unit:
+    bseq2(x, 77, 141)
+    bseq2(x, 4, 202)

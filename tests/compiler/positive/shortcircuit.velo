@@ -1,0 +1,6 @@
+dfn t() -> Bool:
+    println("eval")
+    return true
+println(false and t())
+println(true or t())
+println(true and t())

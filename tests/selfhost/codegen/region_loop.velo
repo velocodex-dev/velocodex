@@ -1,0 +1,12 @@
+var i = 0
+while i < 5:
+    i = i + 1
+    region:
+        let w = "n" + str(i)
+        if i == 2:
+            continue
+        if i == 4:
+            break
+        println(w)
+println("done")
+exit(0)

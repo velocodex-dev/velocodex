@@ -1,0 +1,85 @@
+// Ordered comparison of Str is lexicographic over unsigned bytes; a prefix
+// sorts before its extension, and equality keeps using its own helper. The
+// cases below cover literals, locals, parameters, returns, arrays, and the
+// empty string, including comparisons used directly as Bool values.
+
+dfn earlier(a: Str, b: Str) -> Str:
+    if a <= b:
+        return a
+    return b
+
+dfn later(a: Str, b: Str) -> Str:
+    if a > b:
+        return a
+    return b
+
+dfn mark(a: Str, b: Str) -> Str:
+    if a < b:
+        return "lt"
+    if a == b:
+        return "eq"
+    return "gt"
+
+dfn pair(a: Str, b: Str) -> Str:
+    if b < a:
+        return b + "," + a
+    return a + "," + b
+
+println(earlier("apple", "banana"))
+println(earlier("banana", "apple"))
+println(earlier("app", "apple"))
+println(earlier("", "a"))
+println(later("apple", "app"))
+println(later("app", "apple"))
+println(mark("a", "b"))
+println(mark("b", "a"))
+println(mark("same", "same"))
+println(mark("Z", "a"))
+println(pair("pear", "fig"))
+println(pair("fig", "pear"))
+
+let x = "mango"
+let y = "m"
+if x < y:
+    println("x<y")
+if x > y:
+    println("x>y")
+if not (x < y):
+    println("not x<y")
+if "same" <= "same":
+    println("le equal")
+if "same" >= "same":
+    println("ge equal")
+if not ("same" < "same"):
+    println("lt equal false")
+if not ("same" > "same"):
+    println("gt equal false")
+
+let flags = [x < y, x > y, "b" <= "b", "a" != "b"]
+if flags[0]:
+    println("flag 0")
+if flags[1]:
+    println("flag 1")
+if flags[2]:
+    println("flag 2")
+if flags[3]:
+    println("flag 3")
+
+// Insertion sort over [Str] exercises ordering inside nested loops and
+// element assignment.
+let words = ["pear", "apple", "fig", "banana", ""]
+let n = len(words)
+let i = 1
+while i < n:
+    let j = i
+    while j > 0 and words[j] < words[j - 1]:
+        let t = words[j]
+        words[j] = words[j - 1]
+        words[j - 1] = t
+        j = j - 1
+    i = i + 1
+let k = 0
+while k < n:
+    println(words[k])
+    k = k + 1
+exit(0)

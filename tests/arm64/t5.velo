@@ -1,0 +1,45 @@
+const LIMIT = 100
+var g = 7
+dfn add2(a: Int, b: Int) -> Int:
+    return a + b
+dfn greet() -> Str:
+    return "hello"
+var s = 0
+for i in 1..5:
+    s = s + i
+println(s)
+var t = 0
+for j in 1..10:
+    if j == 3:
+        continue
+    if j == 6:
+        break
+    t = t + j
+println(t)
+println(add2(20, 22))
+println(greet())
+println(len(greet()))
+var w = "abcdef"
+println(w[0])
+println(w[5])
+println(w == "abcdef")
+println(w != "abc")
+println(w < "abd")
+println(w > "abcde")
+println("abc" < "abd")
+println("abc" <= "abc")
+println("b" >= "b")
+println(g + LIMIT)
+g = g + 1
+println(g)
+var b1 = true and false
+println(b1)
+println(true or false)
+println(not false)
+var n = 0
+while n < 3:
+    print(n)
+    n = n + 1
+println("")
+eprint("err-out")
+println("done")

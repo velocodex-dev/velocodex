@@ -1,0 +1,1961 @@
+// Velocodex self-host: string runtime helpers. They are emitted after user code
+// and only when a call site needs them, so an Int-only program keeps exactly
+// the image it had before strings existed. The ABI matches the seed runtime:
+// a string is a pointer to the payload, with the length at [payload-16].
+
+import "../../common/runtime.velo"
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/args.velo"
+import "../isa/arr.velo"
+import "../isa/slot.velo"
+import "../isa/str.velo"
+import "../cg/rodata.velo"
+import "../cg/state.velo"
+import "arena.velo"
+import "../../pe/layout.velo"
+
+// emitStrRt emits the helpers user code called and patches those call sites.
+dfn emitStrRt(g: Cg) -> Unit:
+    if len(g.fxAt) == 0:
+        return
+    var start = len(g.pAt)
+    var needEq = 0
+    var needPut = 0
+    var needBf = 0
+    var needCat = 0
+    var needAppend = 0
+    var needSlice = 0
+    var needCmp = 0
+    var needI2s = 0
+    var needBytes = 0
+    var needPanic = 0
+    var needF2s = 0
+    var needP2s = 0
+    var needS2i = 0
+    var needS2f = 0
+    var needJoin = 0
+    var needCase = 0
+    var needSplit = 0
+    var needBuf = 0
+    var i = 0
+    while i < len(g.fxAt):
+        var kk = g.fxK[i]
+        if kk == 1:
+            needEq = 1
+        if kk == 2:
+            needPut = 1
+        if kk == 3:
+            needBf = 1
+        if kk == 6:
+            needCat = 1
+        if kk == 77:
+            needAppend = 1
+        if kk == 7:
+            needBf = 1
+            needSlice = 1
+        if kk == 8:
+            needBf = 1
+        if kk == 9:
+            needCmp = 1
+        if kk == 13:
+            needI2s = 1
+        if kk == 14:
+            needBytes = 1
+        if kk == 23:
+            needPanic = 1
+        if kk == 24:
+            needF2s = 1
+            needI2s = 1
+        if kk == 25:
+            needP2s = 1
+        if kk == 53:
+            needS2i = 1
+        if kk == 54:
+            needS2f = 1
+        if kk == 79:
+            needJoin = 1
+        if kk == 80:
+            needCase = 1
+        if kk == 81:
+            needSplit = 1
+        if kk == 82 or kk == 83 or kk == 84:
+            needBuf = 1
+        i = i + 1
+    if needEq != 0:
+        g.eqOff = bcur(g.code)
+        emitStrEq(g)
+    if needCmp != 0:
+        g.cmpOff = bcur(g.code)
+        emitStrCmp(g)
+    if needPut != 0:
+        g.putStr = bcur(g.code)
+        emitPutStr(g)
+    if needPanic != 0:
+        g.panicOff = bcur(g.code)
+        emitPanicStr(g)
+    if needBf != 0:
+        g.bfOff = bcur(g.code)
+        emitBoundsFail(g)
+    if needCat != 0:
+        g.catOff = bcur(g.code)
+        emitStrCat(g)
+    var appOff = 0
+    if needAppend != 0:
+        appOff = bcur(g.code)
+        emitStrAppend(g)
+    if needSlice != 0:
+        g.slOff = bcur(g.code)
+        emitStrSlice(g)
+    if needI2s != 0:
+        g.i2sOff = bcur(g.code)
+        emitIntToStr(g)
+    if needF2s != 0:
+        g.f2sOff = bcur(g.code)
+        emitFloatToStr(g)
+    if needP2s != 0:
+        g.p2sOff = bcur(g.code)
+        emitPtrToStr(g)
+    if needS2i != 0:
+        g.s2iOff = bcur(g.code)
+        emitStrToInt(g)
+    if needS2f != 0:
+        g.s2fOff = bcur(g.code)
+        emitStrToFloat(g)
+    if needBytes != 0:
+        g.b2sOff = bcur(g.code)
+        emitBytesToStr(g)
+    var joinOff = 0
+    if needJoin != 0:
+        joinOff = bcur(g.code)
+        emitStrJoin(g)
+    var caseOff = 0
+    if needCase != 0:
+        caseOff = bcur(g.code)
+        emitStrCase(g)
+    var splitOff = 0
+    if needSplit != 0:
+        splitOff = bcur(g.code)
+        emitStrSplit(g)
+    var bufOff = 0
+    if needBuf != 0:
+        bufOff = bcur(g.code)
+        emitStrBuf(g)
+    // Kinds 4 (array_new) and 5 (arena_alloc) belong to the array and arena
+    // runtimes, which patch their own sites; skipping them keeps one shared
+    // fixup table from stealing another module's call.
+    i = 0
+    while i < len(g.fxAt):
+        var kk = g.fxK[i]
+        if kk == 1:
+            patch(g.code, g.fxAt[i], g.eqOff - (g.fxAt[i] + 4))
+        if kk == 2:
+            patch(g.code, g.fxAt[i], g.putStr - (g.fxAt[i] + 4))
+        if kk == 3:
+            patch(g.code, g.fxAt[i], g.bfOff - (g.fxAt[i] + 4))
+        if kk == 6:
+            patch(g.code, g.fxAt[i], g.catOff - (g.fxAt[i] + 4))
+        if kk == 77:
+            patch(g.code, g.fxAt[i], appOff - (g.fxAt[i] + 4))
+        if kk == 7:
+            patch(g.code, g.fxAt[i], g.slOff - (g.fxAt[i] + 4))
+        if kk == 9:
+            patch(g.code, g.fxAt[i], g.cmpOff - (g.fxAt[i] + 4))
+        if kk == 13:
+            patch(g.code, g.fxAt[i], g.i2sOff - (g.fxAt[i] + 4))
+        if kk == 14:
+            patch(g.code, g.fxAt[i], g.b2sOff - (g.fxAt[i] + 4))
+        if kk == 23:
+            patch(g.code, g.fxAt[i], g.panicOff - (g.fxAt[i] + 4))
+        if kk == 24:
+            patch(g.code, g.fxAt[i], g.f2sOff - (g.fxAt[i] + 4))
+        if kk == 25:
+            patch(g.code, g.fxAt[i], g.p2sOff - (g.fxAt[i] + 4))
+        if kk == 53:
+            patch(g.code, g.fxAt[i], g.s2iOff - (g.fxAt[i] + 4))
+        if kk == 54:
+            patch(g.code, g.fxAt[i], g.s2fOff - (g.fxAt[i] + 4))
+        if kk == 79:
+            patch(g.code, g.fxAt[i], joinOff - (g.fxAt[i] + 4))
+        if kk == 80:
+            patch(g.code, g.fxAt[i], caseOff - (g.fxAt[i] + 4))
+        if kk == 81:
+            patch(g.code, g.fxAt[i], splitOff - (g.fxAt[i] + 4))
+        if kk == 82 or kk == 83 or kk == 84:
+            patch(g.code, g.fxAt[i], bufOff - (g.fxAt[i] + 4))
+        i = i + 1
+    cgResolve(g, start)
+
+// .str_eq compares the managed strings in rax and rcx by content and returns
+// 1/0 in eax. Both lengths come from the header, so a short string never reads
+// past its own payload; only caller-saved registers are touched.
+dfn emitStrEq(g: Cg) -> Unit:
+    var ldiff = cgLab(g)
+    var lempty = cgLab(g)
+    var ltop = cgLab(g)
+    bseq2(g.code, 76, 139)
+    bseq2(g.code, 64, 240)
+    bseq2(g.code, 76, 139)
+    bseq2(g.code, 73, 240)
+    iCmpR8R9(g.code)
+    cgPatch(g, iJnz(g.code), ldiff)
+    iTestR8(g.code)
+    cgPatch(g, iJz(g.code), lempty)
+    iXorR10(g.code)
+    cgSet(g, ltop)
+    iLoadDlRaxR10(g.code)
+    iCmpDlRcxR10(g.code)
+    cgPatch(g, iJnz(g.code), ldiff)
+    iIncR10(g.code)
+    iCmpR10R8(g.code)
+    cgPatch(g, iJb(g.code), ltop)
+    cgSet(g, lempty)
+    iMovRax(g.code, 1)
+    iRet(g.code)
+    cgSet(g, ldiff)
+    iXorEaxEax(g.code)
+    iRet(g.code)
+
+// .str_cmp compares the strings in rax and rcx byte by byte, unsigned, and
+// returns -1, 0, or 1 in eax like the seed runtime. The lengths come from the
+// header, so the loop never reads past either payload; once one payload ends,
+// the remaining bytes decide the order, which makes a prefix sort first.
+dfn emitStrCmp(g: Cg) -> Unit:
+    var loop = cgLab(g)
+    var leftEnd = cgLab(g)
+    var less = cgLab(g)
+    var greater = cgLab(g)
+    iStrLenR8(g.code)
+    iStrLenR9(g.code)
+    iXorR10(g.code)
+    cgSet(g, loop)
+    iCmpR10R8(g.code)
+    cgPatch(g, iJae(g.code), leftEnd)
+    iCmpR10R9(g.code)
+    cgPatch(g, iJae(g.code), greater)
+    iLoadDlRaxR10(g.code)
+    iCmpDlRcxR10(g.code)
+    cgPatch(g, iJb(g.code), less)
+    cgPatch(g, iJa(g.code), greater)
+    iIncR10(g.code)
+    cgJmp(g, loop)
+    cgSet(g, leftEnd)
+    iCmpR10R9(g.code)
+    cgPatch(g, iJb(g.code), less)
+    iXorEaxEax(g.code)
+    iRet(g.code)
+    cgSet(g, less)
+    iMovRax(g.code, 0 - 1)
+    iRet(g.code)
+    cgSet(g, greater)
+    iMovRax(g.code, 1)
+    iRet(g.code)
+
+// .put_str writes one managed string. rcx selects the handle (-11 stdout,
+// -12 stderr), rax holds the string and edx is the newline flag: println and
+// eprintln pass 1, print and eprint pass 0. The frame below rbp keeps the
+// shadow space and the byte count that WriteFile fills in.
+dfn emitPutStr(g: Cg) -> Unit:
+    var nl = cgLit(g, "\n")
+    var skip = cgLab(g)
+    cgEnterFrame(g, 112)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRax(g.code, 0 - 16)
+    iStoreRdxAt(g.code, 0 - 48)
+    iStrLen(g.code)
+    iStoreRax(g.code, 0 - 24)
+    iLoadRcx(g.code, 0 - 8)
+    cgCallIat(g, IAT_GETSTD)
+    iStoreRax(g.code, 0 - 32)
+    iMovRcxRax(g.code)
+    iLoadRdx(g.code, 0 - 16)
+    iLoadR8(g.code, 0 - 24)
+    iLeaR9Rbp(g.code, 0 - 40)
+    iRsp32Zero(g.code)
+    cgCallIat(g, IAT_WRITE)
+    iLoadRdx(g.code, 0 - 48)
+    iTestRdx(g.code)
+    cgPatch(g, iJz(g.code), skip)
+    iLoadRcx(g.code, 0 - 32)
+    bseq3(g.code, 72, 141, 21)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, nl)
+    bdword(g.code, 0)
+    iMovR8dOne(g.code)
+    iLeaR9Rbp(g.code, 0 - 40)
+    iRsp32Zero(g.code)
+    cgCallIat(g, IAT_WRITE)
+    cgSet(g, skip)
+    cgLeaveFrame(g)
+
+// .bounds_fail reports an out-of-range index through .panic_rt (kind 60):
+// exit 70 with the seed's message outside a task, or a propagated panic
+// inside one (ADR-017).
+dfn emitBoundsFail(g: Cg) -> Unit:
+    emitPanicMsg(g, RT_PANIC_INDEX)
+    return
+
+// .panic_str aborts with a caller-supplied message through .panic_rt
+// (kind 60): rdx points at the managed string (the read-only patcher hands
+// every literal to rdx, so that is where the message arrives). The three
+// parts are (payload, [payload-16] length, empty, empty); .panic_rt writes
+// it to stderr and exits 70, or converts the current task to panicked so
+// the joiner re-raises (ADR-017). It realigns rsp with AND because leaf
+// helpers call it from the caller's frame, exactly like .bounds_fail did.
+dfn emitPanicStr(g: Cg) -> Unit:
+    iPushRbp(g.code)
+    iMovRbpRsp(g.code)
+    iAndRspNeg16(g.code)
+    iSubRsp(g.code, 32)
+    iMovRegReg(g.code, 1, 2)
+    iMovRegReg(g.code, 0, 2)
+    iStrLen(g.code)
+    iMovRegReg(g.code, 2, 0)
+    bseq3(g.code, 69, 49, 192)
+    bseq3(g.code, 69, 49, 201)
+    bseq3(g.code, 69, 49, 210)
+    bseq3(g.code, 69, 49, 219)
+    cgFix(g, 60)
+    iAddRsp(g.code, 32)
+    cgLeaveFrame(g)
+    return
+
+// .str_cat copies two managed strings into one fresh block: r8 carries the
+// left operand, r9 the right one, and rax returns the concatenation. The arena
+// request is total+1 so the NUL terminator has a slot, matching the seed. The
+// copy runs through rsi/rdi with rep movsb, which generated code never uses.
+dfn emitStrCat(g: Cg) -> Unit:
+    cgEnterFrame(g, 112)
+    iStoreRbpR8(g.code, 0 - 8)
+    iStoreRbpR9(g.code, 0 - 16)
+    iMovRaxR8(g.code)
+    iStrLen(g.code)
+    iStoreRbpRax(g.code, 0 - 24)
+    iMovRaxR9(g.code)
+    iStrLen(g.code)
+    iStoreRbpRax(g.code, 0 - 32)
+    iMovRcxRax(g.code)
+    iLoadRbpRax(g.code, 0 - 24)
+    iAdd(g.code)
+    iStoreRbpRax(g.code, 0 - 40)
+    iMovRcxRax(g.code)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 48)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 40)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRsi(g.code, 0 - 8)
+    iLoadRcxRsiNeg16(g.code)
+    iRepMovsb(g.code)
+    iLoadRbpRsi(g.code, 0 - 16)
+    iLoadRcxRsiNeg16(g.code)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 48)
+    cgLeaveFrame(g)
+
+// .str_append is .str_cat for a uniqueness-proven accumulator variable
+// (see rcAccStmt in back/common/reclaim.velo): r8 = current value, r9 =
+// appended text, rax returns the result. When the current block carries
+// the growable marker and its capacity covers the new length, the bytes
+// land in place and only the length word moves — amortised linear time,
+// bounded memory. Otherwise a fresh block is allocated with geometric
+// capacity (max(total, 2*len, 64)) and marked growable, so the next
+// appends extend it instead of copying. The marker is what makes this
+// sound: it is set only here, and every aliasing transfer of the
+// accumulator clears it before the alias is observable (the proof in
+// back/common/reclaim.velo rejects the shapes with no clear point), so
+// a marked block is never aliased.
+// rhs == lhs (s = s + s) is safe on both paths: in place the copy is
+// adjacent-forward, on grow both copies read the old block.
+dfn emitStrAppend(g: Cg) -> Unit:
+    var grow = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 112)
+    iStoreRbpR8(g.code, 0 - 8)
+    iStoreRbpR9(g.code, 0 - 16)
+    iMovRaxR8(g.code)
+    iStrLen(g.code)
+    iStoreRbpRax(g.code, 0 - 24)
+    iMovRaxR9(g.code)
+    iStrLen(g.code)
+    iStoreRbpRax(g.code, 0 - 32)
+    iMovRcxRax(g.code)
+    iLoadRbpRax(g.code, 0 - 24)
+    iAdd(g.code)
+    iStoreRbpRax(g.code, 0 - 40)
+    // In place only for a marked block with room: metadata == magic and
+    // total <= capacity ([payload-8]).
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRcxRaxNeg24(g.code)
+    iCmpRcxImm32(g.code, RT_STR_GROW_MAGIC)
+    cgPatch(g, iJne(g.code), grow)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRcxRaxNeg8(g.code)
+    iLoadRbpRdx(g.code, 0 - 40)
+    iCmpRegReg(g.code, 2, 1)
+    cgPatch(g, iJa(g.code), grow)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRbpRcx(g.code, 0 - 24)
+    iLeaRdiRaxRcx(g.code)
+    iLoadRbpRsi(g.code, 0 - 16)
+    iLoadRcxRsiNeg16(g.code)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRbpRcx(g.code, 0 - 40)
+    iStoreRcxRaxNeg16(g.code)
+    cgJmp(g, done)
+    cgSet(g, grow)
+    // cap = max(total, 2*llen, 64)
+    iLoadRbpRax(g.code, 0 - 24)
+    iAddRaxReg(g.code, 0)
+    iStoreRbpRax(g.code, 0 - 56)
+    iLoadRbpRcx(g.code, 0 - 40)
+    iCmpRegReg(g.code, 1, 0)
+    var capOk = cgLab(g)
+    cgPatch(g, iJbe(g.code), capOk)
+    iStoreRbpRcx(g.code, 0 - 56)
+    cgSet(g, capOk)
+    iLoadRbpRax(g.code, 0 - 56)
+    iCmpRaxImm(g.code, 64)
+    var capOk2 = cgLab(g)
+    cgPatch(g, iJae(g.code), capOk2)
+    iMovRaxImm32(g.code, 64)
+    iStoreRbpRax(g.code, 0 - 56)
+    cgSet(g, capOk2)
+    iLoadRbpRcx(g.code, 0 - 56)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 48)
+    iMovQwordRaxNeg24Imm(g.code, RT_STR_GROW_MAGIC)
+    iLoadRbpRcx(g.code, 0 - 40)
+    iStoreRcxRaxNeg16(g.code)
+    iLoadRbpRcx(g.code, 0 - 56)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRsi(g.code, 0 - 8)
+    iLoadRcxRsiNeg16(g.code)
+    iRepMovsb(g.code)
+    iLoadRbpRsi(g.code, 0 - 16)
+    iLoadRcxRsiNeg16(g.code)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 48)
+    cgSet(g, done)
+    cgLeaveFrame(g)
+
+// .str_slice copies bytes [start, end) into a fresh managed string: r8 carries
+// the subject, rcx the start, rdx the exclusive end, and rax returns the new
+// string. Both bounds are compared unsigned, so a negative index turns into a
+// huge one and traps in the same two compares the seed runtime uses.
+dfn emitStrSlice(g: Cg) -> Unit:
+    var fail = cgLab(g)
+    cgEnterFrame(g, 112)
+    iStoreRbpR8(g.code, 0 - 8)
+    iStoreRbpRcx(g.code, 0 - 16)
+    iMovRaxRdx(g.code)
+    iCmp(g.code)
+    cgPatch(g, iJb(g.code), fail)
+    iMovRcxRax(g.code)
+    iLoadRbpRax(g.code, 0 - 8)
+    iStrLen(g.code)
+    iCmp(g.code)
+    cgPatch(g, iJb(g.code), fail)
+    iMovRaxRdx(g.code)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iSub(g.code)
+    iStoreRbpRax(g.code, 0 - 24)
+    iMovRcxRax(g.code)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 32)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 24)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRsi(g.code, 0 - 8)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iAddRsiRcx(g.code)
+    iLoadRbpRcx(g.code, 0 - 24)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 32)
+    cgLeaveFrame(g)
+    cgSet(g, fail)
+    // Frame for the panic location walk: [rbp + 8] must be the
+    // caller's slice site, not this helper's interior.
+    iPushRbp(g.code)
+    iMovRbpRsp(g.code)
+    var at = iCallRel(g.code)
+    patch(g.code, at, g.bfOff - (at + 4))
+    iRet(g.code)
+
+// .int_to_str formats the signed integer in rax into a fresh managed string.
+// Digits are built backwards in a 24-byte stack scratch (enough for 20 digits
+// and a sign), then copied into an arena block whose header carries the exact
+// length. Division is unsigned after negating, so the most negative Int still
+// prints as 9223372036854775808 with a leading minus.
+dfn emitIntToStr(g: Cg) -> Unit:
+    var positive = cgLab(g)
+    var digits = cgLab(g)
+    var sign = cgLab(g)
+    var copy = cgLab(g)
+    cgEnterFrame(g, 112)
+    iLeaR10Rbp32(g.code)
+    iXorR8d(g.code)
+    iTestRax(g.code)
+    cgJns(g, positive)
+    iMovR8dOne(g.code)
+    iNeg(g.code)
+    cgSet(g, positive)
+    iMovR11Ten(g.code)
+    iTestRax(g.code)
+    cgJnz(g, digits)
+    iDecR10(g.code)
+    iStoreByteR10(g.code, 48)
+    cgJmp(g, sign)
+    cgSet(g, digits)
+    iXorEdx(g.code)
+    iDivR11(g.code)
+    iAddDl48(g.code)
+    iDecR10(g.code)
+    iStoreR10Dl(g.code)
+    iTestRax(g.code)
+    cgJnz(g, digits)
+    cgSet(g, sign)
+    iTestR8(g.code)
+    cgJz(g, copy)
+    iDecR10(g.code)
+    iStoreByteR10(g.code, 45)
+    cgSet(g, copy)
+    iStoreRbpR10(g.code, 0 - 8)
+    iLeaR8Rbp32(g.code)
+    iSubR8R10(g.code)
+    iMovRaxR8(g.code)
+    iStoreRbpRax(g.code, 0 - 16)
+    iMovRcxRax(g.code)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 24)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRsi(g.code, 0 - 8)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iRepMovsb(g.code)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 24)
+    cgLeaveFrame(g)
+
+
+// .ptr_to_str formats the pointer in rax as "0x" plus exactly sixteen
+// lowercase hex digits, into a fresh managed string (spec section 6.5).
+dfn emitPtrToStr(g: Cg) -> Unit:
+    var loop = cgLab(g)
+    var digit = cgLab(g)
+    var store = cgLab(g)
+    cgEnterFrame(g, 48)
+    iStoreRbpRax(g.code, 0 - 8)
+    iMovRcx(g.code, 19)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 16)
+    cgArenaMeta(g)
+    iMovRcx(g.code, 18)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovR10Rax(g.code)
+    iStoreByteR10(g.code, 48)
+    iIncR10(g.code)
+    iStoreByteR10(g.code, 120)
+    iIncR10(g.code)
+    iLoadRbpR11(g.code, 0 - 8)
+    iMovR8dImm(g.code, 60)
+    cgSet(g, loop)
+    iMovRcxR11(g.code)
+    iMovClR8b(g.code)
+    iShrRcxCl(g.code)
+    iAndEcxImm(g.code, 15)
+    iCmpRcxImm(g.code, 10)
+    cgPatch(g, iJb(g.code), digit)
+    iAddRcxImm8(g.code, 87)
+    cgJmp(g, store)
+    cgSet(g, digit)
+    iAddRcxImm8(g.code, 48)
+    cgSet(g, store)
+    iStoreByteR10Cl(g.code)
+    iIncR10(g.code)
+    iSubR8dImm(g.code, 4)
+    iCmpR8dImm(g.code, 0)
+    cgPatch(g, iJge(g.code), loop)
+    iStoreByteR10(g.code, 0)
+    iLoadRbpRax(g.code, 0 - 16)
+    cgLeaveFrame(g)
+
+// .float_to_str formats the IEEE-754 value in rax: inf/nan/zero print as
+// words, everything else splits into an integer part formatted by
+// .int_to_str plus a fraction rounded at the sixth digit and trimmed of
+// trailing zeros. The middle range keeps that exact output. Values with
+// |v| >= 2^63 (too large for the integer conversion) and nonzero values
+// below 5e-7 (which the fraction rounding would print as "0.0") are first
+// normalised to a mantissa in [1, 10) by 1e16-chunk scaling, formatted by
+// the same split, and given an exponent suffix like "e+20"/"e-07" (sign
+// always, at least two digits). The decimal exponent lives in slot -72
+// (0 in the middle range) and its suffix length in slot -80.
+dfn emitFloatToStr(g: Cg) -> Unit:
+    var finite = cgLab(g)
+    var inf = cgLab(g)
+    var nan = cgLab(g)
+    var zero = cgLab(g)
+    var norm = cgLab(g)
+    var normBigChunk = cgLab(g)
+    var normBigTen = cgLab(g)
+    var normSmallChunk = cgLab(g)
+    var normSmallTen = cgLab(g)
+    var normDone = cgLab(g)
+    var normStore = cgLab(g)
+    var split = cgLab(g)
+    var suffixDone = cgLab(g)
+    var expNeg = cgLab(g)
+    var expAbs = cgLab(g)
+    var expTwo = cgLab(g)
+    var fracOK = cgLab(g)
+    var posInt = cgLab(g)
+    var signLenDone = cgLab(g)
+    var digits = cgLab(g)
+    var trim = cgLab(g)
+    var trimDone = cgLab(g)
+    var negZero = cgLab(g)
+    var negInf = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 128)
+    iStoreRbpRax(g.code, 0 - 8)
+    iMovR11Rax(g.code)
+    iShrR11Imm(g.code, 63)
+    iStoreRbpR11(g.code, 0 - 16)
+    iMovR10Rax(g.code)
+    iShrR10Imm(g.code, 52)
+    iAndR10Imm(g.code, 2047)
+    iStoreRbpR10(g.code, 0 - 24)
+    iXorEaxEax(g.code)
+    iStoreRbpRax(g.code, 0 - 72)
+    iStoreRbpRax(g.code, 0 - 80)
+    iLoadRbpRax(g.code, 0 - 8)
+    iCmpR10Imm(g.code, 2047)
+    cgJnz(g, finite)
+    iMovR10Rax(g.code)
+    iShlR10Imm(g.code, 12)
+    iTestR10(g.code)
+    cgJnz(g, nan)
+    cgJmp(g, inf)
+    cgSet(g, finite)
+    iMovR10Rax(g.code)
+    iShlR10Imm(g.code, 1)
+    iTestR10(g.code)
+    cgJz(g, zero)
+    iShlRaxOne(g.code)
+    iShrRaxOne(g.code)
+    iMovqXmm0Rax(g.code)
+    iLoadRbpR10(g.code, 0 - 24)
+    iCmpR10Imm(g.code, 1085)
+    cgPatch(g, iJa(g.code), norm)
+    iMovRaxImm64(g.code, 4512825593480736141)
+    iMovqXmm1Rax(g.code)
+    iUcomisdXmm0Xmm1(g.code)
+    cgPatch(g, iJb(g.code), norm)
+    cgJmp(g, split)
+    cgSet(g, norm)
+    iXorReg(g.code, 8)
+    cgSet(g, normBigChunk)
+    iMovRaxImm64(g.code, 4846369599423283200)
+    iMovqXmm1Rax(g.code)
+    iUcomisdXmm0Xmm1(g.code)
+    cgPatch(g, iJb(g.code), normBigTen)
+    iDivsd(g.code)
+    iAddRegImm(g.code, 8, 16)
+    cgJmp(g, normBigChunk)
+    cgSet(g, normBigTen)
+    iMovRaxImm64(g.code, 4621819117588971520)
+    iMovqXmm1Rax(g.code)
+    iUcomisdXmm0Xmm1(g.code)
+    cgPatch(g, iJb(g.code), normSmallChunk)
+    iDivsd(g.code)
+    iIncReg(g.code, 8)
+    cgJmp(g, normBigTen)
+    cgSet(g, normSmallChunk)
+    iMovRaxImm64(g.code, 4382569440205035030)
+    iMovqXmm1Rax(g.code)
+    iUcomisdXmm0Xmm1(g.code)
+    cgPatch(g, iJae(g.code), normSmallTen)
+    iMovRaxImm64(g.code, 4846369599423283200)
+    iMovqXmm1Rax(g.code)
+    iMulsdXmm0Xmm1(g.code)
+    iSubRegImm(g.code, 8, 16)
+    cgJmp(g, normSmallChunk)
+    cgSet(g, normSmallTen)
+    iMovRaxImm64(g.code, 4607182418800017408)
+    iMovqXmm1Rax(g.code)
+    iUcomisdXmm0Xmm1(g.code)
+    cgPatch(g, iJae(g.code), normDone)
+    iMovRaxImm64(g.code, 4621819117588971520)
+    iMovqXmm1Rax(g.code)
+    iMulsdXmm0Xmm1(g.code)
+    iSubRegImm(g.code, 8, 1)
+    cgJmp(g, normSmallTen)
+    cgSet(g, normDone)
+    // A mantissa that would round up to 10.000000 renormalises instead.
+    iMovRaxImm64(g.code, 4621819117307496543)
+    iMovqXmm1Rax(g.code)
+    iUcomisdXmm0Xmm1(g.code)
+    cgPatch(g, iJb(g.code), normStore)
+    iMovRaxImm64(g.code, 4621819117588971520)
+    iMovqXmm1Rax(g.code)
+    iDivsd(g.code)
+    iIncReg(g.code, 8)
+    cgSet(g, normStore)
+    iStoreRbpR8(g.code, 0 - 72)
+    cgSet(g, split)
+    iCvttsd2siRdi(g.code)
+    iCvtsi2sdXmm1Rdi(g.code)
+    iSubsdXmm0Xmm1(g.code)
+    iMovRax(g.code, 1000000)
+    iCvtsi2sdXmm1Rax(g.code)
+    iMulsdXmm0Xmm1(g.code)
+    iMovRax(g.code, 4602678819172646912)
+    iMovqXmm1Rax(g.code)
+    iAddsdXmm0Xmm1(g.code)
+    iCvttsd2siRsi(g.code)
+    iCmpRsiImm(g.code, 1000000)
+    cgPatch(g, iJb(g.code), fracOK)
+    iIncRdi(g.code)
+    iSubRsiImm(g.code, 1000000)
+    cgSet(g, fracOK)
+    iStoreRbpRdi(g.code, 0 - 32)
+    iStoreRbpRsi(g.code, 0 - 40)
+    // Format the absolute integer part, then prepend '-' explicitly. Negating
+    // the truncated integer alone loses the sign for -1 < v < 0 (int_to_str
+    // turns -0 back into "0"), which printed -0.5 as 0.5.
+    iMovRaxRdi(g.code)
+    var at = iCallRel(g.code)
+    patch(g.code, at, g.i2sOff - (at + 4))
+    iStoreRbpRax(g.code, 0 - 48)
+    iLoadR10RaxNeg16(g.code)
+    iStoreRbpR10(g.code, 0 - 56)
+    iMovRcxR10(g.code)
+    iAddRcx10(g.code)
+    iIncRcx(g.code)
+    iAddRcxImm8(g.code, 8)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 64)
+    cgArenaMeta(g)
+    iMovRdiRax(g.code)
+    iCmpRbp16Zero(g.code)
+    cgJz(g, posInt)
+    iStoreByteRdi(g.code, 45)
+    iIncRdi(g.code)
+    cgSet(g, posInt)
+    iLoadRbpRsi(g.code, 0 - 48)
+    iLoadRbpRcx(g.code, 0 - 56)
+    iRepMovsb(g.code)
+    iStoreByteRdi(g.code, 46)
+    iIncRdi(g.code)
+    iLoadRbpRsi(g.code, 0 - 40)
+    iMovRcx(g.code, 100000)
+    iXorR10(g.code)
+    cgSet(g, digits)
+    iMovRaxRsi(g.code)
+    iXorEdx(g.code)
+    iDivRcx(g.code)
+    iAddAl48(g.code)
+    iStoreRdiAl(g.code)
+    iIncRdi(g.code)
+    iMovRsiRdx(g.code)
+    iMovRaxRcx(g.code)
+    iXorEdx(g.code)
+    iMovR11Ten(g.code)
+    iDivR11(g.code)
+    iMovRcxRax(g.code)
+    iIncR10(g.code)
+    iCmpR10Imm(g.code, 6)
+    cgPatch(g, iJb(g.code), digits)
+    cgSet(g, trim)
+    iCmpR10Imm(g.code, 1)
+    cgPatch(g, iJbe(g.code), trimDone)
+    iCmpByteRdiPrev48(g.code)
+    cgJnz(g, trimDone)
+    iDecRdi(g.code)
+    iDecR10(g.code)
+    cgJmp(g, trim)
+    cgSet(g, trimDone)
+    iLoadRbpRax(g.code, 0 - 72)
+    iTestRax(g.code)
+    cgJz(g, suffixDone)
+    iStoreByteRdi(g.code, 101)
+    iIncRdi(g.code)
+    iCmpRegImm(g.code, 0, 0)
+    cgPatch(g, iJl(g.code), expNeg)
+    iStoreByteRdi(g.code, 43)
+    iIncRdi(g.code)
+    cgJmp(g, expAbs)
+    cgSet(g, expNeg)
+    iStoreByteRdi(g.code, 45)
+    iIncRdi(g.code)
+    iNeg(g.code)
+    cgSet(g, expAbs)
+    iXorReg(g.code, 9)
+    iAddRegImm(g.code, 9, 2)
+    iCmpRegImm(g.code, 0, 100)
+    cgPatch(g, iJl(g.code), expTwo)
+    iMovRcx(g.code, 100)
+    iXorEdx(g.code)
+    iDivRcx(g.code)
+    iAddAl48(g.code)
+    iStoreRdiAl(g.code)
+    iIncRdi(g.code)
+    iIncReg(g.code, 9)
+    iMovRaxRdx(g.code)
+    cgSet(g, expTwo)
+    iMovRcx(g.code, 10)
+    iXorEdx(g.code)
+    iDivRcx(g.code)
+    iAddAl48(g.code)
+    iStoreRdiAl(g.code)
+    iIncRdi(g.code)
+    iMovRaxRdx(g.code)
+    iAddAl48(g.code)
+    iStoreRdiAl(g.code)
+    iIncRdi(g.code)
+    iAddRegImm(g.code, 9, 2)
+    iStoreRbpR9(g.code, 0 - 80)
+    cgSet(g, suffixDone)
+    iStoreByteRdi(g.code, 0)
+    iLoadRbpR11(g.code, 0 - 56)
+    iAddR11One(g.code)
+    iAddR11R10(g.code)
+    iCmpRbp16Zero(g.code)
+    cgJz(g, signLenDone)
+    iAddR11One(g.code)
+    cgSet(g, signLenDone)
+    iLoadRbpRax(g.code, 0 - 80)
+    iAddRegReg(g.code, 11, 0)
+    iLoadRbpRax(g.code, 0 - 64)
+    iStoreR11RaxNeg16(g.code)
+    iStoreR11RaxNeg8(g.code)
+    cgJmp(g, done)
+    cgSet(g, zero)
+    iCmpRbp16Zero(g.code)
+    cgJnz(g, negZero)
+    var off = cgLit(g, "0.0")
+    cgLeaRax(g, off)
+    cgJmp(g, done)
+    cgSet(g, negZero)
+    off = cgLit(g, "-0.0")
+    cgLeaRax(g, off)
+    cgJmp(g, done)
+    cgSet(g, inf)
+    iCmpRbp16Zero(g.code)
+    cgJnz(g, negInf)
+    off = cgLit(g, "inf")
+    cgLeaRax(g, off)
+    cgJmp(g, done)
+    cgSet(g, negInf)
+    off = cgLit(g, "-inf")
+    cgLeaRax(g, off)
+    cgJmp(g, done)
+    cgSet(g, nan)
+    off = cgLit(g, "nan")
+    cgLeaRax(g, off)
+    cgJmp(g, done)
+    cgSet(g, done)
+    cgLeaveFrame(g)
+// .str_to_int parses a decimal integer prefix out of the managed string in rax
+// and returns it in rax (kind 53, the int(Str) builtin). Semantics are
+// documented and atoi-like: leading spaces/tabs/CR/LF are skipped, one optional
+// '+' or '-' is consumed, then decimal digits accumulate until the first
+// non-digit. A string with no digits yields 0, and overflow wraps in two's
+// complement (plain machine arithmetic). No allocation, no trap: the helper is
+// a pure leaf, so only caller-saved registers are touched.
+dfn iCmpDlImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 128, 250)
+    bbyte(x, v)
+
+dfn emitStrToInt(g: Cg) -> Unit:
+    var ws = cgLab(g)
+    var wsNext = cgLab(g)
+    var sign = cgLab(g)
+    var plus = cgLab(g)
+    var loop = cgLab(g)
+    var done = cgLab(g)
+    var ret = cgLab(g)
+    iPushRbp(g.code)
+    iMovRbpRsp(g.code)
+    iStrLenR8(g.code)
+    iXorR10(g.code)
+    iXorR9d(g.code)
+    bseq3(g.code, 69, 49, 219)
+    cgSet(g, ws)
+    iCmpR10R8(g.code)
+    cgPatch(g, iJae(g.code), done)
+    iLoadDlRaxR10(g.code)
+    iCmpDlImm(g.code, 32)
+    cgPatch(g, iJe(g.code), wsNext)
+    iCmpDlImm(g.code, 9)
+    cgPatch(g, iJe(g.code), wsNext)
+    iCmpDlImm(g.code, 13)
+    cgPatch(g, iJe(g.code), wsNext)
+    iCmpDlImm(g.code, 10)
+    cgPatch(g, iJe(g.code), wsNext)
+    cgJmp(g, sign)
+    cgSet(g, wsNext)
+    iIncR10(g.code)
+    cgJmp(g, ws)
+    cgSet(g, sign)
+    iCmpDlImm(g.code, 45)
+    cgPatch(g, iJne(g.code), plus)
+    bseq2(g.code, 65, 187)
+    bdword(g.code, 1)
+    iIncR10(g.code)
+    cgJmp(g, loop)
+    cgSet(g, plus)
+    iCmpDlImm(g.code, 43)
+    cgPatch(g, iJne(g.code), loop)
+    iIncR10(g.code)
+    cgSet(g, loop)
+    iCmpR10R8(g.code)
+    cgPatch(g, iJae(g.code), done)
+    iLoadDlRaxR10(g.code)
+    iCmpDlImm(g.code, 48)
+    cgPatch(g, iJb(g.code), done)
+    iCmpDlImm(g.code, 57)
+    cgPatch(g, iJa(g.code), done)
+    bseq3(g.code, 77, 107, 201)
+    bbyte(g.code, 10)
+    bseq2(g.code, 128, 234)
+    bbyte(g.code, 48)
+    bseq3(g.code, 15, 182, 210)
+    bseq3(g.code, 73, 1, 209)
+    iIncR10(g.code)
+    cgJmp(g, loop)
+    cgSet(g, done)
+    bseq3(g.code, 76, 137, 200)
+    bseq3(g.code, 77, 133, 219)
+    cgPatch(g, iJz(g.code), ret)
+    bseq2(g.code, 72, 247)
+    bbyte(g.code, 216)
+    cgSet(g, ret)
+    cgLeaveFrame(g)
+// .str_to_float parses a decimal prefix out of the managed string in rax and
+// returns the IEEE-754 bits of the result in rax (kind 54, the float(Str)
+// builtin). Semantics mirror .str_to_int and are documented: leading
+// spaces/tabs/CR/LF are skipped, one optional '+' or '-' is consumed, digits
+// accumulate the integer part, and a single '.' followed by digits accumulates
+// the fraction (frac / 10^count). No exponent is recognised: 'e' ends the
+// number, exactly like any other non-digit. A string with no digits yields
+// 0.0, and overflow wraps in two's complement for both parts. Only
+// caller-saved registers are touched (r12-r14 are promoted locals).
+dfn emitStrToFloat(g: Cg) -> Unit:
+    var ws = cgLab(g)
+    var wsNext = cgLab(g)
+    var sign = cgLab(g)
+    var plus = cgLab(g)
+    var digits = cgLab(g)
+    var fracChk = cgLab(g)
+    var frac = cgLab(g)
+    var conv = cgLab(g)
+    var conv2 = cgLab(g)
+    var powLoop = cgLab(g)
+    var powDone = cgLab(g)
+    iStrLenR8(g.code)
+    iXorR10(g.code)
+    iXorR9d(g.code)
+    bseq3(g.code, 69, 49, 219)
+    iXorEcxEcx(g.code)
+    bseq2(g.code, 49, 255)
+    cgSet(g, ws)
+    iCmpR10R8(g.code)
+    cgPatch(g, iJae(g.code), conv)
+    iLoadDlRaxR10(g.code)
+    iCmpDlImm(g.code, 32)
+    cgPatch(g, iJe(g.code), wsNext)
+    iCmpDlImm(g.code, 9)
+    cgPatch(g, iJe(g.code), wsNext)
+    iCmpDlImm(g.code, 13)
+    cgPatch(g, iJe(g.code), wsNext)
+    iCmpDlImm(g.code, 10)
+    cgPatch(g, iJe(g.code), wsNext)
+    cgJmp(g, sign)
+    cgSet(g, wsNext)
+    iIncR10(g.code)
+    cgJmp(g, ws)
+    cgSet(g, sign)
+    iCmpDlImm(g.code, 45)
+    cgPatch(g, iJne(g.code), plus)
+    bbyte(g.code, 191)
+    bdword(g.code, 1)
+    iIncR10(g.code)
+    cgJmp(g, digits)
+    cgSet(g, plus)
+    iCmpDlImm(g.code, 43)
+    cgPatch(g, iJne(g.code), digits)
+    iIncR10(g.code)
+    cgSet(g, digits)
+    iCmpR10R8(g.code)
+    cgPatch(g, iJae(g.code), conv)
+    iLoadDlRaxR10(g.code)
+    iCmpDlImm(g.code, 48)
+    cgPatch(g, iJb(g.code), fracChk)
+    iCmpDlImm(g.code, 57)
+    cgPatch(g, iJa(g.code), fracChk)
+    bseq3(g.code, 77, 107, 201)
+    bbyte(g.code, 10)
+    bseq2(g.code, 128, 234)
+    bbyte(g.code, 48)
+    bseq3(g.code, 15, 182, 210)
+    bseq3(g.code, 73, 1, 209)
+    iIncR10(g.code)
+    cgJmp(g, digits)
+    cgSet(g, fracChk)
+    iCmpDlImm(g.code, 46)
+    cgPatch(g, iJne(g.code), conv)
+    iIncR10(g.code)
+    cgSet(g, frac)
+    iCmpR10R8(g.code)
+    cgPatch(g, iJae(g.code), conv)
+    iLoadDlRaxR10(g.code)
+    iCmpDlImm(g.code, 48)
+    cgPatch(g, iJb(g.code), conv)
+    iCmpDlImm(g.code, 57)
+    cgPatch(g, iJa(g.code), conv)
+    bseq3(g.code, 77, 107, 219)
+    bbyte(g.code, 10)
+    bseq2(g.code, 128, 234)
+    bbyte(g.code, 48)
+    bseq3(g.code, 15, 182, 210)
+    bseq3(g.code, 73, 1, 211)
+    bbyte(g.code, 255)
+    bbyte(g.code, 193)
+    iIncR10(g.code)
+    cgJmp(g, frac)
+    cgSet(g, conv)
+    bseq3(g.code, 72, 133, 255)
+    cgPatch(g, iJz(g.code), conv2)
+    bseq2(g.code, 73, 247)
+    bbyte(g.code, 217)
+    bseq2(g.code, 73, 247)
+    bbyte(g.code, 219)
+    cgSet(g, conv2)
+    iMovRegImm64(g.code, 6, 1)
+    cgSet(g, powLoop)
+    bseq2(g.code, 133, 201)
+    cgPatch(g, iJz(g.code), powDone)
+    iImulRegImm(g.code, 6, 10)
+    bseq2(g.code, 255, 201)
+    cgJmp(g, powLoop)
+    cgSet(g, powDone)
+    iMovRegReg(g.code, 0, 11)
+    iCvtsi2sdXmm0Rax(g.code)
+    iMovRegReg(g.code, 0, 6)
+    iCvtsi2sdXmm1Rax(g.code)
+    iDivsd(g.code)
+    iMovRegReg(g.code, 0, 9)
+    iCvtsi2sdXmm1Rax(g.code)
+    iAddsdXmm0Xmm1(g.code)
+    iMovqRaxXmm0(g.code)
+    iRet(g.code)
+
+// .bytes_to_str converts an [Int] byte buffer into a managed Str. r8 carries
+// the array handle; its header length decides how many low bytes are copied,
+// and the destination gets one NUL past the payload. The loop reloads the
+// data pointer each iteration so no value has to survive an allocator call.
+dfn emitBytesToStr(g: Cg) -> Unit:
+    var loop = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 112)
+    iStoreRbpR8(g.code, 0 - 8)
+    iLoadR10R8Neg16(g.code)
+    iStoreRbpR10(g.code, 0 - 16)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 24)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iXorEcxEcx(g.code)
+    cgSet(g, loop)
+    iLoadRbpRdx(g.code, 0 - 16)
+    iCmpRcxRdx(g.code)
+    cgPatch(g, iJae(g.code), done)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRaxRax0(g.code)
+    iArrElemRaxRcx(g.code)
+    iMovRdxRax(g.code)
+    iLeaR10RdiRcx(g.code)
+    iStoreR10Dl(g.code)
+    iIncRcx(g.code)
+    cgJmp(g, loop)
+    cgSet(g, done)
+    iLeaR10RdiRcx(g.code)
+    iStoreByteR10(g.code, 0)
+    iLoadRbpRax(g.code, 0 - 24)
+    cgLeaveFrame(g)
+
+// .str_join concatenates a [Str] with a separator in one exact-size
+// allocation: r8 carries the parts handle, r9 the separator, rax returns
+// the joined string. Register-resident loops (rbx data, r12 count, r13
+// index, r14 total; callee-saved, saved/restored here): the sum pass is
+// five instructions per part and the copy pass uses head/tail qword
+// overlap for 8..15-byte parts and movups chunks above that, replacing
+// stack-slot loops and per-part rep movsb (whose startup cost dominated
+// small parts -- a 1M-part StrBuilder join was ~26 ms of the ~38 ms
+// benchmark). Copies never write outside [rdi, rdi+len).
+dfn emitJoinCopy(g: Cg) -> Unit:
+    // Copy rcx bytes rsi -> rdi, advancing rdi by rcx. Clobbers rax, rcx,
+    // rsi, xmm0. Overlap head/tail stores rewrite identical bytes.
+    var small = cgLab(g)
+    var big = cgLab(g)
+    var bigLoop = cgLab(g)
+    var done = cgLab(g)
+    iCmpRcxImm(g.code, 8)
+    cgPatch(g, iJb(g.code), small)
+    iCmpRcxImm(g.code, 16)
+    cgPatch(g, iJae(g.code), big)
+    bseq3(g.code, 72, 139, 6)          // mov rax, [rsi]
+    bseq3(g.code, 72, 137, 7)          // mov [rdi], rax
+    bseq3(g.code, 72, 139, 68)
+    bseq2(g.code, 14, 248)             // mov rax, [rsi+rcx-8]
+    bseq3(g.code, 72, 137, 68)
+    bseq2(g.code, 15, 248)             // mov [rdi+rcx-8], rax
+    bseq3(g.code, 72, 1, 207)          // add rdi, rcx
+    cgJmp(g, done)
+    cgSet(g, big)
+    cgSet(g, bigLoop)
+    bseq3(g.code, 15, 16, 6)           // movups xmm0, [rsi]
+    bseq3(g.code, 15, 17, 7)           // movups [rdi], xmm0
+    bseq3(g.code, 72, 131, 198)
+    bbyte(g.code, 16)                   // add rsi, 16
+    bseq3(g.code, 72, 131, 199)
+    bbyte(g.code, 16)                   // add rdi, 16
+    bseq3(g.code, 72, 131, 233)
+    bbyte(g.code, 16)                   // sub rcx, 16
+    iCmpRcxImm(g.code, 16)
+    cgPatch(g, iJae(g.code), bigLoop)
+    bseq3(g.code, 15, 16, 68)
+    bseq2(g.code, 14, 240)             // movups xmm0, [rsi+rcx-16]
+    bseq3(g.code, 15, 17, 68)
+    bseq2(g.code, 15, 240)             // movups [rdi+rcx-16], xmm0
+    bseq3(g.code, 72, 1, 207)          // add rdi, rcx
+    cgJmp(g, done)
+    cgSet(g, small)
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), done)
+    var byteLoop = cgLab(g)
+    cgSet(g, byteLoop)
+    bseq2(g.code, 138, 6)              // mov al, [rsi]
+    bseq2(g.code, 136, 7)              // mov [rdi], al
+    bseq3(g.code, 72, 255, 198)        // inc rsi
+    iIncRdi(g.code)
+    iDecRcx(g.code)
+    cgPatch(g, iJnz(g.code), byteLoop)
+    cgSet(g, done)
+
+dfn emitStrJoin(g: Cg) -> Unit:
+    var sumLoop = cgLab(g)
+    var sumDone = cgLab(g)
+    var alloc = cgLab(g)
+    var copyTop = cgLab(g)
+    var copyDone = cgLab(g)
+    var skipSep = cgLab(g)
+    var copyNoSep = cgLab(g)
+    cgEnterFrame(g, 112)
+    iPushRbx(g.code)
+    bseq2(g.code, 65, 84)              // push r12
+    bseq2(g.code, 65, 85)              // push r13
+    bseq2(g.code, 65, 86)              // push r14
+    iStoreRbpR9(g.code, 0 - 16)
+    bseq3(g.code, 73, 139, 24)         // mov rbx, [r8]
+    bseq3(g.code, 77, 139, 96)
+    bbyte(g.code, 240)                  // mov r12, [r8-16]
+    bseq3(g.code, 77, 49, 237)         // xor r13, r13
+    bseq3(g.code, 77, 49, 246)         // xor r14, r14
+    cgSet(g, sumLoop)
+    bseq3(g.code, 77, 57, 229)         // cmp r13, r12
+    cgPatch(g, iJae(g.code), sumDone)
+    bseq3(g.code, 74, 139, 4)
+    bbyte(g.code, 235)                  // mov rax, [rbx+r13*8]
+    bseq3(g.code, 76, 3, 112)
+    bbyte(g.code, 240)                  // add r14, [rax-16]
+    bseq3(g.code, 73, 255, 197)        // inc r13
+    cgJmp(g, sumLoop)
+    cgSet(g, sumDone)
+    // total += seplen * (n - 1) when n >= 2.
+    bseq3(g.code, 73, 131, 252)
+    bbyte(g.code, 2)                    // cmp r12, 2
+    cgPatch(g, iJb(g.code), alloc)
+    iLoadRbpRax(g.code, 0 - 16)
+    iStrLen(g.code)
+    bseq3(g.code, 73, 141, 76)
+    bseq2(g.code, 36, 255)             // lea rcx, [r12-1]
+    iImul(g.code)
+    bseq3(g.code, 73, 1, 198)          // add r14, rax
+    cgSet(g, alloc)
+    bseq3(g.code, 76, 137, 241)        // mov rcx, r14
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 48)
+    cgArenaMeta(g)
+    bseq3(g.code, 76, 137, 241)        // mov rcx, r14
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    bseq3(g.code, 77, 49, 237)         // xor r13, r13
+    // Empty separator (the StrBuilder materialisation) gets a copy loop
+    // without the per-part first-part test and separator load.
+    iLoadRbpRsi(g.code, 0 - 16)
+    iLoadRcxRsiNeg16(g.code)
+    bseq3(g.code, 72, 133, 201)        // test rcx, rcx
+    cgPatch(g, iJz(g.code), copyNoSep)
+    cgSet(g, copyTop)
+    bseq3(g.code, 77, 57, 229)         // cmp r13, r12
+    cgPatch(g, iJae(g.code), copyDone)
+    bseq3(g.code, 77, 133, 237)        // test r13, r13
+    cgPatch(g, iJz(g.code), skipSep)
+    iLoadRbpRsi(g.code, 0 - 16)
+    iLoadRcxRsiNeg16(g.code)
+    emitJoinCopy(g)
+    cgSet(g, skipSep)
+    bseq3(g.code, 74, 139, 52)
+    bbyte(g.code, 235)                  // mov rsi, [rbx+r13*8]
+    iLoadRcxRsiNeg16(g.code)
+    emitJoinCopy(g)
+    bseq3(g.code, 73, 255, 197)        // inc r13
+    cgJmp(g, copyTop)
+    cgSet(g, copyNoSep)
+    bseq3(g.code, 77, 57, 229)         // cmp r13, r12
+    cgPatch(g, iJae(g.code), copyDone)
+    bseq3(g.code, 74, 139, 52)
+    bbyte(g.code, 235)                  // mov rsi, [rbx+r13*8]
+    iLoadRcxRsiNeg16(g.code)
+    emitJoinCopy(g)
+    bseq3(g.code, 73, 255, 197)        // inc r13
+    cgJmp(g, copyNoSep)
+    cgSet(g, copyDone)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 48)
+    bseq2(g.code, 65, 94)              // pop r14
+    bseq2(g.code, 65, 93)              // pop r13
+    bseq2(g.code, 65, 92)              // pop r12
+    iPopRbx(g.code)
+    cgLeaveFrame(g)
+
+// .str_case copies a string applying the ASCII case transform: r8 carries
+// the subject, edx is 1 for upper / 0 for lower, rax returns the fresh
+// string. The main loop is SSE2, 16 bytes per iteration: pcmpgtb against
+// the range bounds builds a 0x20 mask exactly on the letters to flip
+// (signed byte compares make bytes >= 0x80 fail the low-bound test, so
+// UTF-8 payloads pass through unchanged), then psubb/paddb applies it.
+// Only xmm0-xmm5 are touched, so promoted Float locals in xmm8-xmm11 and
+// the Win64 callee-saved xmm6-xmm15 are preserved.
+dfn emitStrCase(g: Cg) -> Unit:
+    var upper = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 112)
+    iStoreRbpR8(g.code, 0 - 8)
+    iStoreRbpRdx(g.code, 0 - 32)
+    iMovRaxR8(g.code)
+    iStrLen(g.code)
+    iStoreRbpRax(g.code, 0 - 16)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 24)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRsi(g.code, 0 - 8)
+    iLoadRbpRcx(g.code, 0 - 16)
+    iLoadRdx(g.code, 0 - 32)
+    iTestRdx(g.code)
+    cgPatch(g, iJnz(g.code), upper)
+    emitCaseLoop(g, 0)
+    cgJmp(g, done)
+    cgSet(g, upper)
+    emitCaseLoop(g, 1)
+    cgSet(g, done)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 24)
+    cgLeaveFrame(g)
+
+// One direction of .str_case: rsi/rdi walk subject/destination, rcx is
+// the remaining length. Constants are broadcast into xmm3 (low bound - 1),
+// xmm4 (high bound + 1) and xmm5 (0x20) once, before the loop.
+dfn emitCaseLoop(g: Cg, upper: Int) -> Unit:
+    var lo = 96
+    var hi = 123
+    if upper == 0:
+        lo = 64
+        hi = 91
+    // movabs rax, lo*0x0101..; movq xmm3, rax; punpcklqdq xmm3, xmm3
+    iMovRaxImm64(g.code, lo * 72340172838076673)
+    bseq3(g.code, 102, 72, 15)
+    bseq2(g.code, 110, 216)
+    bseq3(g.code, 102, 15, 108)
+    bbyte(g.code, 219)
+    iMovRaxImm64(g.code, hi * 72340172838076673)
+    bseq3(g.code, 102, 72, 15)
+    bseq2(g.code, 110, 224)
+    bseq3(g.code, 102, 15, 108)
+    bbyte(g.code, 228)
+    iMovRaxImm64(g.code, 2314885530818453536)
+    bseq3(g.code, 102, 72, 15)
+    bseq2(g.code, 110, 232)
+    bseq3(g.code, 102, 15, 108)
+    bbyte(g.code, 237)
+    var loop = cgLab(g)
+    var tail = cgLab(g)
+    var tailLoop = cgLab(g)
+    var tailStore = cgLab(g)
+    var fin = cgLab(g)
+    cgSet(g, loop)
+    iCmpRcxImm(g.code, 16)
+    cgPatch(g, iJb(g.code), tail)
+    // movdqu xmm0, [rsi]; movdqa xmm1, xmm0; pcmpgtb xmm1, xmm3
+    bseq3(g.code, 243, 15, 111)
+    bbyte(g.code, 6)
+    bseq3(g.code, 102, 15, 111)
+    bbyte(g.code, 200)
+    bseq3(g.code, 102, 15, 100)
+    bbyte(g.code, 203)
+    // movdqa xmm2, xmm4; pcmpgtb xmm2, xmm0; pand xmm1, xmm2; pand xmm1, xmm5
+    bseq3(g.code, 102, 15, 111)
+    bbyte(g.code, 212)
+    bseq3(g.code, 102, 15, 100)
+    bbyte(g.code, 208)
+    bseq3(g.code, 102, 15, 219)
+    bbyte(g.code, 202)
+    bseq3(g.code, 102, 15, 219)
+    bbyte(g.code, 205)
+    // psubb/paddb xmm0, xmm1; movdqu [rdi], xmm0
+    if upper != 0:
+        bseq3(g.code, 102, 15, 248)
+    else:
+        bseq3(g.code, 102, 15, 252)
+    bbyte(g.code, 193)
+    bseq3(g.code, 243, 15, 127)
+    bbyte(g.code, 7)
+    // add rsi, 16; add rdi, 16; sub rcx, 16
+    bseq3(g.code, 72, 131, 198)
+    bbyte(g.code, 16)
+    bseq3(g.code, 72, 131, 199)
+    bbyte(g.code, 16)
+    bseq3(g.code, 72, 131, 233)
+    bbyte(g.code, 16)
+    cgJmp(g, loop)
+    cgSet(g, tail)
+    iTestRcx(g.code)
+    cgPatch(g, iJz(g.code), fin)
+    cgSet(g, tailLoop)
+    // mov al, [rsi]; cmp al, lo+1; jb store; cmp al, hi-1; ja store
+    bseq2(g.code, 138, 6)
+    bseq2(g.code, 60, lo + 1)
+    cgPatch(g, iJb(g.code), tailStore)
+    bseq2(g.code, 60, hi - 1)
+    cgPatch(g, iJa(g.code), tailStore)
+    if upper != 0:
+        bseq2(g.code, 44, 32)
+    else:
+        bseq2(g.code, 4, 32)
+    cgSet(g, tailStore)
+    // mov [rdi], al; inc rsi; inc rdi; dec rcx; jnz tailLoop
+    bseq2(g.code, 136, 7)
+    bseq3(g.code, 72, 255, 198)
+    bseq3(g.code, 72, 255, 199)
+    iDecRcx(g.code)
+    cgPatch(g, iJnz(g.code), tailLoop)
+    cgSet(g, fin)
+    return
+
+// emitSplitSeg emits one segment [start, rax) of .str_split: the segment
+// block is carved from the single arena allocation whose cursor lives in
+// r14 (24-byte header + payload + NUL, exactly the slice layout), its
+// handle lands in data[k] (data at [rbp-40], k in r13), and start
+// ([rbp-48]) advances past the separator ([rbp-16] bytes). Subject base
+// is rbx. Clobbers rax, rcx, rdx, rsi, rdi, r8, r10, xmm0.
+dfn emitSplitSeg(g: Cg) -> Unit:
+    var big = cgLab(g)
+    var small = cgLab(g)
+    var copied = cgLab(g)
+    bseq3(g.code, 73, 137, 192)        // mov r8, rax (pos)
+    iMovRcxRax(g.code)
+    bseq3(g.code, 72, 43, 77)          // sub rcx, [rbp-48]
+    bbyte(g.code, 208)
+    bseq3(g.code, 73, 141, 126)        // lea rdi, [r14+24]
+    bbyte(g.code, 24)
+    bseq3(g.code, 73, 199, 6)          // mov qword [r14], 0 (meta)
+    bseq3(g.code, 0, 0, 0)
+    bbyte(g.code, 0)
+    bseq3(g.code, 72, 137, 79)         // mov [rdi-16], rcx (len)
+    bbyte(g.code, 240)
+    bseq3(g.code, 72, 137, 79)         // mov [rdi-8], rcx (cap)
+    bbyte(g.code, 248)
+    iLoadRbpR10(g.code, 0 - 40)
+    bseq3(g.code, 75, 137, 60)         // mov [r10+r13*8], rdi
+    bbyte(g.code, 234)
+    bseq3(g.code, 72, 137, 222)        // mov rsi, rbx
+    bseq3(g.code, 72, 3, 117)          // add rsi, [rbp-48]
+    bbyte(g.code, 208)
+    iCmpRcxImm(g.code, 8)
+    cgPatch(g, iJae(g.code), big)
+    iCmpRcxImm(g.code, 4)
+    cgPatch(g, iJb(g.code), small)
+    bseq2(g.code, 139, 6)              // mov eax, [rsi]
+    bseq2(g.code, 137, 7)              // mov [rdi], eax
+    bseq2(g.code, 139, 68)
+    bseq2(g.code, 14, 252)             // mov eax, [rsi+rcx-4]
+    bseq2(g.code, 137, 68)
+    bseq2(g.code, 15, 252)             // mov [rdi+rcx-4], eax
+    bseq3(g.code, 72, 1, 207)          // add rdi, rcx
+    cgJmp(g, copied)
+    cgSet(g, big)
+    emitJoinCopy(g)
+    cgJmp(g, copied)
+    cgSet(g, small)
+    emitJoinCopy(g)
+    cgSet(g, copied)
+    iStoreByteRdiZero(g.code)
+    bseq3(g.code, 76, 141, 119)        // lea r14, [rdi+1]
+    bbyte(g.code, 1)
+    bseq3(g.code, 73, 255, 197)        // inc r13
+    bseq3(g.code, 76, 137, 192)        // mov rax, r8
+    bseq3(g.code, 72, 3, 69)           // add rax, [rbp-16]
+    bbyte(g.code, 240)
+    bseq3(g.code, 72, 137, 69)         // mov [rbp-48], rax
+    bbyte(g.code, 208)
+
+// .str_split splits the subject in r8 on the separator in r9 and returns
+// a fresh [Str] in rax, with std split semantics: empty separator gives
+// [subject], empty segments are kept, matches never overlap. Two passes
+// over the subject (SSE2 for a one-byte separator, naive search
+// otherwise): the first counts segments, the second carves every segment
+// out of ONE arena allocation (payload bytes + 25 per segment) instead
+// of a slice allocation per field. Only xmm0/xmm1 are touched, so
+// promoted Float locals survive. Slots: -8 sep, -16 seplen, -24 cnt,
+// -32 array handle, -40 data, -48 start, -56 scan i, -64 mask.
+dfn emitStrSplit(g: Cg) -> Unit:
+    var nonempty = cgLab(g)
+    var count1 = cgLab(g)
+    var counted = cgLab(g)
+    var alloc = cgLab(g)
+    var fill1 = cgLab(g)
+    var fillMulti = cgLab(g)
+    var final = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 112)
+    iPushRbx(g.code)
+    bseq2(g.code, 65, 84)              // push r12
+    bseq2(g.code, 65, 85)              // push r13
+    bseq2(g.code, 65, 86)              // push r14
+    bseq3(g.code, 76, 137, 195)        // mov rbx, r8
+    iStoreRbpR9(g.code, 0 - 8)
+    bseq3(g.code, 76, 139, 99)         // mov r12, [rbx-16] (n)
+    bbyte(g.code, 240)
+    iMovRaxR9(g.code)
+    iStrLen(g.code)
+    iStoreRbpRax(g.code, 0 - 16)
+    iTestRax(g.code)
+    cgPatch(g, iJnz(g.code), nonempty)
+    iMovRcx(g.code, 1)
+    iMovRdx(g.code, 1)
+    cgFix(g, 4)
+    iStoreRbpRax(g.code, 0 - 32)
+    bseq3(g.code, 72, 139, 8)          // mov rcx, [rax]
+    bseq3(g.code, 72, 137, 25)         // mov [rcx], rbx
+    cgJmp(g, done)
+    cgSet(g, nonempty)
+    iCmpRaxImm(g.code, 1)
+    cgPatch(g, iJe(g.code), count1)
+    // Multi-byte separator: naive non-overlapping count.
+    bseq3(g.code, 73, 199, 197)        // mov r13, 1 (cnt)
+    bseq3(g.code, 1, 0, 0)
+    bbyte(g.code, 0)
+    bseq2(g.code, 49, 246)             // xor esi, esi (i)
+    var mloop = cgLab(g)
+    var minner = cgLab(g)
+    var mmatch = cgLab(g)
+    var mnomatch = cgLab(g)
+    cgSet(g, mloop)
+    iMovRaxReg(g.code, 12)
+    bseq3(g.code, 72, 43, 69)          // sub rax, [rbp-16]
+    bbyte(g.code, 240)
+    bseq3(g.code, 72, 57, 240)         // cmp rax, rsi
+    cgPatch(g, iJl(g.code), counted)
+    bseq2(g.code, 49, 201)             // xor ecx, ecx (j)
+    cgSet(g, minner)
+    bseq3(g.code, 72, 59, 77)          // cmp rcx, [rbp-16]
+    bbyte(g.code, 240)
+    cgPatch(g, iJae(g.code), mmatch)
+    bseq3(g.code, 72, 141, 20)         // lea rdx, [rbx+rsi]
+    bbyte(g.code, 51)
+    bseq3(g.code, 15, 182, 4)          // movzx eax, byte [rdx+rcx]
+    bbyte(g.code, 10)
+    iLoadRbpR10(g.code, 0 - 8)
+    bseq3(g.code, 65, 58, 4)           // cmp al, [r10+rcx]
+    bbyte(g.code, 10)
+    cgPatch(g, iJne(g.code), mnomatch)
+    iIncRcx(g.code)
+    cgJmp(g, minner)
+    cgSet(g, mmatch)
+    bseq3(g.code, 73, 255, 197)        // inc r13
+    bseq3(g.code, 72, 3, 117)          // add rsi, [rbp-16]
+    bbyte(g.code, 240)
+    cgJmp(g, mloop)
+    cgSet(g, mnomatch)
+    bseq3(g.code, 72, 255, 198)        // inc rsi
+    cgJmp(g, mloop)
+    // One-byte separator: SSE2 count of delimiter bytes.
+    cgSet(g, count1)
+    bseq3(g.code, 77, 49, 237)         // xor r13, r13
+    emitSplitBroadcast(g)
+    bseq2(g.code, 49, 246)             // xor esi, esi
+    var cloop = cgLab(g)
+    var ctail = cgLab(g)
+    var ctnext = cgLab(g)
+    cgSet(g, cloop)
+    bseq3(g.code, 72, 141, 70)         // lea rax, [rsi+16]
+    bbyte(g.code, 16)
+    iCmpRaxReg(g.code, 12)
+    cgPatch(g, iJa(g.code), ctail)
+    bseq3(g.code, 243, 15, 111)        // movdqu xmm0, [rbx+rsi]
+    bbyte(g.code, 4)
+    bbyte(g.code, 51)
+    bseq3(g.code, 102, 15, 116)        // pcmpeqb xmm0, xmm1
+    bbyte(g.code, 193)
+    bseq3(g.code, 102, 15, 215)        // pmovmskb eax, xmm0
+    bbyte(g.code, 192)
+    // SWAR popcount of the 16-bit mask in eax.
+    bseq2(g.code, 137, 194)            // mov edx, eax
+    bseq2(g.code, 209, 234)            // shr edx, 1
+    bseq2(g.code, 129, 226)            // and edx, 0x55555555
+    bseq3(g.code, 85, 85, 85)
+    bbyte(g.code, 85)
+    bseq2(g.code, 41, 208)             // sub eax, edx
+    bseq2(g.code, 137, 194)            // mov edx, eax
+    bbyte(g.code, 37)                  // and eax, 0x33333333
+    bseq3(g.code, 51, 51, 51)
+    bbyte(g.code, 51)
+    bseq3(g.code, 193, 234, 2)         // shr edx, 2
+    bseq2(g.code, 129, 226)            // and edx, 0x33333333
+    bseq3(g.code, 51, 51, 51)
+    bbyte(g.code, 51)
+    bseq2(g.code, 1, 208)              // add eax, edx
+    bseq2(g.code, 137, 194)            // mov edx, eax
+    bseq3(g.code, 193, 234, 4)         // shr edx, 4
+    bseq2(g.code, 1, 208)              // add eax, edx
+    bbyte(g.code, 37)                  // and eax, 0x0f0f0f0f
+    bseq3(g.code, 15, 15, 15)
+    bbyte(g.code, 15)
+    bseq2(g.code, 105, 192)            // imul eax, eax, 0x01010101
+    bseq3(g.code, 1, 1, 1)
+    bbyte(g.code, 1)
+    bseq3(g.code, 193, 232, 24)        // shr eax, 24
+    bseq3(g.code, 73, 1, 197)          // add r13, rax
+    bseq3(g.code, 72, 131, 198)        // add rsi, 16
+    bbyte(g.code, 16)
+    cgJmp(g, cloop)
+    cgSet(g, ctail)
+    bseq3(g.code, 76, 57, 230)         // cmp rsi, r12
+    cgPatch(g, iJae(g.code), counted)
+    bseq3(g.code, 15, 182, 4)          // movzx eax, byte [rbx+rsi]
+    bbyte(g.code, 51)
+    iLoadRcx(g.code, 0 - 8)
+    bseq2(g.code, 58, 1)               // cmp al, [rcx]
+    cgPatch(g, iJne(g.code), ctnext)
+    bseq3(g.code, 73, 255, 197)        // inc r13
+    cgSet(g, ctnext)
+    bseq3(g.code, 72, 255, 198)        // inc rsi
+    cgJmp(g, ctail)
+    cgSet(g, counted)
+    // r13 = segment count (multi path counted from 1, SSE path from 0
+    // delimiters; the SSE path falls through ctail into here too, so
+    // normalise by seplen).
+    iLoadRbpRax(g.code, 0 - 16)
+    iCmpRaxImm(g.code, 1)
+    cgPatch(g, iJne(g.code), alloc)
+    bseq3(g.code, 73, 255, 197)        // inc r13
+    cgSet(g, alloc)
+    bseq3(g.code, 76, 137, 109)        // mov [rbp-24], r13
+    bbyte(g.code, 232)
+    bseq3(g.code, 76, 137, 233)        // mov rcx, r13
+    bseq3(g.code, 76, 137, 234)        // mov rdx, r13
+    cgFix(g, 4)
+    iStoreRbpRax(g.code, 0 - 32)
+    iLoadRaxRax0(g.code)
+    iStoreRbpRax(g.code, 0 - 40)
+    // Carve size: payload = n - (cnt-1)*seplen, plus 25 per segment.
+    iLoadRbpRax(g.code, 0 - 24)
+    iDecRax(g.code)
+    bseq3(g.code, 72, 15, 175)         // imul rax, [rbp-16]
+    bseq2(g.code, 69, 240)
+    bseq3(g.code, 76, 137, 225)        // mov rcx, r12
+    bseq3(g.code, 72, 41, 193)         // sub rcx, rax
+    iLoadRbpRax(g.code, 0 - 24)
+    bseq3(g.code, 72, 105, 192)        // imul rax, rax, 25
+    bseq3(g.code, 25, 0, 0)
+    bbyte(g.code, 0)
+    bseq3(g.code, 72, 1, 193)          // add rcx, rax
+    cgFix(g, 5)
+    iMovRegRax(g.code, 14)
+    bseq3(g.code, 77, 49, 237)         // xor r13, r13 (k)
+    bseq3(g.code, 72, 199, 69)         // mov qword [rbp-48], 0
+    bbyte(g.code, 208)
+    bseq3(g.code, 0, 0, 0)
+    bbyte(g.code, 0)
+    iLoadRbpRax(g.code, 0 - 16)
+    iCmpRaxImm(g.code, 1)
+    cgPatch(g, iJe(g.code), fill1)
+    cgJmp(g, fillMulti)
+    // Fill, one-byte separator: SSE2 find, bsf over mask bits.
+    cgSet(g, fill1)
+    emitSplitBroadcast(g)
+    bseq2(g.code, 49, 246)             // xor esi, esi
+    var floop = cgLab(g)
+    var fnext = cgLab(g)
+    var fbit = cgLab(g)
+    var ftail = cgLab(g)
+    var ftnext = cgLab(g)
+    cgSet(g, floop)
+    bseq3(g.code, 72, 141, 70)         // lea rax, [rsi+16]
+    bbyte(g.code, 16)
+    iCmpRaxReg(g.code, 12)
+    cgPatch(g, iJa(g.code), ftail)
+    bseq3(g.code, 243, 15, 111)        // movdqu xmm0, [rbx+rsi]
+    bbyte(g.code, 4)
+    bbyte(g.code, 51)
+    bseq3(g.code, 102, 15, 116)        // pcmpeqb xmm0, xmm1
+    bbyte(g.code, 193)
+    bseq3(g.code, 102, 15, 215)        // pmovmskb eax, xmm0
+    bbyte(g.code, 192)
+    iStoreRbpRsi(g.code, 0 - 56)
+    iTestEax(g.code)
+    cgPatch(g, iJz(g.code), fnext)
+    cgSet(g, fbit)
+    iStoreRbpRax(g.code, 0 - 64)
+    bseq3(g.code, 15, 188, 200)        // bsf ecx, eax
+    iLoadRbpRax(g.code, 0 - 56)
+    bseq3(g.code, 72, 1, 200)          // add rax, rcx
+    emitSplitSeg(g)
+    iLoadRbpRax(g.code, 0 - 64)
+    bseq3(g.code, 141, 80, 255)        // lea edx, [rax-1]
+    bseq2(g.code, 33, 208)             // and eax, edx
+    cgPatch(g, iJnz(g.code), fbit)
+    cgSet(g, fnext)
+    iLoadRbpRsi(g.code, 0 - 56)
+    bseq3(g.code, 72, 131, 198)        // add rsi, 16
+    bbyte(g.code, 16)
+    cgJmp(g, floop)
+    cgSet(g, ftail)
+    bseq3(g.code, 76, 57, 230)         // cmp rsi, r12
+    cgPatch(g, iJae(g.code), final)
+    bseq3(g.code, 15, 182, 4)          // movzx eax, byte [rbx+rsi]
+    bbyte(g.code, 51)
+    iLoadRcx(g.code, 0 - 8)
+    bseq2(g.code, 58, 1)               // cmp al, [rcx]
+    cgPatch(g, iJne(g.code), ftnext)
+    iStoreRbpRsi(g.code, 0 - 56)
+    bseq3(g.code, 72, 137, 240)        // mov rax, rsi
+    emitSplitSeg(g)
+    iLoadRbpRsi(g.code, 0 - 56)
+    cgSet(g, ftnext)
+    bseq3(g.code, 72, 255, 198)        // inc rsi
+    cgJmp(g, ftail)
+    // Fill, multi-byte separator: naive search, segment per match.
+    cgSet(g, fillMulti)
+    bseq2(g.code, 49, 246)             // xor esi, esi
+    var fmloop = cgLab(g)
+    var fminner = cgLab(g)
+    var fmmatch = cgLab(g)
+    var fmnomatch = cgLab(g)
+    cgSet(g, fmloop)
+    iMovRaxReg(g.code, 12)
+    bseq3(g.code, 72, 43, 69)          // sub rax, [rbp-16]
+    bbyte(g.code, 240)
+    bseq3(g.code, 72, 57, 240)         // cmp rax, rsi
+    cgPatch(g, iJl(g.code), final)
+    bseq2(g.code, 49, 201)             // xor ecx, ecx
+    cgSet(g, fminner)
+    bseq3(g.code, 72, 59, 77)          // cmp rcx, [rbp-16]
+    bbyte(g.code, 240)
+    cgPatch(g, iJae(g.code), fmmatch)
+    bseq3(g.code, 72, 141, 20)         // lea rdx, [rbx+rsi]
+    bbyte(g.code, 51)
+    bseq3(g.code, 15, 182, 4)          // movzx eax, byte [rdx+rcx]
+    bbyte(g.code, 10)
+    iLoadRbpR10(g.code, 0 - 8)
+    bseq3(g.code, 65, 58, 4)           // cmp al, [r10+rcx]
+    bbyte(g.code, 10)
+    cgPatch(g, iJne(g.code), fmnomatch)
+    iIncRcx(g.code)
+    cgJmp(g, fminner)
+    cgSet(g, fmmatch)
+    iStoreRbpRsi(g.code, 0 - 56)
+    bseq3(g.code, 72, 137, 240)        // mov rax, rsi
+    emitSplitSeg(g)
+    iLoadRbpRsi(g.code, 0 - 56)
+    bseq3(g.code, 72, 3, 117)          // add rsi, [rbp-16]
+    bbyte(g.code, 240)
+    cgJmp(g, fmloop)
+    cgSet(g, fmnomatch)
+    bseq3(g.code, 72, 255, 198)        // inc rsi
+    cgJmp(g, fmloop)
+    cgSet(g, final)
+    iMovRaxReg(g.code, 12)
+    emitSplitSeg(g)
+    cgSet(g, done)
+    iLoadRbpRax(g.code, 0 - 32)
+    bseq2(g.code, 65, 94)              // pop r14
+    bseq2(g.code, 65, 93)              // pop r13
+    bseq2(g.code, 65, 92)              // pop r12
+    iPopRbx(g.code)
+    cgLeaveFrame(g)
+
+// Broadcast the separator byte at [rbp-8] into xmm1 for .str_split.
+dfn emitSplitBroadcast(g: Cg) -> Unit:
+    iLoadRcx(g.code, 0 - 8)
+    bseq3(g.code, 15, 182, 1)          // movzx eax, byte [rcx]
+    bseq2(g.code, 105, 192)            // imul eax, eax, 0x01010101
+    bseq3(g.code, 1, 1, 1)
+    bbyte(g.code, 1)
+    bseq3(g.code, 102, 15, 110)        // movd xmm1, eax
+    bbyte(g.code, 200)
+    bseq3(g.code, 102, 15, 112)        // pshufd xmm1, xmm1, 0
+    bbyte(g.code, 201)
+    bbyte(g.code, 0)
+
+// Local copies of the array runtime's disp helpers (see rt/arr.velo) so
+// this module stays independent.
+dfn bufStoreDisp(g: Cg, reg: Int, base: Int, d: Int) -> Unit:
+    var rex = 72
+    if reg >= 8:
+        rex = rex + 4
+    if base >= 8:
+        rex = rex + 1
+    bbyte(g.code, rex)
+    bbyte(g.code, 137)
+    bbyte(g.code, 128 + (reg - (reg / 8) * 8) * 8 + (base - (base / 8) * 8))
+    bdword(g.code, d)
+    return
+
+dfn bufLoadDisp(g: Cg, dst: Int, base: Int, d: Int) -> Unit:
+    var rex = 72
+    if dst >= 8:
+        rex = rex + 4
+    if base >= 8:
+        rex = rex + 1
+    bbyte(g.code, rex)
+    bbyte(g.code, 139)
+    bbyte(g.code, 128 + (dst - (dst / 8) * 8) * 8 + (base - (base / 8) * 8))
+    bdword(g.code, d)
+    return
+
+// .str_buf is the packed byte buffer behind str_buf_append/str_buf_str:
+// r8 carries an [Int] buffer whose element 0 is the byte length n and
+// whose following words hold the payload packed little-endian, so the
+// array length is 1 + ceil(n/8) and spare capacity is the growth slack.
+// edx selects append (0: r9 is the text, its bytes are copied in once;
+// 1: r9 is one byte value, its low byte is stored;
+// growing the buffer geometrically through the same HeapReAlloc path as
+// .array_push) or materialise (2: rax returns a fresh Str copy of the
+// payload). An empty buffer (length 0) reads as n = 0 and is initialised
+// by the first append. Append returns the buffer handle in rax.
+dfn emitStrBuf(g: Cg) -> Unit:
+    var oom = cgLab(g)
+    var haveN = cgLab(g)
+    var materialise = cgLab(g)
+    var haveCap = cgLab(g)
+    var capOk = cgLab(g)
+    var capOk2 = cgLab(g)
+    var untracked = cgLab(g)
+    cgEnterFrame(g, 112)
+    iStoreRbpR8(g.code, 0 - 8)
+    iStoreRbpR9(g.code, 0 - 16)
+    iStoreRbpRdx(g.code, 0 - 88)
+    // n = len(buf) == 0 ? 0 : buf[0]
+    iLoadRbpRax(g.code, 0 - 8)
+    bseq3(g.code, 72, 139, 72)
+    bbyte(g.code, 240)                  // mov rcx, [rax-16]
+    iTestRcx(g.code)
+    var zeroN = cgLab(g)
+    cgPatch(g, iJz(g.code), zeroN)
+    iLoadRaxRax0(g.code)
+    iLoadRaxRax0(g.code)
+    cgPatch(g, iJmp(g.code), haveN)
+    cgSet(g, zeroN)
+    iXorEaxEax(g.code)
+    cgSet(g, haveN)
+    iStoreRbpRax(g.code, 0 - 56)
+    bseq3(g.code, 72, 131, 250)
+    bbyte(g.code, 2)                    // cmp rdx, 2
+    cgPatch(g, iJz(g.code), materialise)
+    // newn = n + add (add = 1 in byte mode, else len(text));
+    // need = 1 + ceil(newn/8)
+    iLoadRbpRax(g.code, 0 - 88)
+    iCmpRaxImm(g.code, 1)
+    var ladd = cgLab(g)
+    cgPatch(g, iJz(g.code), ladd)
+    iLoadRbpRax(g.code, 0 - 16)
+    iStrLen(g.code)
+    var laddDone = cgLab(g)
+    cgPatch(g, iJmp(g.code), laddDone)
+    cgSet(g, ladd)
+    iMovRaxImm32(g.code, 1)
+    cgSet(g, laddDone)
+    iLoadRbpRcx(g.code, 0 - 56)
+    bseq3(g.code, 72, 1, 200)           // add rax, rcx
+    iStoreRbpRax(g.code, 0 - 64)
+    iAddRaxImm(g.code, 7)
+    bseq3(g.code, 72, 193, 232)
+    bbyte(g.code, 3)                    // shr rax, 3
+    iIncRax(g.code)
+    iStoreRbpRax(g.code, 0 - 72)
+    // if need <= cap, copy in place
+    iLoadRbpRax(g.code, 0 - 8)
+    bseq3(g.code, 72, 139, 72)
+    bbyte(g.code, 248)                  // mov rcx, [rax-8]
+    iLoadRbpRax(g.code, 0 - 72)
+    iCmpRegReg(g.code, 0, 1)            // cmp rax, rcx
+    cgPatch(g, iJbe(g.code), haveCap)
+    // newcap = max(need, 2*cap (4*cap at 4096+ like push), 16)
+    iMovRaxRcx(g.code)
+    iAddRaxReg(g.code, 0)
+    cgPatch(g, iJo(g.code), oom)
+    iCmpRcxImm32(g.code, 4096)
+    var ldouble = cgLab(g)
+    cgPatch(g, iJb(g.code), ldouble)
+    iAddRaxReg(g.code, 0)
+    cgPatch(g, iJo(g.code), oom)
+    cgSet(g, ldouble)
+    iLoadRbpRcx(g.code, 0 - 72)
+    iCmpRegReg(g.code, 0, 1)
+    cgPatch(g, iJae(g.code), capOk)
+    iMovRaxRcx(g.code)
+    cgSet(g, capOk)
+    iCmpRaxImm(g.code, 16)
+    cgPatch(g, iJae(g.code), capOk2)
+    iMovRaxImm32(g.code, 16)
+    cgSet(g, capOk2)
+    iStoreRbpRax(g.code, 0 - 24)
+    iShlRax3(g.code)
+    iAddRaxImm(g.code, 48)
+    iStoreRbpRax(g.code, 0 - 40)
+    iLoadRbpRcx(g.code, 0 - 8)
+    iLoadR11Rcx0(g.code)
+    iStoreRbpR11(g.code, 0 - 32)
+    cgCallIat(g, IAT_GETHEAP)
+    iMovRcxRax(g.code)
+    iXorEdx(g.code)
+    iLoadR8(g.code, 0 - 32)
+    iSubRegImm(g.code, 8, 48)
+    iLoadR9(g.code, 0 - 40)
+    cgCallIat(g, IAT_HEAPREALLOC)
+    cgTestJz(g, oom)
+    iStoreRbpRax(g.code, 0 - 48)
+    // Tracked-block repair, mirroring .array_push.
+    bufLoadDisp(g, 9, 0, 8)
+    iMovRegReg(g.code, 10, 9)
+    iTestR10(g.code)
+    cgPatch(g, iJz(g.code), untracked)
+    iLoadRcx(g.code, 0 - 48)
+    bufStoreDisp(g, 1, 9, 0)
+    bufLoadDisp(g, 10, 0, 0)
+    iTestR10(g.code)
+    cgPatch(g, iJz(g.code), untracked)
+    iLoadRcx(g.code, 0 - 48)
+    bufStoreDisp(g, 1, 10, 8)
+    cgSet(g, untracked)
+    if g.arrTrack != 0:
+        var lbufDone = cgLab(g)
+        iLoadRbpR11(g.code, 0 - 48)
+        bufLoadDisp(g, 8, 11, 16)
+        bufLoadDisp(g, 9, 11, 24)
+        iCmpRegImm(g.code, 9, 0)
+        cgPatch(g, iJz(g.code), lbufDone)
+        bufStoreDisp(g, 11, 9, 0)
+        iCmpRegImm(g.code, 8, 0)
+        cgPatch(g, iJz(g.code), lbufDone)
+        iMovRegReg(g.code, 0, 11)
+        iAddRegImm(g.code, 0, 16)
+        bufStoreDisp(g, 0, 8, 24)
+        cgSet(g, lbufDone)
+    iLoadRbpRcx(g.code, 0 - 8)
+    iLoadRax(g.code, 0 - 48)
+    iAddRaxImm(g.code, 48)
+    iStoreRcxRax0(g.code)               // mov [rcx], rax: handle data = new block
+    iLoadRbpR10(g.code, 0 - 24)
+    iStoreR10RcxNeg8(g.code)
+    cgSet(g, haveCap)
+    // len(buf) = need; copy text at data + 8 + n; buf[0] = newn
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRbpRcx(g.code, 0 - 72)
+    bseq3(g.code, 72, 137, 72)
+    bbyte(g.code, 240)                  // mov [rax-16], rcx
+    bseq3(g.code, 72, 139, 56)          // mov rdi, [rax]
+    iLoadRbpRcx(g.code, 0 - 56)
+    bseq3(g.code, 72, 1, 207)           // add rdi, rcx
+    iAddRegImm(g.code, 7, 8)
+    iLoadRbpRax(g.code, 0 - 88)
+    iCmpRaxImm(g.code, 1)
+    var lbyte = cgLab(g)
+    cgPatch(g, iJz(g.code), lbyte)
+    iLoadRbpRsi(g.code, 0 - 16)
+    iLoadRcxRsiNeg16(g.code)
+    emitJoinCopy(g)
+    var lcopied2 = cgLab(g)
+    cgPatch(g, iJmp(g.code), lcopied2)
+    cgSet(g, lbyte)
+    iLoadRbpRax(g.code, 0 - 16)
+    bseq2(g.code, 136, 7)               // mov [rdi], al
+    cgSet(g, lcopied2)
+    iLoadRbpRax(g.code, 0 - 8)
+    iLoadRaxRax0(g.code)
+    iMovRcxRax(g.code)
+    iLoadRbpRdx(g.code, 0 - 64)
+    bseq3(g.code, 72, 137, 17)          // mov [rcx], rdx
+    iLoadRbpRax(g.code, 0 - 8)
+    cgLeaveFrame(g)
+    cgSet(g, materialise)
+    iLoadRbpRcx(g.code, 0 - 56)
+    iIncRcx(g.code)
+    cgFix(g, 5)
+    iStoreRbpRax(g.code, 0 - 80)
+    cgArenaMeta(g)
+    iLoadRbpRcx(g.code, 0 - 56)
+    iStoreRcxRaxNeg16(g.code)
+    iStoreRcxRaxNeg8(g.code)
+    iMovRdiRax(g.code)
+    iLoadRbpRax(g.code, 0 - 8)
+    bseq3(g.code, 72, 139, 72)
+    bbyte(g.code, 240)                  // mov rcx, [rax-16]
+    iTestRcx(g.code)
+    var lcopied = cgLab(g)
+    cgPatch(g, iJz(g.code), lcopied)
+    iLoadRaxRax0(g.code)
+    bseq3(g.code, 72, 141, 112)
+    bbyte(g.code, 8)                    // lea rsi, [rax+8]
+    iLoadRbpRcx(g.code, 0 - 56)
+    emitJoinCopy(g)
+    cgSet(g, lcopied)
+    iStoreByteRdiZero(g.code)
+    iLoadRbpRax(g.code, 0 - 80)
+    cgLeaveFrame(g)
+    cgSet(g, oom)
+    emitPanicMsg(g, RT_PANIC_OOM)

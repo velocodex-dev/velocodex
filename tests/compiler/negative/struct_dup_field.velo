@@ -1,0 +1,5 @@
+struct P:
+    x: Int
+    x: Int
+let p = P(1, 2)
+println(p.x)

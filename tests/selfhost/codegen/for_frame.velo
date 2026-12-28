@@ -1,0 +1,50 @@
+dfn big(n: Int) -> Int:
+    let a0 = n + 0
+    let a1 = n + 1
+    let a2 = n + 2
+    let a3 = n + 3
+    let a4 = n + 4
+    let a5 = n + 5
+    let a6 = n + 6
+    let a7 = n + 7
+    let a8 = n + 8
+    let a9 = n + 9
+    let a10 = n + 10
+    let a11 = n + 11
+    let a12 = n + 12
+    let a13 = n + 13
+    let a14 = n + 14
+    let a15 = n + 15
+    let a16 = n + 16
+    let a17 = n + 17
+    let a18 = n + 18
+    let a19 = n + 19
+    let a20 = n + 20
+    let a21 = n + 21
+    let a22 = n + 22
+    let a23 = n + 23
+    let a24 = n + 24
+    let a25 = n + 25
+    let a26 = n + 26
+    let a27 = n + 27
+    let a28 = n + 28
+    let a29 = n + 29
+    let a30 = n + 30
+    let a31 = n + 31
+    let a32 = n + 32
+    let a33 = n + 33
+    let a34 = n + 34
+    let a35 = n + 35
+    let a36 = n + 36
+    let a37 = n + 37
+    let a38 = n + 38
+    let a39 = n + 39
+    let arr = [a0, a1, a2, a3, a4]
+    var sum = 0
+    for v in arr:
+        sum = sum + v
+        if v == a2:
+            sum = sum + 100
+    return sum + a39
+
+println(str(big(1)))

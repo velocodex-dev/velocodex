@@ -1,0 +1,15 @@
+object
+ada
+36
+1.5
+2
+null
+3
+null
+{"name":"ada","age":36,"tags":["math",null],"score":1.5,"admin":false,"nested":{"x":[1,2,3]}}
+[1,2.5,"a\nb",true,null]
+café 😀
+-42
+true
+{"a":[],"b":{}}
+-125.0

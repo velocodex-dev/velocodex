@@ -1,0 +1,6 @@
+// A store past the end traps the same way a read does.
+
+let a = [1, 2, 3]
+a[3] = 9
+println(a[0])
+exit(0)

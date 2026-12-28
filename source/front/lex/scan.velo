@@ -1,0 +1,752 @@
+// Velocodex self-host: the lexer. Indentation becomes INDENT/DEDENT tokens,
+// strings are decoded in place, and every lexical error is reported with the
+// seed compiler's codes (VLE10xx/VLE20xx). Lex owns the token stream and the
+// diagnostic sink it reports into.
+
+import "../../core/diag.velo"
+import "../../core/str.velo"
+import "../tokens.velo"
+
+struct Lex:
+    src: Str
+    pos: Int
+    ntok: Int
+    tk: [Int]
+    tv: [Str]
+    tl: [Int]
+    tc: [Int]
+    diag: Diag
+    base: Int
+    tok: Int
+    ls: Int
+    depth: Int
+
+dfn newLex(d: Diag) -> Lex:
+    return Lex("", 0, 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), d, 0, 0, 0, 0)
+dfn isDigit(ch: Int) -> Bool:
+    return ch >= 48 and ch <= 57
+
+dfn isAlpha(ch: Int) -> Bool:
+    if ch >= 65 and ch <= 90:
+        return true
+    if ch >= 97 and ch <= 122:
+        return true
+    return ch == 95
+
+dfn isAlnum(ch: Int) -> Bool:
+    if isDigit(ch):
+        return true
+    return isAlpha(ch)
+
+dfn emit(l: Lex, k: Int, text: Str, line: Int) -> Unit:
+    // Token arrays are pre-sized from the source length in lexInner and
+    // filled by index: four pushes per token cost more than the scan
+    // itself. ntok is authoritative; len(tk) is capacity. The grow path
+    // only runs on token-dense inputs past the estimate.
+    if l.ntok >= len(l.tk):
+        var ncap = len(l.tk) * 2 + 64
+        var ntk = make_array(ncap, 0)
+        var ntv = make_array(ncap, "")
+        var ntl = make_array(ncap, 0)
+        var ntc = make_array(ncap, 0)
+        var gi = 0
+        while gi < l.ntok:
+            ntk[gi] = l.tk[gi]
+            ntv[gi] = l.tv[gi]
+            ntl[gi] = l.tl[gi]
+            ntc[gi] = l.tc[gi]
+            gi = gi + 1
+        l.tk = ntk
+        l.tv = ntv
+        l.tl = ntl
+        l.tc = ntc
+    var at = l.ntok
+    l.tk[at] = k
+    l.tv[at] = text
+    l.tl[at] = line + l.base
+    // Column of the token start, derived from byte offsets the lex loop
+    // maintains (tok = offset of the current token, ls = offset of the
+    // current line's first byte). Tabs inside a line count as one column,
+    // matching the seed's byte-column accounting outside indentation.
+    var c = l.tok - l.ls + 1
+    if c < 1:
+        c = 1
+    l.tc[at] = c
+    l.ntok = at + 1
+
+dfn kwKind(s: Str) -> Int:
+    // dfn is the language's only function spelling; the old `fn` alias is
+    // retired and rejected by name in the scan loop below. Dispatch on
+    // length first: identifiers are the lexer's most common token, and a
+    // flat chain of string compares costs one call per keyword per name.
+    var n = len(s)
+    if n == 2:
+        if s == "if":
+            return T_IF
+        if s == "in":
+            return T_IN
+        if s == "or":
+            return T_OR
+        return T_ID
+    if n == 3:
+        if s == "dfn":
+            return T_FN
+        if s == "let":
+            return T_LET
+        if s == "var":
+            return T_VAR
+        if s == "for":
+            return T_FOR
+        if s == "Int":
+            return T_INT_T
+        if s == "Str":
+            return T_STR_T
+        if s == "not":
+            return T_NOT
+        if s == "and":
+            return T_AND
+        if s == "pub":
+            return T_PUB
+        return T_ID
+    if n == 4:
+        if s == "else":
+            return T_ELSE
+        if s == "elif":
+            return T_ELIF
+        if s == "true":
+            return T_TRUE
+        if s == "Bool":
+            return T_BOOL_T
+        if s == "Unit":
+            return T_UNIT_T
+        if s == "enum":
+            return T_ENUM
+        if s == "case":
+            return T_CASE
+        return T_ID
+    if n == 5:
+        if s == "const":
+            return T_CONST
+        if s == "match":
+            return T_MATCH
+        if s == "while":
+            return T_WHILE
+        if s == "false":
+            return T_FALSE
+        if s == "break":
+            return T_BREAK
+        return T_ID
+    if n == 6:
+        if s == "struct":
+            return T_STRUCT
+        if s == "return":
+            return T_RETURN
+        if s == "import":
+            return T_IMPORT
+        if s == "region":
+            return T_REGION
+        if s == "extern":
+            return T_EXTERN
+        return T_ID
+    if n == 7:
+        if s == "cleanup":
+            return T_CLEANUP
+        if s == "discard":
+            return T_DISCARD
+        return T_ID
+    if n == 8 and s == "continue":
+        return T_CONTINUE
+    return T_ID
+
+dfn lexErr(l: Lex, code: Str, msg: Str, line: Int) -> Unit:
+    if l.diag.failed == 0:
+        l.diag.failed = 1
+        l.diag.code = code
+        l.diag.msg = msg
+        l.diag.line = line + l.base
+
+dfn hexVal(ch: Int) -> Int:
+    if ch >= 48 and ch <= 57:
+        return ch - 48
+    if ch >= 65 and ch <= 70:
+        return ch - 55
+    if ch >= 97 and ch <= 102:
+        return ch - 87
+    return 0 - 1
+
+// utf8Push appends one Unicode scalar as UTF-8. The lexer keeps strings as
+// bytes, so a \u{...} escape must expand in place before T_STR is emitted.
+dfn utf8Push(b: [Int], v: Int) -> Unit:
+    if v < 128:
+        push(b, v)
+    else:
+        if v < 2048:
+            push(b, 192 + v / 64)
+            push(b, 128 + v % 64)
+        else:
+            if v < 65536:
+                push(b, 224 + v / 4096)
+                push(b, 128 + (v / 64) % 64)
+                push(b, 128 + v % 64)
+            else:
+                push(b, 240 + v / 262144)
+                push(b, 128 + (v / 4096) % 64)
+                push(b, 128 + (v / 64) % 64)
+                push(b, 128 + v % 64)
+
+// scanStrTok decodes one string literal and emits it. i0 points at the opening
+// quote; for an f-string the caller passes the quote that follows the f, and isF
+// marks the token kind. It returns the index just past the closing quote, or 0
+// after recording a diagnostic. Escapes are decoded here for both forms: braces
+// are not escapes, so an f-string reaches the parser already unescaped and only
+// its { } interpolations still need splitting.
+// countNl counts the newlines in src[a, z), so a multi-line literal keeps
+// the line counter of the tokens after it correct.
+dfn countNl(src: Str, a: Int, z: Int) -> Int:
+    var c = 0
+    var i = a
+    while i < z:
+        if chAt(src, i) == 10:
+            c = c + 1
+        i = i + 1
+    return c
+
+dfn scanStrTok(l: Lex, i0: Int, line: Int, isF: Int) -> Int:
+    var n = len(l.src)
+    var i = i0 + 1
+    // Triple-quoted strings may span lines: """ ... """
+    var triple = 0
+    if i + 1 < n and chAt(l.src, i) == 34 and chAt(l.src, i + 1) == 34:
+        triple = 1
+        i = i + 2
+    if triple == 0 and isF == 0:
+        var j = i
+        while j < n:
+            var cj = l.src[j]
+            if cj == 34:
+                emit(l, T_STR, slice(l.src, i, j), line)
+                return j + 1
+            if cj == 92 or cj == 10 or cj == 13:
+                break
+            j = j + 1
+    var b = make_array(0, 0)
+    var closed = 0
+    while i < n:
+        var q = l.src[i]
+        if triple != 0:
+            if q == 34 and i + 2 < n and chAt(l.src, i + 1) == 34 and chAt(l.src, i + 2) == 34:
+                i = i + 3
+                closed = 1
+                break
+        else:
+            if q == 34:
+                i = i + 1
+                closed = 1
+                break
+        if q == 10 or q == 13:
+            if triple == 0:
+                lexErr(l, "VLE1007", "newline in string literal", line)
+                return 0
+            if isF != 0:
+                // The parser re-lexes f-string chunks as plain strings, so a
+                // raw newline is stored escaped instead.
+                push(b, 92)
+                push(b, 110)
+            else:
+                push(b, q)
+            i = i + 1
+            continue
+        if q == 92:
+            i = i + 1
+            if i >= n:
+                lexErr(l, "VLE1002", "unterminated string", line)
+                return 0
+            if isF != 0:
+                // An f-string keeps its escapes: the parser re-lexes each
+                // literal chunk, so decoding here would escape the braces
+                // that delimit interpolations.
+                push(b, 92)
+                push(b, chAt(l.src, i))
+                i = i + 1
+                continue
+            var e = chAt(l.src, i)
+            if e == 110:
+                push(b, 10)
+            else:
+                if e == 116:
+                    push(b, 9)
+                else:
+                    if e == 114:
+                        push(b, 13)
+                    else:
+                        if e == 48:
+                            push(b, 0)
+                        else:
+                            if e == 34:
+                                push(b, 34)
+                            else:
+                                if e == 123:
+                                    push(b, 123)
+                                else:
+                                    if e == 125:
+                                        push(b, 125)
+                                    else:
+                                        if e == 92:
+                                            push(b, 92)
+                                        else:
+                                            if e == 120:
+                                                var h1 = hexVal(chAt(l.src, i + 1))
+                                                var h2 = hexVal(chAt(l.src, i + 2))
+                                                if h1 < 0 or h2 < 0:
+                                                    lexErr(l, "VLE1003", "bad hexadecimal escape", line)
+                                                    return 0
+                                                push(b, h1 * 16 + h2)
+                                                i = i + 2
+                                            else:
+                                                if e == 117:
+                                                    if chAt(l.src, i + 1) != 123:
+                                                        lexErr(l, "VLE1003", "bad unicode escape", line)
+                                                        return 0
+                                                    var j = i + 2
+                                                    var uv = 0
+                                                    var digits = 0
+                                                    while hexVal(chAt(l.src, j)) >= 0:
+                                                        if uv <= 1114111:
+                                                            uv = uv * 16 + hexVal(chAt(l.src, j))
+                                                        digits = digits + 1
+                                                        j = j + 1
+                                                    if digits == 0 or chAt(l.src, j) != 125 or uv > 1114111 or (uv >= 55296 and uv <= 57343):
+                                                        lexErr(l, "VLE1003", "bad unicode escape", line)
+                                                        return 0
+                                                    utf8Push(b, uv)
+                                                    i = j
+                                                else:
+                                                    lexErr(l, "VLE1003", "bad escape", line)
+                                                    return 0
+            i = i + 1
+        else:
+            push(b, q)
+            i = i + 1
+    if closed == 0:
+        lexErr(l, "VLE1002", "unterminated string", line)
+        return 0
+    var s = str_from_bytes(b)
+    if isF != 0:
+        emit(l, T_FSTR, s, line)
+    else:
+        emit(l, T_STR, s, line)
+    return i
+// lex scans src with the shared diagnostic sink d: the scan itself runs on
+// a fresh diag owned by the returned Lex (see lexInner), and the first
+// error, if any, is copied back into d so callers keep one sink.
+dfn lex(src: Str, d: Diag, base: Int) -> Lex:
+    var l = lexInner(src, base)
+    if l.diag.failed != 0 and d.failed == 0:
+        d.failed = 1
+        d.code = l.diag.code
+        d.msg = l.diag.msg
+        d.line = l.diag.line
+    return l
+
+// lexInner owns its whole token stream: every array and the diagnostic sink
+// are allocated in this frame, so the returned Lex (token texts included)
+// is a finite compactable graph and the frame reclaims at return. Writing
+// errors into a caller-owned diag instead would pin the frame (and every
+// token slice in it) for the one message that escapes.
+dfn lexInner(src: Str, base: Int) -> Lex:
+    var l = newLex(newDiag())
+    l.src = src
+    l.base = base
+    var tcap = len(src) / 3 + 64
+    l.tk = make_array(tcap, 0)
+    l.tv = make_array(tcap, "")
+    l.tl = make_array(tcap, 0)
+    l.tc = make_array(tcap, 0)
+    var i = 0
+    var n = len(l.src)
+    var line = 1
+    var col = 1
+    var inds = make_array(1, 0)
+    var lev = 1
+    var lineStart = true
+    var lineHas = false
+    while i < n:
+        if lineStart:
+            var sp = 0
+            while i < n and l.src[i] == 32:
+                i = i + 1
+                sp = sp + 1
+            if i < n and chAt(l.src, i) == 9:
+                lexErr(l, "VLE1010", "tab in indentation", line)
+                return l
+            if i < n and chAt(l.src, i) == 13:
+                i = i + 1
+                continue
+            if i < n and chAt(l.src, i) == 10:
+                i = i + 1
+                line = line + 1
+                l.ls = i
+                continue
+            // Prologue lines: `#...` comments and the `[GUI-APP]` directive
+            // are skipped to end of line. `#!` makes a script runnable as
+            // ./script.velo, and `[GUI-APP]` asks the linker for the windows
+            // GUI subsystem (no console window).
+            if (line == 1 or line == 2) and i == l.ls and chAt(l.src, i) == 35:
+                while i < n and l.src[i] != 10:
+                    i = i + 1
+                continue
+            if (line == 1 or line == 2) and chAt(l.src, i) == 91:
+                if i + 8 < n and slice(l.src, i, i + 9) == "[GUI-APP]":
+                    while i < n and l.src[i] != 10:
+                        i = i + 1
+                    continue
+                // Module-level manual memory header. The loader reads the same
+                // first line (srcUnlocked), so it never reaches the parser.
+                if i + 15 <= n and slice(l.src, i, i + 15) == "[unlock-memory]":
+                    while i < n and l.src[i] != 10:
+                        i = i + 1
+                    continue
+            if i + 1 < n and chAt(l.src, i) == 47 and chAt(l.src, i + 1) == 47:
+                while i < n and l.src[i] != 10:
+                    i = i + 1
+                continue
+            if i + 1 < n and chAt(l.src, i) == 47 and chAt(l.src, i + 1) == 42:
+                lexErr(l, "VLE1011", "block comments are not supported", line)
+                return l
+            if i >= n:
+                break
+            l.tok = i
+            // Inside brackets lines are continuations: no INDENT or DEDENT
+            // is produced, so a literal or argument list can span lines.
+            if l.depth == 0:
+                if sp > inds[lev - 1]:
+                    push(inds, sp)
+                    lev = lev + 1
+                    emit(l, T_INDENT, "", line)
+                else:
+                    while lev > 1 and sp < inds[lev - 1]:
+                        lev = lev - 1
+                        pop(inds)
+                        emit(l, T_DEDENT, "", line)
+                    if sp != inds[lev - 1]:
+                        lexErr(l, "VLE2006", "inconsistent dedent", line)
+                        return l
+            lineStart = false
+            col = sp + 1
+        else:
+            var ch = l.src[i]
+            if ch == 32 or ch == 9 or ch == 13:
+                i = i + 1
+                col = col + 1
+                continue
+            if ch == 10:
+                // Inside brackets a newline is a continuation, not a
+                // statement terminator: the parser never sees T_NL there, so
+                // `(1 +` newline `2)` and multi-line call arguments parse.
+                if lineHas and l.depth == 0:
+                    emit(l, T_NL, "", line)
+                lineHas = false
+                lineStart = true
+                i = i + 1
+                line = line + 1
+                l.ls = i
+                col = 1
+                continue
+            if ch == 47 and chAt(l.src, i + 1) == 47:
+                while i < n and l.src[i] != 10:
+                    i = i + 1
+                continue
+            if ch == 47 and chAt(l.src, i + 1) == 42:
+                lexErr(l, "VLE1011", "block comments are not supported", line)
+                return l
+            if ch == 59:
+                lexErr(l, "VLE1005", "semicolons are not used; end the statement with a newline", line)
+                return l
+            if ch == 123 or ch == 125:
+                lexErr(l, "VLE1006", "braces are not used; indent the block", line)
+                return l
+            l.tok = i
+            if ch == 34:
+                var ns = scanStrTok(l, i, line, 0)
+                if ns == 0:
+                    return l
+                line = line + countNl(l.src, i, ns)
+                i = ns
+                lineHas = true
+                col = col + 1
+                continue
+            if ch == 102 and chAt(l.src, i + 1) == 34:
+                var nf = scanStrTok(l, i + 1, line, 1)
+                if nf == 0:
+                    return l
+                line = line + countNl(l.src, i, nf)
+                i = nf
+                lineHas = true
+                col = col + 1
+                continue
+                continue
+            if isDigit(ch):
+                var st2 = i
+                // Prefixed integer literals mirror the seed: 0x/0b/0o with at
+                // least one digit (underscores are separators). An empty
+                // prefix is VLE1004, exactly like the seed's scanNumber;
+                // without this the digit run stops at the prefix letter and
+                // the remainder lexes as a second token the parser accepts.
+                if ch == 48 and i + 1 < n and (chAt(l.src, i + 1) == 120 or chAt(l.src, i + 1) == 88 or chAt(l.src, i + 1) == 98 or chAt(l.src, i + 1) == 66 or chAt(l.src, i + 1) == 111 or chAt(l.src, i + 1) == 79):
+                    var pfx = chAt(l.src, i + 1)
+                    var j = i + 2
+                    var digits = 0
+                    var stop = false
+                    while j < n and not stop:
+                        var dc = chAt(l.src, j)
+                        var okd = false
+                        if pfx == 120 or pfx == 88:
+                            okd = hexVal(dc) >= 0
+                        if pfx == 98 or pfx == 66:
+                            okd = dc == 48 or dc == 49
+                        if pfx == 111 or pfx == 79:
+                            okd = dc >= 48 and dc <= 55
+                        if not okd and dc != 95:
+                            stop = true
+                        else:
+                            if dc != 95:
+                                digits = digits + 1
+                            j = j + 1
+                    if digits == 0:
+                        var what = "hex"
+                        if pfx == 98 or pfx == 66:
+                            what = "binary"
+                        if pfx == 111 or pfx == 79:
+                            what = "octal"
+                        lexErr(l, "VLE1004", "empty " + what + " literal", line)
+                        return l
+                    if chAt(l.src, j - 1) == 95:
+                        lexErr(l, "VLE1004", "trailing underscore in number", line)
+                        return l
+                    emit(l, T_INT, slice(l.src, st2, j), line)
+                    i = j
+                    lineHas = true
+                    col = col + 1
+                    continue
+                while i < n and ((l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                    i = i + 1
+                if i > st2 and chAt(l.src, i - 1) == 95:
+                    lexErr(l, "VLE1004", "trailing underscore in number", line)
+                    return l
+                var nk = T_INT
+                // A '.' only starts a fraction when a digit follows it, so
+                // 0..9 stays a range and 1.x stays a field access.
+                if i + 1 < n and chAt(l.src, i) == 46 and chAt(l.src, i + 1) != 46 and isDigit(chAt(l.src, i + 1)):
+                    nk = T_FLOAT
+                    i = i + 1
+                    while i < n and ((l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                        i = i + 1
+                    if chAt(l.src, i - 1) == 95:
+                        lexErr(l, "VLE1004", "trailing underscore in number", line)
+                        return l
+                if i < n and (chAt(l.src, i) == 101 or chAt(l.src, i) == 69):
+                    nk = T_FLOAT
+                    i = i + 1
+                    if i < n and (chAt(l.src, i) == 43 or chAt(l.src, i) == 45):
+                        i = i + 1
+                    if i >= n or not isDigit(chAt(l.src, i)):
+                        lexErr(l, "VLE1004", "malformed exponent", line)
+                        return l
+                    while i < n and ((l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                        i = i + 1
+                    if chAt(l.src, i - 1) == 95:
+                        lexErr(l, "VLE1004", "trailing underscore in number", line)
+                        return l
+                if nk == T_FLOAT:
+                    var fb = make_array(0, 0)
+                    var fi = st2
+                    while fi < i:
+                        if chAt(l.src, fi) != 95:
+                            push(fb, chAt(l.src, fi))
+                        fi = fi + 1
+                    emit(l, nk, str_from_bytes(fb), line)
+                else:
+                    emit(l, nk, slice(l.src, st2, i), line)
+                lineHas = true
+                col = col + 1
+                continue
+            if isAlpha(ch):
+                var st3 = i
+                while i < n and ((l.src[i] >= 65 and l.src[i] <= 90) or (l.src[i] >= 97 and l.src[i] <= 122) or (l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                    i = i + 1
+                var w = slice(l.src, st3, i)
+                if len(w) == 2 and w == "do":
+                    lexErr(l, "VLE2003", "do is not used; indent the block", line)
+                    return l
+
+                if len(w) == 2 and w == "fn":
+                    lexErr(l, "VLE2003", "fn is not used; write dfn", line)
+                    return l
+
+                if len(w) == 6 and w == "unsafe":
+                    lexErr(l, "VLE2003", "unsafe is not used; write [unlock-memory-partial]:", line)
+                    return l
+
+                if (len(w) == 5 and (w == "async" or w == "await" or w == "yield" or w == "trait" or w == "macro" or w == "defer")) or (len(w) == 3 and (w == "use" or w == "nil")) or (len(w) == 4 and (w == "impl" or w == "type")):
+                    lexErr(l, "VLE1009", "'" + w + "' is a reserved keyword and is not implemented yet", line)
+                    return l
+                emit(l, kwKind(w), w, line)
+                lineHas = true
+                col = col + 1
+                continue
+            // Block-level manual memory directive: [unlock-memory-partial]
+            // marks the rest of its block. It is one token, not an array
+            // literal, so the parser can recognize it at statement position.
+            if ch == 91 and i + 23 <= n:
+                if slice(l.src, i, i + 23) == "[unlock-memory-partial]":
+                    emit(l, T_UNLOCKPART, "", line)
+                    i = i + 23
+                    lineHas = true
+                    col = col + 23
+                    continue
+            var two = chAt(l.src, i + 1)
+            if ch == 45 and two == 62:
+                emit(l, T_ARROW, "->", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            if ch == 60 and two == 60:
+                emit(l, T_SHL, "<<", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            if ch == 62 and two == 62:
+                emit(l, T_SHR, ">>", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            if ch == 60 and two == 61:
+                emit(l, T_LE, "<=", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            if ch == 62 and two == 61:
+                emit(l, T_GE, ">=", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            if ch == 61 and two == 61:
+                emit(l, T_EQ, "==", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            if ch == 33 and two == 61:
+                emit(l, T_NE, "!=", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            // `..` and `..<` must be taken before the single `.` in the punt
+            // chain below, or `0..3` lexes as `0.` `.3`.
+            if ch == 46 and two == 46:
+                if chAt(l.src, i + 2) == 60:
+                    emit(l, T_DOTDOTLT, "..<", line)
+                    i = i + 3
+                    lineHas = true
+                    col = col + 3
+                    continue
+                emit(l, T_DOTDOT, "..", line)
+                i = i + 2
+                lineHas = true
+                col = col + 2
+                continue
+            if ch == 126:
+                emit(l, T_TILDE, "~", line)
+                i = i + 1
+                lineHas = true
+                col = col + 1
+                continue
+            if ch == 64:
+                emit(l, T_AT, "@", line)
+                i = i + 1
+                lineHas = true
+                col = col + 1
+                continue
+            if ch == 43:
+                emit(l, T_PLUS, "+", line)
+            else:
+                if ch == 45:
+                    emit(l, T_MINUS, "-", line)
+                else:
+                    if ch == 42:
+                        emit(l, T_STAR, "*", line)
+                    else:
+                        if ch == 47:
+                            emit(l, T_SLASH, "/", line)
+                        else:
+                            if ch == 37:
+                                emit(l, T_PCT, "%", line)
+                            else:
+                                if ch == 38:
+                                    emit(l, T_AMP, "&", line)
+                                else:
+                                    if ch == 124:
+                                        emit(l, T_PIPE, "|", line)
+                                    else:
+                                        if ch == 94:
+                                            emit(l, T_CARET, "^", line)
+                                        else:
+                                            if ch == 60:
+                                                emit(l, T_LT, "<", line)
+                                            else:
+                                                if ch == 62:
+                                                    emit(l, T_GT, ">", line)
+                                                else:
+                                                    if ch == 61:
+                                                        emit(l, T_ASSIGN, "=", line)
+                                                    else:
+                                                        if ch == 40:
+                                                            emit(l, T_LPAREN, "(", line)
+                                                            l.depth = l.depth + 1
+                                                        else:
+                                                            if ch == 41:
+                                                                emit(l, T_RPAREN, ")", line)
+                                                                if l.depth > 0:
+                                                                    l.depth = l.depth - 1
+                                                            else:
+                                                                if ch == 91:
+                                                                    emit(l, T_LBRACK, "[", line)
+                                                                    l.depth = l.depth + 1
+                                                                else:
+                                                                    if ch == 93:
+                                                                        emit(l, T_RBRACK, "]", line)
+                                                                        if l.depth > 0:
+                                                                            l.depth = l.depth - 1
+                                                                    else:
+                                                                        if ch == 44:
+                                                                            emit(l, T_COMMA, ",", line)
+                                                                        else:
+                                                                            if ch == 58:
+                                                                                emit(l, T_COLON, ":", line)
+                                                                            else:
+                                                                                if ch == 46:
+                                                                                    emit(l, T_DOT, ".", line)
+                                                                                else:
+                                                                                    if ch == 33:
+                                                                                        lexErr(l, "VLE1001", "unexpected character !", line)
+                                                                                        return l
+                                                                                    else:
+                                                                                        lexErr(l, "VLE1001", "unexpected character", line)
+                                                                                        return l
+            i = i + 1
+            lineHas = true
+            col = col + 1
+    if lineHas and l.depth == 0:
+        emit(l, T_NL, "", line)
+    while lev > 1:
+        lev = lev - 1
+        pop(inds)
+        emit(l, T_DEDENT, "", line)
+    emit(l, T_EOF, "", line)
+    return l

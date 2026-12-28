@@ -1,0 +1,29 @@
+enum Value:
+    Int(Int)
+    Text(Str)
+    Empty
+
+dfn show(v: Value) -> Unit:
+    match v:
+        case Value.Int(n):
+            println(n)
+        case Value.Text(s):
+            println(s)
+        case Value.Empty:
+            println("empty")
+
+dfn rank(n: Int) -> Str:
+    match n:
+        case 0..9:
+            return "low"
+        case 10..99:
+            return "mid"
+        case _:
+            return "high"
+
+show(Value.Int(42))
+show(Value.Text("hi"))
+show(Value.Empty)
+println(rank(5))
+println(rank(55))
+println(rank(500))

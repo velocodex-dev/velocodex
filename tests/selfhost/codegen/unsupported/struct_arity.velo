@@ -1,0 +1,7 @@
+// A struct literal must supply exactly one value per field.
+
+struct P:
+    x: Int
+    y: Int
+
+let p = P(1)

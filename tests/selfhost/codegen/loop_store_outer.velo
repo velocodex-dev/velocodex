@@ -1,0 +1,14 @@
+dfn tag(i: Int) -> Str:
+    return "t" + str(i)
+
+var bag = make_array(0, "")
+var i = 0
+while i < 4:
+    push(bag, "?")
+    i = i + 1
+var j = 0
+while j < 4:
+    bag[j] = tag(j) + "!"
+    j = j + 1
+for x in bag:
+    println(x)

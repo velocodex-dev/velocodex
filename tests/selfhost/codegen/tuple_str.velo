@@ -1,0 +1,4 @@
+let t = ("ab", "cd")
+println(t.0 + t.1)
+let (x, y) = t
+println(y)

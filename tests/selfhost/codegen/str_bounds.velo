@@ -1,0 +1,5 @@
+// An index past the length must trap through .bounds_fail: the message goes to
+// stderr and the process exits with 70, exactly like the seed runtime.
+var s = "abc"
+println(s[5])
+exit(0)

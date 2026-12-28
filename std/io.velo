@@ -1,0 +1,72 @@
+// Velocodex standard library: console and stdin helpers (std:io). The text
+// helpers wrap the @read/@write intrinsics with the standard selectors
+// (0 = stdin, 1 = stdout, as used by the LSP and std:fs). Subset saat ini:
+// byte and line readers plus a whole-input reader; no seek/tell.
+//
+// Byte buffers are raw Ptr memory from @alloc, never a managed [Int]:
+// @addr of a managed array is the array box, so writing bytes there would
+// overwrite the box header instead of the elements.
+
+dfn stdin_read(buf: Ptr, n: Int) -> Int:
+    var r = 0
+    [unlock-memory-partial]:
+        r = @read(0, buf, n)
+    return r
+
+dfn stdin_read_byte() -> Int:
+    var raw = @alloc(1)
+    var n = 0
+    [unlock-memory-partial]:
+        n = @read(0, raw, 1)
+    if n <= 0:
+        @free(raw)
+        return -1
+    var c = 0
+    [unlock-memory-partial]:
+        c = @load_u8(raw)
+    @free(raw)
+    return c
+
+dfn stdout_write(s: Str) -> Int:
+    return @write(1, @str_ptr(s), len(s))
+
+dfn write_byte(fd: Int, c: Int) -> Int:
+    var raw = @alloc(1)
+    [unlock-memory-partial]:
+        @store_u8(raw, c)
+    var r = 0
+    [unlock-memory-partial]:
+        r = @write(fd, raw, 1)
+    @free(raw)
+    return r
+
+// read_line reads one line from stdin without its trailing newline. At end
+// of input it returns the partial line, then "".
+dfn read_line() -> Str:
+    var bytes = make_array(0, 0)
+    var done = 0
+    while done == 0:
+        var c = stdin_read_byte()
+        if c < 0:
+            done = 1
+        if c == 10:
+            done = 1
+        if done == 0:
+            push(bytes, c)
+    return str_from_bytes(bytes)
+
+// read_all drains stdin into one Str (chunked; the concatenation is
+// quadratic in the number of 4 KiB chunks, fine for stage 0 input sizes).
+dfn read_all() -> Str:
+    var raw = @alloc(4096)
+    var bytes = make_array(0, 0)
+    var n = 1
+    while n > 0:
+        [unlock-memory-partial]:
+            n = @read(0, raw, 4096)
+            var i = 0
+            while i < n:
+                push(bytes, @load_u8(@pfrombits(@pbits(raw) + i)))
+                i = i + 1
+    @free(raw)
+    return str_from_bytes(bytes)

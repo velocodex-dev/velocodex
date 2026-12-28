@@ -1,0 +1,6 @@
+import "rex.velo"
+var re = regex_new("[0-9]+")
+println(is_match(re, "abc123def"))
+println(is_match(re, "abcdef"))
+regex_free(re)
+println("end")

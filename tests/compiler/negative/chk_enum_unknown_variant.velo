@@ -1,0 +1,4 @@
+enum Color:
+    Red
+    Green
+let c = Color.Blue

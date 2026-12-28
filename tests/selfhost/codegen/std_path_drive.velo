@@ -1,0 +1,5 @@
+import "std:path"
+
+println(normalize("C:/a/../b"))
+println(join("C:/x", "y"))
+println(dir("C:/x/y.txt"))

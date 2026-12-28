@@ -1,0 +1,173 @@
+// linux_arm64 adapter for the portable equality lowering IR.
+// The recursive type walk lives in back/common/valir.velo; this file maps
+// slots, comparisons, aggregate accessors and enum/struct metadata to ARM64.
+
+import "../../../core/str.velo"
+import "../../common/valir.velo"
+import "../rt/chan.velo"
+import "state.velo"
+import "types.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../isa.velo"
+
+dfn agEqNewSlot(f: AGFn) -> Int:
+    return agTmpSlot(f)
+
+dfn agEqRelease(f: AGFn, mark: Int) -> Unit:
+    f.nloc = mark
+
+dfn agEqStoreResult(g: AGCg, slot: Int) -> Unit:
+    agStSlot(g, 0, slot)
+
+dfn agEqLoadResult(g: AGCg, slot: Int) -> Unit:
+    agLdSlot(g, 0, slot)
+
+dfn agEqCmpWord(g: AGCg, dst: Int, a: Int, b: Int) -> Unit:
+    agLdSlot(g, 9, a)
+    agLdSlot(g, 10, b)
+    aCmpReg(g.code, 9, 10)
+    aCset(g.code, 0, 0)
+    agStSlot(g, 0, dst)
+
+dfn agEqCmpFloat(g: AGCg, dst: Int, a: Int, b: Int) -> Unit:
+    agLdSlot(g, 9, a)
+    agLdSlot(g, 10, b)
+    aFmovG2F(g.code, 0, 9)
+    aFmovG2F(g.code, 1, 10)
+    aFcmp(g.code, 0, 1)
+    aCset(g.code, 0, 0)
+    aCset(g.code, 9, 7)
+    aAndReg(g.code, 0, 0, 9)
+    agStSlot(g, 0, dst)
+
+dfn agEqCmpStr(g: AGCg, dst: Int, a: Int, b: Int) -> Unit:
+    agLdSlot(g, 0, a)
+    agLdSlot(g, 1, b)
+    agEmitBl(g, g.code, g.rtStrEq)
+    agStSlot(g, 0, dst)
+
+dfn agEqArrLen(g: AGCg, dst: Int, handle: Int) -> Unit:
+    agLdSlot(g, 9, handle)
+    aLdrImm(g.code, 9, 9, 0)
+    agStSlot(g, 9, dst)
+
+dfn agEqArrElem(g: AGCg, dst: Int, handle: Int, idx: Int) -> Unit:
+    agLdSlot(g, 9, handle)
+    aLdrImm(g.code, 9, 9, 16)
+    agLdSlot(g, 10, idx)
+    aLslImm(g.code, 10, 10, 3)
+    aAddReg(g.code, 9, 9, 10)
+    aLdrImm(g.code, 9, 9, 0)
+    agStSlot(g, 9, dst)
+
+dfn agEqRecLoad(g: AGCg, dst: Int, handle: Int, off: Int) -> Unit:
+    agLdSlot(g, 9, handle)
+    aLdrImm(g.code, 9, 9, 16)
+    aLdrImm(g.code, 9, 9, off)
+    agStSlot(g, 9, dst)
+
+dfn agEqFatTag(g: AGCg, dst: Int, handle: Int) -> Unit:
+    agEqRecLoad(g, dst, handle, 0)
+
+dfn agEqFatPay(g: AGCg, dst: Int, handle: Int) -> Unit:
+    agEqRecLoad(g, dst, handle, 8)
+
+// A case is its own scope (the checker pushScope/popScope pair in
+// checkMatch/checkMatchExpr): agPushScope marks the slot/name counts
+// before the pattern binder is declared and agPopScope removes it (and
+// any promoted-register mapping) when the case ends, so the binder
+// neither shadows an outer local after the match nor leaks into a
+// sibling case that resolves the name to the outer declaration. The
+// subject/result slots are allocated before the first case and the
+// case body block nests its own scope inside, so popping here only
+// reclaims pattern temps and the binder slot for the next case.
+dfn agMatchCaseBegin(f: AGFn) -> Unit:
+    agPushScope(f)
+
+dfn agMatchCaseEnd(f: AGFn) -> Unit:
+    agPopScope(f)
+
+dfn agMatchLoadStr(g: AGCg, slot: Int, text: Str) -> Unit:
+    agAddrRo(g, 0, agStrLit(g, text))
+    agStSlot(g, 0, slot)
+
+dfn agMatchDeclareBind(g: AGCg, f: AGFn, name: Str, pty: Str, slot: Int, line: Int) -> Unit:
+    var sl = agDeclare(g, f, name, pty)
+    agLdSlot(g, 0, slot)
+    agStSlot(g, 0, sl)
+
+dfn agMatchErrSubject(g: AGCg, line: Int) -> Unit:
+    agErr(g, "codegen: match currently supports Int, Bool, Str, or enum subjects on linux_arm64", line)
+
+dfn agMatchErrUnknown(g: AGCg, pat: Int) -> Unit:
+    agErr(g, "codegen: pattern names an unknown enum variant " + g.ast.nx[pat - 1] + "." + g.ast.nt[pat - 1] + " on linux_arm64", g.ast.nl[pat - 1])
+
+dfn agMatchErrBind(g: AGCg, pat: Int) -> Unit:
+    agErr(g, "codegen: pattern binds a payload that variant " + g.ast.nt[pat - 1] + " does not carry on linux_arm64", g.ast.nl[pat - 1])
+
+dfn agMatchHasFail(g: AGCg) -> Bool:
+    return g.fail != 0
+dfn agValOps(g: AGCg, f: AGFn) -> ValOps:
+    let newSlot = dfn() -> Int = agEqNewSlot(f)
+    let markSlots = dfn() -> Int = f.nloc
+    let releaseSlots = dfn(m: Int) -> Unit = agEqRelease(f, m)
+    let evalExpr = dfn(id: Int) -> Str = agExpr(g, f, id)
+    let storeResult = dfn(s: Int) -> Unit = agEqStoreResult(g, s)
+    let loadResult = dfn(s: Int) -> Unit = agEqLoadResult(g, s)
+    let cmpWord = dfn(d: Int, a: Int, b: Int) -> Unit = agEqCmpWord(g, d, a, b)
+    let cmpFloat = dfn(d: Int, a: Int, b: Int) -> Unit = agEqCmpFloat(g, d, a, b)
+    let cmpStr = dfn(d: Int, a: Int, b: Int) -> Unit = agEqCmpStr(g, d, a, b)
+    let arrLen = dfn(d: Int, h: Int) -> Unit = agEqArrLen(g, d, h)
+    let arrElem = dfn(d: Int, h: Int, i: Int) -> Unit = agEqArrElem(g, d, h, i)
+    let recLoad = dfn(d: Int, h: Int, off: Int) -> Unit = agEqRecLoad(g, d, h, off)
+    let fatTag = dfn(d: Int, h: Int) -> Unit = agEqFatTag(g, d, h)
+    let fatPay = dfn(d: Int, h: Int) -> Unit = agEqFatPay(g, d, h)
+    let enumFind = dfn(t: Str) -> Int = cgEnFind(g.en, t)
+    let enumFat = dfn(ei: Int) -> Bool = cgEnFat(g.en, ei)
+    let enumCount = dfn(ei: Int) -> Int = g.en.ec[ei]
+    let enumPayTy = dfn(ei: Int, v: Int) -> Str = cgEnPayTy(g.en, ei, v)
+    let structFind = dfn(t: Str) -> Int = stFind(g.st, t)
+    let structFieldCount = dfn(si: Int) -> Int = g.st.sc[si]
+    let structFieldTy = dfn(si: Int, i: Int) -> Str = stFieldTy(g.st, si, i)
+    let arityErr = dfn(ln: Int) -> Unit = agErr(g, "codegen: equal and same expect two arguments", ln)
+    let sameTypeErr = dfn(ln: Int) -> Unit = agErr(g, "codegen: equal operands must have the same type", ln)
+    let unsupportedErr = dfn(t: Str) -> Unit = agErr(g, "codegen: equal does not support " + t + " yet on linux_arm64", 1)
+    let loadStrLit = dfn(s: Int, t: Str) -> Unit = agMatchLoadStr(g, s, t)
+    let enumOrd = dfn(ei: Int, vn: Str) -> Int = cgEnOrd(g.en, ei, vn)
+    let declareBind = dfn(nm: Str, pty: Str, s: Int, ln: Int) -> Unit = agMatchDeclareBind(g, f, nm, pty, s, ln)
+    let matchBlock = dfn(id: Int) -> Unit = agBlock(g, f, id)
+    let matchExprBlock = dfn(id: Int, res: Int) -> Unit = agMatchExprBlock(g, f, id, res)
+    let caseBegin = dfn() -> Unit = agMatchCaseBegin(f)
+    let caseEnd = dfn() -> Unit = agMatchCaseEnd(f)
+    let matchErrSubject = dfn(ln: Int) -> Unit = agMatchErrSubject(g, ln)
+    let matchErrUnknown = dfn(pat: Int) -> Unit = agMatchErrUnknown(g, pat)
+    let matchErrBind = dfn(pat: Int) -> Unit = agMatchErrBind(g, pat)
+    let hasFail = dfn() -> Bool = agMatchHasFail(g)
+    return ValOps(newSlot, markSlots, releaseSlots, evalExpr, storeResult, loadResult, cmpWord, cmpFloat, cmpStr, arrLen, arrElem, recLoad, fatTag, fatPay, enumFind, enumFat, enumCount, enumPayTy, structFind, structFieldCount, structFieldTy, arityErr, sameTypeErr, unsupportedErr, loadStrLit, enumOrd, declareBind, matchBlock, matchExprBlock, caseBegin, caseEnd, matchErrSubject, matchErrUnknown, matchErrBind, hasFail)
+
+// agEqRec matches the backend calling convention: lhs in x9, rhs in x10,
+// result 1/0 in x0.
+dfn agMatchExprBlock(g: AGCg, f: AGFn, id: Int, res: Int) -> Unit:
+    agBlock(g, f, id)
+    agStSlot(g, 0, res)
+
+dfn agMatchExpr(g: AGCg, f: AGFn, id: Int) -> Str:
+    valMatchExpr(agChanOps(g), agValOps(g, f), g.ast, id)
+    return g.ast.nt[id - 1]
+dfn agEqRec(g: AGCg, f: AGFn, ty: Str) -> Unit:
+    var o = agChanOps(g)
+    var v = agValOps(g, f)
+    var mark = v.markSlots()
+    var sa = v.newSlot()
+    var sb = v.newSlot()
+    var res = v.newSlot()
+    agStSlot(g, 9, sa)
+    agStSlot(g, 10, sb)
+    valEqSlots(o, v, ty, sa, sb, res)
+    v.loadResult(res)
+    v.releaseSlots(mark)
+
+dfn agEqCall(g: AGCg, f: AGFn, argv: [Int], sameId: Bool, line: Int) -> Str:
+    return valEqCall(agChanOps(g), agValOps(g, f), argv, sameId, line)

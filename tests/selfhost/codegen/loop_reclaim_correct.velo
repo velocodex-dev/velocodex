@@ -1,0 +1,33 @@
+dfn shout(s: Str) -> Str:
+    return s + "!"
+
+var acc = 0
+var i = 0
+var bag = make_array(0, "")
+while i < 5:
+    var t = "v" + str(i)
+    acc = acc + len(t)
+    if i == 3:
+        i = i + 1
+        continue
+    push(bag, t)
+    i = i + 1
+println(acc)
+println(len(bag))
+for x in bag:
+    println(x)
+
+var total = 0
+for v in [10, 20, 30]:
+    var m = "n=" + str(v)
+    total = total + len(m)
+println(total)
+
+var j = 0
+while j < 10:
+    var u = shout("q")
+    if j == 7:
+        break
+    j = j + 1
+println(j)
+println("end")

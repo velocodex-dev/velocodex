@@ -1,0 +1,6 @@
+var i = 0
+while i < 3:
+    let (a, b) = (i, i + 10)
+    println(a)
+    println(b)
+    i = i + 1

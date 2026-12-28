@@ -1,0 +1,251 @@
+// Velocodex bridge: wrapper generation from a validated manifest
+// (design/06 sections 4-6). The generated module resolves each symbol
+// lazily through @dlopen/@dlsym (LoadLibraryA/GetProcAddress on Windows,
+// dlopen/dlsym on ELF) and calls it with @call_ptr, which marshals the
+// platform ABI arguments by the Velocodex types. Str inputs travel as
+// (ptr, len); Str outputs use the two-call protocol.
+
+import "manifest.velo"
+
+dfn _lower(s: Str) -> Str:
+    var out = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c >= 65 and c <= 90:
+            c = c + 32
+        push(out, c)
+        i = i + 1
+    return str_from_bytes(out)
+
+// bVeloType maps a manifest C type to the Velocodex type used in the wrapper
+// signature. CStr is a NUL-terminated C string carried as a Velocodex Str.
+dfn bVeloType(t: Str) -> Str:
+    if t == "CStr":
+        return "Str"
+    return t
+
+dfn _argsDecl(f: BFunc) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(f.params):
+        if i > 0:
+            out = out + ", "
+        out = out + f.params[i].name + ": " + bVeloType(f.params[i].ty)
+        i = i + 1
+    return out
+
+// genCallArgs lists the C-side arguments for f: Bool params normalized
+// to 0/1 locals, Str params expanded to (ptr, len) temp pairs.
+dfn genCallArgs(f: BFunc) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(f.params):
+        var prm = f.params[i]
+        if i > 0:
+            out = out + ", "
+        if prm.ty == "Bool":
+            out = out + prm.name + "_v"
+        else:
+            if prm.ty == "CStr":
+                out = out + prm.name + "_p"
+            else:
+                if prm.ty == "Str":
+                    out = out + prm.name + "_p, " + prm.name + "_l"
+                else:
+                    out = out + prm.name
+        i = i + 1
+    return out
+
+dfn genParamTemps(f: BFunc) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(f.params):
+        var prm = f.params[i]
+        if prm.ty == "Bool":
+            out = out + "    var " + prm.name + "_v = 0\n"
+            out = out + "    if " + prm.name + ":\n"
+            out = out + "        " + prm.name + "_v = 1\n"
+        else:
+            if prm.ty == "CStr":
+                out = out + "    var " + prm.name + "_p = @str_ptr(" + prm.name + ")\n"
+            else:
+                if prm.ty == "Str":
+                    out = out + "    var " + prm.name + "_p = @str_ptr(" + prm.name + ")\n"
+                    out = out + "    var " + prm.name + "_l = @str_len(" + prm.name + ")\n"
+        i = i + 1
+    return out
+
+dfn genHasSym(syms: [Str], s: Str) -> Bool:
+    var i = 0
+    while i < len(syms):
+        if syms[i] == s:
+            return true
+        i = i + 1
+    return false
+
+dfn genSymIdx(syms: [Str], s: Str) -> Int:
+    var i = 0
+    while i < len(syms):
+        if syms[i] == s:
+            return i
+        i = i + 1
+    return 0
+
+dfn genSymCall(syms: [Str], pre: Str, sym: Str) -> Str:
+    return pre + "_sym_" + str(genSymIdx(syms, sym)) + "()"
+
+dfn genFunc(f: BFunc, syms: [Str], pre: Str) -> Str:
+    var out = "dfn " + f.name + "(" + _argsDecl(f) + ") -> " + bVeloType(f.ret) + ":\n"
+    out = out + genParamTemps(f)
+    var callArgs = genCallArgs(f)
+    if len(callArgs) > 0:
+        callArgs = callArgs + ", "
+    if f.ret == "Str":
+        out = out + "    var _b_need = 0\n"
+        out = out + "    var _b_got = 0\n"
+        out = out + "    var _b_buf = @str_ptr(\"\")\n"
+        out = out + "    [unlock-memory-partial]:\n"
+        out = out + "        _b_need = @call_ptr(" + genSymCall(syms, pre, f.symbol) + ", " + callArgs + "0, 0)\n"
+        out = out + "    if _b_need < 0:\n"
+        out = out + "        panic(\"bridge: native call failed\")\n"
+        out = out + "    [unlock-memory-partial]:\n"
+        out = out + "        _b_buf = @alloc(_b_need + 1)\n"
+        out = out + "        _b_got = @call_ptr(" + genSymCall(syms, pre, f.symbol) + ", " + callArgs + "_b_buf, _b_need)\n"
+        out = out + "    if _b_got < 0:\n"
+        out = out + "        panic(\"bridge: native call failed\")\n"
+        out = out + "    if _b_got > _b_need:\n"
+        out = out + "        panic(\"bridge: output length changed\")\n"
+        out = out + "    return _bytes(_b_buf, _b_got)\n"
+        return out
+    if f.ret == "CStr":
+        out = out + "    var _b_r = 0\n"
+        out = out + "    [unlock-memory-partial]:\n"
+        out = out + "        _b_r = @call_ptr(" + genSymCall(syms, pre, f.symbol) + ", " + callArgs + ")\n"
+        out = out + "    return _cstr(_b_r)\n"
+        return out
+    if f.ret == "Unit":
+        out = out + "    [unlock-memory-partial]:\n"
+        out = out + "        @call_ptr(" + genSymCall(syms, pre, f.symbol) + ", " + callArgs + ")\n"
+        return out
+    var init = "0"
+    if f.ret == "Float":
+        init = "0.0"
+    else:
+        if f.ret == "Ptr":
+            init = "@str_ptr(\"\")"
+    out = out + "    var _b_r = " + init + "\n"
+    out = out + "    [unlock-memory-partial]:\n"
+    if f.ret == "Ptr":
+        out = out + "        _b_r = @pfrombits(@call_ptr(" + genSymCall(syms, pre, f.symbol) + ", " + genCallArgs(f) + "))\n"
+    else:
+        out = out + "        _b_r = @call_ptr(" + genSymCall(syms, pre, f.symbol) + ", " + genCallArgs(f) + ")\n"
+    if f.ret == "Bool":
+        out = out + "    return _b_r != 0\n"
+    else:
+        out = out + "    return _b_r\n"
+    return out
+
+dfn genHandle(h: BHandle, syms: [Str], pre: Str) -> Str:
+    var f = BFunc(_lower(h.name) + "_new", h.create, h.params, "Ptr")
+    var out = "dfn " + f.name + "(" + _argsDecl(f) + ") -> Ptr:\n"
+    out = out + genParamTemps(f)
+    var callArgs = genCallArgs(f)
+    if len(callArgs) > 0:
+        callArgs = ", " + callArgs
+    out = out + "    var raw = 0\n"
+    out = out + "    var r = @str_ptr(\"\")\n"
+    out = out + "    [unlock-memory-partial]:\n"
+    out = out + "        raw = @call_ptr(" + genSymCall(syms, pre, h.create) + callArgs + ")\n"
+    out = out + "        r = @pfrombits(raw)\n"
+    out = out + "    return r\n\n"
+    out = out + "dfn " + _lower(h.name) + "_free(p: Ptr) -> Unit:\n"
+    out = out + "    [unlock-memory-partial]:\n"
+    out = out + "        @call_ptr(" + genSymCall(syms, pre, h.destroy) + ", p)\n"
+    return out
+
+dfn genWrapper(m: Manifest) -> Str:
+    var out = "// Generated by `velocodex bridge sync` from " + m.crateName + ".veloi - do not edit by hand.\n"
+    out = out + "// Resolver: @dlopen/@dlsym cached in module globals (one load per symbol).\n\n"
+    var syms = make_array(0, "")
+    var si = 0
+    while si < len(m.funcs):
+        var sn = m.funcs[si].symbol
+        if not genHasSym(syms, sn):
+            push(syms, sn)
+        si = si + 1
+    si = 0
+    while si < len(m.handles):
+        var sc = m.handles[si].create
+        var sd = m.handles[si].destroy
+        if not genHasSym(syms, sc):
+            push(syms, sc)
+        if not genHasSym(syms, sd):
+            push(syms, sd)
+        si = si + 1
+    var pre = "_b_" + m.crateName
+    out = out + "var " + pre + "_libg: Ptr = 0\n"
+    si = 0
+    while si < len(syms):
+        out = out + "var " + pre + "_symg_" + str(si) + ": Ptr = 0\n"
+        si = si + 1
+    out = out + "\ndfn " + pre + "_lib() -> Ptr:\n"
+    out = out + "    [unlock-memory-partial]:\n"
+    out = out + "        if @pbits(" + pre + "_libg) != 0:\n"
+    out = out + "            return " + pre + "_libg\n"
+    out = out + "    var h: Ptr = 0\n"
+    out = out + "    if @platform() == \"windows\":\n"
+    out = out + "        h = @dlopen(\"" + m.libWin + "\")\n"
+    out = out + "    else:\n"
+    if len(m.libLinux) > 0:
+        out = out + "        h = @dlopen(\"" + m.libLinux + "\")\n"
+    else:
+        out = out + "        h = @dlopen(\"" + m.libWin + "\")\n"
+    out = out + "    " + pre + "_libg = h\n"
+    out = out + "    return h\n\n"
+    si = 0
+    while si < len(syms):
+        out = out + "dfn " + pre + "_sym_" + str(si) + "() -> Ptr:\n"
+        out = out + "    [unlock-memory-partial]:\n"
+        out = out + "        if @pbits(" + pre + "_symg_" + str(si) + ") != 0:\n"
+        out = out + "            return " + pre + "_symg_" + str(si) + "\n"
+        out = out + "    var p = @dlsym(" + pre + "_lib(), \"" + syms[si] + "\")\n"
+        out = out + "    if str(p) == \"0x0000000000000000\":\n"
+        out = out + "        panic(\"VLE7004: bridge symbol " + syms[si] + " not found in " + m.libWin + "\")\n"
+        out = out + "    " + pre + "_symg_" + str(si) + " = p\n"
+        out = out + "    return p\n\n"
+        si = si + 1
+    out = out + "dfn _bytes(buf: Ptr, n: Int) -> Str:\n"
+    out = out + "    var arr = make_array(0, 0)\n"
+    out = out + "    var addr = 0\n"
+    out = out + "    var i = 0\n"
+    out = out + "    [unlock-memory-partial]:\n"
+    out = out + "        addr = @pbits(buf)\n"
+    out = out + "        while i < n:\n"
+    out = out + "            push(arr, @load_u8(@pfrombits(addr + i)))\n"
+    out = out + "            i = i + 1\n"
+    out = out + "    return str_from_bytes(arr)\n\n"
+    out = out + "dfn _cstr(bits: Int) -> Str:\n"
+    out = out + "    var base = bits\n"
+    out = out + "    if base == 0:\n"
+    out = out + "        return \"\"\n"
+    out = out + "    var n = 0\n"
+    out = out + "    [unlock-memory-partial]:\n"
+    out = out + "        while @load_u8(@pfrombits(base + n)) != 0:\n"
+    out = out + "            n = n + 1\n"
+    out = out + "    var arr = make_array(0, 0)\n"
+    out = out + "    var i = 0\n"
+    out = out + "    [unlock-memory-partial]:\n"
+    out = out + "        while i < n:\n"
+    out = out + "            push(arr, @load_u8(@pfrombits(base + i)))\n"
+    out = out + "            i = i + 1\n"
+    out = out + "    return str_from_bytes(arr)\n\n"
+    var i = 0
+    while i < len(m.funcs):
+        out = out + genFunc(m.funcs[i], syms, pre) + "\n"
+        i = i + 1
+    i = 0
+    while i < len(m.handles):
+        out = out + genHandle(m.handles[i], syms, pre) + "\n"
+        i = i + 1
+    return out

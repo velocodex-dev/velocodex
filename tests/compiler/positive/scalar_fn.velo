@@ -1,0 +1,9 @@
+dfn f(a: Int8) -> Int8:
+    return a + 200
+
+dfn g(x: UInt8) -> Int:
+    return x
+
+println(f(300))
+println(g(300))
+println(f(300) + g(300))

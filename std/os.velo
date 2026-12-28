@@ -1,0 +1,42 @@
+// Velocodex standard library: operating-system helpers (spec section
+// 10.3, std:os). args() and exit() are compiler builtins already (a
+// same-named module function would shadow them recursively), and env()
+// and cwd() became builtins too, so the wrappers below use distinct
+// names. sleep_ms is a real sleep (@sleep_ms: WaitForSingleObject on
+// Windows, nanosleep on Linux — no longer a busy-wait), and platform()
+// asks the compiler which target the program was built for: "windows"
+// or "linux".
+
+dfn now_ms() -> Int:
+    return @time_ms()
+
+dfn sleep_ms(ms: Int) -> Unit:
+    @sleep_ms(ms)
+    return
+
+dfn platform() -> Str:
+    return @platform()
+
+// getenv returns the value of an environment variable, "" when unset.
+dfn getenv(name: Str) -> Str:
+    return env(name)
+
+// getenv_or returns the value of an environment variable or a fallback.
+dfn getenv_or(name: Str, fallback: Str) -> Str:
+    let v = env(name)
+    if v == "":
+        return fallback
+    return v
+
+// current_dir returns the process working directory ("" on failure).
+dfn current_dir() -> Str:
+    return cwd()
+
+// home_dir returns the user's home directory for the running platform.
+dfn home_dir() -> Str:
+    if @platform() == "windows":
+        var h = env("USERPROFILE")
+        if h != "":
+            return h
+        return env("HOMEDRIVE") + env("HOMEPATH")
+    return env("HOME")

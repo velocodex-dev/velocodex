@@ -1,0 +1,14 @@
+// An unproven region (fresh value stored into an outer container) must NOT
+// rewind: addresses differ and the stored values stay readable.
+var keep = make_array(0, make_array(0, 0))
+region:
+    let p = [1]
+    push(keep, p)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+region:
+    let q = [2]
+    push(keep, q)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(q))))
+println(str(keep[0][0]) + " " + str(keep[1][0]))

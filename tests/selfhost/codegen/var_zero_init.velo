@@ -1,0 +1,5 @@
+var a: [Int]
+var u: Unit
+var p: Ptr
+println(len(a))
+println(str(p))

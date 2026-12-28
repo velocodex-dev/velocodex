@@ -1,0 +1,16 @@
+// A hundred pushes cross several growth doublings, so both the inline
+// fast path (room available) and the .array_push slow path (grow) run.
+
+var a = make_array(0, 0)
+var i = 0
+while i < 100:
+    push(a, i * 3)
+    i = i + 1
+var s = 0
+var j = 0
+while j < len(a):
+    s = s + a[j]
+    j = j + 1
+println(len(a))
+println(s)
+println(a[99])

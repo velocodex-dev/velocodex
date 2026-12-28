@@ -1,0 +1,17 @@
+struct Pt:
+    x: Int
+    y: Int
+
+struct Wrap:
+    p: Pt
+    tag: Str
+
+let a = Pt(3, 4)
+println(a.x + a.y)
+a.x = 10
+println(a.x)
+let w = Wrap(Pt(1, 2), "hi")
+println(w.p.y)
+println(w.tag)
+w.p.x = 7
+println(w.p.x + w.p.y)

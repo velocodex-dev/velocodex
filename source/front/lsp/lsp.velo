@@ -1,0 +1,1589 @@
+// Velocodex self-host: a basic language server behind `velocodex lsp`.
+//
+// Subset (v2): initialize/shutdown/exit, full-sync didOpen/didChange/
+// didClose, first-error publishDiagnostics (the CLI checker stops at the
+// first error, so at most one diagnostic per document), typed hover
+// (signatures for top-level decls and builtins, declared/inferred types
+// for locals and parameters), definition (top-level and local), keyword/
+// decl/local/builtin completion with dot completion for enum variants
+// and struct fields, and document symbols. Positions use the LSP default
+// UTF-16 code-unit columns: outgoing ranges convert byte columns to UTF-16
+// and incoming hover/completion columns convert back to bytes, so non-ASCII
+// lines are exact.
+// Diagnostics whose first error lies in an imported file are not
+// published on the importing document.
+
+import "../../core/builtin.velo"
+import "../../core/diag.velo"
+import "../../core/str.velo"
+import "../lex/scan.velo"
+import "../parse/cursor.velo"
+import "../parse/program.velo"
+import "../check/state.velo"
+import "../check/stmt.velo"
+import "../fmt/fmt.velo"
+
+struct LspState:
+    pending: [Int]
+    uris: [Str]
+    texts: [Str]
+    gotShutdown: Int
+    // One reusable, writable byte used by every @read: allocating a fresh
+    // one-char Str per input byte made a large didOpen message churn the arena.
+    rbuf: Str
+
+dfn lspNewState() -> LspState:
+    return LspState(make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, slice("xy", 0, 1))
+
+// --- raw fd IO (intrinsics, manual-memory block) -------------------------------
+// Input is read one byte at a time into a one-char Str payload: the holder
+// is slice-allocated so its payload is writable arena memory (a string
+// literal's payload sits in read-only .rdata and @read into it fails).
+// Messages are small, so the syscall count is acceptable; completeness is
+// checked on the byte accumulator.
+
+dfn lspReadByte(st: LspState) -> Int:
+    var holder = st.rbuf
+    var r = 0 - 1
+    [unlock-memory-partial]:
+        var n = @read(0, @str_ptr(holder), 1)
+        if n > 0:
+            r = @load_u8(@str_ptr(holder))
+    return r
+
+dfn lspWriteAll(s: Str) -> Unit:
+    [unlock-memory-partial]:
+        var off = 0
+        while off < len(s):
+            var n = @write(1, @str_ptr(slice(s, off, len(s))), len(s) - off)
+            if n <= 0:
+                return
+            off = off + n
+
+dfn lspSend(st: LspState, body: Str) -> Unit:
+    lspWriteAll("Content-Length: " + str(len(body)) + "\r\n\r\n" + body)
+
+// --- framing -------------------------------------------------------------
+
+// lspHeaderEnd finds the blank line ending the header block in the byte
+// accumulator; returns the index just past it, or -1 when incomplete.
+dfn lspHeaderEnd(b: [Int]) -> Int:
+    var i = 0
+    while i + 3 < len(b):
+        if b[i] == 13 and b[i + 1] == 10 and b[i + 2] == 13 and b[i + 3] == 10:
+            return i + 4
+        i = i + 1
+    var j = 0
+    while j + 1 < len(b):
+        if b[j] == 10 and b[j + 1] == 10:
+            return j + 2
+        j = j + 1
+    return 0 - 1
+
+dfn ljLowerByte(c: Int) -> Int:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+dfn ljLower(s: Str) -> Str:
+    var b: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        push(b, ljLowerByte(s[i]))
+        i = i + 1
+    return str_from_bytes(b)
+
+dfn lspContentLength(head: Str) -> Int:
+    // Header names are case-insensitive; lowercase preserves indices.
+    var key = "content-length:"
+    var low = ljLower(head)
+    var i = 0
+    while i + len(key) <= len(low):
+        if slice(low, i, i + len(key)) == key:
+            var j = i + len(key)
+            while j < len(low) and (low[j] == 32 or low[j] == 9):
+                j = j + 1
+            var v = 0
+            var any = false
+            while j < len(low) and low[j] >= 48 and low[j] <= 57:
+                v = v * 10 + low[j] - 48
+                any = true
+                j = j + 1
+            if any:
+                return v
+            return 0 - 1
+        i = i + 1
+    return 0 - 1
+
+// lspNextBody extracts one complete message body from the byte
+// accumulator. Returns "" when more input is needed; consumed bytes are
+// dropped from the accumulator.
+dfn lspNextBody(st: LspState) -> Str:
+    while true:
+        var hend = lspHeaderEnd(st.pending)
+        if hend < 0:
+            return ""
+        var head = str_from_bytes(slice(st.pending, 0, hend))
+        var clen = lspContentLength(head)
+        // Malformed header or an implausible length: drop it and resync on
+        // the remaining bytes immediately, without reading a body byte first.
+        if clen < 0 or clen > 67108864:
+            var rest: [Int] = make_array(0, 0)
+            var i = hend
+            while i < len(st.pending):
+                push(rest, st.pending[i])
+                i = i + 1
+            st.pending = rest
+            continue
+        if len(st.pending) < hend + clen:
+            return ""
+        var body = str_from_bytes(slice(st.pending, hend, hend + clen))
+        var rest2: [Int] = make_array(0, 0)
+        var j = hend + clen
+        while j < len(st.pending):
+            push(rest2, st.pending[j])
+            j = j + 1
+        st.pending = rest2
+        return body
+    return ""
+
+// --- minimal JSON field extraction ---------------------------------------
+// Tolerant key search over well-formed client JSON: find `"key"`, then
+// the `:`, then decode the value. Nested-name collisions are avoided by
+// searching from a caller-supplied offset (e.g. past `"textDocument"`).
+
+dfn ljSkipWs(s: Str, i: Int) -> Int:
+    while i < len(s) and (s[i] == 32 or s[i] == 9 or s[i] == 10 or s[i] == 13):
+        i = i + 1
+    return i
+
+dfn ljHexVal(c: Int) -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return 0
+
+// ljStringAt decodes the JSON string starting at s[i] (must be `"`).
+// Returns the decoded text; s2.pos advances past the closing quote via
+// the returned pair encoded as Str with the end index appended... engines
+// here return single values, so callers that need the end index use
+// ljStringEnd separately.
+dfn ljStringEnd(s: Str, i: Int) -> Int:
+    var j = i + 1
+    while j < len(s):
+        if s[j] == 92:
+            j = j + 2
+            continue
+        if s[j] == 34:
+            return j + 1
+        j = j + 1
+    return len(s)
+
+dfn ljDecode(s: Str, i: Int) -> Str:
+    var b: [Int] = make_array(0, 0)
+    var j = i + 1
+    while j < len(s):
+        var c = s[j]
+        if c == 34:
+            return str_from_bytes(b)
+        if c == 92 and j + 1 < len(s):
+            var e = s[j + 1]
+            if e == 110:
+                push(b, 10)
+                j = j + 2
+                continue
+            if e == 114:
+                push(b, 13)
+                j = j + 2
+                continue
+            if e == 116:
+                push(b, 9)
+                j = j + 2
+                continue
+            if e == 98:
+                push(b, 8)
+                j = j + 2
+                continue
+            if e == 102:
+                push(b, 12)
+                j = j + 2
+                continue
+            if e == 117 and j + 5 < len(s):
+                var cp = ljHexVal(s[j + 2]) * 4096 + ljHexVal(s[j + 3]) * 256 + ljHexVal(s[j + 4]) * 16 + ljHexVal(s[j + 5])
+                if cp < 128:
+                    push(b, cp)
+                else:
+                    if cp < 2048:
+                        push(b, 192 + cp / 64)
+                        push(b, 128 + cp % 64)
+                    else:
+                        push(b, 224 + cp / 4096)
+                        push(b, 128 + (cp / 64) % 64)
+                        push(b, 128 + cp % 64)
+                j = j + 6
+                continue
+            push(b, e)
+            j = j + 2
+            continue
+        push(b, c)
+        j = j + 1
+    return str_from_bytes(b)
+
+// ljFindKey returns the index just past `"key"` (at the value separator
+// region) searching from `from`, or -1.
+dfn ljFindKey(s: Str, key: Str, from: Int) -> Int:
+    var pat = "\"" + key + "\""
+    var i = from
+    while i + len(pat) <= len(s):
+        if slice(s, i, i + len(pat)) == pat:
+            return i + len(pat)
+        i = i + 1
+    return 0 - 1
+
+// ljKeyStr extracts the string value of key searched from `from`.
+// Returns "" when absent or not a string.
+dfn ljKeyStr(s: Str, key: Str, from: Int) -> Str:
+    var i = ljFindKey(s, key, from)
+    if i < 0:
+        return ""
+    i = ljSkipWs(s, i)
+    if i < len(s) and s[i] == 58:
+        i = ljSkipWs(s, i + 1)
+    if i < len(s) and s[i] == 34:
+        return ljDecode(s, i)
+    return ""
+
+// ljKeyInt extracts a number value; -1 when absent.
+dfn ljKeyInt(s: Str, key: Str, from: Int) -> Int:
+    var i = ljFindKey(s, key, from)
+    if i < 0:
+        return 0 - 1
+    i = ljSkipWs(s, i)
+    if i < len(s) and s[i] == 58:
+        i = ljSkipWs(s, i + 1)
+    var neg = false
+    if i < len(s) and s[i] == 45:
+        neg = true
+        i = i + 1
+    var v = 0
+    var any = false
+    while i < len(s) and s[i] >= 48 and s[i] <= 57:
+        v = v * 10 + s[i] - 48
+        any = true
+        i = i + 1
+    if not any:
+        return 0 - 1
+    if neg:
+        return 0 - v
+    return v
+
+// ljKeyRaw returns the raw JSON token of the value (for echoing `id`,
+// which may be a string or a number). "" when absent.
+dfn ljKeyRaw(s: Str, key: Str, from: Int) -> Str:
+    var i = ljFindKey(s, key, from)
+    if i < 0:
+        return "null"
+    i = ljSkipWs(s, i)
+    if i < len(s) and s[i] == 58:
+        i = ljSkipWs(s, i + 1)
+    if i >= len(s):
+        return "null"
+    if s[i] == 34:
+        return slice(s, i, ljStringEnd(s, i))
+    var j = i
+    while j < len(s) and s[j] != 44 and s[j] != 125 and s[j] != 93 and s[j] != 32 and s[j] != 10 and s[j] != 13:
+        j = j + 1
+    return slice(s, i, j)
+
+// --- document store --------------------------------------------------------
+
+dfn lspDocIndex(st: LspState, uri: Str) -> Int:
+    var i = 0
+    while i < len(st.uris):
+        if st.uris[i] == uri:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn lspDocSet(st: LspState, uri: Str, text: Str) -> Unit:
+    var i = lspDocIndex(st, uri)
+    if i >= 0:
+        st.texts[i] = text
+        return
+    push(st.uris, uri)
+    push(st.texts, text)
+
+dfn lspDocDrop(st: LspState, uri: Str) -> Unit:
+    var i = lspDocIndex(st, uri)
+    if i < 0:
+        return
+    var us: [Str] = make_array(0, "")
+    var ts: [Str] = make_array(0, "")
+    var j = 0
+    while j < len(st.uris):
+        if j != i:
+            push(us, st.uris[j])
+            push(ts, st.texts[j])
+        j = j + 1
+    st.uris = us
+    st.texts = ts
+
+// lspUriPath converts a file:// URI to a filesystem path (percent-decoding
+// %XX; a leading / before the drive letter is dropped on Windows paths).
+dfn lspUriPath(uri: Str) -> Str:
+    var s = uri
+    if len(s) >= 7 and slice(s, 0, 7) == "file://":
+        s = slice(s, 7, len(s))
+    var b: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c == 37 and i + 2 < len(s):
+            push(b, ljHexVal(s[i + 1]) * 16 + ljHexVal(s[i + 2]))
+            i = i + 3
+            continue
+        push(b, c)
+        i = i + 1
+    var p = str_from_bytes(b)
+    if len(p) > 2 and p[0] == 47 and p[2] == 58:
+        p = slice(p, 1, len(p))
+    return p
+
+// lspLineText returns the 0-based line of text ("" when out of range).
+dfn lspLineText(text: Str, ln: Int) -> Str:
+    var cur = 0
+    var start = 0
+    var i = 0
+    while i < len(text):
+        if text[i] == 10:
+            if cur == ln:
+                return slice(text, start, i)
+            cur = cur + 1
+            start = i + 1
+        i = i + 1
+    if cur == ln:
+        return slice(text, start, len(text))
+    return ""
+
+// LSP columns count UTF-16 code units inside the line, while source strings
+// are UTF-8 byte sequences. lspUtf16Width is the unit width of one byte: 0
+// for a continuation byte, 2 for a 4-byte lead (surrogate pair), 1 otherwise.
+dfn lspUtf16Width(c: Int) -> Int:
+    if c < 128:
+        return 1
+    if c < 192:
+        return 0
+    if c < 240:
+        return 1
+    if c < 248:
+        return 2
+    return 1
+
+// lspUtf16Col maps a byte column in line to its UTF-16 column.
+dfn lspUtf16Col(line: Str, byteCol: Int) -> Int:
+    var i = 0
+    var n = 0
+    while i < byteCol and i < len(line):
+        n = n + lspUtf16Width(line[i])
+        i = i + 1
+    return n
+
+// lspUtf16Len is the UTF-16 length of the line content, excluding a trailing
+// CR so CRLF documents report the same end column as LF ones.
+dfn lspUtf16Len(line: Str) -> Int:
+    var n = len(line)
+    if n > 0 and line[n - 1] == 13:
+        n = n - 1
+    return lspUtf16Col(line, n)
+
+// lspByteCol maps a client UTF-16 column back to a byte column; a position
+// inside a surrogate pair snaps to the start of its codepoint.
+dfn lspByteCol(line: Str, utf16Col: Int) -> Int:
+    var i = 0
+    var u = 0
+    while i < len(line) and u < utf16Col:
+        var w = lspUtf16Width(line[i])
+        if w == 0:
+            i = i + 1
+        else:
+            if u + w > utf16Col:
+                return i
+            u = u + w
+            i = i + 1
+            while i < len(line) and line[i] >= 128 and line[i] < 192:
+                i = i + 1
+    return i
+
+// --- diagnostics -----------------------------------------------------------
+
+dfn lspOneDiag(d: Diag, text: Str) -> Str:
+    var ln = diagLine(d) - 1
+    if ln < 0:
+        ln = 0
+    var line = lspLineText(text, ln)
+    var msg = d.msg
+    if d.code != "":
+        msg = d.code + ": " + msg
+    return "{\"range\":{\"start\":{\"line\":" + str(ln) + ",\"character\":0},\"end\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Len(line)) + "}},\"severity\":1,\"message\":\"" + diagJsonEsc(msg) + "\"}"
+
+dfn lspPublish(st: LspState, uri: Str) -> Unit:
+    var diags = ""
+    var idx = lspDocIndex(st, uri)
+    if idx >= 0:
+        var text = st.texts[idx]
+        var path = lspUriPath(uri)
+        var d = newDiag()
+        d.quiet = 1
+        d.path = path
+        var bad = newDiag()
+        var have = false
+        var lx = lex(text, d, 0)
+        if d.failed != 0:
+            bad = d
+            have = true
+        else:
+            var p = newParse(lx, d, path)
+            parse(p)
+            if d.failed != 0:
+                bad = d
+                have = true
+            else:
+                var k = newChk(p)
+                check(k)
+                if k.diag.failed != 0:
+                    bad = k.diag
+                    have = true
+        if have:
+            // Only publish errors owned by this document's own file.
+            if diagFile(bad) == path or diagFile(bad) == "":
+                diags = lspOneDiag(bad, text)
+    lspSend(st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + diagJsonEsc(uri) + "\",\"diagnostics\":[" + diags + "]}}")
+
+// --- hover / definition / symbols (line scan) -------------------------------
+
+dfn lspIsWordCh(c: Int) -> Bool:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+
+// lspWordAt returns the word spanning (ln, ch) in text: fills via globals-
+// free encoding — returns "start end word" is awkward, so it returns the
+// word and stores bounds into the provided arrays (single-element).
+dfn lspWordAt(text: Str, ln: Int, ch: Int, bounds: [Int]) -> Str:
+    var line = lspLineText(text, ln)
+    var i = ch
+    if i > len(line):
+        i = len(line)
+    if i == len(line) or not lspIsWordCh(line[i]):
+        i = i - 1
+    while i > 0 and lspIsWordCh(line[i - 1]):
+        i = i - 1
+    var j = i
+    while j < len(line) and lspIsWordCh(line[j]):
+        j = j + 1
+    bounds[0] = i
+    bounds[1] = j
+    return slice(line, i, j)
+
+// lspDeclParse parses a top-level declaration header at column 0:
+// `fn|struct|enum|const <name>...`. Returns the declared name ("" when
+// the line declares nothing) and records name column in info[0] and the
+// prefix index in info[1].
+dfn lspDeclParse(line: Str, info: [Int]) -> Str:
+    if len(line) == 0:
+        return ""
+    // `pub` is a declaration modifier, not part of the name: skip it and
+    // report the column of the declaration keyword relative to the line.
+    if len(line) > 4 and slice(line, 0, 4) == "pub ":
+        var got = lspDeclParse(slice(line, 4, len(line)), info)
+        info[0] = info[0] + 4
+        return got
+    var c0 = line[0]
+    if c0 == 32 or c0 == 9:
+        return ""
+    var ne0 = 0
+    while ne0 < len(line) and lspIsWordCh(line[ne0]):
+        ne0 = ne0 + 1
+    var w = slice(line, 0, ne0)
+    var kind = 0 - 1
+    if w == "dfn":
+        kind = 0
+    if w == "struct":
+        kind = 1
+    if w == "enum":
+        kind = 2
+    if w == "const":
+        kind = 3
+    if kind < 0:
+        return ""
+    var ns = ne0
+    while ns < len(line) and (line[ns] == 32 or line[ns] == 9):
+        ns = ns + 1
+    var ne = ns
+    while ne < len(line) and lspIsWordCh(line[ne]):
+        ne = ne + 1
+    if ne == ns:
+        return ""
+    info[0] = ns
+    info[1] = kind
+    return slice(line, ns, ne)
+
+// lspFindDecl scans top-level lines for a declaration of `name`.
+// Returns the 0-based line or -1; info[0] receives the name column.
+dfn lspFindDecl(text: Str, name: Str, info: [Int]) -> Int:
+    var total = lineCount(text)
+    var ln = 0
+    while ln < total:
+        var got = lspDeclParse(lspLineText(text, ln), info)
+        if got == name:
+            return ln
+        ln = ln + 1
+    return 0 - 1
+
+dfn lspSymbolKind(pi: Int) -> Int:
+    if pi == 0:
+        return 12
+    if pi == 1:
+        return 23
+    if pi == 2:
+        return 10
+    return 14
+
+dfn lspDocSymbols(text: Str) -> Str:
+    var out = ""
+    var first = true
+    var total = lineCount(text)
+    var ln = 0
+    var info: [Int] = make_array(0, 0)
+    push(info, 0)
+    push(info, 0)
+    while ln < total:
+        var line = lspLineText(text, ln)
+        var name = lspDeclParse(line, info)
+        if name != "":
+            if not first:
+                out = out + ","
+            first = false
+            out = out + "{\"name\":\"" + diagJsonEsc(name) + "\",\"kind\":" + str(lspSymbolKind(info[1])) + ",\"range\":{\"start\":{\"line\":" + str(ln) + ",\"character\":0},\"end\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Len(line)) + "}},\"selectionRange\":{\"start\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Col(line, info[0])) + "},\"end\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Col(line, info[0] + len(name))) + "}}}"
+        ln = ln + 1
+    return out
+
+// Trimmed-position helpers and member scans: hover and completion are
+// line-based like the scans above, so they also work on documents the
+// checker currently rejects.
+
+dfn lspIndentOf(line: Str) -> Int:
+    var n = 0
+    while n < len(line) and (line[n] == 32 or line[n] == 9):
+        n = n + 1
+    return n
+
+dfn lspTrim(line: Str) -> Str:
+    var a = lspIndentOf(line)
+    var b = len(line)
+    while b > a and (line[b - 1] == 32 or line[b - 1] == 9 or line[b - 1] == 13):
+        b = b - 1
+    return slice(line, a, b)
+
+// lspMembers returns the indented body lines of the declaration at
+// declLn (struct fields, enum variants), trimmed and newline-joined.
+dfn lspMembers(text: Str, declLn: Int) -> Str:
+    var out = ""
+    var ln = declLn + 1
+    var total = lineCount(text)
+    while ln < total:
+        var line = lspLineText(text, ln)
+        if lspTrim(line) != "":
+            if lspIndentOf(line) == 0:
+                return out
+            if out != "":
+                out = out + "\n"
+            out = out + lspTrim(line)
+        ln = ln + 1
+    return out
+
+dfn lspPushParam(line: Str, a: Int, b: Int, names: [Str], types: [Str]) -> Unit:
+    var seg = lspTrim(slice(line, a, b))
+    if seg == "":
+        return
+    var k = 0
+    while k < len(seg) and lspIsWordCh(seg[k]):
+        k = k + 1
+    if k == 0:
+        return
+    var nm = slice(seg, 0, k)
+    var rest = lspTrim(slice(seg, k, len(seg)))
+    var ty = ""
+    if len(rest) > 0 and rest[0] == 58:
+        ty = lspTrim(slice(rest, 1, len(rest)))
+    push(names, nm)
+    push(types, ty)
+
+// lspFnParams fills parallel name/type arrays from a `fn name(...)`
+// header line, splitting parameters at depth-1 commas so tuple types
+// like (Int, Str) stay intact.
+dfn lspFnParams(line: Str, names: [Str], types: [Str]) -> Unit:
+    var i = 0
+    while i < len(line) and line[i] != 40:
+        i = i + 1
+    if i >= len(line):
+        return
+    var depth = 0
+    var start = i + 1
+    var j = i
+    while j < len(line):
+        var c = line[j]
+        if c == 40 or c == 91 or c == 60:
+            depth = depth + 1
+        if c == 41 or c == 93 or c == 62:
+            depth = depth - 1
+            if depth == 0 and c == 41:
+                lspPushParam(line, start, j, names, types)
+                return
+        if c == 44 and depth == 1:
+            lspPushParam(line, start, j, names, types)
+            start = j + 1
+        j = j + 1
+
+// lspNextDeclLine returns the first top-level declaration line after ln,
+// or the total line count when there is none (a body span end).
+dfn lspNextDeclLine(text: Str, ln: Int) -> Int:
+    var total = lineCount(text)
+    var info: [Int] = make_array(0, 0)
+    push(info, 0)
+    push(info, 0)
+    var k = ln + 1
+    while k < total:
+        if lspDeclParse(lspLineText(text, k), info) != "":
+            return k
+        k = k + 1
+    return total
+
+dfn lspStartsWord(s: Str, w: Str) -> Bool:
+    if len(s) < len(w):
+        return false
+    if slice(s, 0, len(w)) != w:
+        return false
+    if len(s) == len(w):
+        return true
+    return not lspIsWordCh(s[len(w)])
+
+dfn lspWordHead(s: Str) -> Str:
+    var k = 0
+    while k < len(s) and lspIsWordCh(s[k]):
+        k = k + 1
+    return slice(s, 0, k)
+
+// lspInferType approximates an initializer's type for hover display:
+// literals and a few builtins are exact, ordinary calls resolve through
+// the callee's header return type, anything else stays unknown ("").
+dfn lspInferType(text: Str, rhs: Str) -> Str:
+    var r = lspTrim(rhs)
+    if len(r) == 0:
+        return ""
+    var c0 = r[0]
+    if c0 == 34:
+        return "Str"
+    if c0 == 91:
+        var inner = lspTrim(slice(r, 1, len(r)))
+        if len(inner) > 0 and inner[0] == 34:
+            return "[Str]"
+        var w0 = lspWordHead(inner)
+        if w0 == "true" or w0 == "false":
+            return "[Bool]"
+        var k = 0
+        var isFloat = false
+        while k < len(inner) and ((inner[k] >= 48 and inner[k] <= 57) or inner[k] == 46 or inner[k] == 45):
+            if inner[k] == 46:
+                isFloat = true
+            k = k + 1
+        if k > 0:
+            if isFloat:
+                return "[Float]"
+            return "[Int]"
+        return "[T]"
+    var w = lspWordHead(r)
+    if w == "true" or w == "false":
+        return "Bool"
+    if w == "len":
+        return "Int"
+    if w == "str" or w == "read_file" or w == "str_from_bytes":
+        return "Str"
+    if w == "int":
+        return "Int"
+    if w == "float":
+        return "Float"
+    if w == "bool":
+        return "Bool"
+    if w == "args":
+        return "[Str]"
+    if w == "make_array":
+        return "[T]"
+    if len(w) > 0 and (c0 >= 48 and c0 <= 57 or c0 == 45):
+        var isFloat2 = false
+        var k2 = 0
+        while k2 < len(r) and ((r[k2] >= 48 and r[k2] <= 57) or r[k2] == 46 or r[k2] == 45 or r[k2] == 95):
+            if r[k2] == 46:
+                isFloat2 = true
+            k2 = k2 + 1
+        if isFloat2:
+            return "Float"
+        return "Int"
+    if len(w) > 0:
+        var info: [Int] = make_array(0, 0)
+        push(info, 0)
+        push(info, 0)
+        var dln = lspFindDecl(text, w, info)
+        if dln >= 0 and (info[1] == 1 or info[1] == 2):
+            return w
+        if dln >= 0 and info[1] == 0:
+            var header = lspLineText(text, dln)
+            var cut = 0
+            var found = false
+            var i = 0
+            while i + 1 < len(header):
+                if header[i] == 45 and header[i + 1] == 62:
+                    cut = i + 2
+                    found = true
+                    i = len(header)
+                i = i + 1
+            if found:
+                return lspTrim(slice(header, cut, len(header)))
+            return "Unit"
+    return ""
+
+// lspLocalType reads the declared or inferred type of the var/let at
+// `line` (whose trimmed form starts with the keyword); "" when unknown.
+dfn lspLocalType(text: Str, line: Str) -> Str:
+    var eq = 0
+    var found = false
+    var i = 0
+    while i < len(line):
+        if line[i] == 61:
+            eq = i
+            found = true
+            i = len(line)
+        i = i + 1
+    if not found:
+        return ""
+    var head = slice(line, 0, eq)
+    var colon = 0
+    var hasColon = false
+    var j = 0
+    while j < len(head):
+        if head[j] == 58:
+            colon = j
+            hasColon = true
+            j = len(head)
+        j = j + 1
+    if hasColon:
+        return lspTrim(slice(head, colon + 1, len(head)))
+    return lspInferType(text, slice(line, eq + 1, len(line)))
+
+// lspFindLocal locates a var/let/parameter declaration of `name`:
+// parameters of the enclosing fn take priority, then the nearest
+// preceding var/let (shadowing approximation). Fills info[0]=line,
+// info[1]=name column, ty[0]=type ("" when unknown), kind[0] in
+// {"var","let","param"}. Returns true on a hit.
+dfn lspFindLocal(text: Str, name: Str, cursorLn: Int, info: [Int], ty: [Str], kind: [Str]) -> Bool:
+    var total = lineCount(text)
+    var dinfo: [Int] = make_array(0, 0)
+    push(dinfo, 0)
+    push(dinfo, 0)
+    var fnLn = 0 - 1
+    var ln2 = 0
+    while ln2 <= cursorLn and ln2 < total:
+        var nm2 = lspDeclParse(lspLineText(text, ln2), dinfo)
+        if nm2 != "" and dinfo[1] == 0:
+            fnLn = ln2
+        ln2 = ln2 + 1
+    if fnLn >= 0 and cursorLn < lspNextDeclLine(text, fnLn):
+        var names: [Str] = make_array(0, "")
+        var types: [Str] = make_array(0, "")
+        lspFnParams(lspLineText(text, fnLn), names, types)
+        var pi = 0
+        while pi < len(names):
+            if names[pi] == name:
+                info[0] = fnLn
+                var header = lspLineText(text, fnLn)
+                var ci = 0
+                while ci + len(name) <= len(header):
+                    if slice(header, ci, ci + len(name)) == name and not lspIsWordCh(header[ci + len(name)]):
+                        info[1] = ci
+                        ci = len(header)
+                    ci = ci + 1
+                ty[0] = types[pi]
+                kind[0] = "param"
+                return true
+            pi = pi + 1
+    var best = 0 - 1
+    var bestLine = ""
+    var ln3 = 0
+    while ln3 < total:
+        var raw = lspLineText(text, ln3)
+        var t = lspTrim(raw)
+        var kw = ""
+        if lspStartsWord(t, "var"):
+            kw = "var"
+        if lspStartsWord(t, "let"):
+            kw = "let"
+        if kw != "":
+            var after = lspTrim(slice(t, len(kw), len(t)))
+            if lspWordHead(after) == name and ln3 <= cursorLn:
+                best = ln3
+                bestLine = raw
+                kind[0] = kw
+        ln3 = ln3 + 1
+    if best < 0:
+        return false
+    info[0] = best
+    var ind = lspIndentOf(bestLine)
+    var trimmed = lspTrim(bestLine)
+    var kw2 = kind[0]
+    info[1] = ind + len(kw2) + 1
+    ty[0] = lspLocalType(text, trimmed)
+    return true
+
+dfn lspFenced(s: Str) -> Str:
+    return "```velo\n" + s + "\n```"
+
+// lspHoverText builds the typed hover markdown for `word` at line ln:
+// top-level declarations show their signature/members, locals their
+// declared or inferred type, builtins their signature. "" when unknown.
+dfn lspHoverText(text: Str, ln: Int, word: Str) -> Str:
+    var info: [Int] = make_array(0, 0)
+    push(info, 0)
+    push(info, 0)
+    var dln = lspFindDecl(text, word, info)
+    if dln >= 0:
+        var header = fmtRtrimLsp(lspLineText(text, dln))
+        if info[1] == 1 or info[1] == 2:
+            var mem = lspMembers(text, dln)
+            if mem != "":
+                return lspFenced(header + "\n" + mem)
+        return lspFenced(header)
+    var linfo: [Int] = make_array(0, 0)
+    push(linfo, 0)
+    push(linfo, 0)
+    var ty: [Str] = make_array(0, "")
+    push(ty, "")
+    var kind: [Str] = make_array(0, "")
+    push(kind, "")
+    if lspFindLocal(text, word, ln, linfo, ty, kind):
+        if ty[0] != "":
+            if kind[0] == "param":
+                return "`" + word + ": " + ty[0] + "`"
+            return lspFenced(kind[0] + " " + word + ": " + ty[0])
+        return "`" + kind[0] + " " + word + "`"
+    var sig = builtinSig(word)
+    if sig != "":
+        return lspFenced(sig)
+    return ""
+
+dfn lspStartsWith(s: Str, prefix: Str) -> Bool:
+    if len(prefix) == 0:
+        return true
+    if len(s) < len(prefix):
+        return false
+    return slice(s, 0, len(prefix)) == prefix
+
+dfn lspItem(label: Str, kind: Int, detail: Str) -> Str:
+    var it = "{\"label\":\"" + diagJsonEsc(label) + "\",\"kind\":" + str(kind)
+    if detail != "":
+        it = it + ",\"detail\":\"" + diagJsonEsc(detail) + "\""
+    return it + "}"
+
+// Dot completion: `Enum.` offers variants, `structVar.` offers fields of
+// the variable's declared struct type; anything else offers nothing
+// (Velo has no methods, so a wrong guess would be noise).
+dfn lspDotCompletions(text: Str, recv: Str, prefix: Str, cursorLn: Int) -> Str:
+    var out = ""
+    var first = true
+    var info: [Int] = make_array(0, 0)
+    push(info, 0)
+    push(info, 0)
+    var dln = lspFindDecl(text, recv, info)
+    if dln >= 0 and info[1] == 2:
+        var mem = lspMembers(text, dln)
+        var start = 0
+        while start <= len(mem):
+            var eol = start
+            while eol < len(mem) and mem[eol] != 10:
+                eol = eol + 1
+            var vn = lspWordHead(lspTrim(slice(mem, start, eol)))
+            if vn != "" and lspStartsWith(vn, prefix):
+                if not first:
+                    out = out + ","
+                first = false
+                out = out + lspItem(vn, 13, "")
+            start = eol + 1
+        return "[" + out + "]"
+    var linfo: [Int] = make_array(0, 0)
+    push(linfo, 0)
+    push(linfo, 0)
+    var ty: [Str] = make_array(0, "")
+    push(ty, "")
+    var kind: [Str] = make_array(0, "")
+    push(kind, "")
+    if lspFindLocal(text, recv, cursorLn, linfo, ty, kind) and ty[0] != "":
+        var sdln = lspFindDecl(text, ty[0], info)
+        if sdln >= 0 and info[1] == 1:
+            var mem2 = lspMembers(text, sdln)
+            var start2 = 0
+            while start2 <= len(mem2):
+                var eol2 = start2
+                while eol2 < len(mem2) and mem2[eol2] != 10:
+                    eol2 = eol2 + 1
+                var seg = lspTrim(slice(mem2, start2, eol2))
+                var fn2 = lspWordHead(seg)
+                if fn2 != "" and lspStartsWith(fn2, prefix):
+                    if not first:
+                        out = out + ","
+                    first = false
+                    var fdet = lspTrim(slice(seg, len(fn2), len(seg)))
+                    if len(fdet) > 0 and fdet[0] == 58:
+                        fdet = lspTrim(slice(fdet, 1, len(fdet)))
+                    out = out + lspItem(fn2, 5, fdet)
+                start2 = eol2 + 1
+            return "[" + out + "]"
+    return "[]"
+
+// lspCompletions builds the completion item list at (ln, ch): keywords,
+// top-level declarations, locals/parameters in scope, and builtins,
+// filtered by the word prefix ending at the cursor.
+dfn lspCompletions(text: Str, ln: Int, ch: Int) -> Str:
+    var line = lspLineText(text, ln)
+    var cur = ch
+    if cur > len(line):
+        cur = len(line)
+    if cur < 0:
+        cur = 0
+    var ps = cur
+    while ps > 0 and lspIsWordCh(line[ps - 1]):
+        ps = ps - 1
+    var prefix = slice(line, ps, cur)
+    if ps > 0 and line[ps - 1] == 46:
+        var re = ps - 1
+        var rs = re
+        while rs > 0 and lspIsWordCh(line[rs - 1]):
+            rs = rs - 1
+        return lspDotCompletions(text, slice(line, rs, re), prefix, ln)
+    var items: [Str] = make_array(0, "")
+    var kws: [Str] = make_array(0, "")
+    push(kws, "dfn")
+    push(kws, "struct")
+    push(kws, "enum")
+    push(kws, "const")
+    push(kws, "var")
+    push(kws, "let")
+    push(kws, "if")
+    push(kws, "else")
+    push(kws, "elif")
+    push(kws, "while")
+    push(kws, "for")
+    push(kws, "in")
+    push(kws, "return")
+    push(kws, "break")
+    push(kws, "continue")
+    push(kws, "match")
+    push(kws, "case")
+    push(kws, "import")
+    push(kws, "as")
+    push(kws, "extern")
+    push(kws, "pub")
+    push(kws, "discard")
+    push(kws, "region")
+    push(kws, "cleanup")
+    push(kws, "true")
+    push(kws, "false")
+    push(kws, "not")
+    push(kws, "and")
+    push(kws, "or")
+    var ki = 0
+    while ki < len(kws):
+        if lspStartsWith(kws[ki], prefix):
+            push(items, lspItem(kws[ki], 14, ""))
+        ki = ki + 1
+    var total = lineCount(text)
+    var info: [Int] = make_array(0, 0)
+    push(info, 0)
+    push(info, 0)
+    var ln2 = 0
+    while ln2 < total:
+        var dline = lspLineText(text, ln2)
+        var nm = lspDeclParse(dline, info)
+        if nm != "" and lspStartsWith(nm, prefix):
+            var k2 = 21
+            if info[1] == 0:
+                k2 = 3
+            if info[1] == 1:
+                k2 = 22
+            if info[1] == 2:
+                k2 = 20
+            push(items, lspItem(nm, k2, lspTrim(dline)))
+        ln2 = ln2 + 1
+    var seen: [Str] = make_array(0, "")
+    var ln3 = 0
+    while ln3 < total:
+        var raw = lspLineText(text, ln3)
+        var t = lspTrim(raw)
+        var kw = ""
+        if lspStartsWord(t, "var"):
+            kw = "var"
+        if lspStartsWord(t, "let"):
+            kw = "let"
+        if kw != "":
+            var nm3 = lspWordHead(lspTrim(slice(t, len(kw), len(t))))
+            if nm3 != "" and lspStartsWith(nm3, prefix):
+                var dup = false
+                var si = 0
+                while si < len(seen):
+                    if seen[si] == nm3:
+                        dup = true
+                    si = si + 1
+                if not dup:
+                    push(seen, nm3)
+                    push(items, lspItem(nm3, 6, lspLocalType(text, t)))
+        ln3 = ln3 + 1
+    var fnLn = 0 - 1
+    var ln4 = 0
+    while ln4 <= ln and ln4 < total:
+        var nm4 = lspDeclParse(lspLineText(text, ln4), info)
+        if nm4 != "" and info[1] == 0:
+            fnLn = ln4
+        ln4 = ln4 + 1
+    if fnLn >= 0 and ln < lspNextDeclLine(text, fnLn):
+        var names: [Str] = make_array(0, "")
+        var types: [Str] = make_array(0, "")
+        lspFnParams(lspLineText(text, fnLn), names, types)
+        var pi2 = 0
+        while pi2 < len(names):
+            if lspStartsWith(names[pi2], prefix):
+                push(items, lspItem(names[pi2], 6, types[pi2]))
+            pi2 = pi2 + 1
+    var builtins = builtinNames()
+    var bi = 0
+    while bi < len(builtins):
+        if lspStartsWith(builtins[bi], prefix):
+            push(items, lspItem(builtins[bi], 3, builtinSig(builtins[bi])))
+        bi = bi + 1
+    var out = "["
+    var ii = 0
+    while ii < len(items):
+        if ii > 0:
+            out = out + ","
+        out = out + items[ii]
+        ii = ii + 1
+    return out + "]"
+
+// --- semantic tokens, references, rename ------------------------------------
+
+dfn lspSemKeyword(w: Str) -> Bool:
+    if w == "dfn" or w == "let" or w == "var" or w == "const" or w == "struct" or w == "enum":
+        return true
+    if w == "match" or w == "case" or w == "if" or w == "else" or w == "elif" or w == "while" or w == "for" or w == "in":
+        return true
+    if w == "return" or w == "break" or w == "continue" or w == "import" or w == "as" or w == "region":
+        return true
+    if w == "cleanup" or w == "discard" or w == "extern" or w == "pub" or w == "true" or w == "false":
+        return true
+    if w == "not" or w == "and" or w == "or":
+        return true
+    return false
+
+dfn lspSemPrimitive(w: Str) -> Bool:
+    return w == "Int" or w == "Float" or w == "Bool" or w == "Str" or w == "Unit" or w == "Ptr"
+
+dfn lspSemWordType(w: Str, afterDot: Bool, prev: Str, nextCh: Int) -> Int:
+    if w == "pub" or w == "extern":
+        return 15
+    if lspSemKeyword(w):
+        return 14
+    if lspSemPrimitive(w):
+        return 1
+    if afterDot:
+        if len(w) > 0 and w[0] >= 65 and w[0] <= 90:
+            return 4
+        return 10
+    if prev == "dfn":
+        return 11
+    if prev == "struct":
+        return 6
+    if prev == "enum":
+        return 3
+    if prev == "const" or prev == "let" or prev == "var":
+        return 9
+    if nextCh == 40:
+        return 11
+    if builtinSig(w) != "":
+        return 11
+    if len(w) > 0 and w[0] >= 65 and w[0] <= 90:
+        return 1
+    return 9
+
+dfn lspSemEmit(out: [Int], state: [Int], lineNo: Int, line: Str, a: Int, b: Int, typ: Int) -> Unit:
+    if b <= a:
+        return
+    var s16 = lspUtf16Col(line, a)
+    var e16 = lspUtf16Col(line, b)
+    if e16 <= s16:
+        return
+    var dl = lineNo - state[0]
+    var ds = s16
+    if dl == 0:
+        ds = s16 - state[1]
+    push(out, dl)
+    push(out, ds)
+    push(out, e16 - s16)
+    push(out, typ)
+    push(out, 0)
+    state[0] = lineNo
+    state[1] = s16
+
+dfn lspSemNumberEnd(line: Str, i: Int) -> Int:
+    var j = i
+    if j + 1 < len(line) and line[j] == 48 and (line[j + 1] == 120 or line[j + 1] == 88 or line[j + 1] == 98 or line[j + 1] == 66 or line[j + 1] == 111 or line[j + 1] == 79):
+        j = j + 2
+        while j < len(line) and (lspIsWordCh(line[j]) or line[j] == 95):
+            j = j + 1
+        return j
+    while j < len(line) and (line[j] >= 48 and line[j] <= 57 or line[j] == 95):
+        j = j + 1
+    if j < len(line) and line[j] == 46 and j + 1 < len(line) and line[j + 1] >= 48 and line[j + 1] <= 57:
+        j = j + 1
+        while j < len(line) and (line[j] >= 48 and line[j] <= 57 or line[j] == 95):
+            j = j + 1
+    if j < len(line) and (line[j] == 101 or line[j] == 69):
+        var k = j + 1
+        if k < len(line) and (line[k] == 43 or line[k] == 45):
+            k = k + 1
+        if k < len(line) and line[k] >= 48 and line[k] <= 57:
+            j = k + 1
+            while j < len(line) and (line[j] >= 48 and line[j] <= 57 or line[j] == 95):
+                j = j + 1
+    return j
+
+dfn lspSemQuoteEnd(line: Str, i: Int, quoteLen: Int) -> Int:
+    var j = i
+    while j < len(line):
+        if line[j] == 92:
+            j = j + 2
+            continue
+        if quoteLen == 3:
+            if j + 2 < len(line) and line[j] == 34 and line[j + 1] == 34 and line[j + 2] == 34:
+                return j
+        else:
+            if line[j] == 34:
+                return j
+        j = j + 1
+    return 0 - 1
+
+// lspSemanticJson returns {"data":[...]} using the token legend advertised in
+// initialize. Strings stay with the TextMate grammar (so f-string holes keep
+// their richer colors); identifiers, declarations, types, keywords, numbers,
+// and comments get exact semantic tokens.
+dfn lspSemanticJson(text: Str) -> Str:
+    var out: [Int] = make_array(0, 0)
+    var state: [Int] = make_array(0, 0)
+    push(state, 0)
+    push(state, 0)
+    var total = lineCount(text)
+    var inTriple = false
+    var ln = 0
+    while ln < total:
+        var line = lspLineText(text, ln)
+        var i = 0
+        if inTriple:
+            var k = 0
+            var closed = 0 - 1
+            while k + 2 < len(line):
+                if line[k] == 34 and line[k + 1] == 34 and line[k + 2] == 34:
+                    closed = k
+                    break
+                k = k + 1
+            if closed < 0:
+                ln = ln + 1
+                continue
+            inTriple = false
+            i = closed + 3
+        var prev = ""
+        while i < len(line):
+            var c = line[i]
+            if c == 32 or c == 9 or c == 13:
+                i = i + 1
+                continue
+            if c == 47 and i + 1 < len(line) and line[i + 1] == 47:
+                lspSemEmit(out, state, ln, line, i, len(line), 16)
+                break
+            if c == 34:
+                var ql = 1
+                if i + 2 < len(line) and line[i + 1] == 34 and line[i + 2] == 34:
+                    ql = 3
+                var qe = lspSemQuoteEnd(line, i + ql, ql)
+                if qe < 0:
+                    if ql == 3:
+                        inTriple = true
+                    break
+                i = qe + ql
+                continue
+            if c == 102 and i + 1 < len(line) and line[i + 1] == 34:
+                var ql2 = 1
+                if i + 3 < len(line) and line[i + 2] == 34 and line[i + 3] == 34:
+                    ql2 = 3
+                var qe2 = lspSemQuoteEnd(line, i + 1 + ql2, ql2)
+                if qe2 < 0:
+                    if ql2 == 3:
+                        inTriple = true
+                    break
+                i = qe2 + ql2
+                continue
+            if c == 64:
+                var j0 = i + 1
+                while j0 < len(line) and lspIsWordCh(line[j0]):
+                    j0 = j0 + 1
+                if j0 > i + 1:
+                    lspSemEmit(out, state, ln, line, i, j0, 11)
+                i = j0
+                continue
+            if c >= 48 and c <= 57:
+                var j1 = lspSemNumberEnd(line, i)
+                lspSemEmit(out, state, ln, line, i, j1, 18)
+                i = j1
+                continue
+            if lspIsWordCh(c):
+                var j2 = i
+                while j2 < len(line) and lspIsWordCh(line[j2]):
+                    j2 = j2 + 1
+                var w = slice(line, i, j2)
+                var afterDot = i > 0 and line[i - 1] == 46
+                var nx = j2
+                while nx < len(line) and (line[nx] == 32 or line[nx] == 9):
+                    nx = nx + 1
+                var nextCh = 0
+                if nx < len(line):
+                    nextCh = line[nx]
+                lspSemEmit(out, state, ln, line, i, j2, lspSemWordType(w, afterDot, prev, nextCh))
+                prev = w
+                i = j2
+                continue
+            i = i + 1
+        ln = ln + 1
+    var s = "{\"data\":["
+    var oi = 0
+    while oi < len(out):
+        if oi > 0:
+            s = s + ","
+        s = s + str(out[oi])
+        oi = oi + 1
+    return s + "]}"
+
+// lspWordRefs returns JSON locations for every whole-word occurrence of
+// `word` in text, skipping line comments and quoted strings.
+dfn lspWordRefs(text: Str, uri: Str, word: Str) -> Str:
+    var out = ""
+    var first = true
+    var total = lineCount(text)
+    var ln = 0
+    while ln < total:
+        var line = lspLineText(text, ln)
+        var i = 0
+        while i < len(line):
+            var c = line[i]
+            if c == 47 and i + 1 < len(line) and line[i + 1] == 47:
+                break
+            if c == 34:
+                var ql = 1
+                if i + 2 < len(line) and line[i + 1] == 34 and line[i + 2] == 34:
+                    ql = 3
+                var qe = lspSemQuoteEnd(line, i + ql, ql)
+                if qe < 0:
+                    break
+                i = qe + ql
+                continue
+            if lspIsWordCh(c):
+                var j = i
+                while j < len(line) and lspIsWordCh(line[j]):
+                    j = j + 1
+                if slice(line, i, j) == word:
+                    if not first:
+                        out = out + ","
+                    first = false
+                    out = out + "{\"uri\":\"" + diagJsonEsc(uri) + "\",\"range\":{\"start\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Col(line, i)) + "},\"end\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Col(line, j)) + "}}}"
+                i = j
+                continue
+            i = i + 1
+        ln = ln + 1
+    return "[" + out + "]"
+
+dfn lspRenameChanges(st: LspState, word: Str, newName: Str) -> Str:
+    var out = ""
+    var any = false
+    var di = 0
+    while di < len(st.uris):
+        var text = st.texts[di]
+        var edits = ""
+        var efirst = true
+        var total = lineCount(text)
+        var ln = 0
+        while ln < total:
+            var line = lspLineText(text, ln)
+            var i = 0
+            while i < len(line):
+                var c = line[i]
+                if c == 47 and i + 1 < len(line) and line[i + 1] == 47:
+                    break
+                if c == 34:
+                    var ql = 1
+                    if i + 2 < len(line) and line[i + 1] == 34 and line[i + 2] == 34:
+                        ql = 3
+                    var qe = lspSemQuoteEnd(line, i + ql, ql)
+                    if qe < 0:
+                        break
+                    i = qe + ql
+                    continue
+                if lspIsWordCh(c):
+                    var j = i
+                    while j < len(line) and lspIsWordCh(line[j]):
+                        j = j + 1
+                    if slice(line, i, j) == word:
+                        if not efirst:
+                            edits = edits + ","
+                        efirst = false
+                        edits = edits + "{\"range\":{\"start\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Col(line, i)) + "},\"end\":{\"line\":" + str(ln) + ",\"character\":" + str(lspUtf16Col(line, j)) + "}},\"newText\":\"" + diagJsonEsc(newName) + "\"}"
+                    i = j
+                    continue
+                i = i + 1
+            ln = ln + 1
+        if not efirst:
+            if any:
+                out = out + ","
+            any = true
+            out = out + "\"" + diagJsonEsc(st.uris[di]) + "\":[" + edits + "]"
+        di = di + 1
+    return "{\"changes\":{" + out + "}}"
+
+dfn lspPublishAll(st: LspState) -> Unit:
+    var i = 0
+    while i < len(st.uris):
+        lspPublish(st, st.uris[i])
+        i = i + 1
+
+// --- request handling -------------------------------------------------------
+
+dfn lspReply(st: LspState, idRaw: Str, result: Str) -> Unit:
+    lspSend(st, "{\"jsonrpc\":\"2.0\",\"id\":" + idRaw + ",\"result\":" + result + "}")
+
+dfn lspReplyErr(st: LspState, idRaw: Str, code: Int, msg: Str) -> Unit:
+    lspSend(st, "{\"jsonrpc\":\"2.0\",\"id\":" + idRaw + ",\"error\":{\"code\":" + str(code) + ",\"message\":\"" + diagJsonEsc(msg) + "\"}}")
+
+dfn lspHandle(st: LspState, body: Str) -> Int:
+    var method = ljKeyStr(body, "method", 0)
+    var idRaw = ljKeyRaw(body, "id", 0)
+    var hasId = ljFindKey(body, "id", 0) >= 0
+    if method == "initialize":
+        if hasId:
+            var cap = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"enumMember\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"macro\",\"keyword\",\"modifier\",\"comment\",\"string\",\"number\",\"regexp\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}},\"serverInfo\":{\"name\":\"velocodex-lsp\",\"version\":\"0.3.0\"}}"
+            lspReply(st, idRaw, cap)
+        return 0
+    if method == "initialized":
+        return 0
+    if method == "shutdown":
+        st.gotShutdown = 1
+        if hasId:
+            lspReply(st, idRaw, "null")
+        return 0
+    if method == "exit":
+        if st.gotShutdown != 0:
+            exit(0)
+        exit(1)
+    if method == "textDocument/didOpen":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var text = ljKeyStr(body, "text", tdPos)
+        lspDocSet(st, uri, text)
+        lspPublishAll(st)
+        return 0
+    if method == "textDocument/didChange":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var ccPos = ljFindKey(body, "contentChanges", 0)
+        var text = ljKeyStr(body, "text", ccPos)
+        lspDocSet(st, uri, text)
+        lspPublishAll(st)
+        return 0
+    if method == "textDocument/didClose":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        lspDocDrop(st, uri)
+        lspSend(st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + diagJsonEsc(uri) + "\",\"diagnostics\":[]}}")
+        return 0
+    if method == "textDocument/hover" or method == "textDocument/definition":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var ln = ljKeyInt(body, "line", 0)
+        var ch = ljKeyInt(body, "character", 0)
+        var result = "null"
+        var idx = lspDocIndex(st, uri)
+        if idx >= 0 and ln >= 0:
+            var text = st.texts[idx]
+            var line = lspLineText(text, ln)
+            var chB = lspByteCol(line, ch)
+            var bounds: [Int] = make_array(0, 0)
+            push(bounds, 0)
+            push(bounds, 0)
+            var word = lspWordAt(text, ln, chB, bounds)
+            if word != "":
+                var info: [Int] = make_array(0, 0)
+                push(info, 0)
+                push(info, 0)
+                var dln = lspFindDecl(text, word, info)
+                if dln >= 0:
+                    if method == "textDocument/definition":
+                        var dline = lspLineText(text, dln)
+                        result = "{\"uri\":\"" + diagJsonEsc(uri) + "\",\"range\":{\"start\":{\"line\":" + str(dln) + ",\"character\":" + str(lspUtf16Col(dline, info[0])) + "},\"end\":{\"line\":" + str(dln) + ",\"character\":" + str(lspUtf16Col(dline, info[0] + len(word))) + "}}}"
+                    else:
+                        var hv = lspHoverText(text, ln, word)
+                        if hv != "":
+                            result = "{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + diagJsonEsc(hv) + "\"}}"
+                else:
+                    var linfo: [Int] = make_array(0, 0)
+                    push(linfo, 0)
+                    push(linfo, 0)
+                    var ty: [Str] = make_array(0, "")
+                    push(ty, "")
+                    var kind: [Str] = make_array(0, "")
+                    push(kind, "")
+                    if method == "textDocument/definition":
+                        if lspFindLocal(text, word, ln, linfo, ty, kind):
+                            var lline = lspLineText(text, linfo[0])
+                            result = "{\"uri\":\"" + diagJsonEsc(uri) + "\",\"range\":{\"start\":{\"line\":" + str(linfo[0]) + ",\"character\":" + str(lspUtf16Col(lline, linfo[1])) + "},\"end\":{\"line\":" + str(linfo[0]) + ",\"character\":" + str(lspUtf16Col(lline, linfo[1] + len(word))) + "}}}"
+                    else:
+                        var hv2 = lspHoverText(text, ln, word)
+                        if hv2 != "":
+                            result = "{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + diagJsonEsc(hv2) + "\"}}"
+        if hasId:
+            lspReply(st, idRaw, result)
+        return 0
+    if method == "textDocument/completion":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var ln = ljKeyInt(body, "line", 0)
+        var ch = ljKeyInt(body, "character", 0)
+        var result = "[]"
+        var idx = lspDocIndex(st, uri)
+        if idx >= 0 and ln >= 0:
+            var ctext = st.texts[idx]
+            var cline = lspLineText(ctext, ln)
+            result = lspCompletions(ctext, ln, lspByteCol(cline, ch))
+        if hasId:
+            lspReply(st, idRaw, result)
+        return 0
+    if method == "textDocument/semanticTokens/full":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var result = "{\"data\":[]}"
+        var idx = lspDocIndex(st, uri)
+        if idx >= 0:
+            result = lspSemanticJson(st.texts[idx])
+        if hasId:
+            lspReply(st, idRaw, result)
+        return 0
+    if method == "textDocument/references":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var result = "[]"
+        var idx = lspDocIndex(st, uri)
+        if idx >= 0:
+            var ln = ljKeyInt(body, "line", 0)
+            var ch = ljKeyInt(body, "character", 0)
+            if ln >= 0:
+                var text = st.texts[idx]
+                var line = lspLineText(text, ln)
+                var bounds: [Int] = make_array(0, 0)
+                push(bounds, 0)
+                push(bounds, 0)
+                var word = lspWordAt(text, ln, lspByteCol(line, ch), bounds)
+                if word != "":
+                    var all = ""
+                    var first = true
+                    var di = 0
+                    while di < len(st.uris):
+                        var part = lspWordRefs(st.texts[di], st.uris[di], word)
+                        if len(part) > 2:
+                            if not first:
+                                all = all + ","
+                            first = false
+                            all = all + slice(part, 1, len(part) - 1)
+                        di = di + 1
+                    result = "[" + all + "]"
+        if hasId:
+            lspReply(st, idRaw, result)
+        return 0
+    if method == "textDocument/rename":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var result = "null"
+        var idx = lspDocIndex(st, uri)
+        if idx >= 0:
+            var ln = ljKeyInt(body, "line", 0)
+            var ch = ljKeyInt(body, "character", 0)
+            var newName = ljKeyStr(body, "newName", 0)
+            if ln >= 0 and newName != "":
+                var text = st.texts[idx]
+                var line = lspLineText(text, ln)
+                var bounds: [Int] = make_array(0, 0)
+                push(bounds, 0)
+                push(bounds, 0)
+                var word = lspWordAt(text, ln, lspByteCol(line, ch), bounds)
+                if word != "":
+                    result = lspRenameChanges(st, word, newName)
+        if hasId:
+            lspReply(st, idRaw, result)
+        return 0
+    if method == "textDocument/formatting":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var result = "null"
+        var idx = lspDocIndex(st, uri)
+        if idx >= 0:
+            var formatted = fmtRender(st.texts[idx])
+            if formatted != st.texts[idx]:
+                result = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":" + str(lineCount(st.texts[idx])) + ",\"character\":0}},\"newText\":\"" + diagJsonEsc(formatted) + "\"}]"
+        if hasId:
+            lspReply(st, idRaw, result)
+        return 0
+    if method == "textDocument/documentSymbol":
+        var tdPos = ljFindKey(body, "textDocument", 0)
+        var uri = ljKeyStr(body, "uri", tdPos)
+        var result = "[]"
+        var idx = lspDocIndex(st, uri)
+        if idx >= 0:
+            result = "[" + lspDocSymbols(st.texts[idx]) + "]"
+        if hasId:
+            lspReply(st, idRaw, result)
+        return 0
+    if hasId:
+        lspReplyErr(st, idRaw, 0 - 32601, "method not found: " + method)
+    return 0
+
+dfn fmtRtrimLsp(s: Str) -> Str:
+    var n = len(s)
+    while n > 0:
+        var c = s[n - 1]
+        if c != 32 and c != 9 and c != 13:
+            return slice(s, 0, n)
+        n = n - 1
+    return ""
+
+dfn cmdLsp(av: [Str]) -> Unit:
+    var st = lspNewState()
+    while true:
+        var body = lspNextBody(st)
+        while body == "":
+            var by = lspReadByte(st)
+            if by < 0:
+                return
+            push(st.pending, by)
+            body = lspNextBody(st)
+        lspHandle(st, body)

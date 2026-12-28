@@ -1,0 +1,10 @@
+dfn piece(x: Int) -> Int:
+    var t = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + str(x)
+    return len(t)
+
+var s = 0
+var i = 0
+while i < 8000000:
+    s = s + piece(i)
+    i = i + 1
+println(s)

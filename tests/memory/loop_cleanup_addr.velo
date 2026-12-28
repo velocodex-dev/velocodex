@@ -1,0 +1,13 @@
+// cleanup actions no longer block the loop checkpoint (the walker now descends
+// into N_CLEANUP), so every iteration reuses the same address and the cleanup
+// still runs at the end of each iteration.
+dfn show(p: [Int]) -> Unit:
+    [unlock-memory-partial]:
+        println("clean addr " + str(@pbits(@addr(p))))
+var i = 0
+while i < 3:
+    let p = [i]
+    cleanup show(p)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+    i = i + 1

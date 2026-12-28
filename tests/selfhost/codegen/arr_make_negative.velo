@@ -1,0 +1,5 @@
+// make_array with a negative count traps like an out-of-range index: the image
+// builds, but the call exits 70 before any length is printed.
+
+let a = make_array(0 - 1, 0)
+println(len(a))

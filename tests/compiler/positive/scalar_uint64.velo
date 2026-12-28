@@ -1,0 +1,6 @@
+var a: UInt64 = 0 - 1
+var b: UInt64 = 2
+println(a / b)
+println(a % b)
+println(a > b)
+println(b < a)

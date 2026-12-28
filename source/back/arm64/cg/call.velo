@@ -1,0 +1,1614 @@
+// linux_arm64 codegen calls and call-time builtins (list_dir, exe_path,
+// cwd, env). Direct named calls and indirect closure calls share the same
+// register/stack argument convention (closure handle in x0, explicit
+// arguments shifted to x1..x7); unknown forms fail closed with VLE4901.
+
+import "../../common/runtime.velo"
+import "state.velo"
+import "types.velo"
+import "equal.velo"
+import "../../common/tables.velo"
+import "../../../core/types.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../isa.velo"
+
+// agPushInline emits the array-push fast path at the call site (x0 =
+// handle [len,cap,data], x1 = value, result handle in x0): with room to
+// spare the element stores in place and only the length word moves; the
+// shared rtPush helper (which rechecks and grows) runs on the slow path.
+// Clobbers x9-x11 only, matching the x64 inline path.
+dfn agPushInline(g: AGCg, f: AGFn) -> Unit:
+    aLdrImm(g.code, 9, 0, 0)
+    aLdrImm(g.code, 10, 0, 8)
+    aCmpReg(g.code, 9, 10)
+    var lfast = agLab(g)
+    var lend = agLab(g)
+    agEmitBcond(g, g.code, 11, lfast)
+    agSite(g, f, 11)
+    agEmitBl(g, g.code, g.rtPush)
+    agEmitB(g, g.code, lend)
+    agSet(g, lfast)
+    aLdrImm(g.code, 11, 0, 16)
+    aStrRegLsl3(g.code, 1, 11, 9)
+    aAddImm(g.code, 9, 9, 1)
+    aStrImm(g.code, 9, 0, 0)
+    agSet(g, lend)
+    return
+
+// agClosureCall invokes a function value on linux_arm64. The closure record
+// handle is the hidden first argument (x0); explicit arguments shift one
+// register right (x1..x7, the eighth explicit argument onward on the stack
+// in 16-byte slots). The function pointer lives at data[0] (box+16 -> data).
+dfn agClosureCall(g: AGCg, f: AGFn, callee: Int, id: Int, line: Int) -> Str:
+    var fty = agExpr(g, f, callee)
+    if fty == "<error>":
+        return "<error>"
+    if not isFnTy(fty):
+        agErr(g, "codegen: callee is not a function, got " + fty + " on linux_arm64", line)
+        return "<error>"
+    var ps = fnTyParams(fty)
+    var rt = fnTyRet(fty)
+    var argv = agArgv(g, g.ast.nc[id - 1])
+    var nargs = len(argv)
+    if nargs != len(ps):
+        agErr(g, "codegen: closure arity mismatch on linux_arm64", line)
+        return "<error>"
+    agPushScope(f)
+    var cslot = agDeclare(g, f, "", fty)
+    agStSlot(g, 0, cslot)
+    var slots = make_array(0, 0)
+    var i = 0
+    while i < nargs:
+        var aty = agExpr(g, f, argv[i])
+        agAccClearTransfer(g, f, argv[i], aty)
+        if aty == "<error>":
+            agPopScope(f)
+            return "<error>"
+        if aty != ps[i] and aty != "<error>":
+            agErr(g, "codegen: closure argument " + str(i + 1) + " must be " + ps[i] + ", got " + aty + " on linux_arm64", g.ast.nl[argv[i] - 1])
+            agPopScope(f)
+            return "<error>"
+        var asl = agDeclare(g, f, "", aty)
+        agStSlot(g, 0, asl)
+        push(slots, asl)
+        i = i + 1
+    var si = nargs - 1
+    while si >= 7:
+        agLdSlot(g, 0, slots[si])
+        aPush16(g.code, 0)
+        si = si - 1
+    agLdSlot(g, 0, cslot)
+    var ri = 0
+    while ri < nargs and ri < 7:
+        agLdSlot(g, ri + 1, slots[ri])
+        ri = ri + 1
+    aLdrImm(g.code, 9, 0, 16)
+    aLdrImm(g.code, 9, 9, 0)
+    aBlr(g.code, 9)
+    var nstk = nargs - 7
+    if nstk > 0:
+        aAddImm(g.code, 31, 31, 16 * nstk)
+    agPopScope(f)
+    if rt == "Unit":
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    return rt
+
+dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var callee = g.ast.na[id - 1]
+    if callee != 0 and g.ast.ntag[callee - 1] == N_FIELD:
+        // Enum variant constructor with payload: Some(x).
+        var fbase = g.ast.na[callee - 1]
+        if fbase != 0 and g.ast.ntag[fbase - 1] == N_ID:
+            var cei = cgEnFind(g.en, g.ast.nx[fbase - 1])
+            if cei >= 0:
+                var cv = agArgv(g, g.ast.nc[id - 1])
+                return agEnumCtor(g, f, cei, g.ast.nx[callee - 1], cv, line)
+        return agClosureCall(g, f, callee, id, line)
+    if callee == 0 or g.ast.ntag[callee - 1] != N_ID:
+        return agClosureCall(g, f, callee, id, line)
+    var name = g.ast.nx[callee - 1]
+    // A qualified import alias node carries nd pointing at its declaration.
+    // Do not let a same-named local/global value turn that direct call into a
+    // closure call (e.g. `let spec = cli.spec(...)`).
+    if g.ast.nd[callee - 1] == 0:
+        if agLocalFind(f, name) > 0:
+            return agClosureCall(g, f, callee, id, line)
+        if agGlobFind(g, name) >= 0:
+            return agClosureCall(g, f, callee, id, line)
+    var argv = agArgv(g, g.ast.nc[id - 1])
+    if name == "print" or name == "println" or name == "eprint" or name == "eprintln":
+        if len(argv) != 1:
+            agErr(g, "codegen: " + name + " expects one argument", line)
+            return "<error>"
+        var fd = 1
+        if name == "eprint" or name == "eprintln":
+            fd = 2
+        var ty = agExpr(g, f, argv[0])
+        if ty == "<error>":
+            return "<error>"
+        if ty == "Float":
+            agSite(g, f, 24)
+            agEmitBl(g, g.code, g.rtFloatToStr)
+            ty = "Str"
+        if cgEnIsEnum(g.en, ty):
+            if cgEnFat(g.en, cgEnFind(g.en, ty)):
+                agRawLoadTop(g, 0)
+            ty = "Int"
+        if ty == "Int":
+            aMovImm(g.code, 1, fd)
+            agEmitBl(g, g.code, g.rtPrintInt)
+        else:
+            if ty == "Bool":
+                var lt2 = agLab(g)
+                var ld = agLab(g)
+                agEmitCbnz(g, g.code, 0, lt2)
+                agAddrRo(g, 0, agStrLit(g, "false"))
+                agEmitB(g, g.code, ld)
+                agSet(g, lt2)
+                agAddrRo(g, 0, agStrLit(g, "true"))
+                agSet(g, ld)
+                ty = "Str"
+            if ty == "Str":
+                aLdrImm(g.code, 1, 0, 0)
+                aAddImm(g.code, 0, 0, 8)
+                aMovImm(g.code, 2, fd)
+                agEmitBl(g, g.code, g.rtWrite)
+            else:
+                agErr(g, "codegen: printing " + ty + " is not implemented yet on linux_arm64", line)
+                return "<error>"
+        if name == "println" or name == "eprintln":
+            aMovImm(g.code, 0, 10)
+            aMovImm(g.code, 1, fd)
+            agEmitBl(g, g.code, g.rtPutc)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "len":
+        if len(argv) != 1:
+            agErr(g, "codegen: len expects one argument", line)
+            return "<error>"
+        var lt3 = agExpr(g, f, argv[0])
+        if lt3 == "<error>":
+            return "<error>"
+        if lt3 != "Str" and not agIsArr(lt3):
+            agErr(g, "codegen: len of " + lt3 + " is not implemented yet on linux_arm64", line)
+            return "<error>"
+        aLdrImm(g.code, 0, 0, 0)
+        return "Int"
+    if name == "exit":
+        if len(argv) != 1:
+            agErr(g, "codegen: exit expects one argument", line)
+            return "<error>"
+        var et = agExpr(g, f, argv[0])
+        if et == "<error>":
+            return "<error>"
+        agEmitB(g, g.code, g.rtExit)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "panic":
+        if len(argv) != 1:
+            agErr(g, "codegen: panic expects one argument", line)
+            return "<error>"
+        var pt = agExpr(g, f, argv[0])
+        if pt == "<error>":
+            return "<error>"
+        if pt != "Str":
+            agErr(g, "codegen: panic expects a Str message on linux_arm64", line)
+            return "<error>"
+        aLdrImm(g.code, 1, 0, 0)
+        agEmitBl(g, g.code, g.rtPanicUser)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "int":
+        if len(argv) != 1:
+            agErr(g, "codegen: int expects one argument", line)
+            return "<error>"
+        var it = agExpr(g, f, argv[0])
+        if it == "<error>":
+            return "<error>"
+        if it == "Float":
+            aFmovG2F(g.code, 0, 0)
+            aFcvtzs(g.code, 0, 0)
+            return "Int"
+        if it == "Str":
+            // Parse a decimal prefix out of [H+0]=len, [H+8]=bytes: skip
+            // whitespace, optional sign, then digits. No digits yields 0 and
+            // overflow wraps, matching the x64 .str_to_int helper exactly.
+            aLdrImm(g.code, 9, 0, 0)
+            aAddImm(g.code, 0, 0, 8)
+            aMovImm(g.code, 10, 0)
+            aMovImm(g.code, 11, 0)
+            aMovImm(g.code, 12, 0)
+            var lWs = agLab(g)
+            var lWsNext = agLab(g)
+            var lSign = agLab(g)
+            var lPlus = agLab(g)
+            var lLoop = agLab(g)
+            var lDone = agLab(g)
+            var lRet = agLabSet(g, lWs)
+            aCmpReg(g.code, 10, 9)
+            agEmitBcond(g, g.code, 2, lDone)
+            aLdrbReg(g.code, 13, 0, 10)
+            aCmpImm(g.code, 13, 32)
+            agEmitBcond(g, g.code, 0, lWsNext)
+            aCmpImm(g.code, 13, 9)
+            agEmitBcond(g, g.code, 0, lWsNext)
+            aCmpImm(g.code, 13, 13)
+            agEmitBcond(g, g.code, 0, lWsNext)
+            aCmpImm(g.code, 13, 10)
+            agEmitBcond(g, g.code, 0, lWsNext)
+            agEmitB(g, g.code, lSign)
+            agSet(g, lWsNext)
+            aAddImm(g.code, 10, 10, 1)
+            agEmitB(g, g.code, lWs)
+            agSet(g, lSign)
+            aCmpImm(g.code, 13, 45)
+            agEmitBcond(g, g.code, 1, lPlus)
+            aMovImm(g.code, 12, 1)
+            aAddImm(g.code, 10, 10, 1)
+            agEmitB(g, g.code, lLoop)
+            agSet(g, lPlus)
+            aCmpImm(g.code, 13, 43)
+            agEmitBcond(g, g.code, 1, lLoop)
+            aAddImm(g.code, 10, 10, 1)
+            agSet(g, lLoop)
+            aCmpReg(g.code, 10, 9)
+            agEmitBcond(g, g.code, 2, lDone)
+            aLdrbReg(g.code, 13, 0, 10)
+            aCmpImm(g.code, 13, 48)
+            agEmitBcond(g, g.code, 3, lDone)
+            aCmpImm(g.code, 13, 57)
+            agEmitBcond(g, g.code, 8, lDone)
+            aMovImm(g.code, 14, 10)
+            aMul(g.code, 11, 11, 14)
+            aSubImm(g.code, 13, 13, 48)
+            aAddReg(g.code, 11, 11, 13)
+            aAddImm(g.code, 10, 10, 1)
+            agEmitB(g, g.code, lLoop)
+            agSet(g, lDone)
+            aMovReg(g.code, 0, 11)
+            var bZ = aCbz(g.code, 12)
+            agPat(g, bZ, lRet, 1, 0, 0)
+            aNeg(g.code, 0, 0)
+            agSet(g, lRet)
+            return "Int"
+        if cgEnIsEnum(g.en, it):
+            if cgEnFat(g.en, cgEnFind(g.en, it)):
+                agRawLoadTop(g, 0)
+        return "Int"
+    if name == "str":
+        if len(argv) != 1:
+            agErr(g, "codegen: str expects one argument", line)
+            return "<error>"
+        var st = agExpr(g, f, argv[0])
+        if st == "<error>":
+            return "<error>"
+        if st == "Str":
+            // str(s) is the identity on Str: a transfer like any other.
+            agAccClearTransfer(g, f, argv[0], st)
+            return "Str"
+        if st == "Bool":
+            agEmitBl(g, g.code, g.rtBoolStr)
+            return "Str"
+        if st == "Int":
+            agSite(g, f, 13)
+            agEmitBl(g, g.code, g.rtStrInt)
+            return "Str"
+        if st == "Float":
+            agSite(g, f, 24)
+            agEmitBl(g, g.code, g.rtFloatToStr)
+            return "Str"
+        if cgEnIsEnum(g.en, st):
+            // x64 semantics: str(enum) is the tag number as decimal.
+            if cgEnFat(g.en, cgEnFind(g.en, st)):
+                agRawLoadTop(g, 0)
+            agSite(g, f, 13)
+            agEmitBl(g, g.code, g.rtStrInt)
+            return "Str"
+        if st == "Ptr":
+            // "0x" + 16 hex digits, matching x64's .ptr_to_str. The ARM64
+            // backend has no shared helper for this yet, so emit it inline
+            // (rare path). Layout matches rtStrInt: [handle] = length,
+            // data at handle + 8.
+            aSubImm(g.code, 31, 31, 16)
+            aStrImm(g.code, 0, 31, 0)
+            aMovImm(g.code, 0, 48)
+            agEmitBl(g, g.code, g.rtBump)
+            var lhex = agLab(g)
+            var ldig = agLab(g)
+            var lst = agLab(g)
+            aMovReg(g.code, 9, 0)
+            aStrImm(g.code, 31, 9, 0)
+            aAddImm(g.code, 9, 9, 8)
+            aMovImm(g.code, 10, 18)
+            aStrImm(g.code, 10, 9, 0)
+            aAddImm(g.code, 10, 9, 8)
+            aMovImm(g.code, 11, 48)
+            aStrbImm(g.code, 11, 10, 0)
+            aMovImm(g.code, 11, 120)
+            aStrbImm(g.code, 11, 10, 1)
+            aAddImm(g.code, 10, 10, 2)
+            aLdrImm(g.code, 13, 31, 0)
+            aMovImm(g.code, 12, 60)
+            agSet(g, lhex)
+            aMovReg(g.code, 14, 13)
+            aMovReg(g.code, 15, 12)
+            aLsrReg(g.code, 14, 14, 15)
+            aMovImm(g.code, 15, 15)
+            aAndReg(g.code, 14, 14, 15)
+            aCmpImm(g.code, 14, 10)
+            var bd1 = aBcond(g.code, 10)
+            agPat(g, bd1, ldig, 2, 0, 0)
+            aAddImm(g.code, 14, 14, 48)
+            agEmitB(g, g.code, lst)
+            agSet(g, ldig)
+            aAddImm(g.code, 14, 14, 87)
+            agSet(g, lst)
+            aStrbImm(g.code, 14, 10, 0)
+            aAddImm(g.code, 10, 10, 1)
+            aSubImm(g.code, 12, 12, 4)
+            aCmpImm(g.code, 12, 0)
+            agEmitBcond(g, g.code, 10, lhex)
+            aAddImm(g.code, 31, 31, 16)
+            aMovReg(g.code, 0, 9)
+            return "Str"
+        agErr(g, "codegen: str of " + st + " is not implemented yet on linux_arm64", line)
+        return "<error>"
+    if name == "float":
+        if len(argv) != 1:
+            agErr(g, "codegen: float expects one argument", line)
+            return "<error>"
+        var ft2 = agExpr(g, f, argv[0])
+        if ft2 == "<error>":
+            return "<error>"
+        if ft2 == "Int":
+            aScvtf(g.code, 0, 0)
+            aFmovF2G(g.code, 0, 0)
+            return "Float"
+        if ft2 == "Float":
+            return "Float"
+        if ft2 == "Str":
+            // Parse a decimal prefix ([H+0]=len, [H+8]=bytes) into a double:
+            // optional whitespace/sign, integer digits, then '.' fraction.
+            // Mirrors the x64 .str_to_float helper: no exponent, no digits
+            // yields 0.0, overflow wraps. x9-x15 are caller-saved temps.
+            aLdrImm(g.code, 9, 0, 0)
+            aAddImm(g.code, 0, 0, 8)
+            aMovImm(g.code, 10, 0)
+            aMovImm(g.code, 11, 0)
+            aMovImm(g.code, 12, 0)
+            aMovImm(g.code, 13, 0)
+            aMovImm(g.code, 14, 0)
+            var fWs = agLab(g)
+            var fWsNext = agLab(g)
+            var fSign = agLab(g)
+            var fPlus = agLab(g)
+            var fDigits = agLab(g)
+            var fFracChk = agLab(g)
+            var fFrac = agLab(g)
+            var fConv = agLab(g)
+            var fConv2 = agLab(g)
+            var fPow = agLab(g)
+            var fPowDone = agLabSet(g, fWs)
+            aCmpReg(g.code, 10, 9)
+            agEmitBcond(g, g.code, 2, fConv)
+            aLdrbReg(g.code, 7, 0, 10)
+            aCmpImm(g.code, 7, 32)
+            agEmitBcond(g, g.code, 0, fWsNext)
+            aCmpImm(g.code, 7, 9)
+            agEmitBcond(g, g.code, 0, fWsNext)
+            aCmpImm(g.code, 7, 13)
+            agEmitBcond(g, g.code, 0, fWsNext)
+            aCmpImm(g.code, 7, 10)
+            agEmitBcond(g, g.code, 0, fWsNext)
+            agEmitB(g, g.code, fSign)
+            agSet(g, fWsNext)
+            aAddImm(g.code, 10, 10, 1)
+            agEmitB(g, g.code, fWs)
+            agSet(g, fSign)
+            aCmpImm(g.code, 7, 45)
+            agEmitBcond(g, g.code, 1, fPlus)
+            aMovImm(g.code, 14, 1)
+            aAddImm(g.code, 10, 10, 1)
+            agEmitB(g, g.code, fDigits)
+            agSet(g, fPlus)
+            aCmpImm(g.code, 7, 43)
+            agEmitBcond(g, g.code, 1, fDigits)
+            aAddImm(g.code, 10, 10, 1)
+            agSet(g, fDigits)
+            aCmpReg(g.code, 10, 9)
+            agEmitBcond(g, g.code, 2, fConv)
+            aLdrbReg(g.code, 7, 0, 10)
+            aCmpImm(g.code, 7, 48)
+            agEmitBcond(g, g.code, 3, fFracChk)
+            aCmpImm(g.code, 7, 57)
+            agEmitBcond(g, g.code, 8, fFracChk)
+            aMovImm(g.code, 15, 10)
+            aMul(g.code, 11, 11, 15)
+            aSubImm(g.code, 7, 7, 48)
+            aAddReg(g.code, 11, 11, 7)
+            aAddImm(g.code, 10, 10, 1)
+            agEmitB(g, g.code, fDigits)
+            agSet(g, fFracChk)
+            aCmpImm(g.code, 7, 46)
+            agEmitBcond(g, g.code, 1, fConv)
+            aAddImm(g.code, 10, 10, 1)
+            agSet(g, fFrac)
+            aCmpReg(g.code, 10, 9)
+            agEmitBcond(g, g.code, 2, fConv)
+            aLdrbReg(g.code, 7, 0, 10)
+            aCmpImm(g.code, 7, 48)
+            agEmitBcond(g, g.code, 3, fConv)
+            aCmpImm(g.code, 7, 57)
+            agEmitBcond(g, g.code, 8, fConv)
+            aMovImm(g.code, 15, 10)
+            aMul(g.code, 12, 12, 15)
+            aSubImm(g.code, 7, 7, 48)
+            aAddReg(g.code, 12, 12, 7)
+            aAddImm(g.code, 13, 13, 1)
+            aAddImm(g.code, 10, 10, 1)
+            agEmitB(g, g.code, fFrac)
+            agSet(g, fConv)
+            agEmitCbz(g, g.code, 14, fConv2)
+            aNeg(g.code, 11, 11)
+            aNeg(g.code, 12, 12)
+            agSet(g, fConv2)
+            aMovImm(g.code, 15, 1)
+            agSet(g, fPow)
+            agEmitCbz(g, g.code, 13, fPowDone)
+            aMovImm(g.code, 16, 10)
+            aMul(g.code, 15, 15, 16)
+            aSubImm(g.code, 13, 13, 1)
+            agEmitB(g, g.code, fPow)
+            agSet(g, fPowDone)
+            aScvtf(g.code, 0, 11)
+            aScvtf(g.code, 1, 12)
+            aScvtf(g.code, 2, 15)
+            aFdiv(g.code, 1, 1, 2)
+            aFadd(g.code, 0, 0, 1)
+            aFmovF2G(g.code, 0, 0)
+            return "Float"
+        agErr(g, "codegen: float requires Int, Float, or Str on linux_arm64", line)
+        return "<error>"
+    if name == "make_array":
+        if len(argv) != 2:
+            agErr(g, "codegen: make_array expects (count, value)", line)
+            return "<error>"
+        var ct2 = agExpr(g, f, argv[0])
+        if ct2 == "<error>":
+            return "<error>"
+        if ct2 != "Int":
+            agErr(g, "codegen: make_array count must be Int, got " + ct2, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var vt3 = agExpr(g, f, argv[1])
+        agAccClearTransfer(g, f, argv[1], vt3)
+        if vt3 == "<error>":
+            return "<error>"
+        if vt3 == "Unit" or vt3 == "":
+            agErr(g, "codegen: make_array value must have a type", line)
+            return "<error>"
+        aPop16(g.code, 1)
+        aMovReg(g.code, 2, 0)
+        aMovReg(g.code, 0, 1)
+        aMovReg(g.code, 1, 2)
+        agSite(g, f, 4)
+        agEmitBl(g, g.code, g.rtMakeArr)
+        return "[" + vt3 + "]"
+    if name == "push":
+        if len(argv) != 2:
+            agErr(g, "codegen: push expects (array, value)", line)
+            return "<error>"
+        var apt = agExpr(g, f, argv[0])
+        if apt == "<error>":
+            return "<error>"
+        if not agIsArr(apt):
+            agErr(g, "codegen: push requires an array, got " + apt, line)
+            return "<error>"
+        var et4 = agElemType(apt)
+        if g.ast.ntag[argv[0] - 1] == N_ID:
+            var vt4 = agExpr(g, f, argv[1])
+            agAccClearTransfer(g, f, argv[1], vt4)
+            if vt4 == "<error>":
+                return "<error>"
+            if et4 != "" and vt4 != et4:
+                agErr(g, "codegen: push expects " + et4 + ", got " + vt4, line)
+                return "<error>"
+            aPush16(g.code, 0)
+            var apt2 = agExpr(g, f, argv[0])
+            if apt2 == "<error>":
+                return "<error>"
+            aPop16(g.code, 1)
+            agPushInline(g, f)
+            return apt2
+        aPush16(g.code, 0)
+        var vt5 = agExpr(g, f, argv[1])
+        agAccClearTransfer(g, f, argv[1], vt5)
+        if vt5 == "<error>":
+            return "<error>"
+        if et4 != "" and vt5 != et4:
+            agErr(g, "codegen: push expects " + et4 + ", got " + vt5, line)
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        agPushInline(g, f)
+        return apt
+    if name == "arr_extend" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 3:
+            agErr(g, "codegen: arr_extend expects (array, count, value)", line)
+            return "<error>"
+        var ept = agExpr(g, f, argv[0])
+        if ept == "<error>":
+            return "<error>"
+        if not agIsArr(ept):
+            agErr(g, "codegen: arr_extend requires an array, got " + ept, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var ect = agExpr(g, f, argv[1])
+        if ect == "<error>":
+            return "<error>"
+        if ect != "Int":
+            agErr(g, "codegen: arr_extend count must be Int, got " + ect, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var evt = agExpr(g, f, argv[2])
+        agAccClearTransfer(g, f, argv[2], evt)
+        if evt == "<error>":
+            return "<error>"
+        if evt != agElemType(ept):
+            agErr(g, "codegen: arr_extend expects " + agElemType(ept) + ", got " + evt, line)
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 1)
+        aPop16(g.code, 0)
+        agSite(g, f, 86)
+        agEmitBl(g, g.code, g.rtExtend)
+        return ept
+    if name == "pop":
+        if len(argv) != 1:
+            agErr(g, "codegen: pop expects one argument", line)
+            return "<error>"
+        var pt3 = agExpr(g, f, argv[0])
+        if pt3 == "<error>":
+            return "<error>"
+        if not agIsArr(pt3):
+            agErr(g, "codegen: pop requires an array, got " + pt3, line)
+            return "<error>"
+        agEmitBl(g, g.code, g.rtPop)
+        var et5 = agElemType(pt3)
+        if et5 == "":
+            et5 = "Int"
+        return et5
+    if name == "assert":
+        if len(argv) != 1:
+            agErr(g, "codegen: assert expects one argument", line)
+            return "<error>"
+        var ast2 = agExpr(g, f, argv[0])
+        if ast2 == "<error>":
+            return "<error>"
+        if ast2 != "Bool":
+            agErr(g, "codegen: assert expects Bool, got " + ast2, line)
+            return "<error>"
+        var lok2 = agLab(g)
+        agEmitCbnz(g, g.code, 0, lok2)
+        agAddrRo(g, 0, agStrLit(g, "assertion failed\n"))
+        aLdrImm(g.code, 1, 0, 0)
+        aAddImm(g.code, 0, 0, 8)
+        agEmitBl(g, g.code, g.rtPanicRt)
+        agSet(g, lok2)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "slice":
+        if len(argv) != 3:
+            agErr(g, "codegen: slice expects (subject, start, end)", line)
+            return "<error>"
+        var sbt3 = agExpr(g, f, argv[0])
+        if sbt3 == "<error>":
+            return "<error>"
+        if sbt3 != "Str" and not agIsArr(sbt3):
+            agErr(g, "codegen: slice of " + sbt3 + " is not implemented yet on linux_arm64", line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var lot3 = agExpr(g, f, argv[1])
+        if lot3 == "<error>":
+            return "<error>"
+        if lot3 != "Int":
+            agErr(g, "codegen: slice bounds must be Int, got " + lot3, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var hit3 = agExpr(g, f, argv[2])
+        if hit3 == "<error>":
+            return "<error>"
+        if hit3 != "Int":
+            agErr(g, "codegen: slice bounds must be Int, got " + hit3, line)
+            return "<error>"
+        aMovReg(g.code, 3, 0)
+        aPop16(g.code, 2)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        aMovReg(g.code, 2, 3)
+        var bsl = aBl(g.code)
+        pnRecord(g.pn, g.diag, bsl + 4, agPnCurLine(g))
+        if sbt3 == "Str":
+            agSite(g, f, 7)
+            agPat(g, bsl, g.rtStrSlice, 0, 0, 0)
+        else:
+            agSite(g, f, 8)
+            agPat(g, bsl, g.rtArrSlice, 0, 0, 0)
+        return sbt3
+    if name == "args":
+        if len(argv) != 0:
+            agErr(g, "codegen: args expects no arguments", line)
+            return "<error>"
+        agSite(g, f, 20)
+        agAddrGlob(g, 0, g.heapIdx + 1)
+        aLdrImm(g.code, 0, 0, 0)
+        return "[Str]"
+    if name == "read_file":
+        if len(argv) != 1:
+            agErr(g, "codegen: read_file expects one argument", line)
+            return "<error>"
+        var rft = agExpr(g, f, argv[0])
+        if rft == "<error>":
+            return "<error>"
+        if rft != "Str":
+            agErr(g, "codegen: read_file expects Str, got " + rft, line)
+            return "<error>"
+        agSite(g, f, 16)
+        agEmitBl(g, g.code, g.rtReadFile)
+        return "Str"
+    if name == "file_exists":
+        if len(argv) != 1:
+            agErr(g, "codegen: file_exists expects one argument", line)
+            return "<error>"
+        var fet = agExpr(g, f, argv[0])
+        if fet == "<error>":
+            return "<error>"
+        if fet != "Str":
+            agErr(g, "codegen: file_exists expects Str, got " + fet, line)
+            return "<error>"
+        agEmitBl(g, g.code, g.rtFileExists)
+        return "Bool"
+    if name == "remove_file":
+        if len(argv) != 1:
+            agErr(g, "codegen: remove_file expects one argument", line)
+            return "<error>"
+        var rmt = agExpr(g, f, argv[0])
+        if rmt == "<error>":
+            return "<error>"
+        if rmt != "Str":
+            agErr(g, "codegen: remove_file expects Str, got " + rmt, line)
+            return "<error>"
+        agEmitBl(g, g.code, g.rtRemoveFile)
+        return "Bool"
+    if name == "rename_file":
+        if len(argv) != 2:
+            agErr(g, "codegen: rename_file expects (from, to)", line)
+            return "<error>"
+        var rnft = agExpr(g, f, argv[0])
+        if rnft == "<error>":
+            return "<error>"
+        if rnft != "Str":
+            agErr(g, "codegen: rename_file from must be Str, got " + rnft, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var rntt = agExpr(g, f, argv[1])
+        if rntt == "<error>":
+            aPop16(g.code, 0)
+            return "<error>"
+        if rntt != "Str":
+            agErr(g, "codegen: rename_file to must be Str, got " + rntt, line)
+            aPop16(g.code, 0)
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        agEmitBl(g, g.code, g.rtRenameFile)
+        return "Bool"
+    if name == "write_file":
+        if len(argv) != 2:
+            agErr(g, "codegen: write_file expects (path, content)", line)
+            return "<error>"
+        var wpt = agExpr(g, f, argv[0])
+        if wpt == "<error>":
+            return "<error>"
+        if wpt != "Str":
+            agErr(g, "codegen: write_file path must be Str, got " + wpt, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var wct = agExpr(g, f, argv[1])
+        if wct == "<error>":
+            return "<error>"
+        if wct != "Str":
+            agErr(g, "codegen: write_file content must be Str, got " + wct, line)
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        agEmitBl(g, g.code, g.rtWriteFile)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "write_bytes":
+        if len(argv) != 2:
+            agErr(g, "codegen: write_bytes expects (path, bytes)", line)
+            return "<error>"
+        var wbt = agExpr(g, f, argv[0])
+        if wbt == "<error>":
+            return "<error>"
+        if wbt != "Str":
+            agErr(g, "codegen: write_bytes path must be Str, got " + wbt, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var wdt = agExpr(g, f, argv[1])
+        if wdt == "<error>":
+            return "<error>"
+        if wdt != "[Int]":
+            agErr(g, "codegen: write_bytes expects [Int], got " + wdt, line)
+            return "<error>"
+        agSite(g, f, 14)
+        agEmitBl(g, g.code, g.rtBytesToStr)
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        agEmitBl(g, g.code, g.rtWriteFile)
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if name == "str_from_bytes" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 1:
+            agErr(g, "codegen: str_from_bytes expects one argument", line)
+            return "<error>"
+        var sfb = agExpr(g, f, argv[0])
+        if sfb == "<error>":
+            return "<error>"
+        if sfb != "[Int]":
+            agErr(g, "codegen: str_from_bytes expects [Int], got " + sfb, line)
+            return "<error>"
+        agSite(g, f, 14)
+        agEmitBl(g, g.code, g.rtBytesToStr)
+        return "Str"
+    if name == "str_join" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 2:
+            agErr(g, "codegen: str_join expects two arguments", line)
+            return "<error>"
+        var jpt = agExpr(g, f, argv[0])
+        if jpt == "<error>":
+            return "<error>"
+        if jpt != "[Str]":
+            agErr(g, "codegen: str_join expects [Str] parts, got " + jpt, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var jst = agExpr(g, f, argv[1])
+        if jst == "<error>":
+            aPop16(g.code, 0)
+            return "<error>"
+        if jst != "Str":
+            agErr(g, "codegen: str_join expects a Str separator, got " + jst, line)
+            aPop16(g.code, 0)
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        agSite(g, f, 79)
+        agEmitBl(g, g.code, g.rtStrJoin)
+        return "Str"
+    if name == "str_split" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 2:
+            agErr(g, "codegen: str_split expects two arguments", line)
+            return "<error>"
+        var spt = agExpr(g, f, argv[0])
+        if spt == "<error>":
+            return "<error>"
+        if spt != "Str":
+            agErr(g, "codegen: str_split expects Str subject, got " + spt, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var sst = agExpr(g, f, argv[1])
+        if sst == "<error>":
+            aPop16(g.code, 0)
+            return "<error>"
+        if sst != "Str":
+            agErr(g, "codegen: str_split expects a Str separator, got " + sst, line)
+            aPop16(g.code, 0)
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        agSite(g, f, 81)
+        agEmitBl(g, g.code, g.rtStrSplit)
+        return "[Str]"
+    if (name == "str_upper" or name == "str_lower") and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 1:
+            agErr(g, "codegen: " + name + " expects one argument", line)
+            return "<error>"
+        var uct = agExpr(g, f, argv[0])
+        if uct == "<error>":
+            return "<error>"
+        if uct != "Str":
+            agErr(g, "codegen: " + name + " expects Str, got " + uct, line)
+            return "<error>"
+        if name == "str_upper":
+            aMovImm(g.code, 1, 1)
+        else:
+            aMovImm(g.code, 1, 0)
+        agSite(g, f, 80)
+        agEmitBl(g, g.code, g.rtStrCase)
+        return "Str"
+    if (name == "str_buf_append" or name == "str_buf_append_byte") and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 2:
+            agErr(g, "codegen: " + name + " expects two arguments", line)
+            return "<error>"
+        var bpt = agExpr(g, f, argv[0])
+        if bpt == "<error>":
+            return "<error>"
+        if bpt != "[Int]":
+            agErr(g, "codegen: " + name + " expects [Int] buffer, got " + bpt, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        var bst2 = agExpr(g, f, argv[1])
+        if bst2 == "<error>":
+            aPop16(g.code, 0)
+            return "<error>"
+        var bwant = "Str"
+        if name == "str_buf_append_byte":
+            bwant = "Int"
+        if bst2 != bwant:
+            agErr(g, "codegen: " + name + " expects " + bwant + ", got " + bst2, line)
+            aPop16(g.code, 0)
+            return "<error>"
+        aMovReg(g.code, 2, 0)
+        aPop16(g.code, 0)
+        aMovReg(g.code, 1, 2)
+        if name == "str_buf_append_byte":
+            aMovImm(g.code, 2, 1)
+            agSite(g, f, 84)
+        else:
+            aMovImm(g.code, 2, 0)
+            agSite(g, f, 82)
+        agEmitBl(g, g.code, g.rtStrBuf)
+        return "Unit"
+    if name == "str_buf_str" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 1:
+            agErr(g, "codegen: str_buf_str expects one argument", line)
+            return "<error>"
+        var bst3 = agExpr(g, f, argv[0])
+        if bst3 == "<error>":
+            return "<error>"
+        if bst3 != "[Int]":
+            agErr(g, "codegen: str_buf_str expects [Int], got " + bst3, line)
+            return "<error>"
+        aMovImm(g.code, 1, 0)
+        aMovImm(g.code, 2, 2)
+        agSite(g, f, 83)
+        agEmitBl(g, g.code, g.rtStrBuf)
+        return "Str"
+    if name == "run_wait" or name == "run_wait_max":
+        var nw = 1
+        if name == "run_wait_max":
+            nw = 2
+        if len(argv) != nw:
+            agErr(g, "codegen: " + name + " expects " + str(nw) + " argument(s)", line)
+            return "<error>"
+        var ct9 = agExpr(g, f, argv[0])
+        if ct9 == "<error>":
+            return "<error>"
+        if ct9 != "Str":
+            agErr(g, "codegen: " + name + " expects Str, got " + ct9, line)
+            return "<error>"
+        aPush16(g.code, 0)
+        if nw == 2:
+            var bt9 = agExpr(g, f, argv[1])
+            if bt9 == "<error>":
+                return "<error>"
+            aMovReg(g.code, 1, 0)
+        else:
+            aMovImm(g.code, 1, 0)
+        aPop16(g.code, 0)
+        agEmitBl(g, g.code, g.rtRunWait)
+        return "Int"
+    if name == "spawn":
+        if len(argv) != 2:
+            agErr(g, "codegen: spawn expects two arguments", line)
+            return "<error>"
+        var san = argv[0]
+        var sfnm = ""
+        if g.ast.ntag[san - 1] == N_ID:
+            sfnm = g.ast.nx[san - 1]
+        else:
+            if g.ast.ntag[san - 1] == N_FN and g.ast.nx[san - 1] == "":
+                var swb = g.ast.nc[san - 1]
+                if swb >= 1:
+                    var sret = g.ast.na[swb - 1]
+                    if sret >= 1 and g.ast.ntag[sret - 1] == N_RETURN:
+                        var scn = g.ast.na[sret - 1]
+                        if scn >= 1 and g.ast.ntag[scn - 1] == N_CALL:
+                            var sidn = g.ast.na[scn - 1]
+                            if sidn >= 1 and g.ast.ntag[sidn - 1] == N_ID:
+                                sfnm = g.ast.nx[sidn - 1]
+        if len(sfnm) == 0 or agLocalFind(f, sfnm) >= 0 or agConstFind(g, sfnm) >= 0 or agGlobFind(g, sfnm) >= 0:
+            agErr(g, "codegen: spawn first argument must be a top-level function name", line)
+            return "<error>"
+        var sfi = agFnFind(g, sfnm)
+        if sfi < 0:
+            agErr(g, "codegen: spawn function was not found", line)
+            return "<error>"
+        agPushScope(f)
+        var sat = agExpr(g, f, argv[1])
+        if sat == "<error>":
+            agPopScope(f)
+            return "<error>"
+        var ssl = agDeclare(g, f, "", sat)
+        agStSlot(g, 0, ssl)
+        var sbytes = 8
+        var ssx = stFind(g.st, sat)
+        if ssx >= 0:
+            sbytes = 8 * g.st.sc[ssx]
+            if stFlat(g.st, ssx) == 0:
+                agErr(g, "codegen: spawn argument struct fields must be flat", line)
+                agPopScope(f)
+                return "<error>"
+            agLdSlot(g, 0, ssl)
+            aLdrImm(g.code, 1, 0, 16)
+        else:
+            if sat != "Int" and sat != "Float" and sat != "Bool" and sat != "Ptr":
+                agErr(g, "codegen: spawn argument must be a flat struct or scalar, got " + sat, line)
+                agPopScope(f)
+                return "<error>"
+            var sdisp = 0 - 8 * ssl
+            aMovImm(g.code, 1, sdisp)
+            aAddReg(g.code, 1, 29, 1)
+        agAddrFn(g, 0, g.fnLab[sfi])
+        aMovImm(g.code, 2, sbytes)
+        agEmitBl(g, g.code, g.rtTkSpawn)
+        agPopScope(f)
+        return "Ptr"
+    if name == "equal" or name == "same":
+        return agEqCall(g, f, argv, name == "same", line)
+    var sxL = stFind(g.st, name)
+    if sxL >= 0:
+        return agStructLit(g, f, sxL, argv, line)
+    if name == "list_dir":
+        return agListDir(g, f, argv, line)
+    if name == "cwd":
+        return agCwd(g, f, line)
+    if name == "exe_path":
+        return agExePath(g, f, line)
+    if name == "env":
+        return agEnv(g, f, argv, line)
+    var fi = agFnFind(g, name)
+    if fi < 0:
+        agErr(g, "codegen: builtin " + name + " is not implemented yet on linux_arm64", line)
+        return "<error>"
+    if len(argv) != g.fnNPar[fi]:
+        agErr(g, "codegen: " + name + " expects " + str(g.fnNPar[fi]) + " argument(s), got " + str(len(argv)), line)
+        return "<error>"
+    if g.fnExt[fi] > 0:
+        return agExternCall(g, f, fi, argv, line)
+    // Arguments are evaluated left to right into frame temporaries, then
+    // loaded into x0-x7 (the eighth argument onward is pushed on the stack,
+    // last to first, sixteen bytes per slot). Temporaries keep evaluation
+    // order independent of the ABI shuffle and survive the allocator calls
+    // an argument expression may make.
+    agPushScope(f)
+    var slots = make_array(0, 0)
+    var ai = 0
+    while ai < len(argv):
+        var aty = agExpr(g, f, argv[ai])
+        agAccClearTransfer(g, f, argv[ai], aty)
+        if aty == "<error>":
+            agPopScope(f)
+            return "<error>"
+        var asl = agDeclare(g, f, "", aty)
+        agStSlot(g, 0, asl)
+        push(slots, asl)
+        ai = ai + 1
+    var si = len(argv) - 1
+    while si >= 8:
+        agLdSlot(g, 0, slots[si])
+        aPush16(g.code, 0)
+        si = si - 1
+    var ri = 0
+    while ri < len(argv) and ri < 8:
+        agLdSlot(g, ri, slots[ri])
+        ri = ri + 1
+    agEmitBl(g, g.code, g.fnLab[fi])
+    var nstk = len(argv) - 8
+    if nstk > 0:
+        aAddImm(g.code, 31, 31, 16 * nstk)
+    agPopScope(f)
+    if g.fnRet[fi] == "Unit":
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    return g.fnRet[fi]
+
+// agListDir compiles list_dir(pattern) on linux_arm64 with raw syscalls:
+// the directory prefix is copied into a writable frame buffer (the pattern
+// literal is read-only), openat(56) opens it, then a single-pass
+// getdents64(61) walk appends every entry to the result array as the
+// descriptor advances (no restart/marker skip). Str layout here is
+// [H+0]=len, bytes at H+8. All state lives in frame slots because
+// rtBump/rtMakeArr/rtPush clobber x0-x15. Byte accesses use immediate
+// offsets with an advancing pointer: aLdrbReg carries a shift #2 quirk
+// (see isa.velo) that this code must not depend on.
+// agExternCall calls a foreign symbol through its resolved-pointer slot, which
+// the dynamic loader fills at startup (R_AARCH64_GLOB_DAT). AAPCS64: integer
+// arguments go in x0-x7 and float arguments in d0-d7, counted separately;
+// overflow goes on the stack in 16-byte slots. Only the scalar types the
+// checker already allows cross the boundary.
+dfn agExternCall(g: AGCg, f: AGFn, fi: Int, argv: [Int], line: Int) -> Str:
+    if len(argv) != g.fnNPar[fi]:
+        agErr(g, "codegen: " + g.fnName[fi] + " expects " + str(g.fnNPar[fi]) + " argument(s), got " + str(len(argv)), line)
+        return "<error>"
+    agPushScope(f)
+    var slots = make_array(0, 0)
+    var tys = make_array(0, "")
+    var ai = 0
+    while ai < len(argv):
+        var aty = agExpr(g, f, argv[ai])
+        agAccClearTransfer(g, f, argv[ai], aty)
+        if aty == "<error>":
+            agPopScope(f)
+            return "<error>"
+        var asl = agDeclare(g, f, "", aty)
+        agStSlot(g, 0, asl)
+        push(slots, asl)
+        push(tys, aty)
+        ai = ai + 1
+    var xi = 0
+    var di = 0
+    var stackSlots = make_array(0, 0)
+    var si2 = 0
+    var nstk = 0
+    while si2 < len(argv):
+        if tys[si2] == "Float":
+            if di < 8:
+                agLdSlot(g, 9, slots[si2])
+                aFmovG2F(g.code, di, 9)
+                di = di + 1
+            else:
+                push(stackSlots, slots[si2])
+                nstk = nstk + 1
+        else:
+            if xi < 8:
+                agLdSlot(g, xi, slots[si2])
+                xi = xi + 1
+            else:
+                push(stackSlots, slots[si2])
+                nstk = nstk + 1
+        si2 = si2 + 1
+    var stkAmt = 0
+    if nstk > 0:
+        stkAmt = agAlignUp(nstk * 8, 16)
+        aSubImm(g.code, 31, 31, stkAmt)
+        var sj = 0
+        while sj < nstk:
+            agLdSlot(g, 9, stackSlots[sj])
+            agStSpOff(g, 9, sj * 8)
+            sj = sj + 1
+    var slotIdx = g.heapIdx + H_SLOT_BIN_BASE + H_SLOT_BIN_COUNT + (g.fnExt[fi] - 1)
+    agAddrGlob(g, 9, slotIdx)
+    aLdrImm(g.code, 9, 9, 0)
+    aBlr(g.code, 9)
+    if stkAmt > 0:
+        aAddImm(g.code, 31, 31, stkAmt)
+    agPopScope(f)
+    var rt = g.fnRet[fi]
+    if rt == "Unit":
+        aMovImm(g.code, 0, 0)
+        return "Unit"
+    if rt == "Float":
+        aFmovF2G(g.code, 0, 0)
+        return "Float"
+    if rt == "Bool":
+        aCmpImm(g.code, 0, 0)
+        aCset(g.code, 0, 1)
+        return "Bool"
+    return rt
+
+dfn agListDir(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
+    if len(argv) != 1:
+        agErr(g, "codegen: list_dir expects one argument", line)
+        return "<error>"
+    var pt = agExpr(g, f, argv[0])
+    if pt == "<error>":
+        return "<error>"
+    if pt != "Str":
+        agErr(g, "codegen: list_dir pattern must be Str, got " + pt, line)
+        return "<error>"
+    agPushScope(f)
+    var sPat = agDeclare(g, f, "", "Int")
+    var sFd = agDeclare(g, f, "", "Int")
+    var sArr = agDeclare(g, f, "", "Int")
+    var sPos = agDeclare(g, f, "", "Int")
+    var sEnd = agDeclare(g, f, "", "Int")
+    var sReclen = agDeclare(g, f, "", "Int")
+    var sRec = agDeclare(g, f, "", "Int")
+    var sLen = agDeclare(g, f, "", "Int")
+    var sPay = agDeclare(g, f, "", "Int")
+    var sBuf = agDeclare(g, f, "", "Int")
+    var bi = 1
+    while bi < 64:
+        agDeclare(g, f, "", "Int")
+        bi = bi + 1
+    var bufOff = 0 - 8 * (sBuf + 63)
+    agStSlot(g, 0, sPat)
+    var lCopy = agLab(g)
+    var lCopySkip = agLab(g)
+    var lCopyDone = agLab(g)
+    var lNoStar = agLab(g)
+    var lTrim = agLab(g)
+    var lNoTrim = agLab(g)
+    var lOpenOk = agLab(g)
+    var lRead = agLab(g)
+    var lParse = agLab(g)
+    var lAdvance = agLab(g)
+    var lNotDot = agLab(g)
+    var lScan = agLab(g)
+    var lScanDone = agLab(g)
+    var lNoFiles = agLab(g)
+    var lDone = agLab(g)
+    var lCp2 = agLab(g)
+    var lCp2d = agLab(g)
+    // copy the pattern into the buffer, remembering the last '*'.
+    // agLdSlot may use x9 as scratch, so load the pattern before x9 is set.
+    agLdSlot(g, 12, sPat)
+    // Str bytes start at H+8 ([H+0] is the length word).
+    aAddImm(g.code, 12, 12, 8)
+    aMovImm(g.code, 9, bufOff)
+    aAddReg(g.code, 9, 29, 9)
+    aMovReg(g.code, 13, 9)
+    aMovImm(g.code, 10, 0)
+    aMovImm(g.code, 11, 0 - 1)
+    agSet(g, lCopy)
+    aLdrbImm(g.code, 7, 12, 0)
+    agEmitCbz(g, g.code, 7, lCopyDone)
+    aCmpImm(g.code, 7, 42)
+    agEmitBcond(g, g.code, 1, lCopySkip)
+    aMovReg(g.code, 11, 10)
+    agSet(g, lCopySkip)
+    aStrbImm(g.code, 7, 13, 0)
+    aAddImm(g.code, 12, 12, 1)
+    aAddImm(g.code, 13, 13, 1)
+    aAddImm(g.code, 10, 10, 1)
+    agEmitB(g, g.code, lCopy)
+    agSet(g, lCopyDone)
+    // prefix length = last '*' if any, else the whole pattern
+    aCmpImm(g.code, 11, 0)
+    agEmitBcond(g, g.code, 11, lNoStar)
+    aMovReg(g.code, 10, 11)
+    agSet(g, lNoStar)
+    // drop one trailing separator, but keep a lone "/" root prefix: trimming
+    // it to empty makes openat("") fail and list_dir("/") return no entries.
+    aCmpImm(g.code, 10, 0)
+    agEmitBcond(g, g.code, 0, lNoTrim)
+    aCmpImm(g.code, 10, 1)
+    agEmitBcond(g, g.code, 0, lNoTrim)
+    aSubImm(g.code, 13, 10, 1)
+    aAddReg(g.code, 13, 9, 13)
+    aLdrbImm(g.code, 7, 13, 0)
+    aCmpImm(g.code, 7, 47)
+    agEmitBcond(g, g.code, 0, lTrim)
+    aCmpImm(g.code, 7, 92)
+    agEmitBcond(g, g.code, 1, lNoTrim)
+    agSet(g, lTrim)
+    aSubImm(g.code, 10, 10, 1)
+    agSet(g, lNoTrim)
+    aAddReg(g.code, 13, 9, 10)
+    aMovImm(g.code, 7, 0)
+    aStrbImm(g.code, 7, 13, 0)
+    // openat(AT_FDCWD, buf, O_RDONLY|O_DIRECTORY, 0) = syscall 56.
+    // O_DIRECTORY is 0x4000 on aarch64 (x86-64 uses 0x10000).
+    aMovImm(g.code, 0, 0 - 100)
+    aMovReg(g.code, 1, 9)
+    aMovImm(g.code, 2, 16384)
+    aMovImm(g.code, 3, 0)
+    aMovImm(g.code, 8, 56)
+    aSvc(g.code)
+    aCmpImm(g.code, 0, 0)
+    agEmitBcond(g, g.code, 10, lOpenOk)
+    // openat failed: empty result, then jump past the whole walk.
+    aMovImm(g.code, 0, 0)
+    aMovImm(g.code, 1, 0)
+    agSite(g, f, 4)
+    agEmitBl(g, g.code, g.rtMakeArr)
+    agEmitB(g, g.code, lDone)
+    agSet(g, lOpenOk)
+    agStSlot(g, 0, sFd)
+    aMovImm(g.code, 0, 0)
+    aMovImm(g.code, 1, 0)
+    agSite(g, f, 4)
+    agEmitBl(g, g.code, g.rtMakeArr)
+    agStSlot(g, 0, sArr)
+    agSet(g, lRead)
+    // getdents64(fd, buf, 512) = 61
+    agLdSlot(g, 0, sFd)
+    aMovImm(g.code, 9, bufOff)
+    aAddReg(g.code, 9, 29, 9)
+    aMovReg(g.code, 1, 9)
+    aMovImm(g.code, 2, 512)
+    aMovImm(g.code, 8, 61)
+    aSvc(g.code)
+    aCmpImm(g.code, 0, 0)
+    agEmitBcond(g, g.code, 13, lNoFiles)
+    agStSlot(g, 0, sEnd)
+    aMovImm(g.code, 0, 0)
+    agStSlot(g, 0, sPos)
+    agSet(g, lParse)
+    agLdSlot(g, 0, sPos)
+    agLdSlot(g, 9, sEnd)
+    aCmpReg(g.code, 0, 9)
+    agEmitBcond(g, g.code, 2, lRead)
+    aMovImm(g.code, 9, bufOff)
+    aAddReg(g.code, 9, 29, 9)
+    agLdSlot(g, 10, sPos)
+    aAddReg(g.code, 10, 9, 10)
+    agStSlot(g, 10, sRec)
+    aLdrhImm(g.code, 0, 10, 16)
+    agStSlot(g, 0, sReclen)
+    agLdSlot(g, 10, sRec)
+    // skip "." and ".."
+    aLdrbImm(g.code, 7, 10, 19)
+    aCmpImm(g.code, 7, 46)
+    agEmitBcond(g, g.code, 1, lNotDot)
+    aLdrbImm(g.code, 7, 10, 20)
+    aCmpImm(g.code, 7, 0)
+    agEmitBcond(g, g.code, 0, lAdvance)
+    aCmpImm(g.code, 7, 46)
+    agEmitBcond(g, g.code, 1, lNotDot)
+    aLdrbImm(g.code, 7, 10, 21)
+    aCmpImm(g.code, 7, 0)
+    agEmitBcond(g, g.code, 0, lAdvance)
+    agSet(g, lNotDot)
+    aAddImm(g.code, 10, 10, 19)
+    agStSlot(g, 10, sRec)
+    // name length scan (pointer advances, immediate offsets only)
+    aMovImm(g.code, 11, 0)
+    agSet(g, lScan)
+    aAddReg(g.code, 12, 10, 11)
+    aLdrbImm(g.code, 7, 12, 0)
+    aCmpImm(g.code, 7, 0)
+    agEmitBcond(g, g.code, 0, lScanDone)
+    aAddImm(g.code, 11, 11, 1)
+    agEmitB(g, g.code, lScan)
+    agSet(g, lScanDone)
+    agStSlot(g, 11, sLen)
+    // block = rtBump(len + 17): header word, length word, bytes, NUL
+    aAddImm(g.code, 0, 11, 17)
+    agEmitBl(g, g.code, g.rtBump)
+    aStrImm(g.code, 31, 0, 0)
+    aAddImm(g.code, 0, 0, 8)
+    agStSlot(g, 0, sPay)
+    agLdSlot(g, 0, sPay)
+    agLdSlot(g, 11, sLen)
+    aStrImm(g.code, 11, 0, 0)
+    agLdSlot(g, 10, sRec)
+    aAddImm(g.code, 13, 0, 8)
+    aMovImm(g.code, 14, 0)
+    agSet(g, lCp2)
+    aCmpReg(g.code, 14, 11)
+    agEmitBcond(g, g.code, 10, lCp2d)
+    aAddReg(g.code, 15, 10, 14)
+    aLdrbImm(g.code, 7, 15, 0)
+    aAddReg(g.code, 16, 13, 14)
+    aStrbImm(g.code, 7, 16, 0)
+    aAddImm(g.code, 14, 14, 1)
+    agEmitB(g, g.code, lCp2)
+    agSet(g, lCp2d)
+    aAddReg(g.code, 16, 13, 11)
+    aMovImm(g.code, 7, 0)
+    aStrbImm(g.code, 7, 16, 0)
+    // rtPush(x0 = array, x1 = value)
+    agLdSlot(g, 0, sArr)
+    agLdSlot(g, 1, sPay)
+    agSite(g, f, 11)
+    agEmitBl(g, g.code, g.rtPush)
+    agSet(g, lAdvance)
+    agLdSlot(g, 0, sPos)
+    agLdSlot(g, 9, sReclen)
+    aAddReg(g.code, 0, 0, 9)
+    agStSlot(g, 0, sPos)
+    agEmitB(g, g.code, lParse)
+    agSet(g, lNoFiles)
+    // close(fd) = 57
+    agLdSlot(g, 0, sFd)
+    aMovImm(g.code, 8, 57)
+    aSvc(g.code)
+    agLdSlot(g, 0, sArr)
+    agSet(g, lDone)
+    agPopScope(f)
+    return "[Str]"
+
+// Runtime helpers for linux_arm64 (exe_path/env/cwd dan helper lain).
+// Sidecar .velomap/.velosrc/.velobytes/.veloasm untuk ARM64 ada di
+// arm64/sidecar.velo + arm64/decode.velo dengan format yang sama seperti x64
+// (RVA relatif terhadap image base 0x400000, code segment di 0x401000).
+dfn agExePath(g: AGCg, f: AGFn, line: Int) -> Str:
+    // readlinkat(AT_FDCWD, "/proc/self/exe", buf, 511) = syscall 78 on
+    // aarch64: the kernel writes the absolute image path (no NUL), so the
+    // length it returns is the string length. Same 512-byte stack buffer
+    // pattern as agCwd.
+    agPushScope(f)
+    var sLen = agDeclare(g, f, "", "Int")
+    var sDst = agDeclare(g, f, "", "Int")
+    aSubImm(g.code, 31, 31, 512)
+    aAddImm(g.code, 10, 31, 0)
+    aMovImm(g.code, 0, 0 - 100)  // AT_FDCWD
+    agAddrRo(g, 1, agStrLit(g, "/proc/self/exe"))
+    aAddImm(g.code, 1, 1, 8)  // text sits at +8 of the Str block
+    aAddImm(g.code, 2, 31, 0)
+    aMovImm(g.code, 3, 511)
+    aMovImm(g.code, 8, 78)  // sys_readlinkat (aarch64)
+    aSvc(g.code)
+    aCmpImm(g.code, 0, 0)
+    var lClamp = agLab(g)
+    agEmitBcond(g, g.code, 12, lClamp)
+    aMovImm(g.code, 0, 0)
+    agSet(g, lClamp)
+    agStSlot(g, 0, sLen)
+    aAddImm(g.code, 0, 0, 17)
+    agEmitBl(g, g.code, g.rtBump)
+    aStrImm(g.code, 31, 0, 0)
+    aAddImm(g.code, 0, 0, 8)
+    agStSlot(g, 0, sDst)
+    agLdSlot(g, 0, sDst)
+    agLdSlot(g, 11, sLen)
+    aStrImm(g.code, 11, 0, 0)
+    aAddImm(g.code, 13, 0, 8)
+    aMovImm(g.code, 14, 0)
+    aAddImm(g.code, 10, 31, 0)  // rtBump clobbers x10; buffer base is sp
+    var lCp = agLab(g)
+    var lCpd = agLabSet(g, lCp)
+    aCmpReg(g.code, 14, 11)
+    agEmitBcond(g, g.code, 10, lCpd)
+    aAddReg(g.code, 15, 10, 14)
+    aLdrbImm(g.code, 7, 15, 0)
+    aAddReg(g.code, 16, 13, 14)
+    aStrbImm(g.code, 7, 16, 0)
+    aAddImm(g.code, 14, 14, 1)
+    agEmitB(g, g.code, lCp)
+    agSet(g, lCpd)
+    aAddReg(g.code, 16, 13, 11)
+    aMovImm(g.code, 7, 0)
+    aStrbImm(g.code, 7, 16, 0)
+    aAddImm(g.code, 31, 31, 512)
+    agLdSlot(g, 0, sDst)
+    agPopScope(f)
+    return "Str"
+
+dfn agCwd(g: AGCg, f: AGFn, line: Int) -> Str:
+    agPushScope(f)
+    var sLen = agDeclare(g, f, "", "Int")
+    var sDst = agDeclare(g, f, "", "Int")
+    aSubImm(g.code, 31, 31, 512)
+    // ADD (shifted register) reads 31 as XZR, so keep the buffer base in x10.
+    aAddImm(g.code, 10, 31, 0)
+    aAddImm(g.code, 0, 31, 0)
+    aMovImm(g.code, 1, 512)
+    aMovImm(g.code, 8, 17)
+    aSvc(g.code)
+    aCmpImm(g.code, 0, 0)
+    var lClamp = agLab(g)
+    agEmitBcond(g, g.code, 12, lClamp)
+    aMovImm(g.code, 9, 0)
+    aStrbImm(g.code, 9, 31, 0)
+    agSet(g, lClamp)
+    aMovImm(g.code, 11, 0)
+    var lScan = agLab(g)
+    var lScanDone = agLabSet(g, lScan)
+    aAddReg(g.code, 12, 10, 11)
+    aLdrbImm(g.code, 7, 12, 0)
+    aCmpImm(g.code, 7, 0)
+    agEmitBcond(g, g.code, 0, lScanDone)
+    aAddImm(g.code, 11, 11, 1)
+    agEmitB(g, g.code, lScan)
+    agSet(g, lScanDone)
+    agStSlot(g, 11, sLen)
+    aAddImm(g.code, 0, 11, 17)
+    agEmitBl(g, g.code, g.rtBump)
+    aStrImm(g.code, 31, 0, 0)
+    aAddImm(g.code, 0, 0, 8)
+    agStSlot(g, 0, sDst)
+    agLdSlot(g, 0, sDst)
+    agLdSlot(g, 11, sLen)
+    aStrImm(g.code, 11, 0, 0)
+    aAddImm(g.code, 10, 31, 0)
+    aAddImm(g.code, 13, 0, 8)
+    aMovImm(g.code, 14, 0)
+    var lCp = agLab(g)
+    var lCpd = agLabSet(g, lCp)
+    aCmpReg(g.code, 14, 11)
+    agEmitBcond(g, g.code, 10, lCpd)
+    aAddReg(g.code, 15, 10, 14)
+    aLdrbImm(g.code, 7, 15, 0)
+    aAddReg(g.code, 16, 13, 14)
+    aStrbImm(g.code, 7, 16, 0)
+    aAddImm(g.code, 14, 14, 1)
+    agEmitB(g, g.code, lCp)
+    agSet(g, lCpd)
+    aAddReg(g.code, 16, 13, 11)
+    aMovImm(g.code, 7, 0)
+    aStrbImm(g.code, 7, 16, 0)
+    aAddImm(g.code, 31, 31, 512)
+    agLdSlot(g, 0, sDst)
+    agPopScope(f)
+    return "Str"
+
+// agEnv compiles env(name) on linux_arm64 by reading /proc/self/environ
+// (openat/read/close) and matching "NAME=" entries byte by byte. It returns
+// the value as a Str block ([H+0]=len, bytes at H+8), or "" when unset.
+dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
+    if len(argv) != 1:
+        agErr(g, "codegen: env expects one argument", line)
+        return "<error>"
+    var nt = agExpr(g, f, argv[0])
+    if nt == "<error>":
+        return "<error>"
+    if nt != "Str":
+        agErr(g, "codegen: env name must be Str, got " + nt, line)
+        return "<error>"
+    agPushScope(f)
+    var sName = agDeclare(g, f, "", "Int")
+    var sFd = agDeclare(g, f, "", "Int")
+    var sN = agDeclare(g, f, "", "Int")
+    var sPtr = agDeclare(g, f, "", "Int")
+    var sEnd = agDeclare(g, f, "", "Int")
+    var sLen = agDeclare(g, f, "", "Int")
+    var sDst = agDeclare(g, f, "", "Int")
+    agStSlot(g, 0, sName)
+    var lPos = agLab(g)
+    var lClamp = agLab(g)
+    var lWalk = agLab(g)
+    var lCmp = agLab(g)
+    var lMatch = agLab(g)
+    var lNext = agLab(g)
+    var lAdv = agLab(g)
+    var lAdvDone = agLab(g)
+    var lScan = agLab(g)
+    var lScanDone = agLab(g)
+    var lCp = agLab(g)
+    var lCpd = agLab(g)
+    var lNotFound = agLab(g)
+    var lEnd = agLab(g)
+    // buffer: 4224 bytes on the stack
+    aSubImm(g.code, 31, 31, 4224)
+    // fd = openat(AT_FDCWD, "/proc/self/environ", O_RDONLY, 0) = 56
+    aMovImm(g.code, 0, 0 - 100)
+    agAddrRo(g, 1, agStrLit(g, "/proc/self/environ"))
+    // agAddrRo yields the Str block start: the text is at +8.
+    aAddImm(g.code, 1, 1, 8)
+    aMovImm(g.code, 2, 0)
+    aMovImm(g.code, 3, 0)
+    aMovImm(g.code, 8, 56)
+    aSvc(g.code)
+    agStSlot(g, 0, sFd)
+    // n = read(fd, sp, 4096) = 63
+    aAddImm(g.code, 1, 31, 0)
+    aMovImm(g.code, 2, 4096)
+    aMovImm(g.code, 8, 63)
+    aSvc(g.code)
+    agStSlot(g, 0, sN)
+    // close(fd) = 57
+    agLdSlot(g, 0, sFd)
+    aMovImm(g.code, 8, 57)
+    aSvc(g.code)
+    // clamp n to [0, 4095]
+    agLdSlot(g, 0, sN)
+    aCmpImm(g.code, 0, 0)
+    agEmitBcond(g, g.code, 12, lPos)
+    aMovImm(g.code, 0, 0)
+    agSet(g, lPos)
+    agLdSlot(g, 9, sN)
+    aCmpImm(g.code, 9, 4095)
+    agEmitBcond(g, g.code, 13, lClamp)
+    aMovImm(g.code, 0, 4095)
+    agSet(g, lClamp)
+    agStSlot(g, 0, sN)
+    // buf[n] = 0
+    aAddImm(g.code, 10, 31, 0)
+    aAddReg(g.code, 10, 10, 0)
+    aMovImm(g.code, 7, 0)
+    aStrbImm(g.code, 7, 10, 0)
+    // ptr = sp, end = sp + n
+    aAddImm(g.code, 9, 31, 0)
+    agStSlot(g, 9, sPtr)
+    aAddReg(g.code, 9, 9, 0)
+    agStSlot(g, 9, sEnd)
+    agSet(g, lWalk)
+    agLdSlot(g, 9, sPtr)
+    agLdSlot(g, 10, sEnd)
+    aCmpReg(g.code, 9, 10)
+    agEmitBcond(g, g.code, 2, lNotFound)
+    // name handle -> x11 bytes, x10 length
+    agLdSlot(g, 11, sName)
+    aLdrImm(g.code, 10, 11, 0)
+    aAddImm(g.code, 11, 11, 8)
+    aMovImm(g.code, 14, 0)
+    agSet(g, lCmp)
+    aCmpReg(g.code, 14, 10)
+    agEmitBcond(g, g.code, 10, lMatch)
+    aAddReg(g.code, 15, 9, 14)
+    aLdrbImm(g.code, 7, 15, 0)
+    aAddReg(g.code, 16, 11, 14)
+    aLdrbImm(g.code, 6, 16, 0)
+    aCmpReg(g.code, 7, 6)
+    agEmitBcond(g, g.code, 1, lNext)
+    aAddImm(g.code, 14, 14, 1)
+    agEmitB(g, g.code, lCmp)
+    agSet(g, lMatch)
+    aAddReg(g.code, 15, 9, 10)
+    aLdrbImm(g.code, 7, 15, 0)
+    aCmpImm(g.code, 7, 61)
+    agEmitBcond(g, g.code, 1, lNext)
+    // value = ptr + namelen + 1
+    aAddImm(g.code, 14, 10, 1)
+    aAddReg(g.code, 14, 9, 14)
+    agStSlot(g, 14, sPtr)
+    aMovImm(g.code, 11, 0)
+    agSet(g, lScan)
+    aAddReg(g.code, 15, 14, 11)
+    aLdrbImm(g.code, 7, 15, 0)
+    aCmpImm(g.code, 7, 0)
+    agEmitBcond(g, g.code, 0, lScanDone)
+    aAddImm(g.code, 11, 11, 1)
+    agEmitB(g, g.code, lScan)
+    agSet(g, lScanDone)
+    agStSlot(g, 11, sLen)
+    aAddImm(g.code, 0, 11, 17)
+    agEmitBl(g, g.code, g.rtBump)
+    aStrImm(g.code, 31, 0, 0)
+    aAddImm(g.code, 0, 0, 8)
+    agStSlot(g, 0, sDst)
+    agLdSlot(g, 0, sDst)
+    agLdSlot(g, 11, sLen)
+    aStrImm(g.code, 11, 0, 0)
+    aAddImm(g.code, 13, 0, 8)
+    agLdSlot(g, 10, sPtr)
+    aMovImm(g.code, 14, 0)
+    agSet(g, lCp)
+    aCmpReg(g.code, 14, 11)
+    agEmitBcond(g, g.code, 10, lCpd)
+    aAddReg(g.code, 15, 10, 14)
+    aLdrbImm(g.code, 7, 15, 0)
+    aAddReg(g.code, 16, 13, 14)
+    aStrbImm(g.code, 7, 16, 0)
+    aAddImm(g.code, 14, 14, 1)
+    agEmitB(g, g.code, lCp)
+    agSet(g, lCpd)
+    aAddReg(g.code, 16, 13, 11)
+    aMovImm(g.code, 7, 0)
+    aStrbImm(g.code, 7, 16, 0)
+    aAddImm(g.code, 31, 31, 4224)
+    agLdSlot(g, 0, sDst)
+    agEmitB(g, g.code, lEnd)
+    agSet(g, lNext)
+    // advance past this entry's NUL
+    agLdSlot(g, 9, sPtr)
+    agSet(g, lAdv)
+    aLdrbImm(g.code, 7, 9, 0)
+    aCmpImm(g.code, 7, 0)
+    agEmitBcond(g, g.code, 0, lAdvDone)
+    aAddImm(g.code, 9, 9, 1)
+    agEmitB(g, g.code, lAdv)
+    agSet(g, lAdvDone)
+    aAddImm(g.code, 9, 9, 1)
+    agStSlot(g, 9, sPtr)
+    agEmitB(g, g.code, lWalk)
+    agSet(g, lNotFound)
+    aMovImm(g.code, 0, 17)
+    agEmitBl(g, g.code, g.rtBump)
+    aStrImm(g.code, 31, 0, 0)
+    aAddImm(g.code, 0, 0, 8)
+    agStSlot(g, 0, sDst)
+    aMovImm(g.code, 9, 0)
+    aStrImm(g.code, 9, 0, 0)
+    aAddImm(g.code, 9, 0, 8)
+    aMovImm(g.code, 7, 0)
+    aStrbImm(g.code, 7, 9, 0)
+    aAddImm(g.code, 31, 31, 4224)
+    agLdSlot(g, 0, sDst)
+    agSet(g, lEnd)
+    agPopScope(f)
+    return "Str"

@@ -1,0 +1,2 @@
+let p = @alloc(8)
+@store_u64(p, 1)

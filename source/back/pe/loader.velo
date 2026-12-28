@@ -1,0 +1,159 @@
+// Velocodex self-host: in-memory loader for PE32+ images.
+//
+// buildExeImage produces a complete file-layout PE image in an [Int] array.
+// This module maps that image into memory, resolves its import table through
+// LoadLibraryA/GetProcAddress, marks the region executable and jumps to the
+// entry point -- no .exe is written and no child process is spawned.
+//
+// Windows x64 only for now (M0 of the in-memory AOT plan).
+
+dfn ldrU16(b: [Int], o: Int) -> Int:
+    return b[o] | (b[o + 1] << 8)
+
+dfn ldrU32(b: [Int], o: Int) -> Int:
+    return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)
+
+dfn ldrPtrBits(p: Ptr) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @pbits(p)
+    return v
+
+dfn ldrMemU32(addr: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u32(@pfrombits(addr))
+    return v
+
+dfn ldrWrite64(addr: Int, value: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(@pfrombits(addr), value)
+
+dfn ldrCopyArray(dst: Int, src: [Int], srcOff: Int, n: Int) -> Unit:
+    [unlock-memory-partial]:
+        var i = 0
+        while i < n:
+            @store_u8(@pfrombits(dst + i), src[srcOff + i])
+            i = i + 1
+
+dfn ldrFail(msg: Str) -> Unit:
+    eprintln("velocodex: mem: " + msg)
+    exit(1)
+
+// runExeImage loads, relocates (imports only; the code is RIP-relative),
+// maps and executes a PE image produced by emitExeImage.
+dfn runExeImage(image: [Int]) -> Unit:
+    if len(image) < 512:
+        ldrFail("image too small")
+        return
+    var peOff = ldrU32(image, 60)
+    var optOff = peOff + 24
+    var nsec = ldrU16(image, peOff + 6)
+    var optSize = ldrU16(image, peOff + 20)
+    var secOff = optOff + optSize
+    var entryRva = ldrU32(image, optOff + 16)
+    var imageSize = ldrU32(image, optOff + 56)
+    var hdrSize = ldrU32(image, optOff + 60)
+    var impRva = ldrU32(image, optOff + 120)
+
+    let kl = @dlopen("kernel32.dll")
+    if ldrPtrBits(kl) == 0:
+        ldrFail("cannot load kernel32.dll")
+        return
+    let pAlloc = @dlsym(kl, "VirtualAlloc")
+    let pProt = @dlsym(kl, "VirtualProtect")
+    let pLoad = @dlsym(kl, "LoadLibraryA")
+    let pProc = @dlsym(kl, "GetProcAddress")
+    if ldrPtrBits(pAlloc) == 0 or ldrPtrBits(pProt) == 0 or ldrPtrBits(pLoad) == 0 or ldrPtrBits(pProc) == 0:
+        ldrFail("required kernel32 export missing")
+        return
+
+    // MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE while headers/sections/imports
+    // are filled in; flipped to PAGE_EXECUTE_READ before the jump.
+    var base = 0
+    [unlock-memory-partial]:
+        base = @call_ptr(pAlloc, 0, imageSize, 12288, 4)
+    if base == 0:
+        ldrFail("VirtualAlloc failed")
+        return
+
+    ldrCopyArray(base, image, 0, hdrSize)
+    var s = 0
+    while s < nsec:
+        let sec = secOff + s * 40
+        let rawSize = ldrU32(image, sec + 16)
+        let rawPtr = ldrU32(image, sec + 20)
+        let va = ldrU32(image, sec + 12)
+        if rawSize > 0:
+            ldrCopyArray(base + va, image, rawPtr, rawSize)
+        s = s + 1
+
+    if impRva != 0:
+        var desc = base + impRva
+        var more = true
+        while more:
+            let nameRva = ldrMemU32(desc + 12)
+            let iatRva = ldrMemU32(desc + 16)
+            if nameRva == 0 and iatRva == 0:
+                more = false
+            else:
+                var hmod = 0
+                [unlock-memory-partial]:
+                    hmod = @call_ptr(pLoad, @pfrombits(base + nameRva))
+                if hmod == 0:
+                    ldrFail("LoadLibraryA failed for import descriptor")
+                    return
+                var iltRva = ldrMemU32(desc)
+                if iltRva == 0:
+                    iltRva = iatRva
+                var ti = 0
+                var done = false
+                while not done:
+                    let thRva = ldrMemU32(base + iltRva + ti * 8)
+                    if thRva == 0:
+                        done = true
+                    else:
+                        var procAddr = 0
+                        [unlock-memory-partial]:
+                            procAddr = @call_ptr(pProc, @pfrombits(hmod), @pfrombits(base + thRva + 2))
+                        if procAddr == 0:
+                            ldrFail("GetProcAddress failed for import")
+                            return
+                        ldrWrite64(base + iatRva + ti * 8, procAddr)
+                        ti = ti + 1
+                desc = desc + 20
+
+    // Apply each section's final protection instead of leaving everything
+    // writable+executable. Characteristics bits: EXECUTE 0x20000000,
+    // READ 0x40000000, WRITE 0x80000000.
+    let oldProt = @alloc(4)
+    var pi = 0
+    while pi < nsec:
+        let psec = secOff + pi * 40
+        let pva = ldrU32(image, psec + 12)
+        let pvs = ldrU32(image, psec + 8)
+        let pch = ldrU32(image, psec + 36)
+        var prot = 2
+        if (pch & 536870912) != 0:
+            prot = 32
+        if (pch & 2147483648) != 0:
+            if (pch & 536870912) != 0:
+                prot = 64
+            else:
+                prot = 4
+        var protOk = 0
+        [unlock-memory-partial]:
+            protOk = @call_ptr(pProt, @pfrombits(base + pva), pvs, prot, oldProt)
+        if protOk == 0:
+            @free(oldProt)
+            ldrFail("VirtualProtect failed")
+            return
+        pi = pi + 1
+    @free(oldProt)
+
+    var entryCode = 0
+    [unlock-memory-partial]:
+        entryCode = @call_ptr(@pfrombits(base + entryRva))
+    // Generated entry calls ExitProcess on normal completion; this is only
+    // reached if a future module-style entry returns to the loader.
+    exit(entryCode)

@@ -1,0 +1,193 @@
+// Velocodex self-host: x64 adapter for the portable equality lowering IR.
+// The recursive type walk lives in back/common/valir.velo; this file only
+// supplies x64 slot/value hooks and maps the shared result register.
+
+import "../../../core/str.velo"
+import "../../common/valir.velo"
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/arr.velo"
+import "../isa/slot.velo"
+import "../isa/str.velo"
+import "../rt/task.velo"
+import "arr.velo"
+import "enum.velo"
+import "state.velo"
+import "types.velo"
+import "str.velo"
+import "struct.velo"
+import "../../../front/tokens.velo"
+
+dfn x64EqNewSlot(f: Fn) -> Int:
+    var d = f.tmpd
+    f.tmpd = d + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    return f.maxloc + 1 + d
+
+dfn x64EqRelease(f: Fn, mark: Int) -> Unit:
+    f.tmpd = mark
+
+dfn x64EqStoreResult(g: Cg, slot: Int) -> Unit:
+    iStoreRax(g.code, 0 - 8 * slot)
+
+dfn x64EqLoadResult(g: Cg, slot: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * slot)
+
+dfn x64EqCmpWord(g: Cg, dst: Int, a: Int, b: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * a)
+    iLoadRcx(g.code, 0 - 8 * b)
+    iCmpRegReg(g.code, 0, 1)
+    iSetcc(g.code, 4)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64EqCmpFloat(g: Cg, dst: Int, a: Int, b: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * a)
+    iLoadRcx(g.code, 0 - 8 * b)
+    iMovqXmm0Rax(g.code)
+    iMovqXmm1Rcx(g.code)
+    iUcomisd(g.code)
+    iSetcc(g.code, 4)
+    iMaskOrdered(g.code)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64EqCmpStr(g: Cg, dst: Int, a: Int, b: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * a)
+    iLoadRcx(g.code, 0 - 8 * b)
+    cgStrEqCall(g, T_EQ)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64EqArrLen(g: Cg, dst: Int, handle: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * handle)
+    cgArrLenOp(g)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64EqArrElem(g: Cg, dst: Int, handle: Int, idx: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * handle)
+    iLoadRaxRax0(g.code)
+    iLoadRcx(g.code, 0 - 8 * idx)
+    iArrElemRaxRcx(g.code)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64EqRecLoad(g: Cg, dst: Int, handle: Int, off: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * handle)
+    cgRawElemAt(g, off)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64EqFatTag(g: Cg, dst: Int, handle: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * handle)
+    iLoadRaxRax0(g.code)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64EqFatPay(g: Cg, dst: Int, handle: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * handle)
+    cgRawElemAt(g, 8)
+    iStoreRax(g.code, 0 - 8 * dst)
+
+dfn x64MatchLoadStr(g: Cg, slot: Int, text: Str) -> Unit:
+    cgLeaRax(g, cgLit(g, text))
+    iStoreRax(g.code, 0 - 8 * slot)
+
+dfn x64MatchDeclareBind(g: Cg, f: Fn, name: Str, pty: Str, slot: Int, line: Int) -> Unit:
+    iLoadRax(g.code, 0 - 8 * slot)
+    f.nloc = f.nloc + 1
+    if f.nloc > f.maxloc:
+        cgerr(g, "VLE8002", "codegen: local slot budget exceeded", line)
+        return
+    cgStoreVar(g, f, f.nloc)
+    cgDeclare(g, f, name, pty)
+
+// A case is its own scope (the checker pushScope/popScope pair in
+// checkMatch/checkMatchExpr): the binder is declared at the case depth
+// and popped when the case ends, so it neither shadows an outer local
+// after the match nor leaks into a sibling case that resolves the name
+// to the outer declaration. The case body block nests one depth deeper
+// and pops its own locals first. caseChain/vcase still record which
+// case each declaration belongs to.
+dfn x64MatchCaseBegin(f: Fn) -> Unit:
+    f.caseId = f.caseId + 1
+    push(f.caseChain, f.caseId)
+    f.depth = f.depth + 1
+
+dfn x64MatchCaseEnd(f: Fn) -> Unit:
+    cgPopScope(f)
+    f.depth = f.depth - 1
+    pop(f.caseChain)
+
+dfn x64MatchErrSubject(g: Cg, line: Int) -> Unit:
+    cgerr(g, "VLE4901", "codegen: match currently supports Int, Bool, Str, or enum subjects", line)
+
+dfn x64MatchErrUnknown(g: Cg, pat: Int) -> Unit:
+    cgerr(g, "VLE3302", "codegen: pattern names an unknown enum variant " + g.ast.nx[pat - 1] + "." + g.ast.nt[pat - 1], g.ast.nl[pat - 1])
+
+dfn x64MatchErrBind(g: Cg, pat: Int) -> Unit:
+    cgerr(g, "VLE4001", "codegen: pattern binds a payload that variant " + g.ast.nt[pat - 1] + " does not carry", g.ast.nl[pat - 1])
+
+dfn x64MatchHasFail(g: Cg) -> Bool:
+    return g.fail != 0
+dfn x64ValOps(g: Cg, f: Fn) -> ValOps:
+    let newSlot = dfn() -> Int = x64EqNewSlot(f)
+    let markSlots = dfn() -> Int = f.tmpd
+    let releaseSlots = dfn(m: Int) -> Unit = x64EqRelease(f, m)
+    let evalExpr = dfn(id: Int) -> Str = cgExpr(g, f, id)
+    let storeResult = dfn(s: Int) -> Unit = x64EqStoreResult(g, s)
+    let loadResult = dfn(s: Int) -> Unit = x64EqLoadResult(g, s)
+    let cmpWord = dfn(d: Int, a: Int, b: Int) -> Unit = x64EqCmpWord(g, d, a, b)
+    let cmpFloat = dfn(d: Int, a: Int, b: Int) -> Unit = x64EqCmpFloat(g, d, a, b)
+    let cmpStr = dfn(d: Int, a: Int, b: Int) -> Unit = x64EqCmpStr(g, d, a, b)
+    let arrLen = dfn(d: Int, h: Int) -> Unit = x64EqArrLen(g, d, h)
+    let arrElem = dfn(d: Int, h: Int, i: Int) -> Unit = x64EqArrElem(g, d, h, i)
+    let recLoad = dfn(d: Int, h: Int, off: Int) -> Unit = x64EqRecLoad(g, d, h, off)
+    let fatTag = dfn(d: Int, h: Int) -> Unit = x64EqFatTag(g, d, h)
+    let fatPay = dfn(d: Int, h: Int) -> Unit = x64EqFatPay(g, d, h)
+    let enumFind = dfn(t: Str) -> Int = cgEnFind(g.en, t)
+    let enumFat = dfn(ei: Int) -> Bool = cgEnFat(g.en, ei)
+    let enumCount = dfn(ei: Int) -> Int = g.en.ec[ei]
+    let enumPayTy = dfn(ei: Int, v: Int) -> Str = cgEnPayTy(g.en, ei, v)
+    let structFind = dfn(t: Str) -> Int = stFind(g.st, t)
+    let structFieldCount = dfn(si: Int) -> Int = g.st.sc[si]
+    let structFieldTy = dfn(si: Int, i: Int) -> Str = stFieldTy(g.st, si, i)
+    let arityErr = dfn(ln: Int) -> Unit = cgerr(g, "VLE4001", "codegen: equal and same expect two arguments", ln)
+    let sameTypeErr = dfn(ln: Int) -> Unit = cgerr(g, "VLE4001", "codegen: equal operands must have the same type", ln)
+    let unsupportedErr = dfn(t: Str) -> Unit = cgerr(g, "VLE4901", "codegen: equal does not support " + t + " yet", 1)
+    let loadStrLit = dfn(s: Int, t: Str) -> Unit = x64MatchLoadStr(g, s, t)
+    let enumOrd = dfn(ei: Int, vn: Str) -> Int = cgEnOrd(g.en, ei, vn)
+    let declareBind = dfn(nm: Str, pty: Str, s: Int, ln: Int) -> Unit = x64MatchDeclareBind(g, f, nm, pty, s, ln)
+    let matchBlock = dfn(id: Int) -> Unit = cgBlock(g, f, id)
+    let matchExprBlock = dfn(id: Int, res: Int) -> Unit = x64MatchExprBlock(g, f, id, res)
+    let caseBegin = dfn() -> Unit = x64MatchCaseBegin(f)
+    let caseEnd = dfn() -> Unit = x64MatchCaseEnd(f)
+    let matchErrSubject = dfn(ln: Int) -> Unit = x64MatchErrSubject(g, ln)
+    let matchErrUnknown = dfn(pat: Int) -> Unit = x64MatchErrUnknown(g, pat)
+    let matchErrBind = dfn(pat: Int) -> Unit = x64MatchErrBind(g, pat)
+    let hasFail = dfn() -> Bool = x64MatchHasFail(g)
+    return ValOps(newSlot, markSlots, releaseSlots, evalExpr, storeResult, loadResult, cmpWord, cmpFloat, cmpStr, arrLen, arrElem, recLoad, fatTag, fatPay, enumFind, enumFat, enumCount, enumPayTy, structFind, structFieldCount, structFieldTy, arityErr, sameTypeErr, unsupportedErr, loadStrLit, enumOrd, declareBind, matchBlock, matchExprBlock, caseBegin, caseEnd, matchErrSubject, matchErrUnknown, matchErrBind, hasFail)
+
+dfn x64MatchExprBlock(g: Cg, f: Fn, id: Int, res: Int) -> Unit:
+    cgBlock(g, f, id)
+    iStoreRax(g.code, cgSlot(res))
+
+dfn cgMatchExpr(g: Cg, f: Fn, id: Int) -> Str:
+    valMatchExpr(x64ChanOps(g), x64ValOps(g, f), g.ast, id)
+    return g.ast.nt[id - 1]
+dfn cgEqualCall(g: Cg, f: Fn, argv: [Int], same: Bool) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    return valEqCall(x64ChanOps(g), x64ValOps(g, f), argv, same, line)
+
+dfn cgEqFatCall(g: Cg, f: Fn, ei: Int, op: Int) -> Str:
+    var o = x64ChanOps(g)
+    var v = x64ValOps(g, f)
+    var mark = v.markSlots()
+    var sa = v.newSlot()
+    var sb = v.newSlot()
+    var res = v.newSlot()
+    iStoreRax(g.code, 0 - 8 * sa)
+    iStoreRbpRcx(g.code, 0 - 8 * sb)
+    valEqEnum(o, v, ei, sa, sb, res)
+    v.loadResult(res)
+    v.releaseSlots(mark)
+    if op == T_NE:
+        iXorRaxImm(g.code, 1)
+    return "Bool"

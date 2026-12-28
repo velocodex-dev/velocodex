@@ -1,0 +1,6 @@
+dfn f(x: Bool) -> Int:
+    if x:
+        return 1
+    else:
+        return "s"
+println(f(true))

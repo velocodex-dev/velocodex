@@ -1,0 +1,2003 @@
+// Velocodex self-host: wasm32 runtime codegen helpers (string heap, itoa,
+// Bool/Str values). All values are i64; Str is a pointer to a 4-byte little
+// endian length followed by UTF-8 bytes, with a header word at ptr-8 that
+// every creator reserves and zeroes (growable-accumulator marker+capacity
+// lives there; see wrStrAppendSlots, mirroring ARM64). Readers of the
+// [len][payload] shape are unchanged. A bump heap pointer lives at address
+// 16 (initialized to 65536 by the data section).
+import "state.velo"
+import "bytes.velo"
+import "isa.velo"
+import "../../front/ast/tags.velo"
+import "../../front/tokens.velo"
+import "../../core/f128.velo"
+import "../common/runtime.velo"
+
+dfn wrI32(g: WG, v: Int) -> Unit:
+    append(g.code, i32const(v))
+
+dfn wrI64(g: WG, v: Int) -> Unit:
+    append(g.code, i64const(v))
+
+// ---- DFE fixup emitters -----------------------------------------------------
+// Every operand that names a defined function, a WASI import, or a
+// call_indirect signature goes through one of these, recording a fixup
+// site (see WG.fxFn) so wgProgram compiles only entry-reachable
+// functions and remaps indices at assembly. The placeholder operand
+// uses the unpruned numbering; assembly rewrites the recorded span.
+
+dfn wgFx(g: WG, kind: Int, tgt: Int, pos: Int) -> Unit:
+    push(g.fxFn, g.curFn)
+    push(g.fxPos, pos)
+    push(g.fxEnd, len(g.code))
+    push(g.fxKind, kind)
+    push(g.fxTgt, tgt)
+
+dfn wgCallDef(g: WG, fi: Int) -> Unit:
+    push(g.code, 16)    // call
+    var pos = len(g.code)
+    uleb(W_FN_BASE + fi, g.code)
+    wgFx(g, 0, fi, pos)
+
+dfn wgCallImp(g: WG, idx: Int) -> Unit:
+    push(g.code, 16)    // call
+    var pos = len(g.code)
+    uleb(idx, g.code)
+    wgFx(g, 1, idx, pos)
+
+dfn wgCallInd(g: WG, arity: Int) -> Unit:
+    push(g.code, 17)    // call_indirect
+    var pos = len(g.code)
+    uleb(arity, g.code)
+    wgFx(g, 2, arity, pos)
+    uleb(0, g.code)     // table 0
+
+dfn wgFnVal(g: WG, fi: Int, lamFlag: Int) -> Unit:
+    push(g.code, 66)    // i64.const
+    var pos = len(g.code)
+    sleb(fi * 2 + lamFlag, g.code)
+    wgFx(g, 3, fi * 2 + lamFlag, pos)
+
+dfn wrLGet(g: WG, slot: Int) -> Unit:
+    push(g.code, 32)
+    uleb(slot, g.code)
+
+dfn wrLSet(g: WG, slot: Int) -> Unit:
+    push(g.code, 33)
+    uleb(slot, g.code)
+
+dfn wrGlobGet(g: WG, gi: Int) -> Unit:
+    push(g.code, 35)    // global.get
+    uleb(gi, g.code)
+
+dfn wrGlobSet(g: WG, gi: Int) -> Unit:
+    push(g.code, 36)    // global.set
+    uleb(gi, g.code)
+
+dfn wrWrap(g: WG) -> Unit:
+    push(g.code, 167)   // i32.wrap_i64
+
+dfn wrExtend(g: WG) -> Unit:
+    push(g.code, 173)   // i64.extend_i32_u
+
+dfn wrStore32(g: WG, off: Int) -> Unit:
+    push(g.code, 54)
+    uleb(2, g.code)
+    uleb(off, g.code)
+
+dfn wrStore8(g: WG, off: Int) -> Unit:
+    push(g.code, 58)
+    uleb(0, g.code)
+    uleb(off, g.code)
+
+dfn wrStore16(g: WG, off: Int) -> Unit:
+    push(g.code, 59)
+    uleb(1, g.code)
+    uleb(off, g.code)
+
+dfn wrLoad32(g: WG, off: Int) -> Unit:
+    push(g.code, 40)
+    uleb(2, g.code)
+    uleb(off, g.code)
+
+dfn wrLoad8(g: WG, off: Int) -> Unit:
+    push(g.code, 45)
+    uleb(0, g.code)
+    uleb(off, g.code)
+
+dfn wrLoad16(g: WG, off: Int) -> Unit:
+    push(g.code, 47)
+    uleb(1, g.code)
+    uleb(off, g.code)
+
+dfn wrLoad64(g: WG, off: Int) -> Unit:
+    push(g.code, 41)
+    uleb(3, g.code)
+    uleb(off, g.code)
+
+dfn wrStore64(g: WG, off: Int) -> Unit:
+    push(g.code, 55)
+    uleb(3, g.code)
+    uleb(off, g.code)
+
+dfn wrCursorSave(g: WG) -> Int:
+    var cp = wgTmp(g)
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cp)
+    return cp
+
+dfn wrCursorRestore(g: WG, cp: Int) -> Unit:
+    if cp >= 0:
+        if g.checkMem != 0:
+            var old = wgTmp(g)
+            var ix = wgTmp(g)
+            wrI32(g, 16)
+            wrLoad32(g, 0)
+            wrExtend(g)
+            wrLSet(g, old)
+            wrLGet(g, cp)
+            wrLSet(g, ix)
+            var pb = g.ctl
+            push(g.code, 2)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            push(g.code, 3)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            wrLGet(g, ix)
+            wrLGet(g, old)
+            push(g.code, 89)
+            push(g.code, 13)
+            uleb(g.ctl - pb - 1, g.code)
+            wrLGet(g, ix)
+            wrWrap(g)
+            wrI32(g, 165)
+            wrStore8(g, 0)
+            wrLGet(g, ix)
+            wrI64(g, 1)
+            push(g.code, 124)
+            wrLSet(g, ix)
+            push(g.code, 12)
+            uleb(0, g.code)
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+        wrI32(g, 16)
+        wrLGet(g, cp)
+        wrWrap(g)
+        wrStore32(g, 0)
+
+// Shadow cells are keyed by (name, local slot): an inner declaration
+// shadowing the same name has a different slot and must not route through
+// the outer variable's @addr cell.
+dfn wrShadowSlot(g: WG, name: Str, slot: Int) -> Int:
+    var i = 0
+    while i < len(g.shName):
+        if g.shName[i] == name and g.shFor[i] == slot:
+            return g.shSlot[i]
+        i = i + 1
+    return 0 - 1
+
+dfn wrShadowAny(g: WG, name: Str) -> Int:
+    var i = 0
+    while i < len(g.shName):
+        if g.shName[i] == name:
+            return g.shSlot[i]
+        i = i + 1
+    return 0 - 1
+
+dfn wrShadowEnsure(g: WG, name: Str) -> Int:
+    var loc = wgFind(g, name)
+    if loc >= 0:
+        var ex = wrShadowSlot(g, name, loc)
+        if ex >= 0:
+            return ex
+    var cell = wgTmp(g)
+    var val = wgTmp(g)
+    var sz = wgTmp(g)
+    if loc >= 0:
+        wrLGet(g, loc)
+    elif wgGlobFind(g, name) >= 0:
+        // @addr(global) materialises a snapshot cell holding the current
+        // value; stores through it do not write back to the global. That
+        // matches the native shadow-copy behaviour (a wasm global has no
+        // linear-memory address to hand out).
+        wrGlobGet(g, wgGlobFind(g, name))
+    else:
+        wrI64(g, 0)
+    wrLSet(g, val)
+    wrI64(g, 8)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, cell)
+    wrLGet(g, cell)
+    wrWrap(g)
+    wrLGet(g, val)
+    push(g.code, 55)
+    uleb(3, g.code)
+    uleb(0, g.code)
+    if loc >= 0:
+        push(g.shName, name)
+        push(g.shSlot, cell)
+        push(g.shFor, loc)
+    return cell
+
+// Resolution order mirrors x64 cgIdent: local, then (in wgExpr) const,
+// then module global. A shadow cell only intercepts its own local.
+dfn wrVarRead(g: WG, name: Str) -> Unit:
+    var l = wgFind(g, name)
+    if l >= 0:
+        var sh = wrShadowSlot(g, name, l)
+        if sh >= 0:
+            wrLGet(g, sh)
+            wrWrap(g)
+            push(g.code, 41)
+            uleb(3, g.code)
+            uleb(0, g.code)
+            return
+        push(g.code, 32)
+        uleb(l, g.code)
+        return
+    var gi = wgGlobFind(g, name)
+    if gi >= 0:
+        wrGlobGet(g, gi)
+        return
+    var sh2 = wrShadowAny(g, name)
+    if sh2 >= 0:
+        wrLGet(g, sh2)
+        wrWrap(g)
+        push(g.code, 41)
+        uleb(3, g.code)
+        uleb(0, g.code)
+        return
+    wrI64(g, 0)
+
+dfn wrVarWriteSlot(g: WG, name: Str, valSlot: Int) -> Unit:
+    var l = wgFind(g, name)
+    if l >= 0:
+        var sh = wrShadowSlot(g, name, l)
+        if sh >= 0:
+            wrLGet(g, sh)
+            wrWrap(g)
+            wrLGet(g, valSlot)
+            push(g.code, 55)
+            uleb(3, g.code)
+            uleb(0, g.code)
+            return
+        wrLGet(g, valSlot)
+        push(g.code, 33)
+        uleb(l, g.code)
+        return
+    var gi = wgGlobFind(g, name)
+    if gi >= 0:
+        wrLGet(g, valSlot)
+        wrGlobSet(g, gi)
+        return
+    var sh2 = wrShadowAny(g, name)
+    if sh2 >= 0:
+        wrLGet(g, sh2)
+        wrWrap(g)
+        wrLGet(g, valSlot)
+        push(g.code, 55)
+        uleb(3, g.code)
+        uleb(0, g.code)
+// wrStrLit appends a string record to the data pool and returns the
+// address of its length word. Eight zero bytes precede it: the header
+// word every Str block carries at ptr-8 (0 for literals and plain
+// strings; growable magic+capacity for accumulator blocks).
+dfn wrStrLit(g: WG, text: Str) -> Int:
+    var h = 0
+    while h < 8:
+        push(g.ro, 0)
+        h = h + 1
+    var off = 1024 + len(g.ro)
+    var ln = len(text)
+    push(g.ro, ln & 255)
+    push(g.ro, (ln >> 8) & 255)
+    push(g.ro, (ln >> 16) & 255)
+    push(g.ro, (ln >> 24) & 255)
+    var i = 0
+    while i < len(text):
+        push(g.ro, text[i])
+        i = i + 1
+    return off
+
+// wrAlloc allocates sizeSlot bytes (rounded to 8) from the bump heap and
+// stores the block pointer in outSlot. Every block carries an 8-byte
+// header word at ptr-8, zeroed here: for Str blocks it is the
+// growable-accumulator marker+capacity word (mirroring ARM64, where each
+// string creator reserves it; here wrAlloc is the single creator funnel
+// for every heap string, so one prefix covers concat/slice/join/case/
+// read_file/args/env/list_dir/compaction alike). Other blocks (arrays,
+// structs, closures, manual @alloc) simply never read their header.
+// Compaction copies a Str into a fresh wrAlloc block, so its header is
+// zero again: the marker never survives compaction, as on x64/ARM64.
+dfn wrAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
+    var aligned = wgTmp(g)
+    var old = wgTmp(g)
+    var nxt = wgTmp(g)
+    wrLGet(g, sizeSlot)
+    wrI64(g, 7)
+    push(g.code, 124)   // add
+    wrI64(g, 0 - 8)
+    push(g.code, 131)   // and
+    wrI64(g, 8)
+    push(g.code, 124)   // + header word
+    wrLSet(g, aligned)
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, old)
+    wrLGet(g, old)
+    wrLGet(g, aligned)
+    push(g.code, 124)
+    wrLSet(g, nxt)
+    var need = wgTmp(g)
+    var cur = wgTmp(g)
+    wrLGet(g, nxt)
+    wrI64(g, 65535)
+    push(g.code, 124)
+    wrI64(g, 16)
+    push(g.code, 136)
+    wrLSet(g, need)
+    wrI32(g, 20)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cur)
+    wrLGet(g, need)
+    wrLGet(g, cur)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, need)
+    wrLGet(g, cur)
+    push(g.code, 125)
+    wrWrap(g)
+    push(g.code, 64)
+    push(g.code, 0)
+    push(g.code, 26)
+    wrI32(g, 20)
+    wrLGet(g, need)
+    wrWrap(g)
+    wrStore32(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrI32(g, 16)
+    wrLGet(g, nxt)
+    wrWrap(g)
+    wrStore32(g, 0)
+    // header word at old = 0; block handle is old + 8
+    wrLGet(g, old)
+    wrWrap(g)
+    wrI64(g, 0)
+    wrStore64(g, 0)
+    wrLGet(g, old)
+    wrI64(g, 8)
+    push(g.code, 124)
+    wrLSet(g, outSlot)
+
+dfn wrLoadLen64(g: WG, ptrSlot: Int) -> Unit:
+    wrLGet(g, ptrSlot)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+
+dfn wrLoadLen32(g: WG, ptrSlot: Int) -> Unit:
+    wrLGet(g, ptrSlot)
+    wrWrap(g)
+    wrLoad32(g, 0)
+
+// wrCopy copies lenSlot bytes from srcSlot+soff to dstSlot+doff.
+dfn wrCopy(g: WG, dstSlot: Int, doff: Int, srcSlot: Int, soff: Int, lenSlot: Int) -> Unit:
+    var ix = wgTmp(g)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, lenSlot)
+    push(g.code, 89)    // i64.ge_s -> exit when ix >= len
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, dstSlot)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrI64(g, doff)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, srcSlot)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrI64(g, soff)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrStore8(g, 0)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrIntToStr leaves a Str pointer (i64) for the i64 expression e.
+dfn wrIntToStr(g: WG, e: Int) -> Unit:
+    var v0 = wgTmp(g)
+    wgExpr(g, e)
+    wrLSet(g, v0)
+    var fi = wgFnFind(g, "#rt_itoa")
+    if fi >= 0:
+        wrLGet(g, v0)
+        wgCallDef(g, fi)
+    else:
+        wrIntValToStr(g, v0)
+
+// wrIntValToStr reads an i64 local and leaves a Str pointer (i64).
+dfn wrIntValToStr(g: WG, valSlot: Int) -> Unit:
+    var val = wgTmp(g)
+    var neg = wgTmp(g)
+    var p = wgTmp(g)
+    var pos = wgTmp(g)
+    var rem = wgTmp(g)
+    var size = wgTmp(g)
+    wrLGet(g, valSlot)
+    wrLSet(g, val)
+    wrLGet(g, val)
+    wrI64(g, 0)
+    push(g.code, 83)    // i64.lt_s
+    wrExtend(g)
+    wrLSet(g, neg)
+    // if neg: val = 0 - val
+    wrLGet(g, neg)
+    wrI64(g, 0)
+    push(g.code, 82)    // i64.ne
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLGet(g, val)
+    push(g.code, 125)   // i64.sub
+    wrLSet(g, val)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrI64(g, 32)
+    wrLSet(g, size)
+    wrAlloc(g, size, p)
+    wrLGet(g, p)
+    wrI64(g, 28)
+    push(g.code, 124)
+    wrLSet(g, pos)
+    // digit staging loop (do-while)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, pos)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrLSet(g, pos)
+    wrLGet(g, val)
+    wrI64(g, 10)
+    push(g.code, 129)   // i64.rem_s
+    wrLSet(g, rem)
+    wrLGet(g, val)
+    wrI64(g, 10)
+    push(g.code, 127)   // i64.div_s
+    wrLSet(g, val)
+    wrLGet(g, pos)
+    wrWrap(g)
+    wrLGet(g, rem)
+    wrI64(g, 48)
+    push(g.code, 124)
+    wrWrap(g)
+    wrStore8(g, 0)
+    wrLGet(g, val)
+    wrI64(g, 0)
+    push(g.code, 81)    // i64.eq -> zero
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // if neg: prepend '-'
+    wrLGet(g, neg)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, pos)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrLSet(g, pos)
+    wrLGet(g, pos)
+    wrWrap(g)
+    wrI32(g, 45)
+    wrStore8(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // len = (p+28) - pos; header at p; copy staged digits to p+4
+    var slen = wgTmp(g)
+    var pdst = wgTmp(g)
+    wrLGet(g, p)
+    wrI64(g, 28)
+    push(g.code, 124)
+    wrLGet(g, pos)
+    push(g.code, 125)
+    wrLSet(g, slen)
+    wrLGet(g, p)
+    wrWrap(g)
+    wrLGet(g, slen)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrCopy(g, pdst, 0, pos, 0, slen)
+    wrLGet(g, p)
+
+dfn wrBoolToStr(g: WG, e: Int) -> Unit:
+    var val = wgTmp(g)
+    var offT = wrStrLit(g, "true")
+    var offF = wrStrLit(g, "false")
+    wgExpr(g, e)
+    wrLSet(g, val)
+    wrLGet(g, val)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 126)   // result i64
+    g.ctl = g.ctl + 1
+    wrI64(g, offT)
+    push(g.code, 5)
+    wrI64(g, offF)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrStrConcat(g: WG, e1: Int, e2: Int) -> Unit:
+    var p1 = wgTmp(g)
+    var p2 = wgTmp(g)
+    wgExpr(g, e1)
+    wrLSet(g, p1)
+    wgExpr(g, e2)
+    wrLSet(g, p2)
+    var fi = wgFnFind(g, "#rt_concat")
+    if fi >= 0:
+        wrLGet(g, p1)
+        wrLGet(g, p2)
+        wgCallDef(g, fi)
+    else:
+        wrStrConcatSlots(g, p1, p2)
+
+dfn wrStrConcatSlots(g: WG, p1: Int, p2: Int) -> Unit:
+    var l1 = wgTmp(g)
+    var l2 = wgTmp(g)
+    var p = wgTmp(g)
+    var size = wgTmp(g)
+    var tail = wgTmp(g)
+    wrLoadLen64(g, p1)
+    wrLSet(g, l1)
+    wrLoadLen64(g, p2)
+    wrLSet(g, l2)
+    wrLGet(g, l1)
+    wrLGet(g, l2)
+    push(g.code, 124)
+    wrLSet(g, size)
+    wrLGet(g, size)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, tail)
+    wrAlloc(g, tail, p)
+    wrLGet(g, p)
+    wrWrap(g)
+    wrLGet(g, size)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    var pdst = wgTmp(g)
+    wrLSet(g, pdst)
+    wrCopy(g, pdst, 0, p1, 4, l1)
+    wrLGet(g, pdst)
+    wrLGet(g, l1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrCopy(g, pdst, 0, p2, 4, l2)
+    wrLGet(g, p)
+
+// wrStrAppendSlots is the #rt_append helper body: wrStrConcatSlots for a
+// uniqueness-proven accumulator variable (see rcAccStmt in
+// back/common/reclaim.velo) and for owned left-deep concat spine steps.
+// When the current block carries the growable marker in its header word
+// at ptr-8 ((capacity << 32) | RT_STR_GROW_MAGIC) and the capacity covers
+// the new length, the bytes land in place and only the length word
+// moves -- amortised linear time, bounded memory. Otherwise a fresh
+// block is allocated with geometric capacity (max(total, 2*len, 64)) and
+// marked growable, so the next appends extend it instead of copying.
+// The marker is what makes this sound: it is set only here, and every
+// aliasing transfer of the accumulator clears it before the alias is
+// observable (the proof rejects the shapes with no clear point), so a
+// marked block is never aliased. Plain strings and literals carry
+// header 0, so the first append always copies. rhs == lhs (s = s + s)
+// is safe on both paths: in place the copy is adjacent-forward byte by
+// byte, on grow both copies read the old block.
+dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
+    var l1 = wgTmp(g)
+    var l2 = wgTmp(g)
+    var total = wgTmp(g)
+    var hdr = wgTmp(g)
+    var cap = wgTmp(g)
+    var p = wgTmp(g)
+    var size = wgTmp(g)
+    var pdst = wgTmp(g)
+    wrLoadLen64(g, p1)
+    wrLSet(g, l1)
+    wrLoadLen64(g, p2)
+    wrLSet(g, l2)
+    wrLGet(g, l1)
+    wrLGet(g, l2)
+    push(g.code, 124)
+    wrLSet(g, total)
+    // hdr = load64(p1 - 8)
+    wrLGet(g, p1)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLoad64(g, 0)
+    wrLSet(g, hdr)
+    // if (hdr & 0xffffffff) == MAGIC and total <= hdr >> 32: in place
+    wrLGet(g, hdr)
+    wrI64(g, 4294967295)
+    push(g.code, 131)
+    wrI64(g, RT_STR_GROW_MAGIC)
+    push(g.code, 81)
+    wrLGet(g, total)
+    wrLGet(g, hdr)
+    wrI64(g, 32)
+    push(g.code, 135)   // i64.shr_u: capacity
+    push(g.code, 87)    // i64.le_s -> i32
+    push(g.code, 113)   // i32.and
+    push(g.code, 4)
+    push(g.code, 126)   // if (result i64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, p1)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, l1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrCopy(g, pdst, 0, p2, 4, l2)
+    wrLGet(g, p1)
+    wrWrap(g)
+    wrLGet(g, total)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, p1)
+    push(g.code, 5)     // else: grow
+    // cap = max(total, 2*l1, 64)
+    wrLGet(g, l1)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, cap)
+    wrLGet(g, total)
+    wrLGet(g, cap)
+    push(g.code, 85)    // total > cap
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, total)
+    wrLSet(g, cap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, cap)
+    wrI64(g, 64)
+    push(g.code, 83)    // cap < 64
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 64)
+    wrLSet(g, cap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, cap)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, size)
+    wrAlloc(g, size, p)
+    // header at p-8 = (cap << 32) | MAGIC (wrAlloc zeroed it)
+    wrLGet(g, p)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLGet(g, cap)
+    wrI64(g, 32)
+    push(g.code, 134)   // i64.shl
+    wrI64(g, RT_STR_GROW_MAGIC)
+    push(g.code, 132)   // i64.or
+    wrStore64(g, 0)
+    wrLGet(g, p)
+    wrWrap(g)
+    wrLGet(g, total)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrCopy(g, pdst, 0, p1, 4, l1)
+    wrLGet(g, pdst)
+    wrLGet(g, l1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrCopy(g, pdst, 0, p2, 4, l2)
+    wrLGet(g, p)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrAccClearTransfer emits the marker clear when expression e -- just
+// evaluated onto the operand stack with type ty -- is a plain Str
+// variable whose value is about to become observable under another name
+// or owner (stored, passed, pushed, returned). The value stays on the
+// stack. The runtime-conditional clear needs no eligibility proof at
+// the transfer site: only accumulator blocks carry the marker, and
+// clearing any other string is a no-op. Wasm has no threaded programs
+// (task/thread intrinsics panic), so no threaded gate is needed.
+dfn wrAccClearTransfer(g: WG, e: Int, ty: Str) -> Unit:
+    if ty != "Str" or e == 0:
+        return
+    if g.ast.ntag[e - 1] != N_ID:
+        return
+    var name = g.ast.nx[e - 1]
+    if wgFind(g, name) < 0 and wgGlobFind(g, name) < 0:
+        return
+    wrAccClearStack(g)
+
+// wrAccClearStack clears the marker on the Str value on the operand
+// stack (kept on the stack), for transfer sites whose source is not a
+// plain variable expression (closure capture, match binder).
+dfn wrAccClearStack(g: WG) -> Unit:
+    // Call the shared helper when registered: clear sites are frequent
+    // in large programs and the inline sequence is ~35 bytes each,
+    // which bloated compiler.wasm by hundreds of KB. The helper body
+    // itself (compiled through wrAccClearBody) uses the inline form.
+    var fi = wgFnFind(g, "#rt_accclear")
+    if fi >= 0 and g.curFn != fi:
+        wgCallDef(g, fi)
+        return
+    wrAccClearBody(g)
+
+dfn wrAccClearBody(g: WG) -> Unit:
+    var v = wgTmp(g)
+    push(g.code, 34)    // local.tee
+    uleb(v, g.code)
+    // if (load64(v - 8) & 0xffffffff) == MAGIC: store64(v - 8, 0)
+    wrLGet(g, v)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLoad64(g, 0)
+    wrI64(g, 4294967295)
+    push(g.code, 131)
+    wrI64(g, RT_STR_GROW_MAGIC)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, v)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrI64(g, 0)
+    wrStore64(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrPanicRaw(g: WG, text: Str) -> Unit:
+    var off = wgLit(g, text)
+    wrI32(g, 512)
+    wrI32(g, off)
+    wrStore32(g, 0)
+    wrI32(g, 516)
+    wrI32(g, len(text))
+    wrStore32(g, 0)
+    wrI32(g, 2)
+    wrI32(g, 512)
+    wrI32(g, 1)
+    wrI32(g, 528)
+    wgCallImp(g, 0)
+    push(g.code, 26)
+    wrI32(g, 70)
+    wgCallImp(g, 1)
+    push(g.code, 0)
+
+// ---- stack guard -----------------------------------------------------------
+// The depth counter is one extra mutable i32 wasm global appended
+// after the module globals (index g.guardGlob). Enter/leave are
+// inlined at every prologue/epilogue -- a helper call per invocation
+// cost ~17% on fib(30) -- and only the overflow path calls the
+// #rt_stackpanic helper, so the panic literal exists once per module.
+dfn wrStackPanicBody(g: WG) -> Unit:
+    wrPanicRaw(g, RT_PANIC_STACK)
+    wrI64(g, 0)
+
+// wrGuardCharge emits the padded 5-byte i32.const placeholder for this
+// function's charge and records its offset for wgGuardPatch.
+dfn wrGuardCharge(g: WG) -> Unit:
+    push(g.code, 65)    // i32.const
+    push(g.guardPos, len(g.code))
+    push(g.code, 128)
+    push(g.code, 128)
+    push(g.code, 128)
+    push(g.code, 128)
+    push(g.code, 0)
+
+dfn wrStackEnter(g: WG) -> Unit:
+    push(g.code, 35)    // global.get
+    uleb(g.guardGlob, g.code)
+    wrGuardCharge(g)
+    push(g.code, 106)   // i32.add
+    push(g.code, 36)    // global.set
+    uleb(g.guardGlob, g.code)
+    push(g.code, 35)
+    uleb(g.guardGlob, g.code)
+    wrI32(g, W_STACK_LIMIT)
+    push(g.code, 74)    // i32.gt_s
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wgCallDef(g, g.stackPanic)
+    push(g.code, 26)    // drop
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrStackLeave(g: WG) -> Unit:
+    push(g.code, 35)    // global.get
+    uleb(g.guardGlob, g.code)
+    wrGuardCharge(g)
+    push(g.code, 107)   // i32.sub
+    push(g.code, 36)    // global.set
+    uleb(g.guardGlob, g.code)
+
+// wgGuardPatch writes the final charge (2 + maxLocals, see
+// W_STACK_LIMIT) into every placeholder of the current function.
+dfn wgGuardPatch(g: WG) -> Unit:
+    var charge = 2 + g.maxLocals
+    var i = 0
+    while i < len(g.guardPos):
+        var pos = g.guardPos[i]
+        var v = charge
+        var k = 0
+        while k < 5:
+            var b = v & 127
+            v = v >> 7
+            if k < 4:
+                b = b | 128
+            g.code[pos + k] = b
+            k = k + 1
+        i = i + 1
+
+// wrStrToInt parses a decimal integer prefix (leading whitespace and optional
+// sign, atoi-like) from a Str expression and leaves an i64.
+dfn wrStrToInt(g: WG, e: Int) -> Unit:
+    var p = wgTmp(g)
+    var ln = wgTmp(g)
+    var ix = wgTmp(g)
+    var neg = wgTmp(g)
+    var acc = wgTmp(g)
+    var ch = wgTmp(g)
+    wgExpr(g, e)
+    wrLSet(g, p)
+    wrLoadLen64(g, p)
+    wrLSet(g, ln)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    wrI64(g, 0)
+    wrLSet(g, neg)
+    wrI64(g, 0)
+    wrLSet(g, acc)
+    // skip whitespace
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 89)    // ix >= ln -> exit
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 32)
+    push(g.code, 81)
+    wrLGet(g, ch)
+    wrI64(g, 9)
+    push(g.code, 81)
+    push(g.code, 114)
+    wrLGet(g, ch)
+    wrI64(g, 13)
+    push(g.code, 81)
+    push(g.code, 114)
+    wrLGet(g, ch)
+    wrI64(g, 10)
+    push(g.code, 81)
+    push(g.code, 114)
+    push(g.code, 69)    // eqz: not whitespace -> exit
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // optional sign
+    var sb = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 83)    // ix < ln
+    push(g.code, 69)    // eqz -> no char left
+    push(g.code, 13)
+    uleb(0, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 45)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 1)
+    wrLSet(g, neg)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ch)
+    wrI64(g, 43)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // digits
+    b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 83)    // ix < ln
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 48)
+    push(g.code, 83)    // < '0'
+    wrLGet(g, ch)
+    wrI64(g, 57)
+    push(g.code, 85)    // > '9'
+    push(g.code, 114)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, acc)
+    wrI64(g, 10)
+    push(g.code, 126)
+    wrLGet(g, ch)
+    wrI64(g, 48)
+    push(g.code, 125)
+    push(g.code, 124)
+    wrLSet(g, acc)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, neg)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLGet(g, acc)
+    push(g.code, 125)
+    wrLSet(g, acc)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, acc)
+
+// wrStrEq leaves i64 1 when two Str expressions have equal bytes, else 0.
+dfn wrStrEq(g: WG, e1: Int, e2: Int) -> Unit:
+    var a = wgTmp(g)
+    var b = wgTmp(g)
+    wgExpr(g, e1)
+    wrLSet(g, a)
+    wgExpr(g, e2)
+    wrLSet(g, b)
+    var fi = wgFnFind(g, "#rt_streq")
+    if fi >= 0:
+        wrLGet(g, a)
+        wrLGet(g, b)
+        wgCallDef(g, fi)
+    else:
+        wrStrEqSlots(g, a, b)
+
+dfn wrStrEqSlots(g: WG, p1: Int, p2: Int) -> Unit:
+    var l1 = wgTmp(g)
+    var l2 = wgTmp(g)
+    var ix = wgTmp(g)
+    var ok = wgTmp(g)
+    var b1 = wgTmp(g)
+    var b2 = wgTmp(g)
+    wrLoadLen64(g, p1)
+    wrLSet(g, l1)
+    wrLoadLen64(g, p2)
+    wrLSet(g, l2)
+    wrI64(g, 1)
+    wrLSet(g, ok)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, l1)
+    wrLGet(g, l2)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLSet(g, ok)
+    push(g.code, 12)
+    uleb(g.ctl - b - 1, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, l1)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, p1)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, b1)
+    wrLGet(g, p2)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, b2)
+    wrLGet(g, ok)
+    wrLGet(g, b1)
+    wrLGet(g, b2)
+    push(g.code, 81)
+    wrExtend(g)
+    push(g.code, 131)
+    wrLSet(g, ok)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ok)
+// wrFloatToStr leaves a Str pointer for a Float expression (f64 bits in i64),
+// matching the native %g-like six-significant-digit formatter.
+dfn wrFloatToStr(g: WG, e: Int) -> Unit:
+    var fv0 = wgTmp(g)
+    wgExpr(g, e)
+    wrLSet(g, fv0)
+    var ffi = wgFnFind(g, "#rt_ftoa")
+    if ffi >= 0:
+        wrLGet(g, fv0)
+        wgCallDef(g, ffi)
+    else:
+        wrFloatToStrSlot(g, fv0)
+
+// wrFNormLoop emits one normalisation loop for wrFloatToStrSlot: while
+// the f64 whose bits live in absb does not satisfy the exit comparison
+// against cmpBits (f64 compare opcode cmpOp), scale it by the f64
+// constant scaleBits (f64 mul/div opcode scaleOp) and add delta to the
+// decimal exponent in e10.
+dfn wrFNormLoop(g: WG, absb: Int, e10: Int, cmpBits: Int, cmpOp: Int, scaleBits: Int, scaleOp: Int, delta: Int) -> Unit:
+    var fb = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, absb)
+    push(g.code, 191)
+    wrI64(g, cmpBits)
+    push(g.code, 191)
+    push(g.code, cmpOp)
+    push(g.code, 13)
+    uleb(g.ctl - fb - 1, g.code)
+    wrLGet(g, absb)
+    push(g.code, 191)
+    wrI64(g, scaleBits)
+    push(g.code, 191)
+    push(g.code, scaleOp)
+    push(g.code, 189)
+    wrLSet(g, absb)
+    wrLGet(g, e10)
+    wrI64(g, delta)
+    push(g.code, 124)
+    wrLSet(g, e10)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrPutByte emits storing the constant byte code at pdst and advancing
+// pdst by one. wrPutByteSlot does the same with the byte value (already
+// offset by '0') taken from a slot.
+dfn wrPutByte(g: WG, pdst: Int, code: Int) -> Unit:
+    wrLGet(g, pdst)
+    wrWrap(g)
+    wrI32(g, code)
+    wrStore8(g, 0)
+    wrLGet(g, pdst)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+
+dfn wrPutByteSlot(g: WG, pdst: Int, valSlot: Int) -> Unit:
+    wrLGet(g, pdst)
+    wrWrap(g)
+    wrLGet(g, valSlot)
+    wrWrap(g)
+    wrStore8(g, 0)
+    wrLGet(g, pdst)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+
+dfn wrFloatToStrSlot(g: WG, valSlot: Int) -> Unit:
+    var val = wgTmp(g)
+    var neg = wgTmp(g)
+    var exp = wgTmp(g)
+    var mant = wgTmp(g)
+    var absb = wgTmp(g)
+    var ip = wgTmp(g)
+    var frac = wgTmp(g)
+    var ips = wgTmp(g)
+    var lenInt = wgTmp(g)
+    var rem = wgTmp(g)
+    var divisor = wgTmp(g)
+    var didx = wgTmp(g)
+    var dig = wgTmp(g)
+    var fcnt = wgTmp(g)
+    var outlen = wgTmp(g)
+    var tail = wgTmp(g)
+    var outp = wgTmp(g)
+    var pdst = wgTmp(g)
+    var fsrc = wgTmp(g)
+    var res = wgTmp(g)
+    var e10 = wgTmp(g)
+    var suflen = wgTmp(g)
+    var ea = wgTmp(g)
+    var pNan = wrStrLit(g, "nan")
+    var pInf = wrStrLit(g, "inf")
+    var pNInf = wrStrLit(g, "-inf")
+    var pZero = wrStrLit(g, "0.0")
+    var pNZero = wrStrLit(g, "-0.0")
+    wrLGet(g, valSlot)
+    wrLSet(g, val)
+    wrLGet(g, val)
+    wrI64(g, 0)
+    push(g.code, 83)
+    wrExtend(g)
+    wrLSet(g, neg)
+    wrLGet(g, val)
+    wrI64(g, 52)
+    push(g.code, 135)
+    wrI64(g, 2047)
+    push(g.code, 131)
+    wrLSet(g, exp)
+    wrI64(g, 0)
+    wrLSet(g, res)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    // exp == 2047: nan / inf / -inf
+    wrLGet(g, exp)
+    wrI64(g, 2047)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, val)
+    wrI64(g, 4503599627370495)
+    push(g.code, 131)
+    wrLSet(g, mant)
+    wrLGet(g, mant)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, pNan)
+    wrLSet(g, res)
+    push(g.code, 5)
+    wrLGet(g, neg)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, pNInf)
+    wrLSet(g, res)
+    push(g.code, 5)
+    wrI64(g, pInf)
+    wrLSet(g, res)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 12)
+    uleb(g.ctl - b - 1, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // zero: +0.0 / -0.0
+    wrLGet(g, val)
+    wrI64(g, 9223372036854775807)
+    push(g.code, 131)
+    wrLSet(g, absb)
+    wrLGet(g, absb)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, neg)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, pNZero)
+    wrLSet(g, res)
+    push(g.code, 5)
+    wrI64(g, pZero)
+    wrLSet(g, res)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 12)
+    uleb(g.ctl - b - 1, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // Middle range keeps the historical output. |v| >= 2^63 (exp field
+    // > 1085) and nonzero |v| < 5e-7 normalise to a mantissa in [1, 10)
+    // by 1e16-chunk scaling and gain an exponent suffix below, matching
+    // the x64/ARM64 formatters; e10 stays 0 in the middle range.
+    wrI64(g, 0)
+    wrLSet(g, e10)
+    wrI64(g, 0)
+    wrLSet(g, suflen)
+    wrLGet(g, exp)
+    wrI64(g, 1085)
+    push(g.code, 85)
+    wrLGet(g, absb)
+    push(g.code, 191)
+    wrI64(g, 4512825593480736141)
+    push(g.code, 191)
+    push(g.code, 99)
+    push(g.code, 114)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrFNormLoop(g, absb, e10, 4846369599423283200, 99, 4846369599423283200, 163, 16)
+    wrFNormLoop(g, absb, e10, 4621819117588971520, 99, 4621819117588971520, 163, 1)
+    wrFNormLoop(g, absb, e10, 4382569440205035030, 102, 4846369599423283200, 162, 0 - 16)
+    wrFNormLoop(g, absb, e10, 4607182418800017408, 102, 4621819117588971520, 162, 0 - 1)
+    // A mantissa that would round up to 10.000000 renormalises instead.
+    wrLGet(g, absb)
+    push(g.code, 191)
+    wrI64(g, 4621819117307496543)
+    push(g.code, 191)
+    push(g.code, 102)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, absb)
+    push(g.code, 191)
+    wrI64(g, 4621819117588971520)
+    push(g.code, 191)
+    push(g.code, 163)
+    push(g.code, 189)
+    wrLSet(g, absb)
+    wrLGet(g, e10)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, e10)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // int part
+    wrLGet(g, absb)
+    push(g.code, 191)
+    push(g.code, 176)
+    wrLSet(g, ip)
+    // frac = trunc((abs - float(ip)) * 1e6 + 0.5)
+    wrLGet(g, absb)
+    push(g.code, 191)
+    wrLGet(g, ip)
+    push(g.code, 185)
+    push(g.code, 161)
+    wrI64(g, decToBits("1000000.0"))
+    push(g.code, 191)
+    push(g.code, 162)
+    wrI64(g, decToBits("0.5"))
+    push(g.code, 191)
+    push(g.code, 160)
+    push(g.code, 176)
+    wrLSet(g, frac)
+    wrLGet(g, frac)
+    wrI64(g, 1000000)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ip)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ip)
+    wrLGet(g, frac)
+    wrI64(g, 1000000)
+    push(g.code, 125)
+    wrLSet(g, frac)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrIntValToStr(g, ip)
+    wrLSet(g, ips)
+    wrLoadLen64(g, ips)
+    wrLSet(g, lenInt)
+    // six fraction digits into scratch 760..765
+    wrI64(g, 0)
+    wrLSet(g, didx)
+    wrI64(g, 100000)
+    wrLSet(g, divisor)
+    wrLGet(g, frac)
+    wrLSet(g, rem)
+    var fb = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, didx)
+    wrI64(g, 6)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - fb - 1, g.code)
+    wrLGet(g, rem)
+    wrLGet(g, divisor)
+    push(g.code, 127)
+    wrLSet(g, dig)
+    wrI64(g, 760)
+    wrLGet(g, didx)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, dig)
+    wrI64(g, 48)
+    push(g.code, 124)
+    wrWrap(g)
+    wrStore8(g, 0)
+    wrLGet(g, rem)
+    wrLGet(g, divisor)
+    push(g.code, 129)
+    wrLSet(g, rem)
+    wrLGet(g, divisor)
+    wrI64(g, 10)
+    push(g.code, 127)
+    wrLSet(g, divisor)
+    wrLGet(g, didx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, didx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // trim trailing zeros, keep at least one digit
+    wrI64(g, 6)
+    wrLSet(g, fcnt)
+    fb = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, fcnt)
+    wrI64(g, 1)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - fb - 1, g.code)
+    wrI64(g, 760)
+    wrLGet(g, fcnt)
+    push(g.code, 124)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrI64(g, 48)
+    push(g.code, 81)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - fb - 1, g.code)
+    wrLGet(g, fcnt)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrLSet(g, fcnt)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // exponent suffix length: "e+XX" is 4, "e+XXX" is 5, none is 0
+    wrLGet(g, e10)
+    wrLSet(g, ea)
+    wrLGet(g, ea)
+    wrI64(g, 0)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLGet(g, ea)
+    push(g.code, 125)
+    wrLSet(g, ea)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, e10)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 4)
+    wrLSet(g, suflen)
+    wrLGet(g, ea)
+    wrI64(g, 100)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 5)
+    wrLSet(g, suflen)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // assemble output
+    wrLGet(g, neg)
+    wrLGet(g, lenInt)
+    push(g.code, 124)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLGet(g, fcnt)
+    push(g.code, 124)
+    wrLGet(g, suflen)
+    push(g.code, 124)
+    wrLSet(g, outlen)
+    wrLGet(g, outlen)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, tail)
+    wrAlloc(g, tail, outp)
+    wrLGet(g, outp)
+    wrWrap(g)
+    wrLGet(g, outlen)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, outp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrLGet(g, neg)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, pdst)
+    wrWrap(g)
+    wrI32(g, 45)
+    wrStore8(g, 0)
+    wrLGet(g, pdst)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrCopy(g, pdst, 0, ips, 4, lenInt)
+    wrLGet(g, pdst)
+    wrLGet(g, lenInt)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrLGet(g, pdst)
+    wrWrap(g)
+    wrI32(g, 46)
+    wrStore8(g, 0)
+    wrLGet(g, pdst)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrI64(g, 760)
+    wrLSet(g, fsrc)
+    wrCopy(g, pdst, 0, fsrc, 0, fcnt)
+    wrLGet(g, pdst)
+    wrLGet(g, fcnt)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrLGet(g, e10)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPutByte(g, pdst, 101)
+    wrLGet(g, e10)
+    wrI64(g, 0)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPutByte(g, pdst, 45)
+    push(g.code, 5)
+    wrPutByte(g, pdst, 43)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ea)
+    wrI64(g, 100)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ea)
+    wrI64(g, 100)
+    push(g.code, 127)
+    wrI64(g, 48)
+    push(g.code, 124)
+    wrLSet(g, dig)
+    wrPutByteSlot(g, pdst, dig)
+    wrLGet(g, ea)
+    wrI64(g, 100)
+    push(g.code, 129)
+    wrLSet(g, ea)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ea)
+    wrI64(g, 10)
+    push(g.code, 127)
+    wrI64(g, 48)
+    push(g.code, 124)
+    wrLSet(g, dig)
+    wrPutByteSlot(g, pdst, dig)
+    wrLGet(g, ea)
+    wrI64(g, 10)
+    push(g.code, 129)
+    wrI64(g, 48)
+    push(g.code, 124)
+    wrLSet(g, dig)
+    wrPutByteSlot(g, pdst, dig)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, outp)
+    wrLSet(g, res)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, res)
+// wrStrToFloat parses a decimal prefix (optional sign and '.' fraction, no
+// exponent, like native float(Str)) into f64 bits stored in an i64.
+dfn wrStrToFloat(g: WG, e: Int) -> Unit:
+    var p = wgTmp(g)
+    var ln = wgTmp(g)
+    var ix = wgTmp(g)
+    var neg = wgTmp(g)
+    var ch = wgTmp(g)
+    var ip = wgTmp(g)
+    var fp = wgTmp(g)
+    var fc = wgTmp(g)
+    var pw = wgTmp(g)
+    var acc = wgTmp(g)
+    wgExpr(g, e)
+    wrLSet(g, p)
+    wrLoadLen64(g, p)
+    wrLSet(g, ln)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    wrI64(g, 0)
+    wrLSet(g, neg)
+    wrI64(g, 0)
+    wrLSet(g, ip)
+    wrI64(g, 0)
+    wrLSet(g, fp)
+    wrI64(g, 0)
+    wrLSet(g, fc)
+    // skip whitespace
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 32)
+    push(g.code, 81)
+    wrLGet(g, ch)
+    wrI64(g, 9)
+    push(g.code, 81)
+    push(g.code, 114)
+    wrLGet(g, ch)
+    wrI64(g, 13)
+    push(g.code, 81)
+    push(g.code, 114)
+    wrLGet(g, ch)
+    wrI64(g, 10)
+    push(g.code, 81)
+    push(g.code, 114)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // sign
+    b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 83)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(0, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 45)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 1)
+    wrLSet(g, neg)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ch)
+    wrI64(g, 43)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // integer digits -> ip
+    b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 83)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 48)
+    push(g.code, 83)
+    wrLGet(g, ch)
+    wrI64(g, 57)
+    push(g.code, 85)
+    push(g.code, 114)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, ip)
+    wrI64(g, 10)
+    push(g.code, 126)
+    wrLGet(g, ch)
+    wrI64(g, 48)
+    push(g.code, 125)
+    push(g.code, 124)
+    wrLSet(g, ip)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // optional '.' followed by fraction digits -> fp / 10^fc
+    b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 83)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(0, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 46)
+    push(g.code, 81)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(0, g.code)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    var fb = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 83)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - fb - 1, g.code)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, ch)
+    wrLGet(g, ch)
+    wrI64(g, 48)
+    push(g.code, 83)
+    wrLGet(g, ch)
+    wrI64(g, 57)
+    push(g.code, 85)
+    push(g.code, 114)
+    push(g.code, 13)
+    uleb(g.ctl - fb - 1, g.code)
+    wrLGet(g, fp)
+    wrI64(g, 10)
+    push(g.code, 126)
+    wrLGet(g, ch)
+    wrI64(g, 48)
+    push(g.code, 125)
+    push(g.code, 124)
+    wrLSet(g, fp)
+    wrLGet(g, fc)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, fc)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // pow = 10^fc
+    wrI64(g, 1)
+    wrLSet(g, pw)
+    b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, fc)
+    wrI64(g, 0)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, pw)
+    wrI64(g, 10)
+    push(g.code, 126)
+    wrLSet(g, pw)
+    wrLGet(g, fc)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrLSet(g, fc)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // acc = float(ip) + float(fp) / float(pw)
+    wrLGet(g, ip)
+    push(g.code, 185)
+    wrLGet(g, fp)
+    push(g.code, 185)
+    wrLGet(g, pw)
+    push(g.code, 185)
+    push(g.code, 163)
+    push(g.code, 160)
+    push(g.code, 189)
+    wrLSet(g, acc)
+    wrLGet(g, neg)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, acc)
+    push(g.code, 191)
+    push(g.code, 154)
+    push(g.code, 189)
+    wrLSet(g, acc)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, acc)

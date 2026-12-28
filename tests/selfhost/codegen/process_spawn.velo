@@ -1,0 +1,14 @@
+// The process primitives: a pipe pair, a child wired to its write end, and
+// the child's exit code. The command line is chosen per platform so the
+// fixture is the same program everywhere.
+var cmd = "cmd /c exit 7"
+if @platform() != "windows":
+    cmd = "/bin/sh -c \"exit 7\""
+var p = @pipe()
+println(p[0] > 2)
+println(p[1] > 2)
+var h = @spawn(cmd, 0, p[1])
+println(h > 0)
+println(@wait(h))
+@close(p[0])
+@close(p[1])

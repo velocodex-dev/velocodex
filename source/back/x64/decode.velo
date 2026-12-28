@@ -1,0 +1,820 @@
+// Velocodex self-host: a decoder for the x86-64 instruction subset emitted by
+// the backend. It is deliberately a probe, not an assembler: every byte must
+// decode to an instruction the emitter can produce, and anything outside that
+// subset fails instead of being guessed. Branch targets are resolved against
+// the image address by the listing layer.
+//
+// The encoding table lives in the instruction helpers (back/x64/isa.velo). This
+// module mirrors only those forms, which keeps the decoder small enough to
+// audit while still covering the whole generated image.
+
+import "../../core/str.velo"
+
+// These are functions rather than string constants because the selfhost
+// codegen currently folds only integer consts; the seed can lower string
+// consts, so keeping them as functions preserves the bootstrap fixpoint.
+dfn reg8() -> Str:
+    return "al cl dl bl spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b"
+
+dfn reg16() -> Str:
+    return "ax cx dx bx sp bp si di r8w r9w r10w r11w r12w r13w r14w r15w"
+
+dfn reg32() -> Str:
+    return "eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d"
+
+dfn reg64() -> Str:
+    return "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
+
+dfn jccNames() -> Str:
+    return "JO JNO JB JAE JE JNE JBE JA JS JNS JP JNP JL JGE JLE JG"
+
+dfn setccNames() -> Str:
+    return "SETO SETNO SETB SETAE SETE SETNE SETBE SETA SETS SETNS SETP SETNP SETL SETGE SETLE SETG"
+
+dfn arithNames() -> Str:
+    return "ADD OR ADC SBB AND SUB XOR CMP"
+
+struct Dec:
+    code: [Int]
+    pos: Int
+    size: Int
+    rexw: Int
+    rexr: Int
+    rexb: Int
+    rexx: Int
+    p66: Int
+    pf2: Int
+    pf3: Int
+    op: Int
+    op2: Int
+    has2: Int
+    modrm: Int
+    hasModRM: Int
+    digit: Int
+    rmIsReg: Int
+    rmReg: Int
+    regField: Int
+    disp: Int
+    ripRel: Int
+    sibIndex: Int
+    sibScale: Int
+    hasIndex: Int
+    lock: Int
+    hasSib: Int
+    sibBase: Int
+
+struct Ins:
+    len: Int
+    mn: Str
+    nops: Int
+    text: Str
+    isrel: Int
+    rel: Int
+
+dfn newDec(code: [Int]) -> Dec:
+    return Dec(code, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+dfn nopIns() -> Ins:
+    return Ins(0, "", 0, "", 0, 0)
+
+dfn mkIns(mn: Str, nops: Int, text: Str) -> Ins:
+    return Ins(0, mn, nops, text, 0, 0)
+
+dfn relIns(mn: Str, rel: Int) -> Ins:
+    return Ins(0, mn, 1, mn + " " + str(rel), 1, rel)
+
+// nthWord returns the n-th whitespace-separated word of s (zero based).
+dfn nthWord(s: Str, n: Int) -> Str:
+    var start = 0
+    var cur = 0
+    var i = 0
+    while i <= len(s):
+        var stop = 0
+        if i == len(s):
+            stop = 1
+        if i < len(s):
+            if s[i] == 32:
+                stop = 1
+        if stop == 1:
+            if cur == n:
+                return slice(s, start, i)
+            cur = cur + 1
+            start = i + 1
+        i = i + 1
+    return ""
+
+dfn hx(c: Int) -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 65 and c <= 70:
+        return c - 55
+    return c - 87
+
+dfn byteAt(d: Dec, at: Int) -> Int:
+    return d.code[at] & 255
+
+dfn needs(d: Dec, n: Int) -> Bool:
+    if d.pos + n <= len(d.code):
+        return true
+    return false
+
+dfn u8(d: Dec) -> Int:
+    var v = byteAt(d, d.pos)
+    d.pos = d.pos + 1
+    return v
+
+dfn s8(d: Dec) -> Int:
+    var v = u8(d)
+    if v >= 128:
+        return v - 256
+    return v
+
+dfn u32(d: Dec) -> Int:
+    var a = byteAt(d, d.pos)
+    var b = byteAt(d, d.pos + 1)
+    var c = byteAt(d, d.pos + 2)
+    var e = byteAt(d, d.pos + 3)
+    d.pos = d.pos + 4
+    return a + b * 256 + c * 65536 + e * 16777216
+
+dfn s32(v: Int) -> Int:
+    if v >= 2147483648:
+        return v - 4294967296
+    return v
+
+dfn hexLow(v: Int) -> Str:
+    if v < 0:
+        return hexUnsigned(v + 4294967296)
+    return hexUnsigned(v)
+
+dfn hexUnsigned(v: Int) -> Str:
+    if v == 0:
+        return "0"
+    var h = "0123456789abcdef"
+    var out = ""
+    while v > 0:
+        var x = v % 16
+        out = slice(h, x, x + 1) + out
+        v = v / 16
+    return out
+
+dfn hexU64(lo: Int, hi: Int) -> Str:
+    if hi == 0:
+        return "0x" + hexLow(lo)
+    var l = hexLow(lo)
+    while len(l) < 8:
+        l = "0" + l
+    return "0x" + hexLow(hi) + l
+
+dfn regAt(s: Str, r: Int) -> Str:
+    return nthWord(s, r)
+
+dfn regName(d: Dec, r: Int) -> Str:
+    var x = r % 16
+    if d.size == 1:
+        return regAt(reg8(), x)
+    if d.size == 2:
+        return regAt(reg16(), x)
+    if d.size == 4:
+        return regAt(reg32(), x)
+    return regAt(reg64(), x)
+
+dfn sizeWord(d: Dec) -> Str:
+    if d.size == 1:
+        return "BYTE "
+    if d.size == 2:
+        return "WORD "
+    if d.size == 4:
+        return "DWORD "
+    return "QWORD "
+
+dfn readModRM(d: Dec) -> Int:
+    if needs(d, 1) == false:
+        return 0
+    d.modrm = u8(d)
+    d.hasModRM = 1
+    d.digit = (d.modrm / 8) % 8
+    d.regField = d.digit + d.rexr * 8
+    var mod = d.modrm / 64
+    var r = d.modrm % 8
+    var base = r + d.rexb * 8
+    if mod == 3:
+        d.rmIsReg = 1
+        d.rmReg = base
+        return 1
+    d.rmIsReg = 0
+    if r == 4:
+        if needs(d, 1) == false:
+            return 0
+        var sib = u8(d)
+        d.hasSib = 1
+        d.sibScale = sib / 64
+        var idx = (sib / 8) % 8 + d.rexx * 8
+        d.sibIndex = idx
+        if idx == 4 and d.rexx == 0:
+            d.hasIndex = 0
+        else:
+            d.hasIndex = 1
+        var sibBaseRaw = sib % 8
+        base = sibBaseRaw + d.rexb * 8
+        d.sibBase = base
+        // SIB base 101 (raw 5) with mod=00 means no base register plus a
+        // disp32, not RIP-relative. REX.B does not change this escape.
+        if mod == 0 and sibBaseRaw == 5:
+            if needs(d, 4) == false:
+                return 0
+            d.disp = s32(u32(d))
+            d.ripRel = 2
+    // mod=00 with raw rm=5 is RIP+disp32; REX.B does not extend it.
+    if mod == 0 and d.hasSib == 0 and r == 5:
+        if needs(d, 4) == false:
+            return 0
+        d.disp = s32(u32(d))
+        d.ripRel = 1
+    if mod == 1:
+        if needs(d, 1) == false:
+            return 0
+        d.disp = s8(d)
+    if mod == 2:
+        if needs(d, 4) == false:
+            return 0
+        d.disp = s32(u32(d))
+    return 1
+
+dfn rmText(d: Dec) -> Str:
+    if d.rmIsReg == 1:
+        var save = d.size
+        // Byte forms (size 1) keep their 8-bit register names; only the
+        // default operand size is promoted by REX.W.
+        if d.size != 1:
+            if d.rexw == 1:
+                d.size = 8
+            else:
+                d.size = 4
+        var n = regName(d, d.rmReg)
+        d.size = save
+        return n
+    if d.ripRel == 1:
+        var n = "[rip]"
+        if d.disp > 0:
+            n = "[rip+" + str(d.disp) + "]"
+        if d.disp < 0:
+            n = "[rip-" + str(0 - d.disp) + "]"
+        return sizeWord(d) + "PTR " + n
+    var base = d.modrm % 8 + d.rexb * 8
+    // With a SIB byte the base register lives in the SIB, not in ModRM.rm
+    // (rm = 4 only announces the SIB); reading ModRM here printed every
+    // [rdx+rcx*8] operand as [rsp+rcx*8]. A mod=00 SIB base=101 has no base.
+    if d.hasSib == 1:
+        base = d.sibBase
+    var inner = ""
+    if d.ripRel != 2:
+        inner = regAt(reg64(), base)
+    if d.hasIndex == 1:
+        var ix = regAt(reg64(), d.sibIndex)
+        if d.sibScale > 0:
+            var scale = 1
+            if d.sibScale == 1:
+                scale = 2
+            if d.sibScale == 2:
+                scale = 4
+            if d.sibScale == 3:
+                scale = 8
+            ix = ix + "*" + str(scale)
+        if len(inner) == 0:
+            inner = ix
+        else:
+            inner = inner + "+" + ix
+    if len(inner) == 0:
+        return sizeWord(d) + "PTR [" + str(d.disp) + "]"
+    if d.disp > 0:
+        return sizeWord(d) + "PTR [" + inner + "+" + str(d.disp) + "]"
+    if d.disp < 0:
+        return sizeWord(d) + "PTR [" + inner + "-" + str(0 - d.disp) + "]"
+    return sizeWord(d) + "PTR [" + inner + "]"
+
+dfn regText(d: Dec) -> Str:
+    return regName(d, d.regField)
+
+// xmmRm names an SSE operand: xmm register when the rm field is a register,
+// otherwise the ordinary memory operand text.
+dfn xmmRm(d: Dec) -> Str:
+    if d.rmIsReg == 1:
+        return "xmm" + str(d.rmReg)
+    return rmText(d)
+
+dfn shiftName(dg: Int) -> Str:
+    if dg == 4:
+        return "SHL"
+    if dg == 5:
+        return "SHR"
+    if dg == 7:
+        return "SAR"
+    return ""
+
+dfn decImm8(v: Int) -> Str:
+    return str(v)
+
+dfn decImm32(v: Int) -> Str:
+    return str(v)
+
+dfn arithName(dg: Int) -> Str:
+    return nthWord(arithNames(), dg)
+
+dfn sizeFromRex(d: Dec) -> Unit:
+    if d.rexw == 1:
+        d.size = 8
+    else:
+        d.size = 4
+
+dfn decBody(d: Dec) -> Ins:
+    if d.has2 == 1:
+        return decBody0F(d)
+    var op = d.op
+    if op >= 80 and op <= 87:
+        d.size = 8
+        return mkIns("PUSH", 1, "PUSH " + regName(d, op - 80 + d.rexb * 8))
+    if op >= 88 and op <= 95:
+        d.size = 8
+        return mkIns("POP", 1, "POP " + regName(d, op - 88 + d.rexb * 8))
+    if op == 144:
+        // F3 90 is PAUSE (the arena spinlock); a bare 90 is NOP.
+        if d.pf3 == 1:
+            return mkIns("PAUSE", 0, "PAUSE")
+        return mkIns("NOP", 0, "NOP")
+    if op >= 145 and op <= 151:
+        d.size = 8
+        return mkIns("XCHG", 2, "XCHG rax, " + regName(d, op - 144 + d.rexb * 8))
+    if op == 195:
+        return mkIns("RET", 0, "RET")
+    if op == 252 or op == 253:
+        // Direction-flag instructions: the string runtime clears DF before
+        // rep movsb and the ABI keeps it clear afterwards.
+        if op == 252:
+            return mkIns("CLD", 0, "CLD")
+        return mkIns("STD", 0, "STD")
+    if op == 201:
+        return mkIns("LEAVE", 0, "LEAVE")
+    if op == 204:
+        return mkIns("INT3", 0, "INT3")
+    if op == 153:
+        if d.rexw == 1:
+            return mkIns("CQO", 0, "CQO")
+        return mkIns("CDQ", 0, "CDQ")
+    if op == 152:
+        if d.rexw == 1:
+            return mkIns("CDQE", 0, "CDQE")
+        return mkIns("CWDE", 0, "CWDE")
+    if op >= 184 and op <= 191:
+        sizeFromRex(d)
+        var r = op - 184 + d.rexb * 8
+        if d.rexw == 1:
+            if needs(d, 8) == false:
+                return nopIns()
+            var lo = u32(d)
+            var hi = u32(d)
+            return mkIns("MOV", 2, "MOV " + regName(d, r) + ", " + hexU64(lo, hi))
+        if needs(d, 4) == false:
+            return nopIns()
+        return mkIns("MOV", 2, "MOV " + regName(d, r) + ", 0x" + hexLow(u32(d)))
+    if op == 232 or op == 233:
+        if needs(d, 4) == false:
+            return nopIns()
+        var rel = s32(u32(d))
+        if op == 232:
+            return relIns("CALL", rel)
+        return relIns("JMP", rel)
+    if op == 235:
+        if needs(d, 1) == false:
+            return nopIns()
+        return relIns("JMP", s8(d))
+    if op >= 112 and op <= 127:
+        if needs(d, 1) == false:
+            return nopIns()
+        return relIns(nthWord(jccNames(), op - 112), s8(d))
+    if op == 4 or op == 12 or op == 20 or op == 28 or op == 36 or op == 44 or op == 52 or op == 60:
+        if needs(d, 1) == false:
+            return nopIns()
+        var dg = (op - 4) / 8
+        d.size = 1
+        return mkIns(arithName(dg), 2, arithName(dg) + " al, 0x" + hexLow(u8(d)))
+    if op == 5 or op == 13 or op == 21 or op == 29 or op == 37 or op == 45 or op == 53 or op == 61:
+        if needs(d, 4) == false:
+            return nopIns()
+        var dg = (op - 5) / 8
+        sizeFromRex(d)
+        return mkIns(arithName(dg), 2, arithName(dg) + " rax, " + decImm32(s32(u32(d))))
+    if op == 128 or op == 129 or op == 131:
+        if op == 128:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        var n = arithName(d.digit)
+        var rm = rmText(d)
+        if op == 129:
+            if needs(d, 4) == false:
+                return nopIns()
+            return mkIns(n, 2, n + " " + rm + ", " + decImm32(s32(u32(d))))
+        if needs(d, 1) == false:
+            return nopIns()
+        return mkIns(n, 2, n + " " + rm + ", " + decImm8(s8(d)))
+    if op == 132 or op == 133:
+        if op == 132:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        return mkIns("TEST", 2, "TEST " + rmText(d) + ", " + regText(d))
+    if op == 134 or op == 135:
+        d.size = 1
+        if op == 135:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        return mkIns("XCHG", 2, "XCHG " + rmText(d) + ", " + regText(d))
+    if op == 136 or op == 137:
+        if op == 136:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        return mkIns("MOV", 2, "MOV " + rmText(d) + ", " + regText(d))
+    if op == 138 or op == 139:
+        if op == 138:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        return mkIns("MOV", 2, "MOV " + regText(d) + ", " + rmText(d))
+    if op == 141:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        return mkIns("LEA", 2, "LEA " + regText(d) + ", " + rmText(d))
+    if op == 143:
+        d.size = 8
+        if readModRM(d) == 0:
+            return nopIns()
+        if d.digit != 0:
+            return nopIns()
+        return mkIns("POP", 1, "POP " + rmText(d))
+    if op == 198 or op == 199:
+        if op == 198:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        if d.digit != 0:
+            return nopIns()
+        if op == 198:
+            if needs(d, 1) == false:
+                return nopIns()
+            return mkIns("MOV", 2, "MOV " + rmText(d) + ", 0x" + hexLow(u8(d)))
+        if needs(d, 4) == false:
+            return nopIns()
+        return mkIns("MOV", 2, "MOV " + rmText(d) + ", 0x" + hexLow(u32(d)))
+    if op == 192 or op == 193:
+        if op == 192:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        var n = shiftName(d.digit)
+        if len(n) == 0:
+            return nopIns()
+        if needs(d, 1) == false:
+            return nopIns()
+        return mkIns(n, 2, n + " " + rmText(d) + ", " + str(u8(d)))
+    if op == 208 or op == 209 or op == 210 or op == 211:
+        if op == 208 or op == 210:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        var n = shiftName(d.digit)
+        if len(n) == 0:
+            return nopIns()
+        var cnt = "1"
+        if op == 210 or op == 211:
+            cnt = "cl"
+        return mkIns(n, 2, n + " " + rmText(d) + ", " + cnt)
+    if op == 41 or op == 43:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        if op == 41:
+            return mkIns("SUB", 2, "SUB " + rmText(d) + ", " + regText(d))
+        return mkIns("SUB", 2, "SUB " + regText(d) + ", " + rmText(d))
+    if op == 1 or op == 3:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        if op == 1:
+            return mkIns("ADD", 2, "ADD " + rmText(d) + ", " + regText(d))
+        return mkIns("ADD", 2, "ADD " + regText(d) + ", " + rmText(d))
+    if op == 33 or op == 35:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        if op == 33:
+            return mkIns("AND", 2, "AND " + rmText(d) + ", " + regText(d))
+        return mkIns("AND", 2, "AND " + regText(d) + ", " + rmText(d))
+    if op == 9 or op == 11:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        if op == 9:
+            return mkIns("OR", 2, "OR " + rmText(d) + ", " + regText(d))
+        return mkIns("OR", 2, "OR " + regText(d) + ", " + rmText(d))
+    if op == 49 or op == 51:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        if op == 49:
+            return mkIns("XOR", 2, "XOR " + rmText(d) + ", " + regText(d))
+        return mkIns("XOR", 2, "XOR " + regText(d) + ", " + rmText(d))
+    if op == 57 or op == 59:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        if op == 57:
+            return mkIns("CMP", 2, "CMP " + rmText(d) + ", " + regText(d))
+        return mkIns("CMP", 2, "CMP " + regText(d) + ", " + rmText(d))
+    // Byte-compare forms (CMP r/m8, r8 and CMP r8, r/m8): the string runtime
+    // uses `cmp dl, [rcx+r10]` for its byte loop.
+    if op == 56 or op == 58:
+        d.size = 1
+        if readModRM(d) == 0:
+            return nopIns()
+        if op == 56:
+            return mkIns("CMP", 2, "CMP " + rmText(d) + ", " + regText(d))
+        return mkIns("CMP", 2, "CMP " + regText(d) + ", " + rmText(d))
+    if op == 105 or op == 107:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        var rm = rmText(d)
+        var rg = regText(d)
+        if op == 105:
+            if needs(d, 4) == false:
+                return nopIns()
+            return mkIns("IMUL", 3, "IMUL " + rg + ", " + rm + ", " + decImm32(s32(u32(d))))
+        if needs(d, 1) == false:
+            return nopIns()
+        return mkIns("IMUL", 3, "IMUL " + rg + ", " + rm + ", " + decImm8(s8(d)))
+    if op == 99:
+        if readModRM(d) == 0:
+            return nopIns()
+        d.size = 4
+        var rm = rmText(d)
+        d.size = 8
+        return mkIns("MOVSXD", 2, "MOVSXD " + regText(d) + ", " + rm)
+    if op == 247 or op == 246:
+        if op == 246:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        var rm = rmText(d)
+        if d.digit == 0 or d.digit == 1:
+            // F6 /0 is TEST r/m8, imm8; only F7 takes an imm32. Reading
+            // four bytes for F6 desyncs the walk by three (panic-location
+            // frame walk emits test bl, 7).
+            if op == 246:
+                if needs(d, 1) == false:
+                    return nopIns()
+                return mkIns("TEST", 2, "TEST " + rm + ", " + decImm8(s8(d)))
+            if needs(d, 4) == false:
+                return nopIns()
+            return mkIns("TEST", 2, "TEST " + rm + ", " + decImm32(s32(u32(d))))
+        if d.digit == 2:
+            return mkIns("NOT", 1, "NOT " + rm)
+        if d.digit == 3:
+            return mkIns("NEG", 1, "NEG " + rm)
+        if d.digit == 4:
+            return mkIns("MUL", 1, "MUL " + rm)
+        if d.digit == 5:
+            return mkIns("IMUL", 1, "IMUL " + rm)
+        if d.digit == 6:
+            return mkIns("DIV", 1, "DIV " + rm)
+        if d.digit == 7:
+            return mkIns("IDIV", 1, "IDIV " + rm)
+        return nopIns()
+    if op == 254 or op == 255:
+        if op == 254:
+            d.size = 1
+        else:
+            sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        var rm = rmText(d)
+        if d.digit == 0:
+            return mkIns("INC", 1, "INC " + rm)
+        if d.digit == 1:
+            return mkIns("DEC", 1, "DEC " + rm)
+        if d.digit == 2:
+            return mkIns("CALL", 1, "CALL " + rm)
+        if d.digit == 4:
+            return mkIns("JMP", 1, "JMP " + rm)
+        if d.digit == 6:
+            return mkIns("PUSH", 1, "PUSH " + rm)
+        return nopIns()
+    if d.pf3 == 1:
+        if op == 164:
+            return mkIns("REP", 0, "REP MOVSB")
+        if op == 165:
+            if d.rexw == 1:
+                return mkIns("REP", 0, "REP MOVSQ")
+            return mkIns("REP", 0, "REP MOVSD")
+        if op == 170:
+            return mkIns("REP", 0, "REP STOSB")
+        if op == 171:
+            if d.rexw == 1:
+                return mkIns("REP", 0, "REP STOSQ")
+            return mkIns("REP", 0, "REP STOSD")
+    return nopIns()
+
+dfn decBody0F(d: Dec) -> Ins:
+    var op2 = d.op2
+    if op2 == 5:
+        return mkIns("SYSCALL", 0, "SYSCALL")
+    if op2 == 49:
+        return mkIns("RDTSC", 0, "RDTSC")
+    if op2 == 174:
+        if readModRM(d) == 0:
+            return nopIns()
+        if d.modrm == 240:
+            return mkIns("MFENCE", 0, "MFENCE")
+        return nopIns()
+    if op2 == 177 or op2 == 193:
+        sizeFromRex(d)
+        if readModRM(d) == 0:
+            return nopIns()
+        var n1 = "CMPXCHG"
+        if op2 == 193:
+            n1 = "XADD"
+        var pre = ""
+        if d.lock != 0:
+            pre = "LOCK "
+        return mkIns(n1, 2, pre + n1 + " " + rmText(d) + ", " + regText(d))
+    if op2 == 16 or op2 == 17:
+        if readModRM(d) == 0:
+            return nopIns()
+        var nm2 = "MOVUPS"
+        if d.pf2 == 1:
+            nm2 = "MOVSD"
+        if d.p66 == 1:
+            nm2 = "MOVUPD"
+        if op2 == 16:
+            return mkIns(nm2, 2, nm2 + " xmm" + str(d.regField) + ", " + xmmRm(d))
+        return mkIns(nm2, 2, nm2 + " " + xmmRm(d) + ", xmm" + str(d.regField))
+    if op2 == 42 or op2 == 44:
+        if readModRM(d) == 0:
+            return nopIns()
+        if op2 == 42:
+            return mkIns("CVTSI2SD", 2, "CVTSI2SD xmm" + str(d.regField) + ", " + rmText(d))
+        return mkIns("CVTTSD2SI", 2, "CVTTSD2SI " + regText(d) + ", " + xmmRm(d))
+    if op2 == 46 or op2 == 47:
+        if readModRM(d) == 0:
+            return nopIns()
+        return mkIns("UCOMISD", 2, "UCOMISD xmm" + str(d.regField) + ", " + xmmRm(d))
+    if op2 == 81 or op2 == 84 or op2 == 85 or op2 == 86 or op2 == 87 or op2 == 88 or op2 == 89 or op2 == 92 or op2 == 94:
+        if readModRM(d) == 0:
+            return nopIns()
+        var nm4 = "ADDSD"
+        if op2 == 84:
+            nm4 = "ANDPD"
+        if op2 == 85:
+            nm4 = "ANDNPD"
+        if op2 == 86:
+            nm4 = "ORPD"
+        if op2 == 87:
+            nm4 = "XORPD"
+        if op2 == 89:
+            nm4 = "MULSD"
+        if op2 == 92:
+            nm4 = "SUBSD"
+        if op2 == 94:
+            nm4 = "DIVSD"
+        if op2 == 81:
+            nm4 = "SQRTSD"
+        return mkIns(nm4, 2, nm4 + " xmm" + str(d.regField) + ", " + xmmRm(d))
+    if op2 == 40 or op2 == 41:
+        if readModRM(d) == 0:
+            return nopIns()
+        var nm5 = "MOVAPS"
+        if d.p66 == 1:
+            nm5 = "MOVAPD"
+        if op2 == 40:
+            return mkIns(nm5, 2, nm5 + " xmm" + str(d.regField) + ", " + xmmRm(d))
+        return mkIns(nm5, 2, nm5 + " " + xmmRm(d) + ", xmm" + str(d.regField))
+    if op2 == 110 or op2 == 126:
+        if readModRM(d) == 0:
+            return nopIns()
+        if op2 == 110:
+            return mkIns("MOVQ", 2, "MOVQ xmm" + str(d.regField) + ", " + rmText(d))
+        if d.pf3 == 1:
+            return mkIns("MOVQ", 2, "MOVQ xmm" + str(d.regField) + ", " + xmmRm(d))
+        return mkIns("MOVQ", 2, "MOVQ " + rmText(d) + ", xmm" + str(d.regField))
+    if op2 >= 128 and op2 <= 143:
+        if d.p66 == 1 or d.pf2 == 1 or d.pf3 == 1:
+            return nopIns()
+        if needs(d, 4) == false:
+            return nopIns()
+        return relIns(nthWord(jccNames(), op2 - 128), s32(u32(d)))
+    if op2 >= 144 and op2 <= 159:
+        if d.p66 == 1 or d.pf2 == 1 or d.pf3 == 1:
+            return nopIns()
+        if readModRM(d) == 0:
+            return nopIns()
+        d.size = 1
+        if d.rmIsReg == 1:
+            if d.rmReg > 3:
+                return nopIns()
+        return mkIns(nthWord(setccNames(), op2 - 144), 1, nthWord(setccNames(), op2 - 144) + " " + rmText(d))
+    if op2 == 182 or op2 == 183 or op2 == 190 or op2 == 191 or op2 == 175:
+        if readModRM(d) == 0:
+            return nopIns()
+        var src = 4
+        if op2 == 182 or op2 == 190:
+            src = 1
+        if op2 == 183 or op2 == 191:
+            src = 2
+        if op2 == 175 and d.rexw == 1:
+            src = 8
+        d.size = src
+        var rm = rmText(d)
+        if d.rexw == 1:
+            d.size = 8
+        else:
+            d.size = 4
+        var n = "MOVZX"
+        if op2 == 190 or op2 == 191 or op2 == 175:
+            n = "MOVSX"
+        if op2 == 175:
+            n = "IMUL"
+        return mkIns(n, 2, n + " " + regText(d) + ", " + rm)
+    return nopIns()
+
+dfn decOne(code: [Int], base: Int) -> Ins:
+    var d = newDec(code)
+    d.pos = base
+    var start = base
+    while true:
+        if needs(d, 1) == false:
+            return nopIns()
+        var b = byteAt(d, d.pos)
+        if b == 102:
+            d.p66 = 1
+        else:
+            if b == 242:
+                d.pf2 = 1
+            else:
+                if b == 243:
+                    d.pf3 = 1
+                else:
+                    if b == 240:
+                        d.lock = 1
+                    else:
+                     if b >= 64 and b <= 79:
+                        if b / 8 % 2 == 1:
+                            d.rexw = 1
+                            d.size = 8
+                        if b / 4 % 2 == 1:
+                            d.rexr = 1
+                        if b / 2 % 2 == 1:
+                            d.rexx = 1
+                        if b % 2 == 1:
+                            d.rexb = 1
+                     else:
+                        return decOneBody(d, start)
+        d.pos = d.pos + 1
+    return nopIns()
+
+dfn decOneBody(d: Dec, start: Int) -> Ins:
+    if needs(d, 1) == false:
+        return nopIns()
+    d.op = u8(d)
+    if d.op == 15:
+        if needs(d, 1) == false:
+            return nopIns()
+        d.op2 = u8(d)
+        d.has2 = 1
+    var ins = decBody(d)
+    // decBody reports "outside the emitted subset" as nopIns: no mnemonic and
+    // no text. That must stay a hard decode failure -- overwriting its length
+    // with the consumed byte count would make the listing layer accept bytes
+    // it cannot describe instead of aborting the build.
+    if len(ins.mn) == 0 and len(ins.text) == 0:
+        return nopIns()
+    ins.len = d.pos - start
+    return ins

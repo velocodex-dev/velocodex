@@ -1,0 +1,3 @@
+if true:
+    let y = 1
+println(y)

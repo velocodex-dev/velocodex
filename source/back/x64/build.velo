@@ -1,0 +1,86 @@
+// Velocodex self-host: x64/PE backend build adapter.
+//
+// Owns the x64 codegen -> image -> sidecar -> report pipeline. main.velo sees
+// only the common BuildOut contract; a new target implements the same adapter
+// shape without touching the CLI or the frontend pipeline.
+
+import "../../core/diag.velo"
+import "../../front/host.velo"
+import "../../front/parse/cursor.velo"
+import "../../front/target.velo"
+import "../common/build.velo"
+import "../common/report.velo"
+import "../common/sidecar.velo"
+import "../elf/exe.velo"
+import "../pe/exe.velo"
+import "../pe/loader.velo"
+import "bytes.velo"
+import "cg/state.velo"
+import "unitmap.velo"
+import "cg/stmt.velo"
+import "report.velo"
+import "sidecar.velo"
+
+dfn cgBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t4: Int) -> Unit:
+    let le = layoutValidate()
+    if len(le) > 0:
+        eprintln("velocodex: internal layout error: " + le)
+        exit(1)
+    var g = newCg(p)
+    g.checkMem = bo.checkMem
+    g.trace = bo.trace
+    g.elf = targetSpec(bo.tgt).elf
+    g.gui = bo.gui
+    g.lirOn = bo.statsTime
+    if sidecarWanted(bo.map) == 0 and sidecarWanted(bo.src) == 0 and sidecarWanted(bo.bytes) == 0 and sidecarWanted(bo.asm) == 0 and bo.needExplain == 0 and bo.memRegion == 0 and bo.needCensus == 0 and bo.unitMap == 0 and len(bo.unitObjsDir) == 0:
+        g.srcOn = 0
+    if bo.trace != 0:
+        eprintln("velocodex: trace: codegen")
+    ucConfigure(bo.unitCacheDir, bo.modHashes, sidecarWanted(bo.src))
+    cgProgram(g)
+    if g.fail != 0:
+        die(g.diag)
+    var tmUnitWrite = 0
+    var nUnitWritten = 0
+    if len(bo.unitCacheDir) > 0:
+        var tuw0 = @time_ns()
+        nUnitWritten = cgWriteModuleUnits(g, bo.unitCacheDir, bo.modHashes, 2)
+        tmUnitWrite = @time_ns() - tuw0
+    if len(bo.unitObjsDir) > 0:
+        let nw = cgWriteCodeUnits(g, bo.unitObjsDir)
+        println("unitobjs: " + str(nw) + " written to " + bo.unitObjsDir)
+        bo.report = cgBuildReport(g, bo.needExplain)
+        return
+    if bo.unitMap != 0:
+        print(cgUnitReport(g))
+        bo.report = cgBuildReport(g, bo.needExplain)
+        return
+    if bo.runMem != 0:
+        let img = buildExeImage(g)
+        if g.fail != 0:
+            die(g.diag)
+        if len(img) > 0:
+            runExeImage(img)
+        var trm = @time_ns()
+        bo.report = cgBuildReport(g, bo.needExplain)
+        if bo.statsTime != 0:
+            timeReport(t0, t1, t2, t3, t4, trm, trm, trm)
+        return
+    var t5 = @time_ns()
+    if targetSpec(bo.tgt).elf != 0:
+        emitElf(g, bo.exe, bo.interp)
+        makeExec(bo.exe)
+    else:
+        emitExe(g, bo.exe)
+    var t6 = @time_ns()
+    var size = textFileSize(bcur(g.code))
+    var sc = cgSidecars(g, size, sidecarWanted(bo.map), sidecarWanted(bo.src), sidecarWanted(bo.bytes), sidecarWanted(bo.asm))
+    sidecarWrite(bo.map, bo.src, bo.bytes, bo.asm, sc)
+    var t7 = @time_ns()
+    if bo.statsTime != 0:
+        timeReport(t0, t1, t2, t3, t4, t5, t6, t7)
+        println("codegen-detail: decls=" + msText(g.tmDecls) + " dfe=" + msText(g.tmDfe) + " sum=" + msText(g.tmSum) + " rt=" + msText(g.tmRt) + " count=" + msText(g.tmCount) + " emit=" + msText(g.tmEmit) + " entry=" + msText(g.tmEntry) + " resolve=" + msText(g.tmResolve) + " proof=" + msText(g.tmProof) + " reuse=" + msText(ucTmReuse()) + " reused=" + str(ucReused()) + " unitwrite=" + msText(tmUnitWrite) + " written=" + str(nUnitWritten) + " other=" + msText(t5 - t4 - g.tmDecls - g.tmDfe - g.tmSum - g.tmRt - g.tmCount - g.tmEmit - g.tmEntry - g.tmResolve - ucTmReuse() - tmUnitWrite) + " (ms)")
+        println("literals: " + str(len(g.roText)) + " interned")
+        if ucReused() > 0:
+            println(ucReuseDetail())
+    bo.report = cgBuildReport(g, bo.needExplain)

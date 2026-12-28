@@ -1,0 +1,22 @@
+import "std:regex"
+
+dfn show(xs: [Int]) -> Str:
+    var out = "["
+    var i = 0
+    while i < len(xs):
+        if i > 0:
+            out = out + ","
+        out = out + str(xs[i])
+        i = i + 1
+    return out + "]"
+
+println(str(regex_match("^[a-z]+@[a-z]+\\.[a-z]{2,3}$", "budi@example.id")))
+println(str(regex_match("^[a-z]+@[a-z]+\\.[a-z]{2,3}$", "budi@example")))
+println(show(regex_find("[0-9]+", "abc 123 de45")))
+println(show(regex_find_all("[0-9]+", "abc 123 de45 6")))
+println(regex_replace("[0-9]+", "a1b22c333", "#"))
+println(str(regex_match("a+b*c?", "xxaaabyy")))
+println(str(regex_match("^(ab|cd)+$", "abcdab")))
+println(str(regex_match("^(ab|cd)+$", "abcx")))
+println(str(regex_match("\\d{3}-\\d{4}", "call 555-1234")))
+println(str(regex_match("^\\w+\\s\\w+$", "hello world")))

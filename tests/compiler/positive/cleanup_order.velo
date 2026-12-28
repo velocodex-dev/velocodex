@@ -1,0 +1,7 @@
+println("start")
+cleanup println("c1")
+cleanup println("c2")
+if true:
+    cleanup println("inner")
+    println("body")
+println("end")

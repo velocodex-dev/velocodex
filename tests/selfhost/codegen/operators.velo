@@ -1,0 +1,39 @@
+dfn mix(a: Int, b: Int, c: Int, d: Int) -> Int:
+    return a * 1000 + b * 100 + c * 10 + d
+
+dfn pick(a: Int, b: Int) -> Int:
+    if a > b:
+        return a
+    return b
+
+dfn voidish(n: Int) -> Unit:
+    println(n)
+
+dfn early(n: Int) -> Int:
+    if n > 10:
+        return 100
+    return n
+
+println(5 & 3)
+println(5 | 3)
+println(5 ^ 3)
+println(1 << 4)
+println(256 >> 2)
+println(0 - 7 / 2)
+println(0 - 7 % 2)
+println(mix(1, 2, 3, 4))
+println(mix(pick(1, 2), 2, 3, 4))
+println(early(5))
+println(early(50))
+voidish(77)
+if not false:
+    println(8)
+if 0 - 5 < 0:
+    println(9)
+if 5 >= 5:
+    println(10)
+if 5 <= 4:
+    println(11)
+else:
+    println(12)
+exit(3)

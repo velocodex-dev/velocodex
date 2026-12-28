@@ -1,0 +1,3 @@
+import "lib"
+dfn twice(x: Int) -> Int:
+    return add(x, x)

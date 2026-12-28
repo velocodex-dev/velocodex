@@ -1,0 +1,29 @@
+struct P:
+    x: Int
+    name: Str
+
+enum V:
+    Num(Int)
+    Text(Str)
+    Empty
+
+let a = [1, 2, 3]
+let b = [1, 2, 3]
+let c = [1, 2, 4]
+println(equal(a, b))
+println(equal(a, c))
+let s1 = "abc"
+let s2 = "ab" + "c"
+println(equal(s1, s2))
+println(same(s1, s1))
+let p1 = P(1, "a")
+let p2 = P(1, "a")
+println(equal(p1, p2))
+println(same(p1, p2))
+println(equal(V.Num(1), V.Num(1)))
+println(equal(V.Num(1), V.Num(2)))
+println(equal(V.Text("hi"), V.Text("hi")))
+println(equal(V.Num(1), V.Empty))
+let t1 = (1, "x")
+let t2 = (1, "x")
+println(equal(t1, t2))

@@ -1,0 +1,76 @@
+// Velocodex self-host: compilation target descriptors.
+//
+// One place knows every target id, its CLI names, object format and output
+// convention. main.velo and future backend adapters read this descriptor
+// instead of carrying parallel elf/arm/wasm flags.
+
+import "host.velo"
+
+const TGT_WINDOWS_X64 = 0
+const TGT_LINUX_X64 = 1
+const TGT_LINUX_ARM64 = 2
+const TGT_WASM32 = 3
+
+const TGT_ARCH_X64 = 0
+const TGT_ARCH_ARM64 = 1
+const TGT_ARCH_WASM = 2
+
+struct TargetSpec:
+    id: Int
+    name: Str
+    arch: Int
+    elf: Int
+    wasm: Int
+    exeExt: Str
+
+// targetParse maps a -t/--target spelling (including the historical hyphen
+// aliases) to a target id, or -1 when unknown.
+dfn targetUsagePipe() -> Str:
+    return "windows_x64|linux_x64|linux_arm64|wasm32"
+
+dfn targetUsageComma() -> Str:
+    return "windows_x64, linux_x64, linux_arm64, wasm32"
+
+dfn targetParse(s: Str) -> Int:
+    if s == "windows_x64" or s == "windows-x64":
+        return TGT_WINDOWS_X64
+    if s == "linux_x64" or s == "linux-x64":
+        return TGT_LINUX_X64
+    if s == "linux_arm64" or s == "linux-arm64":
+        return TGT_LINUX_ARM64
+    if s == "wasm32" or s == "wasm":
+        return TGT_WASM32
+    return 0 - 1
+
+dfn targetSpec(id: Int) -> TargetSpec:
+    if id == TGT_LINUX_X64:
+        return TargetSpec(TGT_LINUX_X64, "linux_x64", TGT_ARCH_X64, 1, 0, "")
+    if id == TGT_LINUX_ARM64:
+        return TargetSpec(TGT_LINUX_ARM64, "linux_arm64", TGT_ARCH_ARM64, 1, 0, "")
+    if id == TGT_WASM32:
+        return TargetSpec(TGT_WASM32, "wasm32", TGT_ARCH_WASM, 1, 1, "")
+    return TargetSpec(TGT_WINDOWS_X64, "windows_x64", TGT_ARCH_X64, 0, 0, ".exe")
+
+// targetHostDefault is the target selected when neither -t nor --elf is
+// given: Windows PE on Windows, ELF with the host architecture on Linux.
+dfn targetHostDefault() -> Int:
+    if @platform() == "wasm":
+        return TGT_WASM32
+    if hostElfDefault() == 0:
+        return TGT_WINDOWS_X64
+    if hostIsArm64() != 0:
+        return TGT_LINUX_ARM64
+    return TGT_LINUX_X64
+
+// targetOutName applies the target's executable naming convention: strip a
+// trailing .exe/.elf and append the target's extension (only windows_x64).
+dfn targetOutName(out: Str, id: Int) -> Str:
+    var name = out
+    if len(name) >= 4:
+        var tail = slice(name, len(name) - 4, len(name))
+        if tail == ".exe" or tail == ".elf":
+            name = slice(name, 0, len(name) - 4)
+    var spec = targetSpec(id)
+    if len(spec.exeExt) > 0:
+        return name + spec.exeExt
+    return name

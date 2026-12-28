@@ -1,0 +1,117 @@
+// Velocodex self-host: host detection and one-level directory syscalls.
+// These are OS facts, not compiler policy, so they live outside main.velo.
+
+// hostMachine reads the machine field of uname(2) (byte 260 of struct
+// utsname, 65 bytes): "x86_64" on Linux x86_64, "aarch64" on Linux
+// arm64, "" anywhere uname is unavailable. uname is nr 63 on x86_64 and
+// 160 in the aarch64 generic table, so try 63 first: where it is wrong
+// it fails (ENOSYS/a bad read fd) without writing, then 160 runs. The
+// Windows PE @syscall stub returns 0 but never writes, so the empty
+// first byte is checked explicitly. Deliberately no filesystem probe:
+// under an emulator the host filesystem lies about the guest OS.
+dfn hostMachine() -> Str:
+    if @platform() == "wasm":
+        return "wasm32"
+    var holder = str_from_bytes(make_array(400, 0))
+    [unlock-memory-partial]:
+        var ptr = @pbits(@str_ptr(holder))
+        var r = @syscall(63, ptr, 0, 0, 0, 0, 0)
+        if r != 0:
+            r = @syscall(160, ptr, 0, 0, 0, 0, 0)
+        if r != 0:
+            return ""
+        if @load_u8(@pfrombits(ptr + 260)) == 0:
+            return ""
+    return slice(holder, 260, 325)
+
+// makeExec marks a freshly written ELF image executable (mode 0755) so
+// the build can run without a separate chmod step. x86-64 has chmod as
+// nr 90 (path, mode); aarch64 has no chmod syscall and goes through
+// fchmodat nr 53 (AT_FDCWD, path, mode, 0) instead. A Windows PE build
+// only ever meets the @syscall stub, which returns 0 without touching
+// anything. The kernel reads a NUL-terminated path, and a Str is
+// length-prefixed without a terminator, so the path goes out with one
+// zero byte appended.
+dfn makeExec(path: Str) -> Unit:
+    if @platform() == "wasm":
+        return
+    var term = path + str_from_bytes(make_array(1, 0))
+    [unlock-memory-partial]:
+        var r = 0
+        if hostIsArm64() != 0:
+            r = @syscall(53, 0 - 100, @pbits(@str_ptr(term)), 493, 0, 0, 0)
+        else:
+            r = @syscall(90, @pbits(@str_ptr(term)), 493, 0, 0, 0, 0)
+        if r != 0:
+            eprintln("velocodex: warning: chmod +x failed for " + path + " (errno " + str(0 - r) + ")")
+
+// makeDir creates one directory level (mode 0777) through the mkdir
+// syscall: x86-64 nr 83 (path, mode), aarch64 mkdirat nr 34 (AT_FDCWD,
+// path, mode). The path goes out NUL-terminated like makeExec's. Returns
+// the raw syscall result (0 = created, negative errno otherwise). The
+// wasm backend translates these two numbers to WASI
+// path_create_directory, so makeDir is honest there too instead of the
+// old fake success. Windows PE builds never call this (cmdNew keeps the
+// cmd.exe mkdir there); the @syscall stub would be a no-op anyway.
+dfn makeDir(path: Str) -> Int:
+    var term = path + str_from_bytes(make_array(1, 0))
+    var r = 0 - 1
+    [unlock-memory-partial]:
+        if hostIsArm64() != 0:
+            r = @syscall(34, 0 - 100, @pbits(@str_ptr(term)), 511, 0, 0, 0)
+        else:
+            r = @syscall(83, @pbits(@str_ptr(term)), 511, 0, 0, 0, 0)
+    return r
+
+// hostElfDefault picks the default build target from the operating
+// system this compiler binary itself runs on: a Windows build defaults
+// to windows_x64, a Linux build to an ELF target.
+dfn hostElfDefault() -> Int:
+    if @platform() == "wasm":
+        return 1
+    if len(hostMachine()) == 0:
+        return 0
+    return 1
+
+// hostIsArm64 is true when this compiler runs on an aarch64 Linux host,
+// where the default target is linux_arm64 instead of linux_x64.
+dfn hostIsArm64() -> Int:
+    var m = hostMachine()
+    if len(m) >= 7 and slice(m, 0, 7) == "aarch64":
+        return 1
+    if len(m) >= 5 and slice(m, 0, 5) == "arm64":
+        return 1
+    return 0
+
+// hostStderrTty reports whether fd 2 is an interactive terminal, so the
+// build summary line can stay silent in CI and pipes. Linux: ioctl
+// TCGETS (nr 16 x86-64, 29 aarch64; request 0x5401) succeeds only on a
+// tty. Windows: GetConsoleMode on the stderr handle fails for pipes and
+// files. Wasm hosts render their own stats, so it reports 0 there.
+dfn hostStderrTty() -> Int:
+    if @platform() == "wasm":
+        return 0
+    if @platform() == "windows":
+        var tty = 0
+        [unlock-memory-partial]:
+            var lib = @dlopen("kernel32.dll")
+            if @pbits(lib) != 0:
+                var getStd = @dlsym(lib, "GetStdHandle")
+                var getMode = @dlsym(lib, "GetConsoleMode")
+                if @pbits(getStd) != 0 and @pbits(getMode) != 0:
+                    var holder = str_from_bytes(make_array(8, 0))
+                    var handle = @call_ptr(getStd, 0 - 12)
+                    if handle != 0 and handle != 0 - 1:
+                        if @call_ptr(getMode, handle, @pbits(@str_ptr(holder))) != 0:
+                            tty = 1
+        return tty
+    var holder = str_from_bytes(make_array(64, 0))
+    var r = 0 - 1
+    [unlock-memory-partial]:
+        if hostIsArm64() != 0:
+            r = @syscall(29, 2, 21505, @pbits(@str_ptr(holder)), 0, 0, 0)
+        else:
+            r = @syscall(16, 2, 21505, @pbits(@str_ptr(holder)), 0, 0, 0)
+    if r == 0:
+        return 1
+    return 0

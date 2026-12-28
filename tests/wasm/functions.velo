@@ -1,0 +1,47 @@
+dfn add(a: Int, b: Int) -> Int:
+    return a + b
+
+dfn fact(n: Int) -> Int:
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+dfn isEven(n: Int) -> Bool:
+    if n == 0:
+        return true
+    return isOdd(n - 1)
+
+dfn isOdd(n: Int) -> Bool:
+    if n == 0:
+        return false
+    return isEven(n - 1)
+
+dfn say(x: Int) -> Unit:
+    print("n=")
+    println(x)
+    return
+
+println(add(2, 3))
+println(fact(6))
+println(isEven(10))
+println(isOdd(10))
+say(4)
+var s = 0
+for i in 0..<5:
+    s = s + i
+println(s)
+for j in 1..3:
+    s = s + j
+println(s)
+var k = 0
+var t = 0
+while k < 10:
+    k = k + 1
+    if k == 2:
+        continue
+    if k == 5:
+        break
+    t = t + k
+println(t)
+println(not (1 == 2))
+println((7 & 3) | (1 << 2))

@@ -1,0 +1,110 @@
+// Velocodex self-host: one renderer for the deterministic sidecars.
+//
+// The x64 and ARM64 backends differ only in where their offsets and marks come
+// from; the record formats are the same, so the formatting lives here and each
+// backend builds the plain data below.
+
+import "../../core/diag.velo"
+import "../../core/hex.velo"
+import "../../core/str.velo"
+
+struct SideFn:
+    name: Str
+    off: Int
+    size: Int
+    line: Int
+
+struct SideSrc:
+    off: Int
+    line: Int
+    col: Int
+
+struct SidecarTexts:
+    map: Str
+    src: Str
+    bytes: Str
+    asm: Str
+
+dfn sidecarNew() -> SidecarTexts:
+    return SidecarTexts("", "", "", "")
+
+dfn sidecarWrite(mapPath: Str, srcPath: Str, bytesPath: Str, asmPath: Str, t: SidecarTexts) -> Unit:
+    if len(mapPath) > 0:
+        write_file(mapPath, t.map)
+    if len(srcPath) > 0:
+        write_file(srcPath, t.src)
+    if len(bytesPath) > 0:
+        write_file(bytesPath, t.bytes)
+    if len(asmPath) > 0:
+        write_file(asmPath, t.asm)
+
+dfn sideAppend(buf: [Int], s: Str) -> Unit:
+    var i = 0
+    while i < len(s):
+        push(buf, s[i])
+        i = i + 1
+
+dfn sideMap(textRva: Int, textSize: Int, fns: [SideFn], entry: Int) -> Str:
+    var buf: [Int] = make_array(0, 0)
+    sideAppend(buf, "velomap 1\n")
+    sideAppend(buf, "text rva 0x" + hexStr(textRva) + " size 0x" + hexStr(textSize) + "\n")
+    var i = 0
+    while i < len(fns):
+        var f = fns[i]
+        sideAppend(buf, "func " + f.name + " rva 0x" + hexStr(textRva + f.off) + " size 0x" + hexStr(f.size) + " line " + str(f.line) + "\n")
+        i = i + 1
+    sideAppend(buf, "entry rva 0x" + hexStr(textRva + entry) + "\n")
+    return str_from_bytes(buf)
+
+dfn sideSrc(textRva: Int, textSize: Int, marks: [SideSrc], diag: Diag) -> Str:
+    var buf: [Int] = make_array(0, 0)
+    sideAppend(buf, "velosrc 1\n")
+    sideAppend(buf, "text rva 0x" + hexStr(textRva) + " size 0x" + hexStr(textSize) + "\n")
+    if len(marks) == 0:
+        sideAppend(buf, "src 0x" + hexStr(textRva) + " -\n")
+        return str_from_bytes(buf)
+    var i = 0
+    while i < len(marks):
+        var m = marks[i]
+        var rva = textRva + m.off
+        if m.line == 0:
+            sideAppend(buf, "src 0x" + hexStr(rva) + " -\n")
+        else:
+            var fi = diagFileIdx(diag, m.line)
+            var col = m.col
+            if col <= 0:
+                col = 1
+            sideAppend(buf, "src 0x" + hexStr(rva) + " " + diag.paths[fi] + ":" + str(diagLineAt(diag, m.line)) + ":" + str(col) + "\n")
+        i = i + 1
+    return str_from_bytes(buf)
+
+dfn sideBytesRow(buf: [Int], code: [Int], at: Int, n: Int, imageBase: Int, textRva: Int) -> Unit:
+    sideAppend(buf, "  " + hexMin8(imageBase + textRva + at) + ":")
+    var j = 0
+    while j < 16 and j < n:
+        sideAppend(buf, " " + hexByte(code[at + j]))
+        j = j + 1
+    sideAppend(buf, "\n")
+
+dfn sideBytesDump(buf: [Int], code: [Int], at: Int, n: Int, imageBase: Int, textRva: Int) -> Unit:
+    var i = 0
+    while i < n:
+        var take = 16
+        if n - i < 16:
+            take = n - i
+        sideBytesRow(buf, code, at + i, take, imageBase, textRva)
+        i = i + 16
+
+dfn sideBytes(textRva: Int, imageBase: Int, textSize: Int, fns: [SideFn], entry: Int, entrySize: Int, code: [Int]) -> Str:
+    var buf: [Int] = make_array(0, 0)
+    sideAppend(buf, "velobytes 1\n")
+    sideAppend(buf, "text size 0x" + hexStr(textSize) + "\n")
+    var i = 0
+    while i < len(fns):
+        var f = fns[i]
+        sideAppend(buf, "func " + f.name + " rva 0x" + hexStr(textRva + f.off) + " size 0x" + hexStr(f.size) + "\n")
+        sideBytesDump(buf, code, f.off, f.size, imageBase, textRva)
+        i = i + 1
+    sideAppend(buf, "entry rva 0x" + hexStr(textRva + entry) + " size 0x" + hexStr(entrySize) + "\n")
+    sideBytesDump(buf, code, entry, entrySize, imageBase, textRva)
+    return str_from_bytes(buf)

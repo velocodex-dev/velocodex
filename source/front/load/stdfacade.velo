@@ -1,0 +1,35 @@
+// Facade for backend-embedded stdlib sources: importing every std module
+// here makes the loader read (and register) all of them when the compiler
+// builds itself, so the backends can append their sources as a trailer
+// blob on the compiler binary (see stdEmbAppend in load/mod.velo). The
+// aliases are never called; dead-function elimination drops the code,
+// the loader registration is the point. When a new std module appears,
+// add its import below.
+import "std:binary" as _stdbinary
+import "std:bridge" as _stdbridge
+import "std:chan" as _stdchan
+import "std:deque" as _stddeque
+import "std:encoding" as _stdencoding
+import "std:fs" as _stdfs
+import "std:hash" as _stdhash
+import "std:heap" as _stdheap
+import "std:io" as _stdio
+import "std:json" as _stdjson
+import "std:map" as _stdcall
+import "std:math" as _stdmath
+import "std:net" as _stdnet
+import "std:os" as _stdos
+import "std:path" as _stdpath
+import "std:process" as _stdprocess
+import "std:rand" as _stdrand
+import "std:regex" as _stdregex
+import "std:set" as _stdset
+import "std:sort" as _stdsort
+import "std:str" as _stdstr
+import "std:sync" as _stdsync
+import "std:sys" as _stdsys
+import "std:task" as _stdtask
+import "std:test" as _stdtest
+import "std:thread" as _stdthread
+import "std:time" as _stdtime
+import "std:utf8" as _stdutf8

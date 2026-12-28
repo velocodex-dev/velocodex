@@ -1,0 +1,144 @@
+// Velocodex self-host: PE thread spawn with a stack-guard trampoline.
+//
+// CreateThread starts the entry function directly, so a PE worker thread
+// never plants the r15 stack limit the prologue guard checks (ELF plants
+// it in its clone trampoline, tasks snapshot it per fiber). Deep recursion
+// in a PE thread therefore ran unguarded until the OS guard page faulted
+// instead of panicking cleanly with exit 70.
+//
+// Kind 85 is the spawn wrapper: rcx = entry, rdx = arg, rax = handle
+// (0 on failure, like CreateThread). It heap-allocates a {entry, arg}
+// block and starts the trampoline below as the thread proc. The
+// trampoline plants r15 with the same budget the PE entry uses (the
+// header reserves 8 MiB, budget 7 MiB below the initial rsp), resets
+// rbp to this stack, calls entry(arg), frees the block, and returns 0.
+// A stack-overflow panic inside the thread exits the whole process with
+// 70, matching the ELF thread panic path.
+
+import "../../common/runtime.velo"
+import "../bytes.velo"
+import "../cg/state.velo"
+import "../isa.velo"
+import "../../pe/layout.velo"
+
+dfn emitThreadRt(g: Cg) -> Unit:
+    if len(g.fxAt) == 0 or g.elf != 0:
+        return
+    var need = 0
+    var i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 85:
+            need = 1
+        i = i + 1
+    if need == 0:
+        return
+    var off = bcur(g.code)
+    // push rbx; push r12; mov rbx, rsp; and rsp, -16; sub rsp, 64
+    bbyte(g.code, 83)
+    bseq2(g.code, 65, 84)
+    bseq3(g.code, 72, 137, 227)
+    bseq3(g.code, 72, 131, 228)
+    bbyte(g.code, 240)
+    iSubRsp(g.code, 64)
+    // mov [rsp+48], rcx (entry); mov [rsp+56], rdx (arg)
+    bseq3(g.code, 72, 137, 76)
+    bbyte(g.code, 36)
+    bbyte(g.code, 48)
+    bseq3(g.code, 72, 137, 84)
+    bbyte(g.code, 36)
+    bbyte(g.code, 56)
+    cgCallIat(g, IAT_GETHEAP)
+    // mov rcx, rax; xor edx, edx; mov r8d, 16
+    iMovRcxRax(g.code)
+    iXorEdxEdx(g.code)
+    bseq2(g.code, 65, 184)
+    bdword(g.code, 16)
+    cgCallIat(g, IAT_HEAPALLOC)
+    // test rax, rax; jz fail
+    iTestRax(g.code)
+    var jFail = iJz(g.code)
+    // mov r12, rax; mov rcx, [rsp+48]; mov [r12], rcx
+    bseq3(g.code, 73, 137, 196)
+    bseq3(g.code, 72, 139, 76)
+    bbyte(g.code, 36)
+    bbyte(g.code, 48)
+    bseq3(g.code, 73, 137, 12)
+    bbyte(g.code, 36)
+    // mov rcx, [rsp+56]; mov [r12+8], rcx
+    bseq3(g.code, 72, 139, 76)
+    bbyte(g.code, 36)
+    bbyte(g.code, 56)
+    bseq3(g.code, 73, 137, 76)
+    bbyte(g.code, 36)
+    bbyte(g.code, 8)
+    // CreateThread(NULL, 0, trampoline, block, 0, NULL)
+    iXorEcxEcx(g.code)
+    iXorEdxEdx(g.code)
+    // lea r8, [rip + trampoline]
+    bseq3(g.code, 76, 141, 5)
+    var leaAt = bcur(g.code)
+    bdword(g.code, 0)
+    // mov r9, r12
+    bseq3(g.code, 77, 137, 225)
+    iStoreRspImm(g.code, 32, 0)
+    iStoreRspImm(g.code, 40, 0)
+    cgCallIat(g, IAT_THREAD)
+    // test rax, rax; jnz done
+    iTestRax(g.code)
+    var jDone = iJnz(g.code)
+    // CreateThread failed: free the block, return 0.
+    cgCallIat(g, IAT_GETHEAP)
+    iMovRcxRax(g.code)
+    iXorEdxEdx(g.code)
+    // mov r8, r12
+    bseq3(g.code, 77, 137, 224)
+    cgCallIat(g, IAT_HEAPFREE)
+    iXorEaxEax(g.code)
+    var jDone2 = iJmp(g.code)
+    // fail: xor eax, eax
+    patch(g.code, jFail, bcur(g.code) - (jFail + 4))
+    iXorEaxEax(g.code)
+    // done: mov rsp, rbx; pop r12; pop rbx; ret
+    patch(g.code, jDone, bcur(g.code) - (jDone + 4))
+    patch(g.code, jDone2, bcur(g.code) - (jDone2 + 4))
+    bseq3(g.code, 72, 137, 220)
+    bseq2(g.code, 65, 92)
+    bbyte(g.code, 91)
+    iRet(g.code)
+    // Trampoline: rcx = block. push rbx; mov rbx, rcx
+    var tramp = bcur(g.code)
+    patch(g.code, leaAt, tramp - (leaAt + 4))
+    bbyte(g.code, 83)
+    bseq3(g.code, 72, 137, 203)
+    // lea r15, [rsp - 7340024]: rsp is 8 below the initial thread rsp
+    // after the push, so this is the main entry budget of 7 MiB below
+    // the initial rsp, leaving 1 MiB of the 8 MiB reserve for the
+    // panic path below the deepest user frame.
+    bseq3(g.code, 76, 141, 188)
+    bbyte(g.code, 36)
+    bdword(g.code, 0 - 7340024)
+    // mov rbp, rsp; sub rsp, 32; mov rcx, [rbx+8]; call qword [rbx]
+    iMovRbpRsp(g.code)
+    iSubRsp(g.code, 32)
+    bseq3(g.code, 72, 139, 75)
+    bbyte(g.code, 8)
+    bseq2(g.code, 255, 19)
+    iAddRsp(g.code, 32)
+    // HeapFree(GetProcessHeap(), 0, block)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_GETHEAP)
+    iMovRcxRax(g.code)
+    iXorEdxEdx(g.code)
+    // mov r8, rbx
+    bseq3(g.code, 73, 137, 216)
+    cgCallIat(g, IAT_HEAPFREE)
+    iAddRsp(g.code, 32)
+    iXorEaxEax(g.code)
+    bbyte(g.code, 91)
+    iRet(g.code)
+    i = 0
+    while i < len(g.fxAt):
+        if g.fxK[i] == 85:
+            patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
+        i = i + 1
+    return

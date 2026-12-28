@@ -1,0 +1,787 @@
+// Velocodex self-host: expression parser — precedence climbing over the
+// operator levels, plus primaries and postfix index/field access.
+
+import "../../core/diag.velo"
+import "../../core/str.velo"
+import "../../core/types.velo"
+import "../ast/arena.velo"
+import "../ast/tags.velo"
+import "../lex/scan.velo"
+import "cursor.velo"
+import "../tokens.velo"
+
+dfn mkbin(p: Parse, left: Int, right: Int, op: Int) -> Int:
+ var n = nnode(p.ast, N_BIN, 0, 1)
+ p.ast.nb[n - 1] = left
+ p.ast.nc[n - 1] = right
+ p.ast.nd[n - 1] = op
+ return n
+
+dfn pdigit(ch: Int) -> Int:
+    if ch == 48:
+        return 0
+    if ch == 49:
+        return 1
+    if ch == 50:
+        return 2
+    if ch == 51:
+        return 3
+    if ch == 52:
+        return 4
+    if ch == 53:
+        return 5
+    if ch == 54:
+        return 6
+    if ch == 55:
+        return 7
+    if ch == 56:
+        return 8
+    if ch == 57:
+        return 9
+    return 0 - 1
+
+dfn phexdigit(ch: Int) -> Int:
+    if ch >= 48 and ch <= 57:
+        return ch - 48
+    if ch >= 65 and ch <= 70:
+        return ch - 55
+    if ch >= 97 and ch <= 102:
+        return ch - 87
+    return 0 - 1
+
+dfn pint(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    var neg = false
+    if len(s) > 0:
+        if s[0] == 45:
+            neg = true
+            i = 1
+    // Prefixed literals (0x/0b/0o) carry their base here; the lexer has
+    // already rejected an empty prefix, and underscores are separators.
+    // The prefix byte is captured before any branch moves i: re-reading
+    // s[i + 1] after `i = i + 2` walks off the end of a short literal
+    // such as "0b1" and traps as an index panic.
+    var base = 10
+    var pfx = 0
+    if i + 1 < len(s) and s[i] == 48:
+        pfx = s[i + 1]
+    if pfx == 120 or pfx == 88:
+        base = 16
+        i = i + 2
+    if pfx == 98 or pfx == 66:
+        base = 2
+        i = i + 2
+    if pfx == 111 or pfx == 79:
+        base = 8
+        i = i + 2
+    while i < len(s):
+        var ch = s[i]
+        if ch != 95:
+            var d = pdigit(ch)
+            if base == 16:
+                d = phexdigit(ch)
+            v = v * base + d
+        i = i + 1
+    if neg:
+        return 0 - v
+    return v
+
+// pprimary and punary are the two recursion bottlenecks of expression
+// parsing (parentheses/arrays/call arguments and unary chains), so both are
+// depth-guarded. A failed entry still returns a real node id: callers index
+// the arena with it, and quiet mode keeps going after the diagnostic.
+dfn pexprPatBound(p: Parse) -> Int:
+ var neg = false
+ if p.cur == T_MINUS:
+  neg = true
+  padv(p)
+ if p.cur != T_INT:
+  pfail(p, "VLE2005", "pattern bound needs an integer literal")
+ var v = pint(p.lex.tv[p.lex.pos])
+ padv(p)
+ if neg:
+  return 0 - v
+ return v
+
+dfn pexprPat(p: Parse, c: Int) -> [Int]:
+ var k = p.cur
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ if k == T_MINUS or k == T_INT:
+  var lo = pexprPatBound(p)
+  if p.cur == T_DOTDOT or p.cur == T_DOTDOTLT:
+   var excl = p.cur == T_DOTDOTLT
+   padv(p)
+   var hi = pexprPatBound(p)
+   if excl:
+    hi = hi - 1
+   var rn = nnode(p.ast, PAT_RANGE, line, col)
+   p.ast.nb[rn - 1] = lo
+   p.ast.na[rn - 1] = hi
+   return [rn, 0]
+  var n1 = nnode(p.ast, PAT_LIT, line, col)
+  p.ast.nb[n1 - 1] = lo
+  return [n1, 0]
+ if k == T_STR:
+  var s = nnode(p.ast, PAT_LIT, line, col)
+  p.ast.nd[s - 1] = 1
+  p.ast.nx[s - 1] = p.lex.tv[p.lex.pos]
+  padv(p)
+  return [s, 0]
+ if k == T_TRUE or k == T_FALSE:
+  var b = nnode(p.ast, PAT_LIT, line, col)
+  p.ast.nd[b - 1] = 2
+  if k == T_TRUE:
+   p.ast.nb[b - 1] = 1
+  padv(p)
+  return [b, 0]
+ if k == T_ID:
+  var nm = p.lex.tv[p.lex.pos]
+  padv(p)
+  if p.cur == T_DOT:
+   padv(p)
+   if not pname(p):
+    pfail(p, "VLE2005", "expected variant name")
+   var q = nnode(p.ast, PAT_QUAL, line, col)
+   p.ast.nx[q - 1] = nm
+   p.ast.nt[q - 1] = p.lex.tv[p.lex.pos]
+   padv(p)
+   if p.cur == T_LPAREN:
+    padv(p)
+    if p.cur != T_ID:
+     pfail(p, "VLE2005", "expected payload binding name")
+    var bn = nnode(p.ast, N_VAR, p.lex.tl[p.lex.pos], p.lex.tc[p.lex.pos])
+    p.ast.nx[bn - 1] = p.lex.tv[p.lex.pos]
+    padv(p)
+    pexpect(p, T_RPAREN, "expected ) after payload binding")
+    return [q, bn]
+   return [q, 0]
+  var wn = nnode(p.ast, PAT_NAME, line, col)
+  p.ast.nx[wn - 1] = nm
+  return [wn, 0]
+ pfail(p, "VLE2005", "expected pattern")
+ return [0, 0]
+
+dfn pexprMatch(p: Parse) -> Int:
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ padv(p)
+ var subj = pexpr(p)
+ var m = nnode(p.ast, N_MATCH, line, col)
+ p.ast.na[m - 1] = subj
+ p.ast.nd[m - 1] = 1
+ pheaderColon(p)
+ pexpect(p, T_NL, "expected newline after match subject")
+ pskip(p)
+ pexpect(p, T_INDENT, "expected indented case block")
+ pskip(p)
+ var h = 0
+ var t = 0
+ while p.cur == T_CASE:
+  var cl = p.lex.tl[p.lex.pos]
+  var ccol = p.lex.tc[p.lex.pos]
+  padv(p)
+  var c = nnode(p.ast, N_CASE, cl, ccol)
+  var pd = pexprPat(p, c)
+  pheaderColon(p)
+  pexpect(p, T_NL, "expected newline after match case")
+  pskip(p)
+  pexpect(p, T_INDENT, "expected indented match expression")
+  pskip(p)
+  var e = pexpr(p)
+  pskip(p)
+  if p.cur == T_DEDENT:
+   padv(p)
+  var stmt = nnode(p.ast, N_EXPR, cl, ccol)
+  p.ast.na[stmt - 1] = e
+  var body = nnode(p.ast, N_BLOCK, cl, ccol)
+  p.ast.na[body - 1] = stmt
+  p.ast.nb[body - 1] = stmt
+  p.ast.nc[body - 1] = 1
+  p.ast.na[c - 1] = pd[0]
+  p.ast.nd[c - 1] = pd[1]
+  p.ast.nb[c - 1] = body
+  if h == 0:
+   h = c
+  else:
+   p.ast.nn[t - 1] = c
+  t = c
+  pskip(p)
+ if h == 0:
+  pfail(p, "VLE2002", "match requires at least one case")
+ if p.cur == T_DEDENT:
+  padv(p)
+ p.ast.nb[m - 1] = h
+ p.afterBlock = 1
+ return m
+dfn pprimary(p: Parse) -> Int:
+ var line = p.cline
+ if not pDepthEnter(p, line):
+  return nnode(p.ast, N_ID, line, 1)
+ var n = pprimaryInner(p)
+ pDepthLeave(p)
+ return n
+
+dfn pprimaryInner(p: Parse) -> Int:
+ var k = p.cur
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ if k == T_INT:
+  var n = nnode(p.ast, N_INT, line, col)
+  p.ast.nb[n - 1] = pint(p.lex.tv[p.lex.pos])
+  p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
+  padv(p)
+  return n
+ if k == T_STR:
+  var n = nnode(p.ast, N_STR, line, col)
+  p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
+  padv(p)
+  return n
+ if k == T_FSTR:
+  return pFStr(p, line)
+ if k == T_FLOAT:
+  var nf = nnode(p.ast, N_FLOAT, line, col)
+  p.ast.nx[nf - 1] = p.lex.tv[p.lex.pos]
+  padv(p)
+  return nf
+ if k == T_TRUE or k == T_FALSE:
+  var n = nnode(p.ast, N_BOOL, line, col)
+  if k == T_TRUE:
+   p.ast.nd[n - 1] = 1
+  padv(p)
+  return n
+ if k == T_IF:
+  pfailLine(p, "VLE2008", "if is a statement, not an expression", line)
+ if k == T_MATCH:
+  return pexprMatch(p)
+ if k == T_ID:
+  // a const array is a parser-level macro: every use inlines the literal
+  var nm0 = p.lex.tv[p.lex.pos]
+  if scalarExtended(nm0):
+   p.ast.scal[0] = 1
+  var ci0 = 0
+  while ci0 < len(p.constNames):
+   if p.constNames[ci0] == nm0:
+    padv(p)
+    return p.constNodes[ci0]
+   ci0 = ci0 + 1
+  var n = nnode(p.ast, N_ID, line, col)
+  p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
+  padv(p)
+  return n
+ if k == T_AT:
+  padv(p)
+  if p.cur != T_ID:
+   pfail(p, "VLE2001", "expected intrinsic name after @")
+  var inm = p.lex.tv[p.lex.pos]
+  padv(p)
+  var hh = 0
+  var tt = 0
+  if p.cur == T_LPAREN:
+   padv(p)
+   pskip(p)
+   if p.cur != T_RPAREN:
+    while true:
+     pskip(p)
+     if p.cur == T_RPAREN:
+      break
+     var aa = pexpr(p)
+     if hh == 0:
+      hh = aa
+     else:
+      p.ast.nn[tt - 1] = aa
+     tt = aa
+     if not paccept(p, T_COMMA):
+      break
+     if p.cur == T_RPAREN:
+      break
+   pskip(p)
+   pexpect(p, T_RPAREN, "expected ) after arguments")
+  var inn = nnode(p.ast, N_INTRINSIC, line, col)
+  p.ast.nx[inn - 1] = inm
+  p.ast.na[inn - 1] = hh
+  p.ast.nb[inn - 1] = tt
+  return inn
+ if k == T_FN:
+  // Anonymous function expression: dfn(params) -> Ret = expr  or  : block.
+  padv(p)
+  pexpect(p, T_LPAREN, "expected ( after dfn")
+  var lph = 0
+  var lpt = 0
+  if p.cur != T_RPAREN:
+   while true:
+    if p.cur != T_ID:
+     pfail(p, "VLE2001", "expected parameter name")
+    var lpn = p.lex.tv[p.lex.pos]
+    padv(p)
+    pexpect(p, T_COLON, "expected : after parameter name")
+    var lpty = ptype(p)
+    var lpq = nnode(p.ast, N_PARAM, line, col)
+    p.ast.nx[lpq - 1] = lpn
+    p.ast.nt[lpq - 1] = lpty
+    if lph == 0:
+     lph = lpq
+    else:
+     p.ast.nn[lpt - 1] = lpq
+    lpt = lpq
+    if not paccept(p, T_COMMA):
+     break
+    if p.cur == T_RPAREN:
+     break
+  pexpect(p, T_RPAREN, "expected ) after parameters")
+  var lrt = "Unit"
+  if paccept(p, T_ARROW):
+   lrt = ptype(p)
+  var lbody = 0
+  if paccept(p, T_ASSIGN):
+   var lrexpr = pexpr(p)
+   var lret = nnode(p.ast, N_RETURN, line, col)
+   p.ast.na[lret - 1] = lrexpr
+   lbody = nnode(p.ast, N_BLOCK, line, col)
+   p.ast.na[lbody - 1] = lret
+   p.ast.nb[lbody - 1] = lret
+   p.ast.nc[lbody - 1] = 1
+  else:
+   pheaderColon(p)
+   pexpect(p, T_NL, "expected newline before closure body")
+   lbody = pblockBody(p)
+   p.afterBlock = 1
+  var ln = nnode(p.ast, N_FN, line, col)
+  p.ast.nx[ln - 1] = ""
+  p.ast.nt[ln - 1] = lrt
+  p.ast.na[ln - 1] = lph
+  p.ast.nb[ln - 1] = lpt
+  p.ast.nc[ln - 1] = lbody
+  return ln
+ if k == T_LPAREN:
+  padv(p)
+  if p.cur == T_RPAREN:
+   padv(p)
+   return nnode(p.ast, N_TUPLE, line, col)
+  var e = pexpr(p)
+  if paccept(p, T_COMMA):
+   var h0 = nnode(p.ast, N_AEL, line, col)
+   p.ast.na[h0 - 1] = e
+   var t0 = h0
+   var c0 = 1
+   while p.cur != T_RPAREN:
+    var a0 = pexpr(p)
+    var w0 = nnode(p.ast, N_AEL, line, col)
+    p.ast.na[w0 - 1] = a0
+    p.ast.nb[t0 - 1] = w0
+    t0 = w0
+    c0 = c0 + 1
+    if not paccept(p, T_COMMA):
+     break
+   pexpect(p, T_RPAREN, "expected ) after tuple")
+   var n0 = nnode(p.ast, N_TUPLE, line, col)
+   p.ast.na[n0 - 1] = h0
+   p.ast.nb[n0 - 1] = c0
+   return n0
+  pexpect(p, T_RPAREN, "expected )")
+  return e
+ if k == T_LBRACK:
+  // Array literal: elements chain through N_AEL nodes so the arena stays a
+  // flat set of parallel fields; the literal keeps the head and the count.
+  padv(p)
+  // lines inside brackets are continuations: newlines are insignificant
+  pskip(p)
+  var h0 = 0
+  var t0 = 0
+  var c0 = 0
+  if p.cur != T_RBRACK:
+   while true:
+    pskip(p)
+    if p.cur == T_RBRACK:
+     break
+    var a0 = pexpr(p)
+    var w0 = nnode(p.ast, N_AEL, line, col)
+    p.ast.na[w0 - 1] = a0
+    if h0 == 0:
+     h0 = w0
+    else:
+     p.ast.nb[t0 - 1] = w0
+    t0 = w0
+    c0 = c0 + 1
+    if not paccept(p, T_COMMA):
+     break
+  pskip(p)
+  pexpect(p, T_RBRACK, "expected ] after array literal")
+  var an = nnode(p.ast, N_ARRAY, line, col)
+  p.ast.na[an - 1] = h0
+  p.ast.nb[an - 1] = c0
+  return an
+ pfail(p, "VLE2001", "expected expression")
+ return 0
+
+// Qualified names: `m.fn` where `m` is an alias declared in the current file.
+// The module's declarations are already in the arena (imports load depth-first,
+// before the importing file continues), so the member is resolved here and the
+// node becomes a plain name. Codegen never learns that modules exist.
+dfn paliasPath(p: Parse, name: Str) -> Str:
+ var f = p.curf
+ var i = 0
+ while i < p.mod.nimp:
+  if p.mod.impf[i] == f:
+   if p.mod.impa[i] == name:
+    return p.mod.impp[i]
+  i = i + 1
+ return ""
+
+dfn pfileIdx(p: Parse, path: Str) -> Int:
+ var i = 0
+ while i < len(p.diag.paths):
+  if p.diag.paths[i] == path:
+   return i
+  i = i + 1
+ return 0 - 1
+
+dfn pdeclIn(p: Parse, ti: Int, name: Str) -> Int:
+ if ti < 0:
+  return 0
+ var it = p.ast.ihead
+ while it != 0:
+  var t = p.ast.ntag[it - 1]
+  if t == N_FN or t == N_STRUCT or t == N_CONST or t == N_ENUM:
+   if p.ast.nx[it - 1] == name:
+    if diagFileIdx(p.diag, p.ast.nl[it - 1]) == ti:
+     return it
+  it = p.ast.nn[it - 1]
+ return 0
+
+dfn ppostfix(p: Parse) -> Int:
+ var e = pprimary(p)
+ while true:
+  var k = p.cur
+  if k == T_LPAREN:
+   var line = p.lex.tl[p.lex.pos]
+   var col = p.lex.tc[p.lex.pos]
+   padv(p)
+   pskip(p)
+   var h = 0
+   var t = 0
+   if p.cur != T_RPAREN:
+    while true:
+     pskip(p)
+     if p.cur == T_RPAREN:
+      break
+     var a = pexpr(p)
+     if h == 0:
+      h = a
+     else:
+      p.ast.nn[t - 1] = a
+     t = a
+     if not paccept(p, T_COMMA):
+      break
+     if p.cur == T_RPAREN:
+      break
+   pskip(p)
+   pexpect(p, T_RPAREN, "expected ) after arguments")
+   var n = nnode(p.ast, N_CALL, line, col)
+   p.ast.na[n - 1] = e
+   p.ast.nc[n - 1] = h
+   p.ast.nd[n - 1] = t
+   e = n
+   continue
+  if k == T_LBRACK:
+   var line = p.lex.tl[p.lex.pos]
+   var col = p.lex.tc[p.lex.pos]
+   padv(p)
+   var ix = pexpr(p)
+   pexpect(p, T_RBRACK, "expected ]")
+   var n = nnode(p.ast, N_INDEX, line, col)
+   p.ast.na[n - 1] = e
+   p.ast.nb[n - 1] = ix
+   e = n
+   continue
+  if k == T_DOT:
+   var line = p.lex.tl[p.lex.pos]
+   var col = p.lex.tc[p.lex.pos]
+   padv(p)
+   if not pname(p) and p.cur != T_INT:
+    pfail(p, "VLE2001", "expected field name or tuple index")
+   var n = nnode(p.ast, N_FIELD, line, col)
+   p.ast.na[n - 1] = e
+   p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
+   padv(p)
+   if p.ast.ntag[e - 1] == N_ID:
+    var ap = paliasPath(p, p.ast.nx[e - 1])
+    if len(ap) > 0:
+     var dn = pdeclIn(p, pfileIdx(p, ap), p.ast.nx[n - 1])
+     if dn > 0:
+      p.ast.ntag[n - 1] = N_ID
+      p.ast.nd[n - 1] = dn
+   e = n
+   continue
+  break
+ return e
+
+dfn punary(p: Parse) -> Int:
+ var line = p.cline
+ if not pDepthEnter(p, line):
+  return nnode(p.ast, N_ID, line, 1)
+ var n = punaryInner(p)
+ pDepthLeave(p)
+ return n
+
+dfn punaryInner(p: Parse) -> Int:
+ var k = p.cur
+ if k == T_NOT or k == T_MINUS or k == T_TILDE:
+  var line = p.lex.tl[p.lex.pos]
+  var col = p.lex.tc[p.lex.pos]
+  padv(p)
+  var e = punary(p)
+  var n = nnode(p.ast, N_UNARY, line, col)
+  p.ast.na[n - 1] = e
+  p.ast.nd[n - 1] = k
+  return n
+ return ppostfix(p)
+
+dfn pmul(p: Parse) -> Int:
+ var e = punary(p)
+ while p.cur == T_STAR or p.cur == T_SLASH or p.cur == T_PCT:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = punary(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn padd(p: Parse) -> Int:
+ var e = pmul(p)
+ while p.cur == T_PLUS or p.cur == T_MINUS:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = pmul(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn pshift(p: Parse) -> Int:
+ var e = padd(p)
+ while p.cur == T_SHL or p.cur == T_SHR:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = padd(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+// Comparisons sit ABOVE the bitwise operators (looser than &, tighter than
+// range): `a & b == c` reads `(a & b) == c`, the conventional grouping.
+dfn pcmp(p: Parse) -> Int:
+ var e = pbor(p)
+ while p.cur == T_EQ or p.cur == T_NE or p.cur == T_LT or p.cur == T_LE or p.cur == T_GT or p.cur == T_GE:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = pbor(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn pband(p: Parse) -> Int:
+ var e = pshift(p)
+ while p.cur == T_AMP:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = pshift(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn pbxor(p: Parse) -> Int:
+ var e = pband(p)
+ while p.cur == T_CARET:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = pband(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn pbor(p: Parse) -> Int:
+ var e = pbxor(p)
+ while p.cur == T_PIPE:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = pbxor(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+// `..` sits between `and` and the comparisons: looser than `<` and the
+// bitwise operators, tighter than `and`. Only a for-in iterator consumes the
+// resulting node, but it has to parse as an ordinary binary expression or
+// `for i in 0..<n` would stop at `0`.
+dfn prange(p: Parse) -> Int:
+ var e = pcmp(p)
+ while p.cur == T_DOTDOT or p.cur == T_DOTDOTLT:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = pcmp(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn pand(p: Parse) -> Int:
+ var e = prange(p)
+ while p.cur == T_AND:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = prange(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn por(p: Parse) -> Int:
+ var e = pand(p)
+ while p.cur == T_OR:
+  var oline = p.lex.tl[p.lex.pos]
+  var ocol = p.lex.tc[p.lex.pos]
+  var op = padv(p)
+  var r = pand(p)
+  e = mkbin(p, e, r, op)
+  p.ast.nl[e - 1] = oline
+  p.ast.ncol[e - 1] = (p.ast.ncol[e - 1] & (0 - 4294967296)) | (ocol & 4294967295)
+ return e
+
+dfn pexpr(p: Parse) -> Int:
+ return por(p)
+
+// f-string lowering. The lexer hands over the already-decoded body, so the only
+// work left is to split it on { } interpolations, parse each one with a private
+// lexer over the same AST arena, wrap it in str(...) and chain the pieces with +
+// exactly like the seed compiler. acc[0] is the running expression; the chain is
+// left-associative so a f"{a}{b}" becomes (str(a) + str(b)).
+dfn fstrClose(s: Str, i0: Int) -> Int:
+ var i = i0
+ var n = len(s)
+ var depth = 0
+ while i < n:
+  var c = chAt(s, i)
+  if c == 34:
+   i = i + 1
+   while i < n and chAt(s, i) != 34:
+    if chAt(s, i) == 92:
+     i = i + 1
+    i = i + 1
+   i = i + 1
+   continue
+  if c == 123:
+   depth = depth + 1
+  else:
+   if c == 125:
+    if depth == 0:
+     return i
+    depth = depth - 1
+  i = i + 1
+ return 0 - 1
+
+dfn fstrAdd(p: Parse, acc: [Int], node: Int, line: Int) -> Unit:
+ if acc[0] == 0:
+  acc[0] = node
+  return
+ var e = mkbin(p, acc[0], node, T_PLUS)
+ p.ast.nl[e - 1] = line
+ acc[0] = e
+
+// fstrLit builds the N_STR for one literal chunk. The lexer left the chunk
+// escaped, so the text runs back through a private lexer as an ordinary string
+// literal: that decodes \n, \xNN, \u{..} and \{ in one place, with the same
+// diagnostics a plain string would report.
+dfn fstrLit(p: Parse, b: [Int], line: Int) -> Int:
+ var n = nnode(p.ast, N_STR, line, 1)
+ if len(b) == 0:
+  return n
+ var lx = lex("\"" + str_from_bytes(b) + "\"", p.diag, line - 1)
+ if lx.diag.failed != 0:
+  pfailLine(p, "VLE2005", "invalid f-string literal", line)
+  if len(lx.tv) == 0:
+   return n
+ if len(lx.tv) > 0:
+  p.ast.nx[n - 1] = lx.tv[0]
+ return n
+
+dfn fstrExpr(p: Parse, src: Str, line: Int) -> Int:
+ var lx = lex(src, p.diag, line - 1)
+ if lx.diag.failed != 0:
+  pfailLine(p, "VLE2005", "invalid f-string expression", line)
+ var sub = Parse(lx, p.ast, p.diag, p.mod, p.dir, p.curf, p.constNames, p.constNodes, p.depth, 0, lexKindAt(lx, 0), lexLineAt(lx, 0), lexColAt(lx, 0))
+ var e = pexpr(sub)
+ while pcur(sub) == T_NL or pcur(sub) == T_INDENT or pcur(sub) == T_DEDENT:
+  padv(sub)
+ if pcur(sub) != T_EOF:
+  pfailLine(p, "VLE2005", "unexpected token in f-string expression", line)
+ return e
+
+dfn pFStr(p: Parse, line: Int) -> Int:
+ var body = p.lex.tv[p.lex.pos]
+ padv(p)
+ var acc = make_array(1, 0)
+ var b = make_array(0, 0)
+ var have = 0
+ var i = 0
+ var n = len(body)
+ while i < n:
+  var c = chAt(body, i)
+  if c == 92 and i + 1 < n:
+   push(b, 92)
+   push(b, chAt(body, i + 1))
+   have = 1
+   i = i + 2
+   continue
+  if c == 123 and i + 1 < n and chAt(body, i + 1) == 123:
+   push(b, 123)
+   have = 1
+   i = i + 2
+   continue
+  if c == 125 and i + 1 < n and chAt(body, i + 1) == 125:
+   push(b, 125)
+   have = 1
+   i = i + 2
+   continue
+  if c == 123:
+   var j = fstrClose(body, i + 1)
+   if j < 0:
+    pfailLine(p, "VLE2005", "unclosed f-string interpolation", line)
+   if have != 0:
+    fstrAdd(p, acc, fstrLit(p, b, line), line)
+    b = make_array(0, 0)
+    have = 0
+   var inner = fstrExpr(p, slice(body, i + 1, j), line)
+   var callee = nnode(p.ast, N_ID, line, 1)
+   p.ast.nx[callee - 1] = "str"
+   var call = nnode(p.ast, N_CALL, line, 1)
+   p.ast.na[call - 1] = callee
+   p.ast.nc[call - 1] = inner
+   p.ast.nd[call - 1] = inner
+   fstrAdd(p, acc, call, line)
+   i = j + 1
+   continue
+  push(b, c)
+  have = 1
+  i = i + 1
+ if have != 0:
+  fstrAdd(p, acc, fstrLit(p, b, line), line)
+ if acc[0] == 0:
+  return fstrLit(p, make_array(0, 0), line)
+ return acc[0]

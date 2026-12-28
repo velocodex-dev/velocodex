@@ -1,0 +1,16 @@
+dfn pieces(x: Int) -> [Str]:
+    var a = make_array(0, "")
+    push(a, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" + str(x))
+    push(a, "dd")
+    return a
+
+dfn drive2(x: Int) -> Int:
+    var a = pieces(x)
+    return len(a) + len(a[0])
+
+var s = 0
+var i = 0
+while i < 8000000:
+    s = s + drive2(i)
+    i = i + 1
+println(s)

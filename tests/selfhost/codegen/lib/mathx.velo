@@ -1,0 +1,14 @@
+// Velocodex: nested import fixture. mathx imports inner relative to this file,
+// and imports.velo imports mathx: the graph is two levels deep.
+
+import "inner"
+
+dfn twice(x: Int) -> Int:
+    return bump(x) + x
+
+dfn clamp(v: Int, lo: Int, hi: Int) -> Int:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v

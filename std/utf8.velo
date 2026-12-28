@@ -1,0 +1,128 @@
+// Velocodex standard library: UTF-8 validation and codepoint access
+// (std:utf8). Pure native port over Str bytes. Validation is strict:
+// overlong encodings, UTF-16 surrogate code points, and values above
+// U+10FFFF are all invalid. decode_all panics on the first invalid
+// sequence (exit 70, the stdlib convention); is_valid never panics.
+
+dfn utf8IsCont(c: Int) -> Bool:
+    return c >= 128 and c <= 191
+
+// byte_len_at returns the byte length of the sequence starting at byte
+// i, or 0 when no valid sequence starts there.
+dfn byte_len_at(s: Str, i: Int) -> Int:
+    var b0 = s[i]
+    if b0 < 128:
+        return 1
+    if b0 >= 194 and b0 <= 223:
+        if i + 1 < len(s) and utf8IsCont(s[i + 1]):
+            return 2
+        return 0
+    if b0 >= 224 and b0 <= 239:
+        if i + 2 < len(s) and utf8IsCont(s[i + 1]) and utf8IsCont(s[i + 2]):
+            var cp = (b0 - 224) * 4096 + (s[i + 1] - 128) * 64 + (s[i + 2] - 128)
+            if cp >= 2048 and not (cp >= 55296 and cp <= 57343):
+                return 3
+        return 0
+    if b0 >= 240 and b0 <= 244:
+        if i + 3 < len(s) and utf8IsCont(s[i + 1]) and utf8IsCont(s[i + 2]) and utf8IsCont(s[i + 3]):
+            var cp = (b0 - 240) * 262144 + (s[i + 1] - 128) * 4096 + (s[i + 2] - 128) * 64 + (s[i + 3] - 128)
+            if cp >= 65536 and cp <= 1114111:
+                return 4
+        return 0
+    return 0
+
+// decode_at returns the code point starting at byte i, or -1 when the
+// bytes at i are not a valid sequence.
+dfn decode_at(s: Str, i: Int) -> Int:
+    var n = byte_len_at(s, i)
+    if n == 0:
+        return 0 - 1
+    var b0 = s[i]
+    if n == 1:
+        return b0
+    if n == 2:
+        return (b0 - 192) * 64 + (s[i + 1] - 128)
+    if n == 3:
+        return (b0 - 224) * 4096 + (s[i + 1] - 128) * 64 + (s[i + 2] - 128)
+    return (b0 - 240) * 262144 + (s[i + 1] - 128) * 4096 + (s[i + 2] - 128) * 64 + (s[i + 3] - 128)
+
+// is_valid reports whether s is well-formed UTF-8.
+dfn is_valid(s: Str) -> Bool:
+    var i = 0
+    while i < len(s):
+        var n = byte_len_at(s, i)
+        if n == 0:
+            return false
+        i = i + n
+    return true
+
+// codepoints counts the code points in s, or -1 when s is invalid.
+dfn codepoints(s: Str) -> Int:
+    var i = 0
+    var n = 0
+    while i < len(s):
+        var w = byte_len_at(s, i)
+        if w == 0:
+            return 0 - 1
+        i = i + w
+        n = n + 1
+    return n
+
+// decode_all returns every code point in s; panics on invalid input.
+dfn decode_all(s: Str) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        var cp = decode_at(s, i)
+        if cp < 0:
+            panic("utf8: invalid sequence")
+        push(out, cp)
+        i = i + byte_len_at(s, i)
+    return out
+
+// encode renders one code point as its UTF-8 Str; panics when cp is
+// negative, a surrogate, or above U+10FFFF.
+dfn encode(cp: Int) -> Str:
+    if cp < 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343):
+        panic("utf8: invalid code point")
+    var b: [Int] = make_array(0, 0)
+    if cp < 128:
+        push(b, cp)
+    else:
+        if cp < 2048:
+            push(b, 192 + cp / 64)
+            push(b, 128 + cp % 64)
+        else:
+            if cp < 65536:
+                push(b, 224 + cp / 4096)
+                push(b, 128 + (cp / 64) % 64)
+                push(b, 128 + cp % 64)
+            else:
+                push(b, 240 + cp / 262144)
+                push(b, 128 + (cp / 4096) % 64)
+                push(b, 128 + (cp / 64) % 64)
+                push(b, 128 + cp % 64)
+    return str_from_bytes(b)
+
+// slice_cp returns the substring spanning code points [a, b) of s;
+// panics when s is invalid or the range is out of bounds.
+dfn slice_cp(s: Str, a: Int, b: Int) -> Str:
+    if a < 0 or b < a:
+        panic("utf8: slice out of range")
+    var i = 0
+    var cp = 0
+    var start = 0
+    while i < len(s):
+        var w = byte_len_at(s, i)
+        if w == 0:
+            panic("utf8: invalid sequence")
+        if cp == a:
+            start = i
+        if cp == b:
+            return slice(s, start, i)
+        i = i + w
+        cp = cp + 1
+    if b == cp:
+        return slice(s, start, len(s))
+    panic("utf8: slice out of range")
+    return ""

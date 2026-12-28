@@ -1,0 +1,50 @@
+import "std:math" as m
+import "std:io" as io
+
+const MAX = 1024
+const NAME: Str = "velo"
+
+struct Point:
+    x: Int
+    y: Int
+
+enum Color:
+    Red
+    Green
+    Blue
+
+extern "kernel32.dll":
+    dfn GetTickCount64() -> Int
+    dfn Sleep(ms: Int)
+
+dfn add(a: Int, b: Int) -> Int:
+    a + b
+
+dfn twice(x: Int) = x * 2
+
+var total = 0
+for i in 0..10:
+    total = total + i
+
+match total:
+    case 0:
+        println("zero")
+    case 45:
+        println("answer")
+    case _:
+        println("other")
+
+let p = Point(3, 4)
+p.x = 5
+let c = Color.Green
+if total > 10:
+    println(f"total={total}")
+else if total == 10:
+    println("ten")
+else:
+    println("small")
+
+dfn abs(n: Int) -> Int:
+    if n < 0:
+        return -n
+    n

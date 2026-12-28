@@ -1,0 +1,1546 @@
+// Velocodex self-host: networking runtime behind @net_listen /
+// @net_connect / @net_accept / @net_read / @net_write / @net_close /
+// @io_wait (fixup kinds 43-49, ADR-017 Fase C).
+//
+// Sockets are always non-blocking. The std:net wrappers present the
+// usual synchronous surface: when an operation would block, the
+// calling task (the main flow counts as one) registers itself on
+// the io-wait list and suspends in the scheduler; the scheduler's
+// idle path polls (select on PE, poll(2) on ELF) with whatever
+// timeout the timer heap dictates and wakes the ready tasks.
+//
+// Block layout (one warmed 64 KiB block, pointer in TASK_NET_OFF;
+// resolving happens in tkResolveNetBody, called from cur_init on
+// the main stack like the Sleep/VirtualFree warms):
+//   +0    io-wait list head (task ptrs linked via task+64)
+//   +8    WSAStartup        +16 socket          +24 bind
+//   +32   listen            +40 accept          +48 recv
+//   +56   send              +64 closesocket     +72 ioctlsocket
+//   +80   select            +88 WSAGetLastError +96 connect
+//   +104  resolve scratch (loaded library handle)
+//   +112  setsockopt
+//   +120  poll buffer pointer (separate fixed allocation warmed
+//         upfront: NET_POLLcap entries, 8 bytes each on ELF
+//         (pollfd) or 16 each on PE (WSAPOLLFD), so the
+//         io-wait list and the reactor @net_poll share one
+//         capacity ceiling of 2,097,152 fds with no growth path)
+//   +512  WSADATA scratch (408 bytes)
+//
+// Internal ABI (same style as rt/task.velo):
+//   kind 43 net_listen  (rcx = port) -> rax fd or -1
+//   kind 44 net_accept  (rcx = listen fd) -> rax conn fd or -1
+//   kind 45 net_read    (rcx = fd, rdx = buf, r8 = len)
+//                       -> rax >=0 bytes (0 = EOF), -2 would block, -1 error
+//   kind 46 net_write   (rcx = fd, rdx = buf, r8 = len) -> same convention
+//   kind 47 net_connect (rcx = port, loopback) -> rax fd or -1
+//   kind 48 net_close   (rcx = fd) -> rax raw result
+//   kind 49 io_wait     (rcx = fd, rdx = writable) -> () suspends
+//   kind 50 net_connect_start (rcx = src IPv4 packed LE, rdx = port)
+//                       -> fd or -1; non-blocking connect initiated
+//   kind 51 net_raise_fd_limit () -> 1 ok / 0 fail (no-op PE)
+//   kind 52 net_poll    (rcx = fds [Int] payload, rdx = rev payload,
+//                        r8 = n, r9 = timeoutMs) -> ready count or -1;
+//                        interest is always POLLIN; rev[i] receives
+//                        the raw revents word for fd i
+//
+// Task states 6 (io-read-wait) and 7 (io-write-wait) join the
+// scheduler states; the fd lives at task+80 (the deadline slot,
+// unused while io-waiting) and task+64 links the io list.
+//
+// Emission order: emitNetRt runs inside emitTaskRt BEFORE the
+// scheduler emitter, because io_wait records kind-40 sites.
+
+import "../bytes.velo"
+import "../isa.velo"
+import "../isa/arr.velo"
+import "../isa/slot.velo"
+import "../isa/str.velo"
+import "../cg/state.velo"
+import "arena.velo"
+import "../../pe/layout.velo"
+
+const NET_IOHEAD = 0
+const NET_WSASTARTUP = 8
+const NET_SOCKET = 16
+const NET_BIND = 24
+const NET_LISTEN = 32
+const NET_ACCEPT = 40
+const NET_RECV = 48
+const NET_SEND = 56
+const NET_CLOSE = 64
+const NET_IOCTLSOCK = 72
+const NET_POLL = 80
+const NET_WSAERR = 88
+const NET_CONNECT = 96
+const NET_TMP = 104
+const NET_SETSOCKOPT = 112
+const NET_POLLBUFPTR = 120
+const NET_POLLcap = 2097152
+const NET_SETWRITE_OFF = 8388624
+const NET_SETcap = 1048576
+
+// rax = [block+off] then shadow-space call; rcx/rdx/r8/r9 preset by
+// the caller (the load only clobbers rax).
+dfn ntCallBlock(g: Cg, off: Int) -> Unit:
+    tkCellLoad(g, TASK_NET_OFF)
+    tkLoadDisp(g, 0, 0, off)
+    iSubRsp(g.code, 32)
+    iCallRax(g.code)
+    iAddRsp(g.code, 32)
+    return
+
+// ELF syscall: args preset in rdi/rsi/rdx/r10/r8/r9 by the caller.
+dfn ntSyscall(g: Cg, num: Int) -> Unit:
+    iMovRaxImm32(g.code, num)
+    bbyte(g.code, 15)
+    bbyte(g.code, 5)
+    return
+
+// Build a 16-byte sockaddr_in at [rbp-32] from the port qword at
+// [rbp-56]: family AF_INET, port in network order, address
+// INADDR_ANY (loopback=0) or 127.0.0.1 (loopback=1).
+// Clobbers rax, rcx, rdx, r10.
+dfn ntSockAddr(g: Cg, loopback: Int) -> Unit:
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 24)
+    iLoadRax(g.code, 0 - 56)
+    iMovRegReg(g.code, 10, 0)
+    iXorEdxEdx(g.code)
+    iMovRegImm64(g.code, 1, 256)
+    iDivRcx(g.code)
+    iMovRegReg(g.code, 10, 2)
+    iShlR10Imm(g.code, 24)
+    iShlRaxImm(g.code, 16)
+    iAddRaxReg(g.code, 10)
+    iAddRaxImm(g.code, 2)
+    iStoreRax(g.code, 0 - 32)
+    if loopback == 1:
+        iMovRegImm64(g.code, 2, 16777343)
+        iShlRdx32(g.code)
+        iLoadRax(g.code, 0 - 32)
+        iAddRaxReg(g.code, 2)
+        iStoreRax(g.code, 0 - 32)
+    return
+
+// One ws2_32 resolve inside tkResolveNetBody: rcx = library handle
+// (stashed at block+NET_TMP), rdx = name, fn ptr stored [block+off].
+dfn ntResolveOne(g: Cg, name: Str, off: Int) -> Unit:
+    tkCellLoad(g, TASK_NET_OFF)
+    tkLoadDisp(g, 1, 0, NET_TMP)
+    var nmOff = cgLit(g, name)
+    bseq3(g.code, 72, 141, 21)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, nmOff)
+    bdword(g.code, 0)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_GETPROC)
+    iAddRsp(g.code, 32)
+    iMovRegReg(g.code, 2, 0)
+    tkCellLoad(g, TASK_NET_OFF)
+    tkStoreDisp(g, 2, 0, off)
+    return
+
+// Warm the net block. Emitted inline by cur_init (main stack, never
+// a fiber, like the Sleep/VirtualFree resolves): allocate the block
+// first and keep every pointer in the block/tree cells, this code
+// runs frameless.
+dfn tkResolveNetBody(g: Cg) -> Unit:
+    if g.elf == 1:
+        iMovRegImm64(g.code, 7, 65536)
+        tkElfMmap(g)
+        tkCellStore(g, TASK_NET_OFF)
+        iMovRegImm64(g.code, 7, 16777216)
+        tkElfMmap(g)
+        iMovRegReg(g.code, 9, 0)
+        tkCellLoad(g, TASK_NET_OFF)
+        tkStoreDisp(g, 9, 0, NET_POLLBUFPTR)
+        return
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_GETHEAP)
+    iAddRsp(g.code, 32)
+    iMovRcxRax(g.code)
+    iMovEdxImm(g.code, 8)
+    iMovRegImm64(g.code, 8, 65536)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_HEAPALLOC)
+    iAddRsp(g.code, 32)
+    tkCellStore(g, TASK_NET_OFF)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_GETHEAP)
+    iAddRsp(g.code, 32)
+    iMovRcxRax(g.code)
+    iMovEdxImm(g.code, 8)
+    iMovRegImm64(g.code, 8, 33554432)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_HEAPALLOC)
+    iAddRsp(g.code, 32)
+    iMovRegReg(g.code, 9, 0)
+    tkCellLoad(g, TASK_NET_OFF)
+    tkStoreDisp(g, 9, 0, NET_POLLBUFPTR)
+    var libOff = cgLit(g, "ws2_32.dll")
+    bseq3(g.code, 72, 141, 13)
+    push(g.roAt, bcur(g.code))
+    push(g.roSlot, libOff)
+    bdword(g.code, 0)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_LOADLIB)
+    iAddRsp(g.code, 32)
+    iMovRegReg(g.code, 2, 0)
+    tkCellLoad(g, TASK_NET_OFF)
+    tkStoreDisp(g, 2, 0, NET_TMP)
+    ntResolveOne(g, "WSAStartup", NET_WSASTARTUP)
+    ntResolveOne(g, "socket", NET_SOCKET)
+    ntResolveOne(g, "bind", NET_BIND)
+    ntResolveOne(g, "listen", NET_LISTEN)
+    ntResolveOne(g, "accept", NET_ACCEPT)
+    ntResolveOne(g, "recv", NET_RECV)
+    ntResolveOne(g, "send", NET_SEND)
+    ntResolveOne(g, "closesocket", NET_CLOSE)
+    ntResolveOne(g, "ioctlsocket", NET_IOCTLSOCK)
+    ntResolveOne(g, "select", NET_POLL)
+    ntResolveOne(g, "WSAGetLastError", NET_WSAERR)
+    ntResolveOne(g, "connect", NET_CONNECT)
+    ntResolveOne(g, "setsockopt", NET_SETSOCKOPT)
+    // WSAStartup(0x0202, block+512)
+    iMovRegImm64(g.code, 1, 514)
+    tkCellLoad(g, TASK_NET_OFF)
+    iAddRegImm(g.code, 0, 512)
+    iMovRdxRax(g.code)
+    tkCellLoad(g, TASK_NET_OFF)
+    tkLoadDisp(g, 0, 0, NET_WSASTARTUP)
+    iSubRsp(g.code, 32)
+    iCallRax(g.code)
+    iAddRsp(g.code, 32)
+    return
+
+dfn ntEpilogue(g: Cg) -> Unit:
+    cgLeaveFrame(g)
+    return
+
+// kind 43: listen(port) -> fd or -1. Frame slots: -8 fd, -24/-32
+// sockaddr, -48 "one", -56 port, -80 setsockopt arg5 (PE only).
+dfn emitNetListenRt(g: Cg) -> Unit:
+    if tkNeed(g, 43) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var fail = cgLab(g)
+    var retm1 = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 80)
+    iStoreRcxAt(g.code, 0 - 56)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iMovRegImm64(g.code, 7, 2)
+        iMovRegImm64(g.code, 6, 1)
+        iXorEdxEdx(g.code)
+        ntSyscall(g, 41)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJle(g.code), fail)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 1)
+        iMovRegImm64(g.code, 2, 2)
+        iLeaR9Rbp(g.code, 0 - 48)
+        iMovRegReg(g.code, 10, 9)
+        iMovRegImm64(g.code, 8, 4)
+        ntSyscall(g, 54)
+        ntSockAddr(g, 0)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 6, 9)
+        iMovRegImm64(g.code, 2, 16)
+        ntSyscall(g, 49)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 4096)
+        ntSyscall(g, 50)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 4)
+        iMovRegImm64(g.code, 2, 2048)
+        ntSyscall(g, 72)
+    else:
+        iMovRegImm64(g.code, 1, 2)
+        iMovRegImm64(g.code, 2, 1)
+        iMovRegImm64(g.code, 8, 0)
+        ntCallBlock(g, NET_SOCKET)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJe(g.code), retm1)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 1)
+        iMovRegImm64(g.code, 8, 2)
+        iLeaR9Rbp(g.code, 0 - 48)
+        iSubRsp(g.code, 32)
+        iMovRaxImm32(g.code, 4)
+        iStoreRax(g.code, 0 - 80)
+        tkCellLoad(g, TASK_NET_OFF)
+        tkLoadDisp(g, 0, 0, NET_SETSOCKOPT)
+        iCallRax(g.code)
+        iAddRsp(g.code, 32)
+        ntSockAddr(g, 0)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 2, 9)
+        iMovRegImm64(g.code, 8, 16)
+        ntCallBlock(g, NET_BIND)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 4096)
+        ntCallBlock(g, NET_LISTEN)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 2147772030)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 48)
+        iMovRegReg(g.code, 8, 0)
+        ntCallBlock(g, NET_IOCTLSOCK)
+    iLoadRax(g.code, 0 - 8)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    iLoadRax(g.code, 0 - 8)
+    iCmpRaxImm(g.code, 0)
+    cgPatch(g, iJl(g.code), retm1)
+    if g.elf == 1:
+        iMovRegReg(g.code, 7, 0)
+        ntSyscall(g, 3)
+    else:
+        iMovRcxRax(g.code)
+        ntCallBlock(g, NET_CLOSE)
+    cgSet(g, retm1)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 43, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 47: connect(port) to 127.0.0.1 -> fd or -1. The connect
+// itself runs blocking (loopback completes at once in practice);
+// the fd is flipped non-blocking before returning.
+dfn emitNetConnectRt(g: Cg) -> Unit:
+    if tkNeed(g, 47) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var fail = cgLab(g)
+    var retm1 = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 80)
+    iStoreRcxAt(g.code, 0 - 56)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iMovRegImm64(g.code, 7, 2)
+        iMovRegImm64(g.code, 6, 1)
+        iXorEdxEdx(g.code)
+        ntSyscall(g, 41)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJle(g.code), retm1)
+        ntSockAddr(g, 1)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 6, 9)
+        iMovRegImm64(g.code, 2, 16)
+        ntSyscall(g, 42)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 4)
+        iMovRegImm64(g.code, 2, 2048)
+        ntSyscall(g, 72)
+    else:
+        iMovRegImm64(g.code, 1, 2)
+        iMovRegImm64(g.code, 2, 1)
+        iMovRegImm64(g.code, 8, 0)
+        ntCallBlock(g, NET_SOCKET)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJe(g.code), retm1)
+        ntSockAddr(g, 1)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 2, 9)
+        iMovRegImm64(g.code, 8, 16)
+        ntCallBlock(g, NET_CONNECT)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 2147772030)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 48)
+        iMovRegReg(g.code, 8, 0)
+        ntCallBlock(g, NET_IOCTLSOCK)
+    iLoadRax(g.code, 0 - 8)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    iLoadRax(g.code, 0 - 8)
+    if g.elf == 1:
+        iMovRegReg(g.code, 7, 0)
+        ntSyscall(g, 3)
+    else:
+        iMovRcxRax(g.code)
+        ntCallBlock(g, NET_CLOSE)
+    cgSet(g, retm1)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 47, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 72: connect_to(dstIp, port) -> fd or -1. The general form of
+// kind 47: the destination IPv4 comes from the caller (packed
+// little-endian, see std:net.ipv4) instead of 127.0.0.1. Blocking
+// connect, the fd is flipped non-blocking before returning.
+dfn emitNetConnectToRt(g: Cg) -> Unit:
+    if tkNeed(g, 72) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var fail = cgLab(g)
+    var retm1 = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 80)
+    iStoreRcxAt(g.code, 0 - 64)
+    iStoreRdxAt(g.code, 0 - 56)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iMovRegImm64(g.code, 7, 2)
+        iMovRegImm64(g.code, 6, 1)
+        iXorEdxEdx(g.code)
+        ntSyscall(g, 41)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJle(g.code), retm1)
+        ntSockAddrSrc(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 6, 9)
+        iMovRegImm64(g.code, 2, 16)
+        ntSyscall(g, 42)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 4)
+        iMovRegImm64(g.code, 2, 2048)
+        ntSyscall(g, 72)
+    else:
+        iMovRegImm64(g.code, 1, 2)
+        iMovRegImm64(g.code, 2, 1)
+        iMovRegImm64(g.code, 8, 0)
+        ntCallBlock(g, NET_SOCKET)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJe(g.code), retm1)
+        ntSockAddrSrc(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 2, 9)
+        iMovRegImm64(g.code, 8, 16)
+        ntCallBlock(g, NET_CONNECT)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 2147772030)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 48)
+        iMovRegReg(g.code, 8, 0)
+        ntCallBlock(g, NET_IOCTLSOCK)
+    iLoadRax(g.code, 0 - 8)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    iLoadRax(g.code, 0 - 8)
+    if g.elf == 1:
+        iMovRegReg(g.code, 7, 0)
+        ntSyscall(g, 3)
+    else:
+        iMovRcxRax(g.code)
+        ntCallBlock(g, NET_CLOSE)
+    cgSet(g, retm1)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 72, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 73: setopt(fd, level, opt, valuePtr) -> 0 or -1. The value is
+// passed by address so neither backend has to materialize it on the
+// stack: the caller owns the 4-byte value for the duration of the call.
+dfn emitNetSetoptRt(g: Cg) -> Unit:
+    if tkNeed(g, 73) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var fail = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 64)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRdxAt(g.code, 0 - 16)
+    iStoreRbpR8(g.code, 0 - 24)
+    iStoreRbpR9(g.code, 0 - 32)
+    cgFix(g, 41)
+    if g.elf == 1:
+        // setsockopt(fd, level, opt, &value, 4): rdi rsi rdx r10 r8
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLoadRax(g.code, 0 - 16)
+        iMovRegReg(g.code, 6, 0)
+        iLoadRax(g.code, 0 - 24)
+        iMovRegReg(g.code, 2, 0)
+        iLoadRax(g.code, 0 - 32)
+        iMovRegReg(g.code, 10, 0)
+        iMovRegImm64(g.code, 8, 4)
+        ntSyscall(g, 54)
+        cgTestJnz(g, fail)
+    else:
+        // The fifth argument (optlen) belongs at [rsp+32] after the
+        // callee shadow space is reserved by ntCallBlock.
+        iMovR10Imm(g.code, 4)
+        iStoreRspR10(g.code, 0)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLoadRax(g.code, 0 - 16)
+        iMovRegReg(g.code, 2, 0)
+        iLoadRax(g.code, 0 - 24)
+        iMovRegReg(g.code, 8, 0)
+        iLoadRax(g.code, 0 - 32)
+        iMovRegReg(g.code, 9, 0)
+        ntCallBlock(g, NET_SETSOCKOPT)
+        cgTestJnz(g, fail)
+        iXorEaxEax(g.code)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 73, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 74: udp(dstIp, port) -> connected UDP fd or -1. Same code as
+// kind 72 with SOCK_DGRAM: send/recv/poll then work on it unchanged.
+dfn emitNetUdpRt(g: Cg) -> Unit:
+    if tkNeed(g, 74) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var fail = cgLab(g)
+    var retm1 = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 80)
+    iStoreRcxAt(g.code, 0 - 64)
+    iStoreRdxAt(g.code, 0 - 56)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iMovRegImm64(g.code, 7, 2)
+        iMovRegImm64(g.code, 6, 2)
+        iXorEdxEdx(g.code)
+        ntSyscall(g, 41)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJle(g.code), retm1)
+        ntSockAddrSrc(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 6, 9)
+        iMovRegImm64(g.code, 2, 16)
+        ntSyscall(g, 42)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 4)
+        iMovRegImm64(g.code, 2, 2048)
+        ntSyscall(g, 72)
+    else:
+        iMovRegImm64(g.code, 1, 2)
+        iMovRegImm64(g.code, 2, 2)
+        iMovRegImm64(g.code, 8, 0)
+        ntCallBlock(g, NET_SOCKET)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJe(g.code), retm1)
+        ntSockAddrSrc(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 2, 9)
+        iMovRegImm64(g.code, 8, 16)
+        ntCallBlock(g, NET_CONNECT)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 2147772030)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 48)
+        iMovRegReg(g.code, 8, 0)
+        ntCallBlock(g, NET_IOCTLSOCK)
+    iLoadRax(g.code, 0 - 8)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    iLoadRax(g.code, 0 - 8)
+    if g.elf == 1:
+        iMovRegReg(g.code, 7, 0)
+        ntSyscall(g, 3)
+    else:
+        iMovRcxRax(g.code)
+        ntCallBlock(g, NET_CLOSE)
+    cgSet(g, retm1)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 74, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 44: accept(listen fd) -> conn fd or -1 (would block or
+// error; the std wrapper waits and retries). PE accepted sockets
+// are flipped non-blocking; ELF accept4 does it in one call.
+dfn emitNetAcceptRt(g: Cg) -> Unit:
+    if tkNeed(g, 44) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var retm1 = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 64)
+    iStoreRcxAt(g.code, 0 - 8)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 0)
+        iMovRegImm64(g.code, 2, 0)
+        iMovRegImm64(g.code, 10, 2048)
+        ntSyscall(g, 288)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJl(g.code), retm1)
+    else:
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 0)
+        iMovRegImm64(g.code, 8, 0)
+        ntCallBlock(g, NET_ACCEPT)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJe(g.code), retm1)
+        iStoreRax(g.code, 0 - 16)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 2147772030)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 48)
+        iMovRegReg(g.code, 8, 0)
+        ntCallBlock(g, NET_IOCTLSOCK)
+        iLoadRax(g.code, 0 - 16)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, retm1)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 44, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// Shared body of kind 45 (read) and 46 (write): raw op, then map
+// the would-block case to -2 and other errors to -1.
+dfn ntIoBody(g: Cg, peOff: Int, elfNum: Int) -> Unit:
+    var would = cgLab(g)
+    var neg = cgLab(g)
+    var done = cgLab(g)
+    if g.elf == 1:
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLoadRax(g.code, 0 - 16)
+        iMovRegReg(g.code, 6, 0)
+        iLoadRax(g.code, 0 - 24)
+        iMovRegReg(g.code, 2, 0)
+        iMovRegImm64(g.code, 10, 0)
+        iMovRegImm64(g.code, 8, 0)
+        iMovRegImm64(g.code, 9, 0)
+        ntSyscall(g, elfNum)
+        cgTestJns(g, done)
+        iCmpRaxImm(g.code, 0 - 11)
+        cgPatch(g, iJe(g.code), would)
+    else:
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLoadRax(g.code, 0 - 16)
+        iMovRdxRax(g.code)
+        iLoadRax(g.code, 0 - 24)
+        iMovRegReg(g.code, 8, 0)
+        iMovRegImm64(g.code, 9, 0)
+        ntCallBlock(g, peOff)
+        iCmpEaxImm(g.code, 0)
+        cgPatch(g, iJge(g.code), done)
+        ntCallBlock(g, NET_WSAERR)
+        iCmpEaxImm(g.code, 10035)
+        cgPatch(g, iJe(g.code), would)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, would)
+    iMovRaxImm32(g.code, 0 - 2)
+    cgSet(g, neg)
+    cgSet(g, done)
+    return
+
+dfn emitNetReadRt(g: Cg) -> Unit:
+    if tkNeed(g, 45) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    cgEnterFrame(g, 64)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRdxAt(g.code, 0 - 16)
+    iStoreR8At(g.code, 0 - 24)
+    cgFix(g, 41)
+    ntIoBody(g, NET_RECV, 45)
+    ntEpilogue(g)
+    tkPatchAll(g, 45, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+dfn emitNetWriteRt(g: Cg) -> Unit:
+    if tkNeed(g, 46) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    cgEnterFrame(g, 64)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRdxAt(g.code, 0 - 16)
+    iStoreR8At(g.code, 0 - 24)
+    cgFix(g, 41)
+    ntIoBody(g, NET_SEND, 44)
+    ntEpilogue(g)
+    tkPatchAll(g, 46, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 48: close(fd) -> raw result (std wrapper discards it).
+dfn emitNetCloseRt(g: Cg) -> Unit:
+    if tkNeed(g, 48) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    cgEnterFrame(g, 48)
+    iStoreRcxAt(g.code, 0 - 8)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        ntSyscall(g, 3)
+    else:
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        ntCallBlock(g, NET_CLOSE)
+    ntEpilogue(g)
+    tkPatchAll(g, 48, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 49: io_wait(fd, writable) suspends the current task until
+// its fd is ready in the requested direction. Registers the task
+// on the io list (state 6 read / 7 write, fd at +80) and calls the
+// scheduler; control returns here only when the task was woken.
+dfn emitIoWaitRt(g: Cg) -> Unit:
+    if tkNeed(g, 49) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var st6 = cgLab(g)
+    var sts = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 48)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRdxAt(g.code, 0 - 16)
+    cgFix(g, 41)
+    tkCellLoad(g, TASK_CUR_OFF)
+    iMovRegReg(g.code, 1, 0)
+    iLoadRax(g.code, 0 - 16)
+    cgTestJz(g, st6)
+    iMovRaxImm32(g.code, 7)
+    cgPatch(g, iJmp(g.code), sts)
+    cgSet(g, st6)
+    iMovRaxImm32(g.code, 6)
+    cgSet(g, sts)
+    tkStoreDisp(g, 0, 1, 56)
+    iLoadRax(g.code, 0 - 8)
+    tkStoreDisp(g, 0, 1, 80)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 0, 8, NET_IOHEAD)
+    tkStoreDisp(g, 0, 1, 64)
+    iMovRegReg(g.code, 0, 1)
+    tkStoreDisp(g, 0, 8, NET_IOHEAD)
+    cgFix(g, 40)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 49, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// Scheduler idle poll (Fase C): entered from emitTaskSchedRt with
+// the timeout in milliseconds at [rbp-16] (-1 = forever). Builds
+// the pollfd array from the io-wait list, polls once, unlinks and
+// enqueues every task whose fd signalled, then jumps back to the
+// scheduler loop. ELF uses poll(2) on the shared buffer; PE uses
+// select() with two manual fd_sets back to back in the same
+// buffer (read set at the base, write set at NET_SETWRITE_OFF):
+// WSAPoll returns EINVAL on current Windows builds, while
+// select() honours hand-built fd_sets with counts far beyond
+// FD_SETSIZE. Task state 6 waits readable, state 7 writable.
+// Sched frame slots: -8 scratch, -16 timeout, -24 next/timeval.
+dfn tkPollPath(g: Cg, entryLab: Int, loopLab: Int) -> Unit:
+    if g.elf == 1:
+        tkPollPathElf(g, entryLab, loopLab)
+        return
+    tkPollPathPe(g, entryLab, loopLab)
+    return
+
+dfn tkPollPathElf(g: Cg, entryLab: Int, loopLab: Int) -> Unit:
+    var bloop = cgLab(g)
+    var bdone = cgLab(g)
+    var evOut = cgLab(g)
+    var evDone = cgLab(g)
+    var wloop = cgLab(g)
+    var wnext = cgLab(g)
+    var wprev = cgLab(g)
+    var wunlinked = cgLabSet(g, entryLab)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 0, 8, NET_IOHEAD)
+    iMovRegReg(g.code, 1, 0)
+    tkLoadDisp(g, 9, 8, NET_POLLBUFPTR)
+    iXorEaxEax(g.code)
+    iMovRegReg(g.code, 11, 0)
+    cgSet(g, bloop)
+    iMovRegReg(g.code, 0, 1)
+    cgTestJz(g, bdone)
+    iCmpRegImm(g.code, 11, NET_POLLcap)
+    cgPatch(g, iJae(g.code), bdone)
+    tkLoadDisp(g, 2, 1, 80)
+    tkLoadDisp(g, 0, 1, 56)
+    iCmpRaxImm(g.code, 7)
+    cgPatch(g, iJe(g.code), evOut)
+    iMovRaxImm32(g.code, 1)
+    cgPatch(g, iJmp(g.code), evDone)
+    cgSet(g, evOut)
+    iMovRaxImm32(g.code, 4)
+    cgSet(g, evDone)
+    iShlRaxImm(g.code, 32)
+    iOrRaxRdx(g.code)
+    tkStoreDisp(g, 0, 9, 0)
+    iAddRegImm(g.code, 9, 8)
+    iAddRegImm(g.code, 11, 1)
+    tkLoadDisp(g, 0, 1, 64)
+    iMovRegReg(g.code, 1, 0)
+    cgPatch(g, iJmp(g.code), bloop)
+    cgSet(g, bdone)
+    tkLoadDisp(g, 7, 8, NET_POLLBUFPTR)
+    iMovRegReg(g.code, 6, 11)
+    iLoadRax(g.code, 0 - 16)
+    iMovRegReg(g.code, 2, 0)
+    ntSyscall(g, 7)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 0, 8, NET_IOHEAD)
+    iMovRegReg(g.code, 1, 0)
+    tkLoadDisp(g, 9, 8, NET_POLLBUFPTR)
+    iXorEaxEax(g.code)
+    iMovRegReg(g.code, 11, 0)
+    cgSet(g, wloop)
+    iMovRegReg(g.code, 0, 1)
+    cgTestJz(g, loopLab)
+    tkLoadDisp(g, 0, 1, 64)
+    iStoreRax(g.code, 0 - 24)
+    tkLoadDisp(g, 0, 9, 0)
+    iAddRegImm(g.code, 9, 8)
+    iSarRaxImm(g.code, 48)
+    cgTestJz(g, wnext)
+    iMovRegReg(g.code, 0, 11)
+    cgTestJnz(g, wprev)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    iLoadRax(g.code, 0 - 24)
+    tkStoreDisp(g, 0, 8, NET_IOHEAD)
+    cgPatch(g, iJmp(g.code), wunlinked)
+    cgSet(g, wprev)
+    iLoadRax(g.code, 0 - 24)
+    tkStoreDisp(g, 0, 11, 64)
+    cgSet(g, wunlinked)
+    iXorEdxEdx(g.code)
+    tkStoreDisp(g, 2, 1, 56)
+    tkEnqueue(g)
+    iLoadRcx(g.code, 0 - 24)
+    cgPatch(g, iJmp(g.code), wloop)
+    cgSet(g, wnext)
+    iMovRegReg(g.code, 11, 1)
+    iLoadRcx(g.code, 0 - 24)
+    cgPatch(g, iJmp(g.code), wloop)
+    return
+
+// Wakes tasks for one compacted select ready set (PE idle poll).
+// r8 = net block, r9 = ready handles cursor, r11 = remaining
+// count, [rbp-8] = current handle. wantState is 6 (read set) or
+// 7 (write set). tkEnqueue clobbers only rax/rcx/rdx, so the
+// cursors survive across wakes.
+dfn ntPeWakeSet(g: Cg, wantState: Int) -> Unit:
+    var rloop = cgLab(g)
+    var rnext = cgLab(g)
+    var iloop = cgLab(g)
+    var inext = cgLab(g)
+    var ifound = cgLab(g)
+    var wprev = cgLab(g)
+    var wunlinked = cgLab(g)
+    var idone = cgLabSet(g, rloop)
+    iMovRegReg(g.code, 0, 11)
+    cgTestJz(g, idone)
+    tkLoadDisp(g, 0, 9, 0)
+    iStoreRax(g.code, 0 - 8)
+    iAddRegImm(g.code, 9, 8)
+    iAddRegImm(g.code, 11, -1)
+    tkLoadDisp(g, 0, 8, NET_IOHEAD)
+    iMovRegReg(g.code, 1, 0)
+    iMovRegImm64(g.code, 6, 0)
+    cgSet(g, iloop)
+    iMovRegReg(g.code, 0, 1)
+    cgTestJz(g, rnext)
+    tkLoadDisp(g, 2, 1, 80)
+    iLoadRax(g.code, 0 - 8)
+    iCmpRegReg(g.code, 0, 2)
+    cgPatch(g, iJne(g.code), inext)
+    tkLoadDisp(g, 0, 1, 56)
+    iCmpRaxImm(g.code, wantState)
+    cgPatch(g, iJe(g.code), ifound)
+    cgPatch(g, iJmp(g.code), rnext)
+    cgSet(g, inext)
+    iMovRegReg(g.code, 6, 1)
+    tkLoadDisp(g, 0, 1, 64)
+    iMovRegReg(g.code, 1, 0)
+    cgPatch(g, iJmp(g.code), iloop)
+    cgSet(g, ifound)
+    iMovRegReg(g.code, 0, 6)
+    cgTestJnz(g, wprev)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 0, 1, 64)
+    tkStoreDisp(g, 0, 8, NET_IOHEAD)
+    cgPatch(g, iJmp(g.code), wunlinked)
+    cgSet(g, wprev)
+    tkLoadDisp(g, 0, 1, 64)
+    tkStoreDisp(g, 0, 6, 64)
+    cgSet(g, wunlinked)
+    iXorEdxEdx(g.code)
+    tkStoreDisp(g, 2, 1, 56)
+    tkEnqueue(g)
+    cgPatch(g, iJmp(g.code), rnext)
+    cgSet(g, rnext)
+    cgPatch(g, iJmp(g.code), rloop)
+    cgSet(g, idone)
+    return
+
+dfn tkPollPathPe(g: Cg, entryLab: Int, loopLab: Int) -> Unit:
+    var bloop = cgLab(g)
+    var bnext = cgLab(g)
+    var bev = cgLab(g)
+    var bdone = cgLab(g)
+    var tvzero = cgLab(g)
+    var tvargs = cgLabSet(g, entryLab)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 9, 8, NET_POLLBUFPTR)
+    iMovRegReg(g.code, 10, 9)
+    iAddRegImm(g.code, 10, NET_SETWRITE_OFF)
+    tkLoadDisp(g, 0, 8, NET_IOHEAD)
+    iMovRegReg(g.code, 1, 0)
+    iXorEdxEdx(g.code)
+    tkStoreDisp(g, 2, 9, 0)
+    tkStoreDisp(g, 2, 10, 0)
+    iAddRegImm(g.code, 9, 8)
+    iAddRegImm(g.code, 10, 8)
+    iMovRegImm64(g.code, 11, 0)
+    iMovRegImm64(g.code, 6, 0)
+    cgSet(g, bloop)
+    iMovRegReg(g.code, 0, 1)
+    cgTestJz(g, bdone)
+    tkLoadDisp(g, 0, 1, 56)
+    iCmpRaxImm(g.code, 7)
+    cgPatch(g, iJe(g.code), bev)
+    iCmpRegImm(g.code, 11, NET_SETcap)
+    cgPatch(g, iJae(g.code), bnext)
+    tkLoadDisp(g, 2, 1, 80)
+    tkStoreDisp(g, 2, 9, 0)
+    iAddRegImm(g.code, 9, 8)
+    iAddRegImm(g.code, 11, 1)
+    cgPatch(g, iJmp(g.code), bnext)
+    cgSet(g, bev)
+    iCmpRegImm(g.code, 6, NET_SETcap)
+    cgPatch(g, iJae(g.code), bnext)
+    tkLoadDisp(g, 2, 1, 80)
+    tkStoreDisp(g, 2, 10, 0)
+    iAddRegImm(g.code, 10, 8)
+    iAddRegImm(g.code, 6, 1)
+    cgSet(g, bnext)
+    tkLoadDisp(g, 0, 1, 64)
+    iMovRegReg(g.code, 1, 0)
+    cgPatch(g, iJmp(g.code), bloop)
+    cgSet(g, bdone)
+    tkLoadDisp(g, 2, 8, NET_POLLBUFPTR)
+    tkStoreDisp(g, 11, 2, 0)
+    iMovRegReg(g.code, 0, 6)
+    tkStoreDisp(g, 0, 2, NET_SETWRITE_OFF)
+    // Timeout: build the timeval cell at [rbp-24] and park its
+    // pointer (or 0 for forever) at [rbp-8]. Done before the call
+    // arguments are loaded (the divide clobbers rcx/rdx).
+    iLoadRax(g.code, 0 - 16)
+    iCmpRaxImm(g.code, 0)
+    cgPatch(g, iJl(g.code), tvzero)
+    iXorEdxEdx(g.code)
+    iMovRegImm64(g.code, 1, 1000)
+    iDivRcx(g.code)
+    iMovRegReg(g.code, 10, 0)
+    iMovRegReg(g.code, 0, 2)
+    iImulRegImm(g.code, 0, 1000)
+    iShlRaxImm(g.code, 32)
+    iAddRaxReg(g.code, 10)
+    iStoreRax(g.code, 0 - 24)
+    iMovRegReg(g.code, 0, 5)
+    iAddRegImm(g.code, 0, 0 - 24)
+    iStoreRax(g.code, 0 - 8)
+    cgPatch(g, iJmp(g.code), tvargs)
+    cgSet(g, tvzero)
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 8)
+    cgSet(g, tvargs)
+    // select(0, readset, writeset, NULL, tvptr): rcx/rdx/r8/r9
+    // args, timeval pointer pushed as the 5th argument. The push
+    // plus sub 32 puts the pushed slot at [rsp+32] at the call
+    // (sub 24 left it at [rsp+24] and Winsock read the leftover
+    // qword above it as the timeout pointer - 0 by luck on fresh
+    // stacks, garbage/AV on reused sched frames).
+    iMovRegImm64(g.code, 1, 0)
+    tkLoadDisp(g, 2, 8, NET_POLLBUFPTR)
+    iMovRegReg(g.code, 8, 2)
+    iAddRegImm(g.code, 8, NET_SETWRITE_OFF)
+    iMovRegImm64(g.code, 9, 0)
+    iLoadRax(g.code, 0 - 8)
+    iPushReg(g.code, 0)
+    iSubRsp(g.code, 32)
+    tkCellLoad(g, TASK_NET_OFF)
+    tkLoadDisp(g, 0, 0, NET_POLL)
+    iCallRax(g.code)
+    iAddRsp(g.code, 40)
+    iCmpEaxImm(g.code, 0)
+    cgPatch(g, iJl(g.code), loopLab)
+    cgPatch(g, iJe(g.code), loopLab)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 9, 8, NET_POLLBUFPTR)
+    tkLoadDisp(g, 11, 9, 0)
+    iAddRegImm(g.code, 9, 8)
+    ntPeWakeSet(g, 6)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 2, 8, NET_POLLBUFPTR)
+    iAddRegImm(g.code, 2, NET_SETWRITE_OFF)
+    tkLoadDisp(g, 11, 2, 0)
+    iMovRegReg(g.code, 9, 2)
+    iAddRegImm(g.code, 9, 8)
+    ntPeWakeSet(g, 7)
+    cgPatch(g, iJmp(g.code), loopLab)
+    return
+
+// sockaddr_in at [rbp-32] with an explicit source IPv4: srcIp
+// qword at [rbp-64] (packed little-endian, 127.0.0.1 = 0x0100007F),
+// port qword at [rbp-56]. Clobbers rax, rcx, rdx, r10.
+dfn ntSockAddrSrc(g: Cg) -> Unit:
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 24)
+    iLoadRax(g.code, 0 - 56)
+    iMovRegReg(g.code, 10, 0)
+    iXorEdxEdx(g.code)
+    iMovRegImm64(g.code, 1, 256)
+    iDivRcx(g.code)
+    iMovRegReg(g.code, 10, 2)
+    iShlR10Imm(g.code, 24)
+    iShlRaxImm(g.code, 16)
+    iAddRaxReg(g.code, 10)
+    iAddRaxImm(g.code, 2)
+    iStoreRax(g.code, 0 - 32)
+    iLoadRax(g.code, 0 - 64)
+    iShlRaxImm(g.code, 32)
+    iMovRegReg(g.code, 10, 0)
+    iLoadRax(g.code, 0 - 32)
+    iAddRaxReg(g.code, 10)
+    iStoreRax(g.code, 0 - 32)
+    return
+
+// Zero sin_port of the sockaddr at [rbp-32] (66 89 45 E2 =
+// mov [rbp-30], ax): connect_start binds with port 0 so the
+// kernel picks an ephemeral local port. ntSockAddrSrc fills in
+// the destination port for the connect call.
+dfn ntZeroPort(g: Cg) -> Unit:
+    iXorEaxEax(g.code)
+    bbyte(g.code, 102)
+    bbyte(g.code, 137)
+    bbyte(g.code, 69)
+    bbyte(g.code, 226)
+    return
+
+// kind 50: connect_start(srcIp, port) -> fd or -1. Binds the given
+// source IPv4 (ephemeral port), flips the socket non-blocking and
+// initiates the connect without waiting: reactor clients cycle
+// source addresses (127.0.0.1, 127.0.0.2, ...) so the ~16k
+// ephemeral ports per source IP stop being the ceiling.
+dfn emitNetConnectStartRt(g: Cg) -> Unit:
+    if tkNeed(g, 50) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var fail = cgLab(g)
+    var retm1 = cgLab(g)
+    var done = cgLab(g)
+    var okc = cgLab(g)
+    cgEnterFrame(g, 80)
+    iStoreRcxAt(g.code, 0 - 64)
+    iStoreRdxAt(g.code, 0 - 56)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iMovRegImm64(g.code, 7, 2)
+        iMovRegImm64(g.code, 6, 1)
+        iXorEdxEdx(g.code)
+        ntSyscall(g, 41)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJle(g.code), retm1)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 1)
+        iMovRegImm64(g.code, 2, 2)
+        iLeaR9Rbp(g.code, 0 - 48)
+        iMovRegReg(g.code, 10, 9)
+        iMovRegImm64(g.code, 8, 4)
+        ntSyscall(g, 54)
+        ntSockAddrSrc(g)
+        ntZeroPort(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 6, 9)
+        iMovRegImm64(g.code, 2, 16)
+        ntSyscall(g, 49)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iMovRegImm64(g.code, 6, 4)
+        iMovRegImm64(g.code, 2, 2048)
+        ntSyscall(g, 72)
+        ntSockAddrSrc(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRegReg(g.code, 7, 0)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 6, 9)
+        iMovRegImm64(g.code, 2, 16)
+        ntSyscall(g, 42)
+        cgTestJz(g, okc)
+        iCmpRaxImm(g.code, 0 - 115)
+        cgPatch(g, iJe(g.code), okc)
+        cgPatch(g, iJmp(g.code), fail)
+    else:
+        iMovRegImm64(g.code, 1, 2)
+        iMovRegImm64(g.code, 2, 1)
+        iMovRegImm64(g.code, 8, 0)
+        ntCallBlock(g, NET_SOCKET)
+        iStoreRax(g.code, 0 - 8)
+        iCmpRaxImm(g.code, 0 - 1)
+        cgPatch(g, iJe(g.code), retm1)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 1)
+        iMovRegImm64(g.code, 8, 2)
+        iLeaR9Rbp(g.code, 0 - 48)
+        iSubRsp(g.code, 32)
+        iMovRaxImm32(g.code, 4)
+        iStoreRax(g.code, 0 - 80)
+        tkCellLoad(g, TASK_NET_OFF)
+        tkLoadDisp(g, 0, 0, NET_SETSOCKOPT)
+        iCallRax(g.code)
+        iAddRsp(g.code, 32)
+        ntSockAddrSrc(g)
+        ntZeroPort(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 2, 9)
+        iMovRegImm64(g.code, 8, 16)
+        ntCallBlock(g, NET_BIND)
+        cgTestJnz(g, fail)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iMovRegImm64(g.code, 2, 2147772030)
+        iMovRaxImm32(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 48)
+        iMovRegReg(g.code, 8, 0)
+        ntCallBlock(g, NET_IOCTLSOCK)
+        ntSockAddrSrc(g)
+        iLoadRax(g.code, 0 - 8)
+        iMovRcxRax(g.code)
+        iLeaR9Rbp(g.code, 0 - 32)
+        iMovRegReg(g.code, 2, 9)
+        iMovRegImm64(g.code, 8, 16)
+        ntCallBlock(g, NET_CONNECT)
+        cgTestJz(g, okc)
+        ntCallBlock(g, NET_WSAERR)
+        iCmpEaxImm(g.code, 10035)
+        cgPatch(g, iJe(g.code), okc)
+        cgPatch(g, iJmp(g.code), fail)
+    cgSet(g, okc)
+    iLoadRax(g.code, 0 - 8)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, fail)
+    iLoadRax(g.code, 0 - 8)
+    if g.elf == 1:
+        iMovRegReg(g.code, 7, 0)
+        ntSyscall(g, 3)
+    else:
+        iMovRcxRax(g.code)
+        ntCallBlock(g, NET_CLOSE)
+    cgSet(g, retm1)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 50, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 51: raise the process fd ceiling so a server can hold
+// ~1M sockets (ELF: RLIMIT_NOFILE soft := hard via getrlimit(97) /
+// setrlimit(160); the kernel nr_open cap is 1048576 by default,
+// which is exactly the 1M-connection scale. PE has no per-process
+// fd table like that, so this is a successful no-op there.)
+dfn emitRaiseFdLimitRt(g: Cg) -> Unit:
+    if tkNeed(g, 51) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var nzret = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 48)
+    cgFix(g, 41)
+    if g.elf == 1:
+        iMovRegImm64(g.code, 7, 7)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 32)
+        iMovRegReg(g.code, 6, 0)
+        ntSyscall(g, 97)
+        cgTestJnz(g, nzret)
+        iLoadRax(g.code, 0 - 24)
+        iStoreRax(g.code, 0 - 32)
+        iMovRegImm64(g.code, 7, 7)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 32)
+        iMovRegReg(g.code, 6, 0)
+        ntSyscall(g, 160)
+        cgTestJnz(g, nzret)
+        iMovRaxImm32(g.code, 1)
+        cgPatch(g, iJmp(g.code), done)
+    else:
+        iMovRaxImm32(g.code, 1)
+        cgPatch(g, iJmp(g.code), done)
+    cgSet(g, nzret)
+    iXorEaxEax(g.code)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 51, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// kind 52: reactor poll. Builds pollfds (POLLIN interest) into the
+// shared buffer from the fds array, polls once with the timeout,
+// copies revents words back into the rev array and returns the
+// ready count (>= 0) or -1. Slots: -8 fds, -16 rev, -24 n,
+// -32 timeoutMs, -40 select timeval cell, -48 i, -56 ready,
+// -64 poll result.
+dfn emitNetPollRt(g: Cg) -> Unit:
+    if tkNeed(g, 52) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var bloop = cgLab(g)
+    var bdone = cgLab(g)
+    var cloop = cgLab(g)
+    var cldone = cgLab(g)
+    var skready = cgLab(g)
+    var neg = cgLab(g)
+    var done = cgLab(g)
+    var tvnull = cgLab(g)
+    var tvargs = cgLab(g)
+    var pmloop = cgLab(g)
+    var pmnom = cgLab(g)
+    var pmadv = cgLab(g)
+    var pmdone = cgLab(g)
+    cgEnterFrame(g, 80)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRdxAt(g.code, 0 - 16)
+    iStoreR8At(g.code, 0 - 24)
+    iStoreR9At(g.code, 0 - 32)
+    cgFix(g, 41)
+    iLoadRax(g.code, 0 - 24)
+    iCmpRaxImm(g.code, 0)
+    cgPatch(g, iJl(g.code), neg)
+    iCmpRaxImm(g.code, 2097153)
+    cgPatch(g, iJae(g.code), neg)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 10, 8, NET_POLLBUFPTR)
+    if g.elf == 0:
+        iLoadRax(g.code, 0 - 24)
+        tkStoreDisp(g, 0, 10, 0)
+        iAddRegImm(g.code, 10, 8)
+    iLoadRcx(g.code, 0 - 8)
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 48)
+    cgSet(g, bloop)
+    iLoadRax(g.code, 0 - 24)
+    iMovRegReg(g.code, 2, 0)
+    iLoadRax(g.code, 0 - 48)
+    iCmpRegReg(g.code, 0, 2)
+    cgPatch(g, iJae(g.code), bdone)
+    tkLoadDisp(g, 0, 1, 0)
+    if g.elf == 1:
+        iMovRegImm64(g.code, 2, 4294967296)
+        iOrRaxRdx(g.code)
+        tkStoreDisp(g, 0, 10, 0)
+        iAddRegImm(g.code, 10, 8)
+    else:
+        tkStoreDisp(g, 0, 10, 0)
+        iAddRegImm(g.code, 10, 8)
+    iAddRegImm(g.code, 1, 8)
+    iLoadRax(g.code, 0 - 48)
+    iAddRaxImm(g.code, 1)
+    iStoreRax(g.code, 0 - 48)
+    cgPatch(g, iJmp(g.code), bloop)
+    cgSet(g, bdone)
+    if g.elf == 1:
+        tkCellLoad(g, TASK_NET_OFF)
+        iMovRegReg(g.code, 8, 0)
+        tkLoadDisp(g, 7, 8, NET_POLLBUFPTR)
+        iLoadRax(g.code, 0 - 24)
+        iMovRegReg(g.code, 6, 0)
+        iLoadRax(g.code, 0 - 32)
+        iMovRegReg(g.code, 2, 0)
+        ntSyscall(g, 7)
+    else:
+        // select(0, buf, NULL, NULL, tvptr): build the timeval
+        // cell at [rbp-40] first (the divide clobbers rcx/rdx)
+        // and park its pointer (or 0 for forever) at [rbp-72].
+        iLoadRax(g.code, 0 - 32)
+        iCmpRaxImm(g.code, 0)
+        cgPatch(g, iJl(g.code), tvnull)
+        iXorEdxEdx(g.code)
+        iMovRegImm64(g.code, 1, 1000)
+        iDivRcx(g.code)
+        iMovRegReg(g.code, 10, 0)
+        iMovRegReg(g.code, 0, 2)
+        iImulRegImm(g.code, 0, 1000)
+        iShlRaxImm(g.code, 32)
+        iAddRaxReg(g.code, 10)
+        iStoreRax(g.code, 0 - 40)
+        iMovRegReg(g.code, 0, 5)
+        iAddRegImm(g.code, 0, 0 - 40)
+        iStoreRax(g.code, 0 - 72)
+        cgPatch(g, iJmp(g.code), tvargs)
+        cgSet(g, tvnull)
+        iXorEaxEax(g.code)
+        iStoreRax(g.code, 0 - 72)
+        cgSet(g, tvargs)
+        tkCellLoad(g, TASK_NET_OFF)
+        iMovRegReg(g.code, 8, 0)
+        iMovRegImm64(g.code, 1, 0)
+        tkLoadDisp(g, 2, 8, NET_POLLBUFPTR)
+        iMovRegImm64(g.code, 8, 0)
+        iMovRegImm64(g.code, 9, 0)
+        iSubRsp(g.code, 32)
+        iLoadRax(g.code, 0 - 72)
+        iStoreRax(g.code, 0 - 80)
+        tkCellLoad(g, TASK_NET_OFF)
+        tkLoadDisp(g, 0, 0, NET_POLL)
+        iCallRax(g.code)
+        iAddRsp(g.code, 32)
+    iStoreRax(g.code, 0 - 64)
+    iCmpEaxImm(g.code, 0)
+    cgPatch(g, iJl(g.code), neg)
+    tkCellLoad(g, TASK_NET_OFF)
+    iMovRegReg(g.code, 8, 0)
+    tkLoadDisp(g, 10, 8, NET_POLLBUFPTR)
+    iLoadRax(g.code, 0 - 16)
+    iMovRegReg(g.code, 2, 0)
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 56)
+    iStoreRax(g.code, 0 - 48)
+    if g.elf == 1:
+        cgSet(g, cloop)
+        iLoadRax(g.code, 0 - 24)
+        iMovRegReg(g.code, 1, 0)
+        iLoadRax(g.code, 0 - 48)
+        iCmpRegReg(g.code, 0, 1)
+        cgPatch(g, iJae(g.code), cldone)
+        tkLoadDisp(g, 0, 10, 0)
+        iSarRaxImm(g.code, 48)
+        tkStoreDisp(g, 0, 2, 0)
+        cgTestJz(g, skready)
+        iLoadRax(g.code, 0 - 56)
+        iAddRaxImm(g.code, 1)
+        iStoreRax(g.code, 0 - 56)
+        cgSet(g, skready)
+        iAddRegImm(g.code, 10, 8)
+        iAddRegImm(g.code, 2, 8)
+        iLoadRax(g.code, 0 - 48)
+        iAddRaxImm(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        cgPatch(g, iJmp(g.code), cloop)
+        cgSet(g, cldone)
+        iLoadRax(g.code, 0 - 56)
+        cgPatch(g, iJmp(g.code), done)
+    else:
+        // select compacted the ready handles into the fd_set in
+        // order; merge-walk them against the request array. The
+        // ready count accumulates at [rbp-56] (the shared return
+        // reads it from there); select's own ready total (the
+        // poll result at [rbp-64]) is parked at -72: winsock
+        // leaves fd_count untouched on a timeout return.
+        iLoadRcx(g.code, 0 - 8)
+        iLoadRax(g.code, 0 - 64)
+        iStoreRax(g.code, 0 - 72)
+        tkLoadDisp(g, 10, 8, NET_POLLBUFPTR)
+        iAddRegImm(g.code, 10, 8)
+        cgSet(g, pmloop)
+        iLoadRax(g.code, 0 - 24)
+        iMovRegReg(g.code, 11, 0)
+        iLoadRax(g.code, 0 - 48)
+        iCmpRegReg(g.code, 0, 11)
+        cgPatch(g, iJae(g.code), pmdone)
+        iLoadRax(g.code, 0 - 72)
+        iMovRegReg(g.code, 11, 0)
+        iLoadRax(g.code, 0 - 56)
+        iCmpRegReg(g.code, 0, 11)
+        cgPatch(g, iJae(g.code), pmnom)
+        tkLoadDisp(g, 0, 10, 0)
+        tkLoadDisp(g, 11, 1, 0)
+        iCmpRegReg(g.code, 0, 11)
+        cgPatch(g, iJne(g.code), pmnom)
+        iMovRaxImm32(g.code, 1)
+        tkStoreDisp(g, 0, 2, 0)
+        iLoadRax(g.code, 0 - 56)
+        iAddRaxImm(g.code, 1)
+        iStoreRax(g.code, 0 - 56)
+        iAddRegImm(g.code, 10, 8)
+        cgPatch(g, iJmp(g.code), pmadv)
+        cgSet(g, pmnom)
+        iXorEaxEax(g.code)
+        tkStoreDisp(g, 0, 2, 0)
+        cgSet(g, pmadv)
+        iAddRegImm(g.code, 1, 8)
+        iAddRegImm(g.code, 2, 8)
+        iLoadRax(g.code, 0 - 48)
+        iAddRaxImm(g.code, 1)
+        iStoreRax(g.code, 0 - 48)
+        cgPatch(g, iJmp(g.code), pmloop)
+        cgSet(g, pmdone)
+        iLoadRax(g.code, 0 - 56)
+        cgPatch(g, iJmp(g.code), done)
+    cgSet(g, neg)
+    iMovRaxImm32(g.code, 0 - 1)
+    cgSet(g, done)
+    ntEpilogue(g)
+    tkPatchAll(g, 52, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+dfn emitNetRt(g: Cg) -> Unit:
+    emitNetListenRt(g)
+    emitNetAcceptRt(g)
+    emitNetReadRt(g)
+    emitNetWriteRt(g)
+    emitNetConnectRt(g)
+    emitNetCloseRt(g)
+    emitIoWaitRt(g)
+    emitNetConnectStartRt(g)
+    emitRaiseFdLimitRt(g)
+    emitNetPollRt(g)
+    emitNetConnectToRt(g)
+    emitNetSetoptRt(g)
+    emitNetUdpRt(g)
+    return

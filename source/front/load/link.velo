@@ -1,0 +1,480 @@
+// Velocodex self-host: module linking. Every loaded file gets a private symbol
+// prefix, so two modules may export the same public name. The pass rewrites
+// declarations, references, patterns, and type strings after parsing; the
+// checker and codegen therefore keep working on one flat, collision-free AST.
+//
+// Unqualified names stay flat: a file sees its own declarations plus the public
+// names of its plain imports. Aliased imports contribute qualified `m.name`
+// only, which the parser already resolved to the target declaration node.
+
+import "../../core/diag.velo"
+import "../ast/arena.velo"
+import "../ast/tags.velo"
+import "../parse/cursor.velo"
+import "mod.velo"
+
+struct Lnk:
+    n: Int
+    key: [Str]
+    val: [Str]
+    fs: [Int]
+    fe: [Int]
+    dname: [Str]
+    dnode: [Int]
+    dfil: [Int]
+    dup: [Str]
+    lkHead: [Int]
+    lkNext: [Int]
+    dupHead: [Int]
+    dupNext: [Int]
+    dstart: [Int]
+    dend: [Int]
+    dby: [Int]
+    // Last diagFileIdx answer: consecutive AST nodes usually share a
+    // file, so the binary search over module starts is mostly redundant.
+    cfi: Int
+    // Direct-mapped answer caches for the rewrite pass. The rename map
+    // and duplicate set are immutable once lkBuild finishes (cacheOn is
+    // set then and cleared by any later lkAdd), and the same spellings
+    // recur hundreds of thousands of times in node order, so one slot
+    // check replaces a hash plus bucket-chain walk per reference. A
+    // slot collision is only a miss: key and file index must match.
+    cacheOn: Int
+    mcKey: [Str]
+    mcVal: [Str]
+    mcFi: [Int]
+    dcKey: [Str]
+    dcVal: [Int]
+    dcLen: [Int]
+    pfxFi: Int
+    pfx: Str
+    tyFi: Int
+    tyIn: Str
+    tyOut: Str
+
+dfn newLnk(nf: Int) -> Lnk:
+    return Lnk(0, make_array(0, ""), make_array(0, ""), make_array(nf + 1, 0), make_array(nf + 1, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(8192, 0 - 1), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(nf + 1, 0), make_array(nf + 1, 0), make_array(0, 0), 0 - 1, 0, make_array(4096, ""), make_array(4096, ""), make_array(4096, 0 - 1), make_array(1024, ""), make_array(1024, 0), make_array(1024, 0 - 1), 0 - 1, "", 0 - 1, "", "")
+
+dfn lkPrefix(fi: Int) -> Str:
+    return "_v" + str(fi) + "__"
+
+// lkPrefixOf caches the last file's prefix: declarations of one module
+// are consecutive in node order, so str(fi) runs once per module.
+dfn lkPrefixOf(l: Lnk, fi: Int) -> Str:
+    if l.pfxFi == fi:
+        return l.pfx
+    var p = lkPrefix(fi)
+    l.pfxFi = fi
+    l.pfx = p
+    return p
+
+dfn lkHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = h * 33 + s[i]
+        i = i + 1
+    return h & 8191
+
+// Cheap cache slot from length and edge bytes; collisions only miss.
+dfn lkSlot(s: Str, fi: Int, mask: Int) -> Int:
+    var n = len(s)
+    if n == 0:
+        return (fi * 131) & mask
+    return (n * 4099 + s[0] * 131 + s[n - 1] + fi * 8191) & mask
+
+dfn lkFileIdx(p: Parse, l: Lnk, line: Int) -> Int:
+    var fi = l.cfi
+    if fi >= 0 and fi < len(p.diag.starts) and p.diag.starts[fi] <= line:
+        if fi + 1 >= len(p.diag.starts) or line < p.diag.starts[fi + 1]:
+            return fi
+    fi = diagFileIdx(p.diag, line)
+    l.cfi = fi
+    return fi
+
+// lkDup reports whether a top-level spelling occurs in more than one module.
+// Only those names need a private prefix; the rest keep the bare, flat names
+// the sidecars and the checker already use, so linking stays O(duplicates).
+dfn lkDup(l: Lnk, name: Str) -> Bool:
+    // Answer cache, guarded by the duplicate count it was filled under:
+    // if the set ever grows after an answer was cached, the entry is a
+    // miss and the bucket walk decides again.
+    var slot = lkSlot(name, 0, 1023)
+    if l.dcLen[slot] == len(l.dup) and l.dcKey[slot] == name:
+        return l.dcVal[slot] != 0
+    var found = false
+    if len(l.dupHead) > 0:
+        var i = l.dupHead[lkHash(name)]
+        while i >= 0 and not found:
+            if l.dup[i] == name:
+                found = true
+            i = l.dupNext[i]
+    else:
+        var i2 = 0
+        while i2 < len(l.dup) and not found:
+            if l.dup[i2] == name:
+                found = true
+            i2 = i2 + 1
+    l.dcKey[slot] = name
+    if found:
+        l.dcVal[slot] = 1
+    else:
+        l.dcVal[slot] = 0
+    l.dcLen[slot] = len(l.dup)
+    return found
+
+dfn lkIdentChar(c: Int) -> Bool:
+    if c >= 65 and c <= 90:
+        return true
+    if c >= 97 and c <= 122:
+        return true
+    if c >= 48 and c <= 57:
+        return true
+    if c == 95:
+        return true
+    return false
+
+dfn lkPublic(n: Str) -> Bool:
+    if len(n) == 0:
+        return false
+    return n[0] != 95
+
+dfn lkErr(p: Parse, code: Str, msg: Str, line: Int) -> Unit:
+    if p.diag.failed == 0:
+        p.diag.failed = 1
+        p.diag.code = code
+        p.diag.msg = msg
+        p.diag.line = line
+    // The language server parses documents in quiet mode: a linker error is
+    // one more diagnostic, not a reason to terminate the server.
+    if p.diag.quiet != 0:
+        return
+    die(p.diag)
+
+dfn lkCollect(p: Parse, l: Lnk) -> Unit:
+    var it = p.ast.ihead
+    while it != 0:
+        var t = p.ast.ntag[it - 1]
+        if t == N_FN or t == N_STRUCT or t == N_ENUM or t == N_CONST:
+            push(l.dname, p.ast.nx[it - 1])
+            push(l.dnode, it)
+            push(l.dfil, lkFileIdx(p, l, p.ast.nl[it - 1]))
+        it = p.ast.nn[it - 1]
+    var head = make_array(8192, 0 - 1)
+    var nxt = make_array(len(l.dname), 0)
+    var ci = 0
+    while ci < len(l.dname):
+        var b = lkHash(l.dname[ci])
+        nxt[ci] = head[b]
+        head[b] = ci
+        ci = ci + 1
+    // Mark every declaration sharing a duplicate name in one bucket
+    // walk; asking lkDup per declaration rescanned the growing dup
+    // list (the hash index below is only built afterwards).
+    var marked = make_array(len(l.dname), 0)
+    var i = 0
+    while i < len(l.dname):
+        if marked[i] == 0:
+            var j = head[lkHash(l.dname[i])]
+            var found = false
+            while j >= 0 and not found:
+                if j != i and l.dname[j] == l.dname[i] and l.dfil[j] != l.dfil[i]:
+                    found = true
+                j = nxt[j]
+            if found:
+                push(l.dup, l.dname[i])
+                j = head[lkHash(l.dname[i])]
+                while j >= 0:
+                    if l.dname[j] == l.dname[i]:
+                        marked[j] = 1
+                    j = nxt[j]
+        i = i + 1
+    // Hash index over the duplicate names so lkDup stays O(1) per query
+    // instead of rescanning the whole list for every declaration.
+    l.dupHead = make_array(8192, 0 - 1)
+    l.dupNext = make_array(len(l.dup), 0)
+    var di = 0
+    while di < len(l.dup):
+        var db = lkHash(l.dup[di])
+        l.dupNext[di] = l.dupHead[db]
+        l.dupHead[db] = di
+        di = di + 1
+
+// lkAdd returns 0 when the same unqualified name would resolve to two different
+// declarations in one file; the caller turns that into a VLE3201 at the import.
+dfn lkAdd(l: Lnk, fi: Int, key: Str, val: Str) -> Int:
+    // Any map mutation invalidates cached rewrite answers.
+    l.cacheOn = 0
+    var b = lkHash(key)
+    var i = l.lkHead[b]
+    while i >= l.fs[fi]:
+        if l.key[i] == key:
+            if l.val[i] == val:
+                return 1
+            return 0
+        i = l.lkNext[i]
+    push(l.lkNext, l.lkHead[b])
+    l.lkHead[b] = len(l.key)
+    push(l.key, key)
+    push(l.val, val)
+    return 1
+
+// lkBuild indexes declarations and imports by owning file (counting sort),
+// so the per-file passes touch only that file's entries instead of
+// rescanning every declaration and import once per file. Bucket order
+// preserves the original append order within each file.
+dfn lkBuild(p: Parse, l: Lnk) -> Unit:
+    var nf = len(p.diag.paths)
+    var nd = len(l.dname)
+    var j = 0
+    while j < nd:
+        l.dend[l.dfil[j] + 1] = l.dend[l.dfil[j] + 1] + 1
+        j = j + 1
+    var fi = 0
+    var runD = 0
+    while fi < nf:
+        l.dstart[fi] = runD
+        runD = runD + l.dend[fi + 1]
+        l.dend[fi] = runD
+        fi = fi + 1
+    l.dby = make_array(nd, 0)
+    var filld = make_array(nf + 1, 0)
+    j = 0
+    while j < nd:
+        var fj = l.dfil[j]
+        l.dby[l.dstart[fj] + filld[fj]] = j
+        filld[fj] = filld[fj] + 1
+        j = j + 1
+    var nimp = p.mod.nimp
+    var istart = make_array(nf + 1, 0)
+    var iend = make_array(nf + 1, 0)
+    var a0 = 0
+    while a0 < nimp:
+        iend[p.mod.impf[a0] + 1] = iend[p.mod.impf[a0] + 1] + 1
+        a0 = a0 + 1
+    fi = 0
+    var runI = 0
+    while fi < nf:
+        istart[fi] = runI
+        runI = runI + iend[fi + 1]
+        iend[fi] = runI
+        fi = fi + 1
+    var iby = make_array(nimp, 0)
+    var filli = make_array(nf + 1, 0)
+    a0 = 0
+    while a0 < nimp:
+        var fa = p.mod.impf[a0]
+        iby[istart[fa] + filli[fa]] = a0
+        filli[fa] = filli[fa] + 1
+        a0 = a0 + 1
+    var phead = make_array(8192, 0 - 1)
+    var pnext = make_array(nf, 0)
+    var pi = nf - 1
+    while pi >= 0:
+        var pb = lkHash(p.diag.paths[pi])
+        pnext[pi] = phead[pb]
+        phead[pb] = pi
+        pi = pi - 1
+    fi = 0
+    while fi < nf:
+        l.fs[fi] = len(l.key)
+        var dj = l.dstart[fi]
+        while dj < l.dend[fi]:
+            var jd = l.dby[dj]
+            if lkDup(l, l.dname[jd]):
+                var own = lkPrefixOf(l, fi) + l.dname[jd]
+                lkAdd(l, fi, l.dname[jd], own)
+            dj = dj + 1
+        var ai = istart[fi]
+        while ai < iend[fi]:
+            var a = iby[ai]
+            if len(p.mod.impa[a]) > 0:
+                var bi = ai + 1
+                while bi < iend[fi]:
+                    var b = iby[bi]
+                    if p.mod.impa[b] == p.mod.impa[a]:
+                        if p.mod.impp[b] != p.mod.impp[a]:
+                            lkErr(p, "VLE3201", "duplicate module alias " + p.mod.impa[a], p.mod.ilines[b])
+                    bi = bi + 1
+            ai = ai + 1
+        var mi = istart[fi]
+        while mi < iend[fi]:
+            var m = iby[mi]
+            if len(p.mod.impa[m]) == 0:
+                var ti = 0 - 1
+                var cand = phead[lkHash(p.mod.impp[m])]
+                while cand >= 0 and ti < 0:
+                    if p.diag.paths[cand] == p.mod.impp[m]:
+                        ti = cand
+                    cand = pnext[cand]
+                if ti >= 0:
+                    var dj2 = l.dstart[ti]
+                    while dj2 < l.dend[ti]:
+                        var q = l.dby[dj2]
+                        // `pub` is an explicit export: it exposes the name
+                        // even when the declaration keeps the `_` private
+                        // convention, so a plain import must map it here too.
+                        if lkPublic(l.dname[q]) or (p.ast.ncol[l.dnode[q] - 1] & 4294967296) != 0:
+                            if lkDup(l, l.dname[q]):
+                                var ex = lkPrefixOf(l, ti) + l.dname[q]
+                                if lkAdd(l, fi, l.dname[q], ex) == 0:
+                                    lkErr(p, "VLE3201", "imported name " + l.dname[q] + " conflicts with another declaration", p.mod.ilines[m])
+                        dj2 = dj2 + 1
+            mi = mi + 1
+        l.fe[fi] = len(l.key)
+        fi = fi + 1
+    // The rename map is complete; rewrite answers may be cached now.
+    // Any later lkAdd clears this again.
+    l.cacheOn = 1
+
+dfn lkMap(l: Lnk, fi: Int, name: Str) -> Str:
+    if l.cacheOn != 0:
+        var slot = lkSlot(name, fi, 4095)
+        if l.mcFi[slot] == fi and l.mcKey[slot] == name:
+            return l.mcVal[slot]
+        var v = lkMapWalk(l, fi, name)
+        l.mcKey[slot] = name
+        l.mcVal[slot] = v
+        l.mcFi[slot] = fi
+        return v
+    return lkMapWalk(l, fi, name)
+
+dfn lkMapWalk(l: Lnk, fi: Int, name: Str) -> Str:
+    var i = l.lkHead[lkHash(name)]
+    while i >= 0:
+        if i >= l.fs[fi] and i < l.fe[fi] and l.key[i] == name:
+            return l.val[i]
+        i = l.lkNext[i]
+    return ""
+
+dfn lkTypeStr(l: Lnk, fi: Int, t: Str) -> Str:
+    // Last-answer cache: the same annotation ("Int") repeats across
+    // consecutive params/lets of one module.
+    if l.cacheOn != 0 and l.tyFi == fi and l.tyIn == t:
+        return l.tyOut
+    var out = lkTypeStrWalk(l, fi, t)
+    if l.cacheOn != 0:
+        l.tyFi = fi
+        l.tyIn = t
+        l.tyOut = out
+    return out
+
+dfn lkTypeStrWalk(l: Lnk, fi: Int, t: Str) -> Str:
+    // Single-identifier fast path: a bare type name maps whole or not at
+    // all, with no span slices allocated.
+    var single = len(t) > 0
+    var si = 0
+    while si < len(t) and single:
+        if not lkIdentChar(t[si]):
+            single = false
+        si = si + 1
+    if single:
+        var mv = lkMap(l, fi, t)
+        if len(mv) > 0:
+            return mv
+        return t
+    // Most compound type strings name no duplicate, so scan identifier
+    // spans first and return t untouched when none of them maps. Building
+    // the string char by char for every param/let/var dominated link time.
+    var i = 0
+    var any = false
+    while i < len(t) and not any:
+        if lkIdentChar(t[i]):
+            var j = i + 1
+            while j < len(t) and lkIdentChar(t[j]):
+                j = j + 1
+            if len(lkMap(l, fi, slice(t, i, j))) > 0:
+                any = true
+            i = j
+        else:
+            i = i + 1
+    if not any:
+        return t
+    var out = ""
+    var last = 0
+    i = 0
+    while i < len(t):
+        if lkIdentChar(t[i]):
+            var j = i + 1
+            while j < len(t) and lkIdentChar(t[j]):
+                j = j + 1
+            var v = lkMap(l, fi, slice(t, i, j))
+            if len(v) > 0:
+                out = out + slice(t, last, i) + v
+                last = j
+            i = j
+        else:
+            i = i + 1
+    return out + slice(t, last, len(t))
+
+// lkRewrite is the single AST pass that renames duplicate declarations,
+// rewrites type strings and shadowed bindings, and rewrites references.
+// These were three full scans; the rewrites touch disjoint node fields
+// (decl nx, type nt, binding nx, reference nx) and read only the lkMap
+// tables, so one pass in node order is equivalent. Most nodes need no
+// rewrite at all, so a tag mask rejects them in one test; the columns
+// and the file-index range are hoisted out of the loop.
+dfn lkRewrite(p: Parse, l: Lnk) -> Unit:
+    var ntag = p.ast.ntag
+    var nx = p.ast.nx
+    var nt = p.ast.nt
+    var nl = p.ast.nl
+    var nd = p.ast.nd
+    var starts = p.diag.starts
+    var nstarts = len(starts)
+    // Bits for N_LET, N_VAR, N_ID, N_FN, N_STRUCT, N_FIELD_DECL,
+    // N_PARAM, N_CONST, N_ENUM, PAT_QUAL.
+    var relMask = 8890941452
+    var id = 1
+    while id <= p.ast.nnode:
+        var t = ntag[id - 1]
+        if t <= 41 and ((relMask >> t) & 1) != 0:
+            var line = nl[id - 1]
+            var fi = l.cfi
+            if fi < 0 or fi >= nstarts or starts[fi] > line or (fi + 1 < nstarts and line >= starts[fi + 1]):
+                fi = lkFileIdx(p, l, line)
+            if t == N_FN or t == N_STRUCT or t == N_ENUM or t == N_CONST:
+                if lkDup(l, nx[id - 1]):
+                    nx[id - 1] = lkPrefixOf(l, fi) + nx[id - 1]
+            if t == N_FN or t == N_FIELD_DECL or t == N_PARAM or t == N_LET or t == N_VAR:
+                if len(nt[id - 1]) > 0:
+                    nt[id - 1] = lkTypeStr(l, fi, nt[id - 1])
+            // Seed-compatible shadowing: when a binding has the same spelling
+            // as a visible top-level name, the binding and its uses are
+            // renamed together.
+            if t == N_PARAM or t == N_LET or t == N_VAR:
+                var bv = lkMap(l, fi, nx[id - 1])
+                if len(bv) > 0:
+                    nx[id - 1] = bv
+            if t == N_ID:
+                var v = ""
+                var dn = nd[id - 1]
+                if dn > 0:
+                    if lkDup(l, nx[id - 1]):
+                        var dline = nl[dn - 1]
+                        var ti = l.cfi
+                        if ti < 0 or ti >= nstarts or starts[ti] > dline or (ti + 1 < nstarts and dline >= starts[ti + 1]):
+                            ti = lkFileIdx(p, l, dline)
+                        v = lkPrefixOf(l, ti) + nx[id - 1]
+                else:
+                    v = lkMap(l, fi, nx[id - 1])
+                if len(v) > 0:
+                    nx[id - 1] = v
+            if t == PAT_QUAL:
+                var v2 = lkMap(l, fi, nx[id - 1])
+                if len(v2) > 0:
+                    nx[id - 1] = v2
+        id = id + 1
+
+dfn link(p: Parse) -> Unit:
+    if p.diag.failed != 0:
+        return
+    var nf = len(p.diag.paths)
+    if nf == 0:
+        return
+    var l = newLnk(nf)
+    lkCollect(p, l)
+    lkBuild(p, l)
+    if len(l.dup) == 0:
+        return
+    lkRewrite(p, l)

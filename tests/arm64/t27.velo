@@ -1,0 +1,33 @@
+// New std modules must behave identically on linux_arm64.
+import "std:set"
+import "std:heap"
+import "std:str" as st
+import "std:binary"
+
+let s = set_new()
+println(set_add(s, 4))
+println(set_add(s, 4))
+println(set_add(s, 9))
+println(set_size(s))
+println(set_has(s, 9))
+
+let h = heap_new()
+heap_push(h, 9)
+heap_push(h, 2)
+heap_push(h, 5)
+println(heap_pop(h))
+println(heap_pop(h))
+println(heap_pop(h))
+
+let bs = make_array(0, 0)
+put_u32(bs, 305419896)
+println(get_u32(bs, 0))
+put_varint(bs, 300)
+println(get_varint(bs, 4))
+println(varint_next(bs, 4))
+
+let lines = st.split_lines("x\r\ny")
+println(len(lines))
+println(lines[0])
+println(lines[1])
+println(st.pad_left("7", 3, "0"))

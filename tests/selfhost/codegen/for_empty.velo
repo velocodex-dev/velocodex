@@ -1,0 +1,6 @@
+let e = make_array(0, 0)
+var n = 0
+for x in e:
+    n = n + 1
+println(n)
+println(len(e))

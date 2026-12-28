@@ -1,0 +1,657 @@
+// Velocodex project mode: velo.toml discovery and parsing (the subset the
+// generator emits), velo.lock generation/verification, and pkg: import
+// resolution. The manifest is a small TOML subset by design: [package]
+// name/entry/version and [dependencies] path entries. Anything else is
+// ignored so newer manifests keep loading here.
+//
+// State is threaded explicitly as a PkgState value (the codebase idiom);
+// pkg: imports re-discover the manifest from the importing file, which
+// keeps plain file builds working inside a project tree with no setup.
+
+import "../load/mod.velo"
+import "fetch.velo"
+
+struct PkgState:
+    text: Str
+    dir: Str
+    mpath: Str
+    name: Str
+    entry: Str
+    depNames: [Str]
+    depPaths: [Str]
+    depSpecs: [Str]
+    depShas: [Str]
+    found: Bool
+    errLine: Int
+    errMsg: Str
+    // A [unlock-memory] section in velo.toml opts the whole package into
+    // manual-memory builds: its [unlock-memory]-header modules compile without
+    // the -unlock-memory CLI flag (with an info notice).
+    unlockMemory: Bool
+
+dfn pkgBlank() -> PkgState:
+    return PkgState("", "", "", "", "", make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), false, 0, "", false)
+
+dfn pkgFnv(text: Str) -> Int:
+    var h = 2166136261
+    var i = 0
+    while i < len(text):
+        h = ((h ^ text[i]) * 16777619) & 4294967295
+        i = i + 1
+    return h
+
+dfn pkgHex8(v: Int) -> Str:
+    var hd = "0123456789abcdef"
+    var s = ""
+    var shift = 28
+    while shift >= 0:
+        s = s + slice(hd, (v >> shift) & 15, ((v >> shift) & 15) + 1)
+        shift = shift - 4
+    return s
+
+dfn pkgTrim(s: Str) -> Str:
+    var a = 0
+    var b = len(s)
+    while a < b:
+        var c = s[a]
+        if c == 32 or c == 9 or c == 13:
+            a = a + 1
+        else:
+            break
+    while b > a:
+        var c = s[b - 1]
+        if c == 32 or c == 9 or c == 13:
+            b = b - 1
+        else:
+            break
+    return slice(s, a, b)
+
+dfn pkgStripComment(s: Str) -> Str:
+    var inStr = false
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if inStr:
+            if c == 92:
+                i = i + 1
+            else:
+                if c == 34:
+                    inStr = false
+        else:
+            if c == 34:
+                inStr = true
+            else:
+                if c == 35:
+                    return slice(s, 0, i)
+        i = i + 1
+    return s
+
+// pkgParseString reads one TOML basic string at the head of v (already
+// trimmed). On malformed input it records the error in st and returns "".
+dfn pkgParseString(st: PkgState, v: Str, line: Int) -> Str:
+    if len(v) < 2 or v[0] != 34:
+        st.errLine = line
+        st.errMsg = "expected a quoted string"
+        return ""
+    var out = ""
+    var i = 1
+    while i < len(v):
+        var c = v[i]
+        if c == 34:
+            return out
+        if c == 92:
+            if i + 1 >= len(v):
+                st.errLine = line
+                st.errMsg = "unterminated string escape"
+                return ""
+            var e = v[i + 1]
+            if e == 110:
+                out = out + "\n"
+            else:
+                if e == 116:
+                    out = out + "\t"
+                else:
+                    out = out + slice(v, i + 1, i + 2)
+            i = i + 2
+        else:
+            out = out + slice(v, i, i + 1)
+            i = i + 1
+    st.errLine = line
+    st.errMsg = "unterminated string"
+    return ""
+
+// pkgTablePath extracts path = "..." or github = "..." from an inline
+// table value such as { path = "../lib" } or { github = "o/r@ref" }.
+// Returns "" when there is no usable entry.
+dfn pkgTablePath(st: PkgState, v: Str, line: Int) -> Str:
+    var eq = -1
+    var i = 1
+    while i < len(v):
+        if v[i] == 61:
+            eq = i
+            break
+        i = i + 1
+    if eq < 0:
+        st.errLine = line
+        st.errMsg = "dependency table needs a path or github entry"
+        return ""
+    var key = pkgTrim(slice(v, 1, eq))
+    if key != "path" and key != "github":
+        st.errLine = line
+        st.errMsg = "dependency table needs a path or github entry"
+        return ""
+    var rest = pkgTrim(slice(v, eq + 1, len(v)))
+    var got = pkgParseString(st, rest, line)
+    if len(st.errMsg) > 0:
+        return ""
+    if key == "github":
+        return "github:" + got
+    return got
+
+dfn pkgNameOk(name: Str) -> Bool:
+    if len(name) == 0:
+        return false
+    var i = 0
+    while i < len(name):
+        var c = name[i]
+        var ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45
+        if i == 0:
+            ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+        if not ok:
+            return false
+        i = i + 1
+    return true
+
+dfn pkgParseManifest(text: Str, mpath: Str) -> PkgState:
+    var st = pkgBlank()
+    st.text = text
+    st.dir = modDir(mpath)
+    st.mpath = mpath
+    st.found = true
+    var section = ""
+    var lineNo = 0
+    var start = 0
+    var i = 0
+    while i <= len(text):
+        if i == len(text) or text[i] == 10:
+            lineNo = lineNo + 1
+            var raw = pkgTrim(pkgStripComment(slice(text, start, i)))
+            start = i + 1
+            if len(raw) > 0:
+                if raw[0] == 91:
+                    var close = -1
+                    var j = 0
+                    while j < len(raw):
+                        if raw[j] == 93:
+                            close = j
+                            break
+                        j = j + 1
+                    if close < 0:
+                        st.errLine = lineNo
+                        st.errMsg = "unterminated section header"
+                        return st
+                    section = pkgTrim(slice(raw, 1, close))
+                    if section == "unlock-memory":
+                        st.unlockMemory = true
+                else:
+                    var eq = -1
+                    var k = 0
+                    while k < len(raw):
+                        if raw[k] == 61:
+                            eq = k
+                            break
+                        k = k + 1
+                    if eq < 0:
+                        st.errLine = lineNo
+                        st.errMsg = "expected key = value"
+                        return st
+                    var key = pkgTrim(slice(raw, 0, eq))
+                    var val = pkgTrim(slice(raw, eq + 1, len(raw)))
+                    if section == "package":
+                        if key == "name":
+                            st.name = pkgParseString(st, val, lineNo)
+                        else:
+                            if key == "entry":
+                                st.entry = pkgParseString(st, val, lineNo)
+                        if len(st.errMsg) > 0:
+                            return st
+                    else:
+                        if section == "dependencies":
+                            if not pkgNameOk(key):
+                                st.errLine = lineNo
+                                st.errMsg = "invalid dependency name " + key
+                                return st
+                            var dp = ""
+                            if len(val) > 0 and val[0] == 123:
+                                dp = pkgTablePath(st, val, lineNo)
+                            else:
+                                dp = pkgParseString(st, val, lineNo)
+                            if len(st.errMsg) > 0:
+                                return st
+                            if len(dp) >= 7 and slice(dp, 0, 7) == "github:":
+                                if len(ghParseSpec(dp)) == 0:
+                                    st.errLine = lineNo
+                                    st.errMsg = "invalid github dependency \"" + dp + "\" (expected github:<owner>/<repo>[@<ref>])"
+                                    return st
+                                push(st.depNames, key)
+                                push(st.depPaths, "")
+                                push(st.depSpecs, dp)
+                            else:
+                                push(st.depNames, key)
+                                push(st.depPaths, dp)
+                                push(st.depSpecs, dp)
+                            push(st.depShas, "")
+        i = i + 1
+    return st
+
+// pkgFindFrom walks upward from startDir ("" or "." means the working
+// directory) looking for velo.toml. Returns the manifest path or "".
+dfn pkgFindFrom(startDir: Str) -> Str:
+    var dir = startDir
+    var lvl = 0
+    while lvl < 8:
+        var cand = modJoin(dir, "velo.toml")
+        if file_exists(cand):
+            return cand
+        if len(dir) == 0:
+            break
+        if dir == ".":
+            dir = ""
+        else:
+            dir = modDir(dir)
+        lvl = lvl + 1
+    var up = "../"
+    lvl = 0
+    while lvl < 6:
+        if file_exists(up + "velo.toml"):
+            return up + "velo.toml"
+        up = up + "../"
+        lvl = lvl + 1
+    return ""
+
+// pkgDiscoverLoad finds and parses the manifest visible from startDir.
+// found=false when there is none; errMsg set when it is malformed.
+dfn pkgDiscoverLoad(startDir: Str) -> PkgState:
+    var mp = pkgFindFrom(startDir)
+    if len(mp) == 0:
+        return pkgBlank()
+    return pkgParseManifest(read_file(mp), mp)
+
+dfn pkgProbe(startDir: Str) -> Bool:
+    return len(pkgFindFrom(startDir)) > 0
+
+// pkgUnlockMemory reports whether the manifest visible from dir declares the
+// package-wide [unlock-memory] mode.
+dfn pkgUnlockMemory(dir: Str) -> Bool:
+    var st = pkgDiscoverLoad(dir)
+    if not st.found or len(st.errMsg) > 0:
+        return false
+    return st.unlockMemory
+
+dfn pkgHasVeloSuffix(p: Str) -> Bool:
+    if len(p) < 5:
+        return false
+    return slice(p, len(p) - 5, len(p)) == ".velo"
+
+dfn pkgErrText(st: PkgState) -> Str:
+    var line = st.errLine
+    if line < 1:
+        line = 1
+    return st.mpath + ":" + str(line) + ": " + st.errMsg
+
+dfn pkgDie2(msg: Str) -> Unit:
+    eprintln("velocodex: " + msg)
+    exit(1)
+
+dfn pkgDieManifest(st: PkgState) -> Unit:
+    var line = st.errLine
+    if line < 1:
+        line = 1
+    eprintln(st.mpath + ":" + str(line) + ": error[VLE6002]: " + st.errMsg)
+    exit(1)
+
+dfn pkgDepSpec(st: PkgState, i: Int) -> Str:
+    if i < len(st.depSpecs):
+        return st.depSpecs[i]
+    return ""
+
+dfn pkgDepSha(st: PkgState, i: Int) -> Str:
+    if i < len(st.depShas):
+        return st.depShas[i]
+    return ""
+
+dfn pkgIsGithubSpec(spec: Str) -> Bool:
+    return len(spec) >= 7 and slice(spec, 0, 7) == "github:"
+
+// pkgLockText renders velo.lock for the loaded manifest. Path
+// dependencies keep the historical "dep" lines; github dependencies
+// additionally pin their resolved commit as "pkg" lines.
+dfn pkgLockText(st: PkgState) -> Str:
+    var out = "# velo.lock - generated by velocodex lock; do not edit by hand\n"
+    out = out + "manifest-fnv1a32 = " + pkgHex8(pkgFnv(st.text)) + "\n"
+    var i = 0
+    while i < len(st.depNames):
+        var spec = pkgDepSpec(st, i)
+        if pkgIsGithubSpec(spec):
+            var sha = pkgDepSha(st, i)
+            if len(sha) == 40:
+                out = out + "pkg " + st.depNames[i] + " = " + spec + "@" + sha + "\n"
+        else:
+            out = out + "dep " + st.depNames[i] + " = " + st.depPaths[i] + "\n"
+        i = i + 1
+    return out
+
+// pkgFillShas reads pinned commit SHAs from velo.lock into st.depShas
+// for github dependencies whose declared spec still matches the lock.
+// pkgProjectRoot strips an enclosing ".velo/cache" path so package
+// internals resolve against the project cache, not a cache inside a cache.
+dfn pkgProjectRoot(dir: Str) -> Str:
+    var at = pkgFindStr(dir, ".velo/cache")
+    if at < 0:
+        return dir
+    var root = slice(dir, 0, at)
+    while len(root) > 0:
+        var ch = root[len(root) - 1]
+        if ch == 47 or ch == 92:
+            root = slice(root, 0, len(root) - 1)
+        else:
+            return root
+    return root
+
+// pkgOuterLock finds the nearest velo.lock above a directory, so modules
+// inside .velo/cache resolve against the enclosing project lock.
+dfn pkgOuterLock(dir: Str) -> Str:
+    var d = dir
+    var guard = 0
+    while guard < 16:
+        var cand = modJoin(modJoin(d, ".."), "velo.lock")
+        if file_exists(cand):
+            return cand
+        if len(d) == 0:
+            return ""
+        d = modJoin(d, "..")
+        guard = guard + 1
+    return ""
+
+// pkgFillShas reads pinned commit SHAs from velo.lock into st.depShas,
+// preferring an entry whose spec matches exactly and falling back to any
+// entry with the same package name (one pinned version per name wins for
+// nested requests).
+dfn pkgFillShas(st: PkgState) -> Unit:
+    while len(st.depShas) < len(st.depNames):
+        push(st.depShas, "")
+    var lockPath = modJoin(st.dir, "velo.lock")
+    if not file_exists(lockPath):
+        lockPath = pkgOuterLock(st.dir)
+    if len(lockPath) == 0:
+        return
+    var content = read_file(lockPath)
+    var names: [Str] = make_array(0, "")
+    var specs: [Str] = make_array(0, "")
+    var shas: [Str] = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i <= len(content):
+        if i == len(content) or content[i] == 10:
+            var line = pkgTrim(slice(content, start, i))
+            start = i + 1
+            if len(line) >= 4 and slice(line, 0, 4) == "pkg ":
+                var body = slice(line, 4, len(line))
+                var eq = -1
+                var j = 0
+                while j < len(body):
+                    if body[j] == 61:
+                        eq = j
+                        break
+                    j = j + 1
+                if eq > 0:
+                    var nm = pkgTrim(slice(body, 0, eq))
+                    var val = pkgTrim(slice(body, eq + 1, len(body)))
+                    var at = -1
+                    j = 0
+                    while j < len(val):
+                        if val[j] == 64:
+                            at = j
+                        j = j + 1
+                    if at > 0:
+                        var sha = slice(val, at + 1, len(val))
+                        if len(sha) == 40:
+                            push(names, nm)
+                            push(specs, slice(val, 0, at))
+                            push(shas, sha)
+        i = i + 1
+    var k = 0
+    while k < len(st.depNames):
+        if len(st.depShas[k]) != 40:
+            var want = st.depNames[k]
+            var wspec = pkgDepSpec(st, k)
+            var hit = ""
+            var m = 0
+            while m < len(names):
+                if names[m] == want and specs[m] == wspec:
+                    hit = shas[m]
+                m = m + 1
+            if len(hit) == 0:
+                m = 0
+                while m < len(names):
+                    if names[m] == want:
+                        hit = shas[m]
+                    m = m + 1
+            st.depShas[k] = hit
+        k = k + 1
+    return
+
+dfn pkgFindStr(hay: Str, needle: Str) -> Int:
+    var i = 0
+    while i + len(needle) <= len(hay):
+        if slice(hay, i, i + len(needle)) == needle:
+            return i
+        i = i + 1
+    return 0 - 1
+
+// pkgLockHandle checks or writes velo.lock. mode 0: verify when present,
+// write when missing. mode 1: always rewrite. Any stale or malformed lock
+// is fatal (VLE6002), like the bridge lockfile.
+dfn pkgLockHandle(st: PkgState, mode: Int) -> Unit:
+    var lockPath = modJoin(st.dir, "velo.lock")
+    if mode == 0 and file_exists(lockPath):
+        var content = read_file(lockPath)
+        var at = pkgFindStr(content, "manifest-fnv1a32 = ")
+        var want = pkgHex8(pkgFnv(st.text))
+        var got = ""
+        if at >= 0:
+            var s = at + len("manifest-fnv1a32 = ")
+            var e = s
+            while e < len(content) and content[e] != 10:
+                e = e + 1
+            got = pkgTrim(slice(content, s, e))
+        if got != want:
+            eprintln(st.mpath + ":1: error[VLE6002]: velo.lock is stale (velo.toml changed since it was written); run `velocodex lock` to regenerate")
+            exit(1)
+        return
+    pkgFillShas(st)
+    write_file(lockPath, pkgLockText(st))
+
+// pkgLoadOrDie resolves the project manifest from startDir for a CLI verb:
+// parse errors and a missing [package] name are fatal, and the lockfile is
+// verified (mode 0) or rewritten (mode 1, the `lock` verb).
+dfn pkgLoadOrDie(startDir: Str, mode: Int) -> PkgState:
+    var st = pkgDiscoverLoad(startDir)
+    if not st.found:
+        pkgDie2("no velo.toml found (looked upward from " + startDir + ")")
+    if len(st.errMsg) > 0:
+        pkgDieManifest(st)
+    if len(st.name) == 0:
+        eprintln(st.mpath + ":1: error[VLE6002]: [package] name is required in velo.toml")
+        exit(1)
+    pkgLockHandle(st, mode)
+    return st
+
+dfn pkgEntryPath(st: PkgState) -> Str:
+    var e = st.entry
+    if len(e) == 0:
+        e = "src/main.velo"
+    return modJoin(st.dir, e)
+
+dfn pkgDefaultOut(st: PkgState) -> Str:
+    return modJoin(st.dir, st.name + ".exe")
+
+// pkgResolveImport maps pkg:<dep>[/<sub>] to a file path: the dependency
+// directory's src tree, with the module named after the dependency unless
+// a subpath is given. Returns "" when no matching dependency is declared.
+dfn pkgResolveImport(spec: Str, importerDir: Str) -> Str:
+    var st = pkgDiscoverLoad(importerDir)
+    if not st.found or len(st.errMsg) > 0:
+        return ""
+    var rest = slice(spec, 4, len(spec))
+    var depName = rest
+    var sub = ""
+    var i = 0
+    while i < len(rest):
+        if rest[i] == 47:
+            depName = slice(rest, 0, i)
+            sub = slice(rest, i + 1, len(rest))
+            break
+        i = i + 1
+    var k = 0
+    while k < len(st.depNames):
+        if st.depNames[k] == depName:
+            if pkgIsGithubSpec(pkgDepSpec(st, k)):
+                pkgFillShas(st)
+                var sha = pkgDepSha(st, k)
+                if len(sha) != 40:
+                    return ""
+                // the cache is rooted at the project, not at the package
+                var gbase = modJoin(modJoin(modJoin(pkgProjectRoot(st.dir), ".velo/cache"), sha), "src")
+                var grel = depName
+                if len(sub) > 0:
+                    grel = sub
+                var gf = modJoin(gbase, grel)
+                if not modHasVelo(gf):
+                    gf = gf + ".velo"
+                return gf
+            var depDir = modJoin(st.dir, st.depPaths[k])
+            var rel = depName
+            if len(sub) > 0:
+                rel = sub
+            var f = modJoin(depDir, "src/" + rel)
+            if not modHasVelo(f):
+                f = f + ".velo"
+            return f
+        k = k + 1
+    return ""
+
+// pkgImportError returns the formatted manifest error visible from
+// importerDir, or "" when discovery is clean (including no manifest).
+dfn pkgImportError(importerDir: Str) -> Str:
+    var st = pkgDiscoverLoad(importerDir)
+    if st.found and len(st.errMsg) > 0:
+        return pkgErrText(st)
+    return ""
+
+dfn pkgHasGithubDeps(st: PkgState) -> Bool:
+    var i = 0
+    while i < len(st.depNames):
+        if pkgIsGithubSpec(pkgDepSpec(st, i)):
+            return true
+        i = i + 1
+    return false
+
+// pkgEnsureEnv installs any github: dependencies of the project
+// (resolving refs to SHAs and populating .velo/cache). Fatal on
+// failure; no-op for path-only projects.
+dfn pkgEnsureEnv(st: PkgState) -> Unit:
+    if not pkgHasGithubDeps(st):
+        return
+    pkgFillShas(st)
+    var err = fetchGhEnsure(st)
+    if len(err) > 0:
+        eprintln("velocodex: " + err)
+        exit(1)
+    return
+
+// pkgEnsureForFile runs pkgEnsureEnv for the project owning a source
+// file. Called before parsing in the build/run/check pipelines so
+// pkg: imports resolve against the populated cache. Manifest parse
+// errors are left to the parser pipeline to report.
+dfn pkgEnsureForFile(path: Str) -> Unit:
+    var st = pkgDiscoverLoad(modDir(path))
+    if not st.found or len(st.errMsg) > 0:
+        return
+    pkgEnsureEnv(st)
+    return
+
+// pkgRegistryResolve maps a registry alias to a github: spec ("" if unknown).
+dfn pkgRegistryResolve(alias: Str) -> Str:
+    return registryResolve(alias)
+
+// pkgAddDepLine inserts `name = "spec"` under the [dependencies]
+// header (creating the section at EOF when absent). Returns the new
+// manifest text.
+dfn pkgAddDepLine(text: Str, name: Str, spec: Str) -> Str:
+    var ins = name + " = \"" + spec + "\"\n"
+    var insertAt = -1
+    var start = 0
+    var i = 0
+    while i <= len(text):
+        if i == len(text) or text[i] == 10:
+            var raw = pkgTrim(pkgStripComment(slice(text, start, i)))
+            if raw == "[dependencies]":
+                insertAt = i + 1
+                break
+            start = i + 1
+        i = i + 1
+    if insertAt >= 0:
+        var head = slice(text, 0, insertAt)
+        if len(head) > 0 and head[len(head) - 1] != 10:
+            head = head + "\n"
+            insertAt = insertAt - 1
+            return head + ins + slice(text, insertAt + 1, len(text))
+        return head + ins + slice(text, insertAt, len(text))
+    var head = text
+    if len(head) > 0 and head[len(head) - 1] != 10:
+        head = head + "\n"
+    return head + "\n[dependencies]\n" + ins
+
+// pkgRemoveDepLine drops the dependency line for name from the
+// [dependencies] section. Returns [newText, found ? "1" : "0"].
+dfn pkgRemoveDepLine(text: Str, name: Str) -> [Str]:
+    var out = ""
+    var found = false
+    var section = ""
+    var start = 0
+    var i = 0
+    while i <= len(text):
+        if i == len(text) or text[i] == 10:
+            var chunk = slice(text, start, i)
+            var raw = pkgTrim(pkgStripComment(chunk))
+            var drop = false
+            if len(raw) > 0 and raw[0] == 91:
+                section = pkgTrim(slice(raw, 1, len(raw) - 1))
+                if len(raw) >= 1 and raw[len(raw) - 1] != 93:
+                    section = pkgTrim(slice(raw, 1, len(raw)))
+            else:
+                if section == "dependencies" and len(raw) > 0:
+                    var eq = -1
+                    var k = 0
+                    while k < len(raw):
+                        if raw[k] == 61:
+                            eq = k
+                            break
+                        k = k + 1
+                    if eq > 0 and pkgTrim(slice(raw, 0, eq)) == name:
+                        drop = true
+                        found = true
+            if not drop:
+                out = out + chunk
+                if i < len(text):
+                    out = out + "\n"
+            start = i + 1
+        i = i + 1
+    var res = make_array(0, "")
+    push(res, out)
+    if found:
+        push(res, "1")
+    else:
+        push(res, "0")
+    return res

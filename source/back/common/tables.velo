@@ -1,0 +1,138 @@
+// Velocodex self-host: the struct and enum tables shared by both backends.
+//
+// Declaration order is the layout, so a field's offset is its index times
+// eight. The tables are flat parallel arrays: one linear scan is cheaper than
+// a per-declaration object and both backends read exactly the same data.
+
+import "../../front/ast/arena.velo"
+import "../../front/ast/tags.velo"
+
+struct Structs:
+    ns: Int
+    sn: [Str]
+    so: [Int]
+    sc: [Int]
+    sf: [Str]
+    st: [Str]
+
+dfn newStructs() -> Structs:
+    return Structs(0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""))
+
+dfn stReg(x: Structs, a: Ast) -> Unit:
+    var it = a.ihead
+    while it != 0:
+        if a.ntag[it - 1] == N_STRUCT:
+            push(x.sn, a.nx[it - 1])
+            push(x.so, len(x.sf))
+            var cnt = 0
+            var f = a.na[it - 1]
+            while f != 0:
+                push(x.sf, a.nx[f - 1])
+                push(x.st, a.nt[f - 1])
+                cnt = cnt + 1
+                f = a.nn[f - 1]
+            push(x.sc, cnt)
+            x.ns = x.ns + 1
+        it = a.nn[it - 1]
+
+dfn stFind(x: Structs, name: Str) -> Int:
+    var i = 0
+    while i < x.ns:
+        if x.sn[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn stField(x: Structs, si: Int, name: Str) -> Int:
+    var i = 0
+    while i < x.sc[si]:
+        if x.sf[x.so[si] + i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn stFieldTy(x: Structs, si: Int, fi: Int) -> Str:
+    return x.st[x.so[si] + fi]
+
+dfn stIsStruct(x: Structs, t: Str) -> Bool:
+    return stFind(x, t) >= 0
+dfn stFlat(x: Structs, si: Int) -> Int:
+    var i = 0
+    while i < x.sc[si]:
+        var ft = x.st[x.so[si] + i]
+        if ft != "Int" and ft != "Float" and ft != "Bool" and ft != "Ptr":
+            return 0
+        i = i + 1
+    return 1
+
+// A unit enum value is its ordinal word at runtime, so the table maps
+// (enum, variant) to that ordinal and codegen never needs a per-variant symbol.
+struct Enums:
+    ne: Int
+    en: [Str]
+    eo: [Int]
+    ec: [Int]
+    ev: [Str]
+    // One word per variant: the payload type, or "" for a unit variant. A fat
+    // enum is one whose payload list has any non-empty entry, and it switches
+    // every variant to a managed [tag, payload] record so unit and payload
+    // variants share one runtime representation.
+    ep: [Str]
+
+dfn newEnums() -> Enums:
+    return Enums(0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""))
+
+dfn cgEnReg(x: Enums, a: Ast) -> Unit:
+    var it = a.ihead
+    while it != 0:
+        if a.ntag[it - 1] == N_ENUM:
+            push(x.en, a.nx[it - 1])
+            push(x.eo, len(x.ev))
+            var cnt = 0
+            var v = a.na[it - 1]
+            while v != 0:
+                push(x.ev, a.nx[v - 1])
+                push(x.ep, a.nt[v - 1])
+                cnt = cnt + 1
+                v = a.nn[v - 1]
+            push(x.ec, cnt)
+            x.ne = x.ne + 1
+        it = a.nn[it - 1]
+
+dfn cgEnFind(x: Enums, name: Str) -> Int:
+    var i = 0
+    while i < x.ne:
+        if x.en[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn cgEnIsEnum(x: Enums, t: Str) -> Bool:
+    if cgEnFind(x, t) >= 0:
+        return true
+    return false
+
+dfn cgEnOrd(x: Enums, ei: Int, v: Str) -> Int:
+    if ei < 0 or ei >= x.ne:
+        return 0 - 1
+    var i = 0
+    while i < x.ec[ei]:
+        if x.ev[x.eo[ei] + i] == v:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn cgEnFat(x: Enums, ei: Int) -> Bool:
+    if ei < 0 or ei >= x.ne:
+        return false
+    var i = 0
+    while i < x.ec[ei]:
+        if x.ep[x.eo[ei] + i] != "":
+            return true
+        i = i + 1
+    return false
+
+dfn cgEnPayTy(x: Enums, ei: Int, v: Int) -> Str:
+    if ei < 0 or ei >= x.ne or v < 0:
+        return ""
+    return x.ep[x.eo[ei] + v]

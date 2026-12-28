@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    name: Linux x64 bootstrap fixpoint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap from committed binary and check fixpoint
+        env:
+          VELOCODEX_NO_CACHE: "1"
+        run: |
+          chmod +x assets/velocodex-linux-x64
+          ./assets/velocodex-linux-x64 --version
+          ./assets/velocodex-linux-x64 build source/main.velo -o /tmp/velocodex-gen1
+          chmod +x /tmp/velocodex-gen1
+          /tmp/velocodex-gen1 build source/main.velo -o /tmp/velocodex-gen2
+          expected=$(cut -d' ' -f1 source/FIXPOINT-linux-x64.txt | tr 'A-F' 'a-f')
+          actual=$(sha256sum /tmp/velocodex-gen2 | cut -d' ' -f1)
+          echo "expected $expected"
+          echo "actual   $actual"
+          test "$expected" = "$actual"
+      - name: Run examples
+        env:
+          VELOCODEX_NO_CACHE: "1"
+        run: |
+          test "$(/tmp/velocodex-gen2 run examples/hello.velo)" = "hello, velocity"
+
+  windows-x64:
+    name: Windows x64 bootstrap fixpoint
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap from committed binary and check fixpoint
+        shell: pwsh
+        env:
+          VELOCODEX_NO_CACHE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\assets\velocodex-windows-x64.exe --version
+          .\assets\velocodex-windows-x64.exe build source/main.velo -o "$env:RUNNER_TEMP\velocodex-gen1.exe"
+          & "$env:RUNNER_TEMP\velocodex-gen1.exe" build source/main.velo -o "$env:RUNNER_TEMP\velocodex-gen2.exe"
+          $expected = ((Get-Content source\FIXPOINT.txt -First 1) -split '\s+')[0]
+          $actual = (Get-FileHash "$env:RUNNER_TEMP\velocodex-gen2.exe" -Algorithm SHA256).Hash
+          Write-Output "expected $expected"
+          Write-Output "actual   $actual"
+          if (-not [string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase)) { exit 1 }
+      - name: Run examples
+        shell: pwsh
+        env:
+          VELOCODEX_NO_CACHE: "1"
+        run: |
+          $hello = & "$env:RUNNER_TEMP\velocodex-gen2.exe" run examples/hello.velo
+          if ($hello -ne 'hello, velocity') { exit 1 }

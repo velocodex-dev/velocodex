@@ -1,0 +1,12 @@
+// Closure literals outside and inside a loop must not disable the loop
+// checkpoint: the proof allows fresh closure records that stay iteration-local
+// (it still stays fail-closed for escaping closures and indirect calls).
+let outer = dfn(x: Int) -> Int = x + 1
+var i = 0
+while i < 3:
+    let scratch = dfn(x: Int) -> Int = x + i
+    let p = [i]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+    i = i + 1
+println(str(outer(4)))

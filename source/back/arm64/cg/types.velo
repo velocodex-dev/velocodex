@@ -1,0 +1,535 @@
+// linux_arm64 codegen type helpers, tuple/record helpers, and raw
+// payload word accessors.
+
+import "state.velo"
+import "../../common/types.velo"
+import "../../../core/types.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../../../core/str.velo"
+import "../isa.velo"
+
+dfn agFnNodeType(g: AGCg, id: Int) -> Str:
+    var ps = make_array(0, "")
+    var p = g.ast.na[id - 1]
+    while p != 0:
+        push(ps, g.ast.nt[p - 1])
+        p = g.ast.nn[p - 1]
+    var rt = g.ast.nt[id - 1]
+    if rt == "":
+        rt = "Unit"
+    return fnTyBuild(ps, rt)
+
+dfn agGuess(g: AGCg, id: Int) -> Str:
+    if id == 0:
+        return ""
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_INT:
+        return "Int"
+    if tag == N_STR:
+        return "Str"
+    if tag == N_BOOL:
+        return "Bool"
+    if tag == N_FLOAT:
+        return "Float"
+    if tag == N_BIN:
+        var cur = id
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            var bop = g.ast.nd[cur - 1]
+            if bop == T_EQ or bop == T_NE or bop == T_LT or bop == T_LE or bop == T_GT or bop == T_GE or bop == T_AND or bop == T_OR:
+                return "Bool"
+            cur = g.ast.nb[cur - 1]
+        return agGuess(g, cur)
+    if tag == N_ID:
+        var ci = agConstFind(g, g.ast.nx[id - 1])
+        if ci >= 0:
+            if g.cIsStr[ci] != 0:
+                return "Str"
+            return "Int"
+        var gi = agGlobFind(g, g.ast.nx[id - 1])
+        if gi >= 0:
+            return g.gType[gi]
+        return ""
+    if tag == N_FN:
+        return agFnNodeType(g, id)
+    if tag == N_UNARY:
+        if g.ast.nd[id - 1] == T_NOT:
+            return "Bool"
+        return agGuess(g, g.ast.na[id - 1])
+    if tag == N_INDEX:
+        var bt2 = agGuess(g, g.ast.na[id - 1])
+        var et2 = agElemType(bt2)
+        if et2 != "":
+            return et2
+        return "Int"
+    if tag == N_ARRAY:
+        var eh = g.ast.na[id - 1]
+        if eh != 0:
+            var ee2 = eh
+            if g.ast.ntag[ee2 - 1] == N_AEL:
+                ee2 = g.ast.na[ee2 - 1]
+            var et3 = agGuess(g, ee2)
+            if et3 != "":
+                return "[" + et3 + "]"
+        return ""
+    if tag == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee == 0 or g.ast.ntag[callee - 1] != N_ID:
+            return ""
+        var nm = g.ast.nx[callee - 1]
+        if nm == "len" or nm == "int":
+            return "Int"
+        if nm == "make_array":
+            var ah = g.ast.nc[id - 1]
+            if ah != 0 and g.ast.nn[ah - 1] != 0:
+                var ft = agGuess(g, g.ast.nn[ah - 1])
+                if ft != "":
+                    return "[" + ft + "]"
+            return ""
+        if nm == "push":
+            var ah2 = g.ast.nc[id - 1]
+            if ah2 != 0:
+                return agGuess(g, ah2)
+            return ""
+        if nm == "pop":
+            var ah3 = g.ast.nc[id - 1]
+            if ah3 != 0:
+                return agElemType(agGuess(g, ah3))
+            return ""
+        if nm == "float":
+            return "Float"
+        if nm == "read_file" or nm == "str" or nm == "str_from_bytes" or nm == "str_join" or nm == "str_upper" or nm == "str_lower" or nm == "str_buf_str":
+            return "Str"
+        if nm == "str_split":
+            return "[Str]"
+        if nm == "write_file" or nm == "write_bytes" or nm == "str_buf_append" or nm == "str_buf_append_byte" or nm == "arr_extend":
+            return "Unit"
+        if nm == "file_exists" or nm == "remove_file" or nm == "rename_file":
+            return "Bool"
+        if nm == "args":
+            return "[Str]"
+        if nm == "slice":
+            var ah4 = g.ast.nc[id - 1]
+            if ah4 != 0:
+                return agGuess(g, ah4)
+            return ""
+        if nm == "str":
+            return "Str"
+        if nm == "print" or nm == "println" or nm == "eprint" or nm == "eprintln" or nm == "exit" or nm == "panic":
+            return "Unit"
+        var fi = agFnFind(g, nm)
+        if fi >= 0:
+            return g.fnRet[fi]
+        return ""
+    if tag == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op == T_AND or op == T_OR or op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+            return "Bool"
+        if op == T_PLUS:
+            var lt = agGuess(g, g.ast.nb[id - 1])
+            var rt = agGuess(g, g.ast.nc[id - 1])
+            if lt == "Str" or rt == "Str":
+                return "Str"
+        return "Int"
+    return ""
+
+dfn agArgv(g: AGCg, head: Int) -> [Int]:
+    var out = make_array(0, 0)
+    var id = head
+    while id != 0:
+        push(out, id)
+        id = g.ast.nn[id - 1]
+    return out
+
+dfn agCondOf(op: Int) -> Int:
+    if op == T_EQ:
+        return 0
+    if op == T_NE:
+        return 1
+    if op == T_LT:
+        return 11
+    if op == T_LE:
+        return 13
+    if op == T_GT:
+        return 12
+    return 10
+
+dfn agRawLoadTop(g: AGCg, off: Int) -> Unit:
+    aLdrImm(g.code, 0, 0, 16)
+    if off <= 4080:
+        aLdrImm(g.code, 0, 0, off)
+    else:
+        aMovImm(g.code, 9, off)
+        aAddReg(g.code, 9, 0, 9)
+        aLdrImm(g.code, 0, 9, 0)
+
+dfn agRawStoreTop(g: AGCg, off: Int) -> Unit:
+    aLdrImm(g.code, 0, 31, 0)
+    aLdrImm(g.code, 3, 0, 16)
+    if off <= 4080:
+        aStrImm(g.code, 2, 3, off)
+    else:
+        aMovImm(g.code, 9, off)
+        aAddReg(g.code, 9, 3, 9)
+        aStrImm(g.code, 2, 9, 0)
+
+dfn agAllocWords(g: AGCg, cnt: Int) -> Unit:
+    aMovImm(g.code, 0, cnt)
+    aMovImm(g.code, 1, 0)
+    agEmitBl(g, g.code, g.rtMakeRec)
+
+// ---- Float promotion pre-scan -------------------------------------------
+// The ARM64 backend emits each function in one pass (no counting pass like
+// x64), so the promotion decision comes from a lightweight AST pre-scan:
+// count references per local name weighted by loop depth (1 + 8*depth,
+// the x64 counting-pass weight), remember which names are ever declared
+// Float, and pick the eight hottest. The scan is name-based on purpose:
+// emission re-checks the declared type at agDeclare and assigns registers
+// dynamically, so a name that is Float in one scope and Int in another,
+// or shadowed, can only lose the optimization, never correctness. Nested
+// closures are not descended into -- captures are copies, and the closure
+// body gets its own scan when it is emitted. Left-deep expression spines
+// are walked iteratively so a 100k-term chain cannot overflow the stack.
+
+struct AGPromScan:
+    g: AGCg
+    names: [Str]
+    counts: [Int]
+    tys: [Str]
+    head: [Int]
+    next: [Int]
+
+dfn agPromEntry(s: AGPromScan, name: Str) -> Int:
+    if len(s.head) > 0:
+        var e = s.head[agTextHash(name)]
+        while e >= 0:
+            if s.names[e] == name:
+                return e
+            e = s.next[e]
+    else:
+        var i = 0
+        while i < len(s.names):
+            if s.names[i] == name:
+                return i
+            i = i + 1
+    push(s.names, name)
+    push(s.counts, 0)
+    push(s.tys, "")
+    push(s.next, 0 - 1)
+    var idx = len(s.names) - 1
+    if len(s.head) > 0:
+        var h = agTextHash(name)
+        s.next[idx] = s.head[h]
+        s.head[h] = idx
+    elif len(s.names) >= 128:
+        s.head = make_array(8192, 0 - 1)
+        var j = 0
+        while j < len(s.names):
+            var hh = agTextHash(s.names[j])
+            s.next[j] = s.head[hh]
+            s.head[hh] = j
+            j = j + 1
+    return idx
+
+dfn agPromRef(s: AGPromScan, name: Str, loop: Int) -> Unit:
+    if len(name) == 0:
+        return
+    var e = agPromEntry(s, name)
+    s.counts[e] = s.counts[e] + 1 + 8 * loop
+
+dfn agPromDecl(s: AGPromScan, name: Str, ty: Str, loop: Int) -> Unit:
+    if len(name) == 0 or name == "_":
+        return
+    var e = agPromEntry(s, name)
+    if ty == "Float":
+        s.tys[e] = "Float"
+    elif s.tys[e] == "" and ty != "":
+        s.tys[e] = ty
+    s.counts[e] = s.counts[e] + 1 + 8 * loop
+
+// Type guess with scan-local knowledge: agGuess cannot see locals, so
+// `var x = y` or `var xt = x * x - y * y + x0` would miss Float without
+// the entry types recorded so far.
+dfn agPromGuess(s: AGPromScan, id: Int) -> Str:
+    if id == 0:
+        return ""
+    var g = s.g
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_ID:
+        var nm = g.ast.nx[id - 1]
+        var i = 0
+        while i < len(s.names):
+            if s.names[i] == nm:
+                if s.tys[i] != "":
+                    return s.tys[i]
+                break
+            i = i + 1
+        return agGuess(g, id)
+    if tag == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE or op == T_AND or op == T_OR:
+            return "Bool"
+        var cur = id
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            var lt = agPromGuess(s, g.ast.nc[cur - 1])
+            if lt == "Float":
+                return "Float"
+            cur = g.ast.nb[cur - 1]
+        return agPromGuess(s, cur)
+    if tag == N_UNARY:
+        if g.ast.nd[id - 1] == T_NOT:
+            return "Bool"
+        return agPromGuess(s, g.ast.na[id - 1])
+    if tag == N_INDEX:
+        var bt = agPromGuess(s, g.ast.na[id - 1])
+        var et = agElemType(bt)
+        if et != "":
+            return et
+        return agGuess(g, id)
+    return agGuess(g, id)
+
+dfn agPromWalkExpr(s: AGPromScan, id: Int, loop: Int) -> Unit:
+    if id == 0:
+        return
+    var g = s.g
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_ID:
+        agPromRef(s, g.ast.nx[id - 1], loop)
+        return
+    if tag == N_BIN:
+        var left = g.ast.nb[id - 1]
+        if left == 0 or g.ast.ntag[left - 1] != N_BIN:
+            agPromWalkExpr(s, left, loop)
+            agPromWalkExpr(s, g.ast.nc[id - 1], loop)
+            return
+        var rights = make_array(0, 0)
+        var cur = id
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            push(rights, g.ast.nc[cur - 1])
+            cur = g.ast.nb[cur - 1]
+        agPromWalkExpr(s, cur, loop)
+        var i = len(rights) - 1
+        while i >= 0:
+            agPromWalkExpr(s, rights[i], loop)
+            i = i - 1
+        return
+    if tag == N_UNARY:
+        var u = id
+        while u != 0 and g.ast.ntag[u - 1] == N_UNARY:
+            u = g.ast.na[u - 1]
+        agPromWalkExpr(s, u, loop)
+        return
+    if tag == N_CALL:
+        agPromWalkExpr(s, g.ast.na[id - 1], loop)
+        var a = g.ast.nc[id - 1]
+        while a != 0:
+            agPromWalkExpr(s, a, loop)
+            a = g.ast.nn[a - 1]
+        return
+    if tag == N_INDEX or tag == N_FIELD:
+        var base = g.ast.na[id - 1]
+        if base == 0 or (g.ast.ntag[base - 1] != N_INDEX and g.ast.ntag[base - 1] != N_FIELD):
+            agPromWalkExpr(s, base, loop)
+            if tag == N_INDEX:
+                agPromWalkExpr(s, g.ast.nb[id - 1], loop)
+            return
+        var p = id
+        var idxs = make_array(0, 0)
+        while p != 0 and (g.ast.ntag[p - 1] == N_INDEX or g.ast.ntag[p - 1] == N_FIELD):
+            if g.ast.ntag[p - 1] == N_INDEX:
+                push(idxs, g.ast.nb[p - 1])
+            p = g.ast.na[p - 1]
+        agPromWalkExpr(s, p, loop)
+        var j = len(idxs) - 1
+        while j >= 0:
+            agPromWalkExpr(s, idxs[j], loop)
+            j = j - 1
+        return
+    if tag == N_ARRAY:
+        var e = g.ast.na[id - 1]
+        while e != 0:
+            agPromWalkExpr(s, g.ast.na[e - 1], loop)
+            e = g.ast.nb[e - 1]
+        return
+    if tag == N_TUPLE:
+        var t = g.ast.na[id - 1]
+        while t != 0:
+            agPromWalkExpr(s, t, loop)
+            t = g.ast.nn[t - 1]
+        return
+    if tag == N_INTRINSIC:
+        var ia = g.ast.nc[id - 1]
+        while ia != 0:
+            agPromWalkExpr(s, ia, loop)
+            ia = g.ast.nn[ia - 1]
+        return
+    if tag == N_MATCH:
+        agPromWalkExpr(s, g.ast.na[id - 1], loop)
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            var pat = g.ast.na[c - 1]
+            if pat != 0 and g.ast.ntag[pat - 1] == PAT_NAME:
+                agPromDecl(s, g.ast.nx[pat - 1], agPromGuess(s, g.ast.na[id - 1]), loop)
+            agPromWalkBlock(s, g.ast.nb[c - 1], 1, loop)
+            c = g.ast.nn[c - 1]
+        return
+    // Literals and nested closures (N_FN) contribute no local references.
+    return
+
+dfn agPromWalkBlock(s: AGPromScan, id: Int, depth: Int, loop: Int) -> Unit:
+    if id == 0:
+        return
+    var g = s.g
+    if g.ast.ntag[id - 1] != N_BLOCK:
+        agPromWalkStmt(s, id, depth, loop)
+        return
+    var st = g.ast.na[id - 1]
+    while st != 0:
+        agPromWalkStmt(s, st, depth, loop)
+        st = g.ast.nn[st - 1]
+
+dfn agPromWalkStmt(s: AGPromScan, id: Int, depth: Int, loop: Int) -> Unit:
+    if id == 0:
+        return
+    var g = s.g
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_LET or tag == N_VAR:
+        var init = g.ast.nb[id - 1]
+        agPromWalkExpr(s, init, loop)
+        if depth == 0:
+            return
+        if g.ast.na[id - 1] == 1:
+            var names = splitComma(g.ast.nx[id - 1])
+            var tt = agPromGuess(s, init)
+            var parts = make_array(0, "")
+            if isTuple(tt):
+                parts = tupleTyParts(tt)
+            var i = 0
+            while i < len(names):
+                var pty = ""
+                if i < len(parts):
+                    pty = parts[i]
+                agPromDecl(s, names[i], pty, loop)
+                i = i + 1
+            return
+        var ty = g.ast.nt[id - 1]
+        if ty == "":
+            ty = agPromGuess(s, init)
+        agPromDecl(s, g.ast.nx[id - 1], ty, loop)
+        return
+    if tag == N_ASSIGN:
+        agPromWalkExpr(s, g.ast.na[id - 1], loop)
+        agPromWalkExpr(s, g.ast.nb[id - 1], loop)
+        return
+    if tag == N_IF:
+        agPromWalkExpr(s, g.ast.na[id - 1], loop)
+        agPromWalkBlock(s, g.ast.nb[id - 1], depth + 1, loop)
+        if g.ast.nc[id - 1] != 0:
+            agPromWalkBlock(s, g.ast.nc[id - 1], depth + 1, loop)
+        return
+    if tag == N_WHILE:
+        agPromWalkExpr(s, g.ast.na[id - 1], loop + 1)
+        agPromWalkBlock(s, g.ast.nb[id - 1], depth + 1, loop + 1)
+        return
+    if tag == N_FOR:
+        var rng = g.ast.nb[id - 1]
+        agPromWalkExpr(s, rng, loop)
+        var et = "Int"
+        var isRange = false
+        if rng != 0 and g.ast.ntag[rng - 1] == N_BIN:
+            var dop = g.ast.nd[rng - 1]
+            if dop == T_DOTDOT or dop == T_DOTDOTLT:
+                isRange = true
+        if not isRange:
+            et = agElemType(agPromGuess(s, rng))
+            if agPromGuess(s, rng) == "Str":
+                et = "Int"
+        agPromDecl(s, g.ast.nx[id - 1], et, loop + 1)
+        agPromWalkBlock(s, g.ast.nc[id - 1], depth + 1, loop + 1)
+        return
+    if tag == N_RETURN or tag == N_EXPR or tag == N_DISCARD or tag == N_CLEANUP:
+        agPromWalkExpr(s, g.ast.na[id - 1], loop)
+        return
+    if tag == N_REGION or tag == N_MANUAL:
+        agPromWalkBlock(s, g.ast.na[id - 1], depth + 1, loop)
+        return
+    if tag == N_BLOCK:
+        agPromWalkBlock(s, id, depth + 1, loop)
+        return
+    if tag == N_MATCH:
+        agPromWalkExpr(s, id, loop)
+        return
+    return
+
+// Pick the hottest Float names: weighted count at least 9 (one loop
+// reference, or nine straight-line ones) so the prologue save/restore
+// always pays for itself; at most 8, count descending, first-seen order
+// breaking ties.
+dfn agPromPick(s: AGPromScan) -> [Str]:
+    var out = make_array(0, "")
+    var picked = make_array(len(s.names), 0)
+    var k = 0
+    while k < 8:
+        var best = 0 - 1
+        var i = 0
+        while i < len(s.names):
+            if picked[i] == 0 and s.tys[i] == "Float" and s.counts[i] >= 9:
+                if best < 0 or s.counts[i] > s.counts[best]:
+                    best = i
+            i = i + 1
+        if best < 0:
+            break
+        picked[best] = 1
+        push(out, s.names[best])
+        k = k + 1
+    return out
+
+// GP twin of agPromPick: the eight hottest GP-typed names (x19-x26).
+// A name ever declared Float is excluded (its tys entry is "Float"),
+// so mixed-type name reuse can only lose the optimization.
+dfn agPromPickGp(s: AGPromScan) -> [Str]:
+    var out = make_array(0, "")
+    var picked = make_array(len(s.names), 0)
+    var k = 0
+    while k < 8:
+        var best = 0 - 1
+        var i = 0
+        while i < len(s.names):
+            if picked[i] == 0 and s.counts[i] >= 9 and agGpPromTy(s.g, s.tys[i]):
+                if best < 0 or s.counts[i] > s.counts[best]:
+                    best = i
+            i = i + 1
+        if best < 0:
+            break
+        picked[best] = 1
+        push(out, s.names[best])
+        k = k + 1
+    return out
+
+dfn agPromScanFn(g: AGCg, idx: Int, lamNode: Int) -> AGPromScan:
+    var s = AGPromScan(g, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0))
+    if lamNode > 0:
+        var capE = g.ast.nd[lamNode - 1]
+        while capE != 0:
+            agPromDecl(s, g.ast.capName[capE - 1], g.ast.capTy[capE - 1], 0)
+            capE = g.ast.capNext[capE - 1]
+    var pr = g.fnPar[idx]
+    while pr != 0:
+        var pt = g.ast.nt[pr - 1]
+        if pt == "":
+            pt = "Int"
+        agPromDecl(s, g.ast.nx[pr - 1], pt, 0)
+        pr = g.ast.nn[pr - 1]
+    agPromWalkBlock(s, g.fnBody[idx], 1, 0)
+    return s
+
+dfn agPromScanTop(g: AGCg) -> AGPromScan:
+    var s = AGPromScan(g, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0))
+    var id = g.ast.ihead
+    while id != 0:
+        var tag = g.ast.ntag[id - 1]
+        if tag != N_FN and tag != N_CONST and tag != N_STRUCT and tag != N_ENUM and tag != N_EXTERN:
+            agPromWalkStmt(s, id, 0, 0)
+        id = g.ast.nn[id - 1]
+    return s

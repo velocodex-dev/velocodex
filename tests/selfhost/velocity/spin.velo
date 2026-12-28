@@ -1,0 +1,6 @@
+// A program that never finishes: the gate's watchdog must kill it and report a
+// hang instead of waiting for the developer to notice.
+var i = 0
+while true:
+    i = i + 1
+println(i)

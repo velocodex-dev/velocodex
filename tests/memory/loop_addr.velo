@@ -1,0 +1,8 @@
+// Loop watermark: an array allocated in the body is iteration-local, so every
+// iteration must print the same arena address.
+var i = 0
+while i < 3:
+    let p = [i]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+    i = i + 1

@@ -1,0 +1,5 @@
+dfn outer() -> Int:
+    dfn inner() -> Int:
+        return 1
+    return inner()
+println(outer())

@@ -1,0 +1,6 @@
+let n = 1
+match n:
+    case 5..2:
+        println("bad")
+    case _:
+        println("ok")

@@ -1,0 +1,87 @@
+// Structs: literal construction, field read, field write, scalar fields of each
+// type, structs as parameters and returns, nested structs, field writes through
+// a nested base, and a struct handle stored in an array.
+
+struct Point:
+    x: Int
+    y: Int
+
+struct Label:
+    name: Str
+    flag: Bool
+
+struct Box:
+    lo: Point
+    hi: Point
+
+dfn sum(p: Point) -> Int:
+    return p.x + p.y
+
+dfn moved(p: Point, dx: Int) -> Point:
+    return Point(p.x + dx, p.y)
+
+dfn origin() -> Point:
+    return Point(0, 0)
+
+dfn tagged(p: Point) -> Label:
+    return Label("pt", p.x == p.y)
+
+let p = Point(3, 4)
+println(p.x)
+println(p.y)
+println(sum(p))
+p.x = 10
+println(p.x)
+println(sum(p))
+println(sum(moved(p, 5)))
+let u = origin()
+println(u.x)
+println(u.y)
+
+let l = Label("alpha", true)
+println(l.name)
+if l.flag:
+    println(1)
+else:
+    println(0)
+l.name = "beta"
+l.flag = false
+println(l.name)
+if l.flag:
+    println(1)
+else:
+    println(0)
+
+let b = Box(Point(1, 2), Point(7, 8))
+println(b.lo.x)
+println(b.hi.y)
+b.hi = Point(0, 0)
+println(b.hi.x)
+b.lo.y = 9
+println(b.lo.y)
+println(b.lo.x)
+
+let t = tagged(Point(5, 5))
+println(t.name)
+if t.flag:
+    println(1)
+else:
+    println(0)
+
+var i = 0
+var acc = 0
+while i < 3:
+    var q = Point(i, i * 2)
+    acc = acc + q.y
+    i = i + 1
+println(acc)
+
+let pts = [Point(1, 2), Point(3, 4)]
+println(pts[1].x)
+println(sum(pts[0]))
+
+let z = origin()
+z.y = z.x + 50
+println(z.y)
+println(sum(Point(1, 1)))
+exit(0)

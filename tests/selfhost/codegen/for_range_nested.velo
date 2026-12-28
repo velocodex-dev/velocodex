@@ -1,0 +1,7 @@
+for i in 0..2:
+    for j in 0..1:
+        println(i * 10 + j)
+    println(i)
+for i in 0..1:
+    var t = i * 2
+    println(t)

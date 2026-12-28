@@ -1,0 +1,323 @@
+// Velocodex self-host: wasm32 backend state - the WG struct, diagnostics,
+// function tables, locals, loop labels, and the string pool.
+import "../../core/diag.velo"
+import "../../front/ast/arena.velo"
+import "../../front/parse/cursor.velo"
+
+// Historical unpruned numbering, now only the placeholder operand
+// wgCallDef emits before assembly rewrites it to the compacted index
+// (DFE: only entry-reachable functions and used imports are emitted).
+const W_FN_BASE = 18
+const W_TYPE_BASE = 13
+// Stack guard: one extra mutable i32 wasm global (appended after the
+// module globals) holds the current weighted call depth. Every
+// defined function charges
+// 2 + maxLocals on entry and refunds it on every exit path, because the
+// host stack frame grows with the wasm local count (measured on Node:
+// a 3-local frame traps near depth 13,945, a 103-local frame near 599,
+// i.e. one local costs about as much as the fixed frame overhead of
+// two). Measured host trap points in charge units: ~62,900 for a
+// 103-local frame and ~69,700 for a 3-local frame on Node (V8 stack
+// near 1 MiB); wasmtime's default 512 KiB wasm stack roughly halves
+// that. The compiler itself peaks at 12,127 while self-building.
+// 28,672 sits below the smallest estimated host budget with margin
+// and at 2.4x the compiler's own peak, so legal compiler recursion
+// is untouched while runaway user recursion panics cleanly first.
+const W_STACK_LIMIT = 28672
+
+struct WG:
+    ast: Ast
+    diag: Diag
+    fail: Int
+    code: [Int]
+    ro: [Int]
+    roOff: [Int]
+    roText: [Str]
+    locName: [Str]
+    locIdx: [Int]
+    locType: [Str]
+    stName: [Str]
+    stHead: [Int]
+    enName: [Str]
+    enHead: [Int]
+    fnName: [Str]
+    fnRet: [Str]
+    fnBody: [Int]
+    fnPar: [Int]
+    fnNpar: [Int]
+    fnLocals: [Int]
+    fnOff: [Int]
+    fnLen: [Int]
+    out: [Int]
+    curFn: Int
+    ctl: Int
+    loopBr: [Int]
+    loopCont: [Int]
+    entryLocals: Int
+    entryOff: Int
+    entryLen: Int
+    fnLam: [Int]
+    fnCp: Int
+    fnSafe: Int
+    loopCp: [Int]
+    loopReg: [Int]
+    regCp: [Int]
+    shName: [Str]
+    shSlot: [Int]
+    fnManaged: Int
+    fnRestore: Int
+    curRetTy: Str
+    checkMem: Int
+    constName: [Str]
+    constVal: [Int]
+    constStr: [Str]
+    constKind: [Int]
+    // Module globals (top-level let/var): one mutable i64 wasm global per
+    // entry, in declaration order, zero-initialised by the global section
+    // and assigned by the entry body in ihead order (matching x64 .bss
+    // slots + interleaved entry initialisation). glHashHead/glHashNext are
+    // the same 8192-bucket chains the native backends use, so lookup stays
+    // O(1) at 20k globals. Empty until the first global registers.
+    glName: [Str]
+    glType: [Str]
+    glHashHead: [Int]
+    glHashNext: [Int]
+    // Local declaration events for the lazy locals hash: locEv is parallel
+    // to locName (truncated with it at scope exit), evSlot/evNext are the
+    // grow-only event nodes. An event is live only while its slot still
+    // holds it, so a shadow declaration in a nested block and slot reuse
+    // after truncation both resolve correctly. locHashHead stays empty
+    // (linear scan) until a function passes 128 declarations, mirroring
+    // the lazy-hash lesson from the native backends: an eager 8192-entry
+    // table per function regressed self-compile.
+    locEv: [Int]
+    evSlot: [Int]
+    evNext: [Int]
+    locHashHead: [Int]
+    maxLocals: Int
+    // Shadow-cell identity: shFor[i] is the local slot shName[i]'s cell
+    // shadows, so an inner shadow of the same name does not route through
+    // an outer variable's @addr cell.
+    shFor: [Int]
+    // Growable-string accumulator verdict cache (mirrors x64/ARM64
+    // cgAcc*/agAcc*): key "glob:<name>", "top:<name>", "<fnidx>:<name>".
+    accKey: [Str]
+    accVal: [Int]
+    // Stack-guard charge patch sites in the current function body: the
+    // charge depends on maxLocals, known only after the body compiles,
+    // so enter/leave sites emit a padded 5-byte i32.const placeholder
+    // whose offset is recorded here and patched before the body is
+    // appended to the module. guardGlob is the index of the extra
+    // mutable i32 depth global appended after the module globals, and
+    // stackPanic the panic helper index; both resolved in wgProgram.
+    guardPos: [Int]
+    guardGlob: Int
+    stackPanic: Int
+    // Dead-function elimination fixups: every emitted operand that names
+    // a function, import, or call_indirect signature records a site
+    // (owner function index, -1 for entry; operand span in the owner's
+    // code buffer; kind; target) so wgProgram can compile only the
+    // functions reachable from the entry body and remap indices at
+    // assembly. Kinds: 0 = direct call to defined fn fxTgt,
+    // 1 = call to WASI import fxTgt, 2 = call_indirect signature of
+    // fxTgt i64 params, 3 = function value fxTgt = fi*2 + lambdaFlag
+    // (table slot is the rank among emitted defined functions).
+    fxFn: [Int]
+    fxPos: [Int]
+    fxEnd: [Int]
+    fxKind: [Int]
+    fxTgt: [Int]
+
+dfn wgNew(p: Parse) -> WG:
+    return WG(p.ast, p.diag, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0, "", 0, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), -1, -1, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0))
+
+dfn wgErr(g: WG, msg: Str, line: Int) -> Unit:
+    if g.fail == 0:
+        g.fail = 1
+        g.diag.failed = 1
+        g.diag.code = "VLE4901"
+        g.diag.msg = msg
+        g.diag.line = line
+
+// ---- binary encoding -------------------------------------------------------
+
+dfn wgNameHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+// wgDeclareTy always allocates a fresh slot: a nested-block declaration
+// shadows any outer local or global of the same name until scope exit
+// truncates it (wgScopeRestore), exactly like the native backends. The
+// previous dedup-by-name returned the outer slot, so block shadowing was
+// silently wrong in this backend.
+dfn wgDeclareTy(g: WG, name: Str, ty: Str) -> Int:
+    var slot = len(g.locName)
+    push(g.locName, name)
+    push(g.locIdx, slot)
+    push(g.locType, ty)
+    var ev = len(g.evSlot)
+    push(g.evSlot, slot)
+    push(g.evNext, 0 - 1)
+    push(g.locEv, ev)
+    if len(g.locHashHead) > 0:
+        var b = wgNameHash(name)
+        g.evNext[ev] = g.locHashHead[b]
+        g.locHashHead[b] = ev
+    elif len(g.locName) > 128:
+        // Build the locals hash once, linking every declaration event so
+        // far in order; later declarations hook in above.
+        g.locHashHead = make_array(8192, 0 - 1)
+        var s = 0
+        while s < len(g.locName):
+            var e = g.locEv[s]
+            var eb = wgNameHash(g.locName[s])
+            g.evNext[e] = g.locHashHead[eb]
+            g.locHashHead[eb] = e
+            s = s + 1
+    if len(g.locName) > g.maxLocals:
+        g.maxLocals = len(g.locName)
+    return slot
+
+dfn wgDeclare(g: WG, name: Str) -> Int:
+    return wgDeclareTy(g, name, "Int")
+
+dfn wgFind(g: WG, name: Str) -> Int:
+    if len(g.locHashHead) > 0:
+        var ev = g.locHashHead[wgNameHash(name)]
+        while ev >= 0:
+            var slot = g.evSlot[ev]
+            if slot < len(g.locName) and g.locEv[slot] == ev and g.locName[slot] == name:
+                return g.locIdx[slot]
+            ev = g.evNext[ev]
+        return 0 - 1
+    var i = len(g.locName) - 1
+    while i >= 0:
+        if g.locName[i] == name:
+            return g.locIdx[i]
+        i = i - 1
+    return 0 - 1
+
+dfn wgLocalType(g: WG, name: Str) -> Str:
+    var slot = wgFind(g, name)
+    if slot >= 0:
+        return g.locType[slot]
+    return ""
+
+// wgScopeRestore truncates locals and shadow cells back to the lengths
+// saved at block entry. Slot indices are reused by later declarations;
+// maxLocals keeps the high-water mark for the function body header.
+dfn wgScopeRestore(g: WG, nloc: Int, nsh: Int) -> Unit:
+    while len(g.locName) > nloc:
+        pop(g.locName)
+        pop(g.locIdx)
+        pop(g.locType)
+        pop(g.locEv)
+    while len(g.shName) > nsh:
+        pop(g.shName)
+        pop(g.shSlot)
+        pop(g.shFor)
+
+// ---- module globals ---------------------------------------------------------
+
+dfn wgGlobAdd(g: WG, name: Str, ty: Str) -> Int:
+    if len(g.glHashHead) == 0:
+        g.glHashHead = make_array(8192, 0 - 1)
+    var idx = len(g.glName)
+    push(g.glName, name)
+    push(g.glType, ty)
+    var b = wgNameHash(name)
+    push(g.glHashNext, g.glHashHead[b])
+    g.glHashHead[b] = idx
+    return idx
+
+dfn wgGlobFind(g: WG, name: Str) -> Int:
+    if len(g.glHashHead) == 0:
+        return 0 - 1
+    var i = g.glHashHead[wgNameHash(name)]
+    while i >= 0:
+        if g.glName[i] == name:
+            return i
+        i = g.glHashNext[i]
+    return 0 - 1
+
+dfn wgFnFind(g: WG, name: Str) -> Int:
+    var i = 0
+    while i < len(g.fnName):
+        if g.fnName[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn wgConstFind(g: WG, name: Str) -> Int:
+    var i = 0
+    while i < len(g.constName):
+        if g.constName[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+dfn wgStFind(g: WG, name: Str) -> Int:
+    var i = 0
+    while i < len(g.stName):
+        if g.stName[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn wgEnFind(g: WG, name: Str) -> Int:
+    var i = 0
+    while i < len(g.enName):
+        if g.enName[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+dfn wgResetFn(g: WG) -> Unit:
+    g.locName = make_array(0, "")
+    g.locIdx = make_array(0, 0)
+    g.locType = make_array(0, "")
+    g.locEv = make_array(0, 0)
+    g.evSlot = make_array(0, 0)
+    g.evNext = make_array(0, 0)
+    g.locHashHead = make_array(0, 0)
+    g.maxLocals = 0
+    g.code = make_array(0, 0)
+    g.ctl = 0
+    g.loopBr = make_array(0, 0)
+    g.loopCont = make_array(0, 0)
+    g.loopCp = make_array(0, 0)
+    g.loopReg = make_array(0, 0)
+    g.regCp = make_array(0, 0)
+    g.shName = make_array(0, "")
+    g.shSlot = make_array(0, 0)
+    g.shFor = make_array(0, 0)
+    g.fnCp = 0 - 1
+    g.fnSafe = 0
+    g.fnManaged = 0
+    g.fnRestore = 0
+    g.curRetTy = ""
+    g.guardPos = make_array(0, 0)
+
+// ---- expression codegen ----------------------------------------------------
+
+dfn wgLit(g: WG, text: Str) -> Int:
+    var i = 0
+    while i < len(g.roText):
+        if g.roText[i] == text:
+            return g.roOff[i]
+        i = i + 1
+    var off = 1024 + len(g.ro)
+    var k = 0
+    while k < len(text):
+        push(g.ro, text[k])
+        k = k + 1
+    push(g.roText, text)
+    push(g.roOff, off)
+    return off
+
+// ---- locals ----------------------------------------------------------------
+
+dfn wgTmp(g: WG) -> Int:
+    return wgDeclare(g, "#t" + str(len(g.locName)))

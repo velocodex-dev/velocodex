@@ -1,0 +1,25 @@
+// Aliasing a struct local that came from a struct-returning call.
+//
+// rcFrRebindPrecise carries the precise field keys of the source local over
+// to the new name. It used to slice each key with `len(key) - len(prefix)` as
+// the end, so a key shorter than 2 * len(prefix) called slice with start > end
+// and codegen panicked with "index out of bounds"; longer keys silently got
+// the wrong suffix instead. Field names here are short on purpose.
+
+struct Leaf:
+    ok: Bool
+    tbs: Str
+    san: Str
+    spki: Str
+
+dfn parse(p: Str, q: Str) -> Leaf:
+    return Leaf(true, p, q, q)
+
+dfn check(p: Str) -> Bool:
+    var leaf = parse(p, p)
+    var cur = leaf
+    if not cur.ok:
+        return false
+    return len(cur.tbs) == len(cur.san)
+
+println(check("ab"))

@@ -1,0 +1,6 @@
+struct Inner:
+    x: Int
+struct Outer:
+    inner: Inner
+var o = Outer(Inner(1))
+o.inner.x = "s"

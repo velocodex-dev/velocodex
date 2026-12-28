@@ -1,0 +1,9 @@
+// Velocodex self-host: shared manual-memory contract constants.
+//
+// Both backends use the same LIVE/DEAD magic words and exact-size bin limit;
+// the checker and documentation refer to this contract by name instead of
+// repeating magic numbers in each target.
+
+const MAN_MAGIC_LIVE = 3237998101
+const MAN_MAGIC_DEAD = 3735925004
+const MAN_BIN_LIMIT = 127

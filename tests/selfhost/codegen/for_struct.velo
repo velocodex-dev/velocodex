@@ -1,0 +1,16 @@
+struct P:
+    x: Int
+    y: Int
+
+dfn total(ps: [P]) -> Int:
+    var s = 0
+    for p in ps:
+        s = s + p.x * 10 + p.y
+    return s
+
+let ps = [P(1, 2), P(3, 4)]
+println(total(ps))
+for q in ps:
+    q.y = q.y + 100
+println(ps[0].y)
+println(ps[1].y)

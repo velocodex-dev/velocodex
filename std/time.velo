@@ -1,0 +1,175 @@
+// std:time — monotonic clock readings, wall-clock (epoch) readings,
+// real sleeps, and UTC date formatting.
+//
+// Two clocks, two origins — do not mix them:
+//   * now_ns()/now_ms() read the MONOTONIC clock (@time_ns/@time_ms):
+//     only differences between two readings are meaningful, for timing
+//     intervals and deadlines. Resolution is genuinely nanosecond-
+//     scaled everywhere (Windows QueryPerformanceCounter, Linux
+//     clock_gettime); the hardware counters tick coarser than 1 ns, so
+//     back-to-back readings may still coincide — that is honest
+//     measurement, not a bug. now_ms() on Windows inherits the
+//     GetTickCount64 granularity (~15 ms), so prefer now_ns() there
+//     for short intervals.
+//   * epoch_ns()/epoch_ms() read the WALL clock (@wall_ns): nanoseconds
+//     or milliseconds since 1970-01-01 00:00:00 UTC. Comparable against
+//     the outside world (logs, file stamps, other machines), but it can
+//     jump when the system clock is adjusted — never use it to measure
+//     durations; use the monotonic readings for that.
+//
+// CPU ticks (@rdtsc via cycles()): on x86-64 the timestamp counter —
+// a 64-bit cycle counter ticking at the invariant TSC frequency (the
+// nominal base clock, e.g. ~2.5 GHz, NOT the turbo-boosted rate, on
+// modern CPUs); on ARM64 the CNTVCT_EL0 virtual counter (frequency is
+// whatever CNTFRQ_EL0 says, often 24 MHz). Reading is ~10-25 ns, far
+// cheaper than a clock_gettime/QPC call, which is what makes ticks
+// useful for microbenchmarks — but ticks count cycles, not time, and
+// the conversion frequency differs per machine: cycles_hz() measures
+// it against the monotonic clock over a 20 ms window (each call costs
+// that window; it is deliberately not cached). Caveats, honestly:
+// a tick delta is only comparable on the same machine (and same boots
+// on x86 if the TSC rate is not invariant on very old CPUs); x86
+// RDTSC itself is not serialising, so a handful of surrounding
+// instructions can be measured out of order — the error is a few
+// cycles, irrelevant unless your benchmark is that small, in which
+// case no counter will save you. Under a VM/hypervisor either counter
+// still counts, but its rate vs wall time inherits hypervisor noise.
+//
+// sleep_ms is a real sleep (@sleep_ms): nanosleep on Linux, and on
+// Windows a WaitForSingleObject deadline loop against the QPC clock
+// with a short spin tail for the final 2 ms (a wait timeout alone
+// could overshoot by several milliseconds of timer granularity).
+// Expiry lands within about a millisecond of the request on both.
+// Negative durations return immediately. It replaces the old
+// busy-wait and burns no core while sleeping (bar the Windows tail).
+
+/// Monotonic nanoseconds since an unspecified origin.
+dfn now_ns() -> Int:
+    return @time_ns()
+
+/// Monotonic milliseconds since an unspecified origin.
+dfn now_ms() -> Int:
+    return @time_ms()
+
+/// Nanoseconds elapsed since a now_ns() reading.
+dfn elapsed_ns(start: Int) -> Int:
+    return @time_ns() - start
+
+/// Milliseconds elapsed since a now_ms() reading.
+dfn elapsed_ms(start: Int) -> Int:
+    return @time_ms() - start
+
+/// Wall-clock nanoseconds since 1970-01-01 00:00:00 UTC.
+dfn epoch_ns() -> Int:
+    return @wall_ns()
+
+/// Wall-clock milliseconds since 1970-01-01 00:00:00 UTC.
+dfn epoch_ms() -> Int:
+    return @wall_ns() / 1000000
+
+/// Sleep for at least `ms` milliseconds without burning a core.
+dfn sleep_ms(ms: Int) -> Unit:
+    @sleep_ms(ms)
+    return
+
+/// Raw CPU tick counter (@rdtsc): TSC cycles on x86-64, CNTVCT_EL0
+/// counts on ARM64. Monotonic on one machine; see the header for what
+/// that does and does not promise. Prefer DELTAS between two readings.
+dfn cycles() -> Int:
+    return @rdtsc()
+
+/// Tick frequency in Hz, calibrated by counting ticks over a >= 20 ms
+/// monotonic window. Costs ~20 ms per call (uncached). Returns 0 if
+/// the monotonic clock did not advance (cannot happen in practice).
+/// Accuracy: within ~0.1% on an idle native machine; a busy VM or a
+/// throttling host can skew it by percent-level amounts, and every
+/// conversion downstream inherits that skew.
+dfn cycles_hz() -> Int:
+    var c0 = @rdtsc()
+    var n0 = @time_ns()
+    var n1 = n0
+    while n1 - n0 < 20000000:
+        n1 = @time_ns()
+    var c1 = @rdtsc()
+    var dn = n1 - n0
+    if dn <= 0:
+        return 0
+    return (c1 - c0) * 1000000000 / dn
+
+/// Convert a tick DELTA to nanoseconds at the given cycles_hz()
+/// frequency. Split secs/remainder so the intermediate product cannot
+/// overflow for realistic deltas (hz below ~9e9 assumed).
+dfn cycles_to_ns(cycles: Int, hz: Int) -> Int:
+    if hz <= 0:
+        return 0
+    var secs = cycles / hz
+    var rem = cycles % hz
+    return secs * 1000000000 + rem * 1000000000 / hz
+
+dfn pad2(n: Int) -> Str:
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+dfn pad4(n: Int) -> Str:
+    if n < 10:
+        return "000" + str(n)
+    if n < 100:
+        return "00" + str(n)
+    if n < 1000:
+        return "0" + str(n)
+    return str(n)
+
+/// Format epoch milliseconds as "YYYY-MM-DD HH:MM:SS UTC" (proleptic
+/// Gregorian calendar, Howard Hinnant's civil-from-days algorithm).
+/// Exact for every non-negative input; negative inputs clamp to the
+/// epoch itself rather than formatting pre-1970 dates.
+dfn format_utc(ms: Int) -> Str:
+    var t = ms
+    if t < 0:
+        t = 0
+    var secs = t / 1000
+    var days = secs / 86400
+    var sod = secs % 86400
+    var hh = sod / 3600
+    var mm = (sod % 3600) / 60
+    var ss = sod % 60
+    var z = days + 719468
+    var era = z / 146097
+    var doe = z % 146097
+    var yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    var doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    var mp = (5 * doy + 2) / 153
+    var d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp + 3
+    if m > 12:
+        m = m - 12
+    if m <= 2:
+        y = y + 1
+    return pad4(y) + "-" + pad2(m) + "-" + pad2(d) + " " + pad2(hh) + ":" + pad2(mm) + ":" + pad2(ss) + " UTC"
+
+/// The current wall-clock time as "YYYY-MM-DD HH:MM:SS UTC".
+dfn now_utc() -> Str:
+    return format_utc(epoch_ms())
+
+/// Weekday ("Mon".."Sun") of the given epoch milliseconds, UTC.
+/// 1970-01-01 was a Thursday; negative inputs clamp like format_utc.
+dfn weekday_utc(ms: Int) -> Str:
+    var t = ms
+    if t < 0:
+        t = 0
+    var w = (t / 86400000 + 4) % 7
+    if w == 0:
+        return "Sun"
+    if w == 1:
+        return "Mon"
+    if w == 2:
+        return "Tue"
+    if w == 3:
+        return "Wed"
+    if w == 4:
+        return "Thu"
+    if w == 5:
+        return "Fri"
+    return "Sat"

@@ -1,0 +1,11 @@
+// break inside a region must unwind the region checkpoint before the loop
+// jump: the second iteration reuses the same address.
+var i = 0
+while i < 5:
+    region:
+        let p = [i]
+        [unlock-memory-partial]:
+            println("addr " + str(@pbits(@addr(p))))
+        if i == 1:
+            break
+    i = i + 1

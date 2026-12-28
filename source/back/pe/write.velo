@@ -1,0 +1,30 @@
+// Velocodex self-host: little-endian field writers for the PE image buffer.
+
+import "../../core/str.velo"
+
+dfn put16(b: [Int], off: Int, v: Int) -> Unit:
+    b[off] = v & 255
+    b[off + 1] = (v >> 8) & 255
+
+dfn put32(b: [Int], off: Int, v: Int) -> Unit:
+    b[off] = v & 255
+    b[off + 1] = (v >> 8) & 255
+    b[off + 2] = (v >> 16) & 255
+    b[off + 3] = (v >> 24) & 255
+
+dfn put64(b: [Int], off: Int, v: Int) -> Unit:
+    put32(b, off, v)
+    put32(b, off + 4, v >> 32)
+
+// Copy s into b at off and return the offset just past the last byte.
+
+dfn putStr(b: [Int], off: Int, s: Str) -> Int:
+    var i = 0
+    while i < len(s):
+        b[off + i] = chAt(s, i)
+        i = i + 1
+    return off + len(s)
+
+// emitExitStub writes a PE32+ executable whose entry point calls
+// ExitProcess(42). Exit 42 is the smoke signal: it is not 0 (which a stray
+// CRT path could produce) and not 1 (which the loader reports on failure).

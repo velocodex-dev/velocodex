@@ -1,0 +1,9 @@
+// `pub` is an explicit export: it exposes a declaration even when the
+// name keeps the `_` private convention.
+pub dfn _pub_int() -> Int:
+    return 7
+pub const _PUB_NAME = "pub"
+pub struct _PubBox:
+    v: Int
+dfn _hidden() -> Int:
+    return 0

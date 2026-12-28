@@ -1,0 +1,21 @@
+// x64/PE sidecar adapter: render the four deterministic sidecars through the
+// shared SidecarTexts contract and let main.velo write them uniformly.
+
+import "../common/sidecar.velo"
+import "../asm.velo"
+import "../pe/map.velo"
+import "../pe/srcmap.velo"
+import "../pe/bytesmap.velo"
+import "cg/state.velo"
+
+dfn cgSidecars(g: Cg, textSize: Int, wantMap: Int, wantSrc: Int, wantBytes: Int, wantAsm: Int) -> SidecarTexts:
+    var t = sidecarNew()
+    if wantMap != 0:
+        t.map = renderMap(g, textSize)
+    if wantSrc != 0:
+        t.src = renderSrc(g, textSize)
+    if wantBytes != 0:
+        t.bytes = renderBytes(g, textSize)
+    if wantAsm != 0:
+        t.asm = renderAsm(g, textSize)
+    return t

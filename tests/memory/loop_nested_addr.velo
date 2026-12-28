@@ -1,0 +1,11 @@
+// Nested loops: both bodies are iteration-local, so every printed address
+// repeats (the inner checkpoint restores before the outer one).
+var i = 0
+while i < 2:
+    var j = 0
+    while j < 2:
+        let p = [i, j]
+        [unlock-memory-partial]:
+            println("addr " + str(@pbits(@addr(p))))
+        j = j + 1
+    i = i + 1

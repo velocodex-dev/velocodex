@@ -1,0 +1,30 @@
+let s = "hello"
+match s:
+    case "hi":
+        println("hi")
+    case "hello":
+        println("hello")
+    case _:
+        println("other")
+
+let t = "a\nb"
+match t:
+    case "a\nb":
+        println("escaped")
+    case _:
+        println("plain")
+
+let b = true
+match b:
+    case false:
+        println("false")
+    case true:
+        println("true")
+
+let b2 = false
+match b2:
+    case true:
+        println("only true")
+    case false:
+        println("only false")
+println("done")

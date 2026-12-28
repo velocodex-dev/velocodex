@@ -1,0 +1,317 @@
+// Velocodex self-host: the `dis` verb. It accepts a PE image (decode .text),
+// a plain hex stream, or a .velobytes sidecar (byte listing). PE listings use
+// the same x86-64 decoder that back --emit-asm uses, so a byte the backend
+// cannot describe fails the build rather than becoming opaque data.
+//
+// Options:
+//   --at 0x<address|rva>   start at an image address or .text RVA
+//   --count N              stop after N instructions
+//   --map file.velomap     validate the text range; enables --symbol
+//   --symbol name          decode exactly a function's byte range
+//   --src file.velosrc     annotate with the nearest source record
+
+import "../core/diag.velo"
+import "../core/hex.velo"
+import "../core/str.velo"
+import "x64/decode.velo"
+import "pe/read.velo"
+import "pe/mapread.velo"
+import "pe/srcread.velo"
+
+// Three fields: the option table uses inline arena allocation with the
+// 24-byte header (meta/len/cap) like every other struct.
+struct Dis:
+    hex: Str
+    text: [Str]
+    lineAt: [Int]
+
+struct DisOpts:
+    at: Int
+    atSet: Int
+    count: Int
+    mapPath: Str
+    symbol: Str
+    srcPath: Str
+
+dfn newDisOpts() -> DisOpts:
+    return DisOpts(0, 0, 0, "", "", "")
+
+dfn newDis() -> Dis:
+    return Dis("", make_array(0, ""), make_array(0, 0))
+
+dfn hexDigitVal(ch: Int) -> Int:
+    if ch >= 48 and ch <= 57:
+        return ch - 48
+    if ch >= 65 and ch <= 70:
+        return ch - 55
+    return ch - 87
+
+dfn disIsHex(ch: Int) -> Bool:
+    if ch >= 48 and ch <= 57:
+        return true
+    if ch >= 65 and ch <= 70:
+        return true
+    if ch >= 97 and ch <= 102:
+        return true
+    return false
+
+// disLoad scans the input once. A .velobytes sidecar is detected by its
+// header; only the bytes after the ':' on each data row are read, so the
+// address column never becomes a byte. Any other input is treated as a plain
+// hex stream and every hex digit counts.
+dfn disLoad(path: Str, d: Dis) -> Bool:
+    var src = read_file(path)
+    var sidecar = 0
+    if len(src) >= 11:
+        if slice(src, 0, 11) == "velobytes 1":
+            sidecar = 1
+    var active = 1
+    if sidecar == 1:
+        active = 0
+    var i = 0
+    var line = 1
+    var hi = 0 - 1
+    while i < len(src):
+        var ch = src[i]
+        if ch == 10:
+            line = line + 1
+            if sidecar == 1:
+                active = 0
+        if sidecar == 1 and ch == 58:
+            active = 1
+        if active == 1 and disIsHex(ch):
+            if hi < 0:
+                hi = ch
+            else:
+                push(d.text, hexByte(hexDigitVal(hi) * 16 + hexDigitVal(ch)))
+                push(d.lineAt, line)
+                hi = 0 - 1
+        i = i + 1
+    if hi >= 0:
+        return false
+    return true
+
+dfn disPrintData(d: Dis) -> Unit:
+    println("# velocodex dis 1")
+    println("# bytes " + str(len(d.text)))
+    var k = 0
+    while k < len(d.text):
+        println(hexMin8(k) + "  " + d.text[k] + "  line " + str(d.lineAt[k]))
+        k = k + 1
+
+dfn hex16(n: Int) -> Str:
+    var s = hexStr(n)
+    while len(s) < 16:
+        s = "0" + s
+    return s
+
+dfn pad26(s: Str) -> Str:
+    var out = s
+    while len(out) < 26:
+        out = out + " "
+    return out
+
+dfn disFail(code: Int, msg: Str) -> Unit:
+    println("velocodex: " + msg)
+    exit(code)
+
+// disNum accepts 0x hex or plain decimal, like the seed's integer flags.
+dfn disNum(s: Str) -> Int:
+    if len(s) > 2:
+        if s[0] == 48:
+            if s[1] == 120 or s[1] == 88:
+                return hexNum(s)
+    return decInt(s)
+
+dfn bytesOf(raw: Str, off: Int, size: Int) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < size:
+        push(out, raw[off + i] & 255)
+        i = i + 1
+    return out
+
+dfn insBytes(code: [Int], at: Int, n: Int) -> Str:
+    var s = ""
+    var i = 0
+    while i < n:
+        if i > 0:
+            s = s + " "
+        s = s + hexByte(code[at + i])
+        i = i + 1
+    return s
+
+dfn renderIns(ins: Ins, rva: Int, base: Int) -> Str:
+    if ins.isrel == 0:
+        return ins.text
+    var target = base + rva + ins.len + ins.rel
+    return ins.mn + " 0x" + hexStr(target)
+
+dfn srcSuffix(sm: SrcFile, rva: Int) -> Str:
+    var i = srcAt(sm, rva)
+    if i < 0:
+        return ""
+    if sm.files[i] == "-":
+        return ""
+    return " ; " + sm.files[i] + ":" + str(sm.lines[i]) + ":" + str(sm.cols[i])
+
+dfn disPe(path: Str, raw: Str, o: DisOpts) -> Unit:
+    var pe = newPe()
+    peLoc(raw, pe)
+    if pe.ok == 0:
+        disFail(65, path + ": " + pe.err)
+    if o.atSet == 1 and len(o.symbol) > 0:
+        disFail(64, "--at and --symbol are mutually exclusive")
+    if len(o.symbol) > 0 and len(o.mapPath) == 0:
+        disFail(64, "--symbol requires --map <file.velomap>")
+    var mp = newMapFile()
+    if len(o.mapPath) > 0:
+        if file_exists(o.mapPath) == false:
+            disFail(66, "cannot read " + o.mapPath)
+        var mt = read_file(o.mapPath)
+        if mt == "":
+            disFail(66, "cannot read " + o.mapPath)
+        mapParse(mt, mp)
+        if mp.ok == 0:
+            disFail(65, o.mapPath + ": " + mp.err)
+        if mp.textRva != pe.textRva or mp.textSize != pe.textSize:
+            disFail(65, o.mapPath + ": text rva/size does not match image")
+    var sm = newSrcFile()
+    if len(o.srcPath) > 0:
+        if file_exists(o.srcPath) == false:
+            disFail(66, "cannot read " + o.srcPath)
+        var st = read_file(o.srcPath)
+        if st == "":
+            disFail(66, "cannot read " + o.srcPath)
+        srcParse(st, sm)
+        if sm.ok == 0:
+            disFail(65, o.srcPath + ": " + sm.err)
+        if sm.textRva != pe.textRva or sm.textSize != pe.textSize:
+            disFail(65, o.srcPath + ": text rva/size does not match image")
+    var start = 0
+    var endp = pe.textSize
+    if o.atSet == 1:
+        var r = o.at
+        if r >= pe.base:
+            r = r - pe.base
+        start = r - pe.textRva
+        if start < 0 or start >= pe.textSize:
+            disFail(65, "--at 0x" + hexStr(o.at) + " is outside .text [0x" + hexStr(pe.textRva) + ", 0x" + hexStr(pe.textRva + pe.textSize) + ")")
+    println("dis " + path)
+    println("text rva 0x" + hexStr(pe.textRva) + " size 0x" + hexStr(pe.textSize) + " image-base 0x" + hexStr(pe.base))
+    if len(o.symbol) > 0:
+        var si = mapFind(mp, o.symbol)
+        if si < 0:
+            disFail(65, "symbol \"" + o.symbol + "\" not found in " + o.mapPath)
+        var srva = mp.rvas[si]
+        var ssize = mp.sizes[si]
+        start = srva - pe.textRva
+        endp = start + ssize
+        if start < 0 or ssize < 0 or endp > pe.textSize:
+            disFail(65, "symbol " + o.symbol + " range is outside .text")
+        println("symbol " + o.symbol + " rva 0x" + hexStr(srva) + " size 0x" + hexStr(ssize) + " line " + str(mp.lines[si]))
+    var code = bytesOf(raw, pe.textOff, pe.textSize)
+    var p = start
+    var n = 0
+    while p < endp:
+        var ins = decOne(code, p)
+        if ins.len == 0:
+            // .text raw size is rounded to the 512-byte file alignment, so the
+            // tail after the last instruction is zero padding, not code. A
+            // genuine undecodable instruction is followed by more code.
+            var zero = true
+            var q = p
+            while q < endp:
+                if code[q] != 0:
+                    zero = false
+                    q = endp
+                else:
+                    q = q + 1
+            if zero:
+                break
+            disFail(65, "undecodable at +0x" + hexStr(p))
+        if p + ins.len > endp:
+            disFail(65, "instruction crosses symbol boundary at +0x" + hexStr(p))
+        var line = " " + hex16(pe.base + pe.textRva + p) + " " + pad26(insBytes(code, p, ins.len)) + " " + renderIns(ins, pe.textRva + p, pe.base)
+        if sm.ok == 1:
+            line = line + srcSuffix(sm, pe.textRva + p)
+        println(line)
+        p = p + ins.len
+        n = n + 1
+        if o.count > 0 and n >= o.count:
+            break
+    println("decoded " + str(n) + " instructions")
+
+// cmdDis dispatches on the input signature. A PE image gets a real decode; any
+// other input keeps the historical byte listing used by the selfhost gates.
+dfn cmdDis(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex dis <in.exe|in.hex|in.velobytes> [--at N] [--count N] [--map FILE] [--symbol NAME] [--src FILE]")
+        exit(64)
+    var path = av[1]
+    var at = 0
+    var atSet = 0
+    var count = 0
+    var mapPath = ""
+    var symbol = ""
+    var srcPath = ""
+    var i = 2
+    while i < len(av):
+        var flag = av[i]
+        if flag == "--at":
+            if i + 1 >= len(av):
+                disFail(64, "--at needs a value")
+            at = disNum(av[i + 1])
+            if at < 0:
+                disFail(64, "bad --at value")
+            atSet = 1
+            i = i + 2
+        else:
+            if flag == "--count":
+                if i + 1 >= len(av):
+                    disFail(64, "--count needs a value")
+                count = disNum(av[i + 1])
+                if count < 0:
+                    disFail(64, "bad --count value")
+                i = i + 2
+            else:
+                if flag == "--map":
+                    if i + 1 >= len(av):
+                        disFail(64, "--map needs a value")
+                    mapPath = av[i + 1]
+                    i = i + 2
+                else:
+                    if flag == "--symbol":
+                        if i + 1 >= len(av):
+                            disFail(64, "--symbol needs a value")
+                        symbol = av[i + 1]
+                        i = i + 2
+                    else:
+                        if flag == "--src":
+                            if i + 1 >= len(av):
+                                disFail(64, "--src needs a value")
+                            srcPath = av[i + 1]
+                            i = i + 2
+                        else:
+                            disFail(64, "unknown option " + flag)
+    if file_exists(path) == false:
+        disFail(66, "cannot read " + path)
+    var raw = read_file(path)
+    if len(raw) == 0:
+        disFail(66, "cannot read " + path)
+    if raw[0] == 77 and raw[1] == 90:
+        var o = newDisOpts()
+        o.at = at
+        o.atSet = atSet
+        o.count = count
+        o.mapPath = mapPath
+        o.symbol = symbol
+        o.srcPath = srcPath
+        disPe(path, raw, o)
+        return
+    if atSet == 1 or count > 0 or len(mapPath) > 0 or len(symbol) > 0 or len(srcPath) > 0:
+        disFail(64, "PE options require a PE image")
+    var d = newDis()
+    if disLoad(path, d) == false:
+        disFail(65, "cannot parse bytes from " + path)
+    disPrintData(d)

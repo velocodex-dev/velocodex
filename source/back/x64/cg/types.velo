@@ -1,0 +1,17 @@
+// Velocodex self-host: backend names for the shared type predicates.
+//
+// The implementation lives in back/common/types.velo (and the canonical
+// spelling rules in core/types.velo). These wrappers keep the cg* call sites
+// and their ABI-shaped signatures unchanged.
+
+import "../../common/types.velo"
+import "state.velo"
+
+dfn cgIsArr(t: Str) -> Bool:
+    return tyIsArr(t)
+
+dfn cgElemOf(t: Str) -> Str:
+    return tyElem(t)
+
+dfn cgManagedTy(g: Cg, t: Str) -> Bool:
+    return tyManaged(t, g.st)

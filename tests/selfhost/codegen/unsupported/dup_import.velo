@@ -1,0 +1,4 @@
+import "../lib/dup_a.velo"
+import "../lib/dup_b.velo"
+
+println(f(1))

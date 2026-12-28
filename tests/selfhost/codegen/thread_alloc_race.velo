@@ -1,0 +1,27 @@
+// Four workers allocate strings concurrently into the shared arena.
+// The bump is CAS-guarded and threaded programs skip checkpoints, so
+// the total is exact. (The frozen seed's arena races here and panics
+// with out of memory; the expected output is the fixed selfhost's.)
+dfn worker(p: Ptr) -> Int:
+    var total = 0
+    var i = 0
+    while i < 2000:
+        var s = "w" + str(i) + "-padding-padding"
+        total = total + len(s)
+        i = i + 1
+    [unlock-memory-partial]:
+        @atomic_add(p, total)
+    return 0
+
+[unlock-memory-partial]:
+    let cell = @alloc(8)
+    @store_u64(cell, 0)
+    let h0 = @thread_spawn(@addr(worker), cell)
+    let h1 = @thread_spawn(@addr(worker), cell)
+    let h2 = @thread_spawn(@addr(worker), cell)
+    let h3 = @thread_spawn(@addr(worker), cell)
+    @thread_join(h0)
+    @thread_join(h1)
+    @thread_join(h2)
+    @thread_join(h3)
+    println(@load_u64(cell))

@@ -1,0 +1,1224 @@
+// linux_arm64 codegen state: AGCg/AGFn, labels, patches, literal
+// interning, symbol lookup, scopes, and collection state.
+
+import "../../x64/bytes.velo"
+import "../../common/census.velo"
+import "../../common/panloc.velo"
+import "../../common/tables.velo"
+import "../../common/types.velo"
+import "../isa.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../../../core/diag.velo"
+import "../../../front/parse/cursor.velo"
+import "../rt/layout.velo"
+
+struct AGCg:
+    ast: Ast
+    diag: Diag
+    fail: Int
+    code: Bytes
+    ro: Bytes
+    roText: [Str]
+    roOff: [Int]
+    labPos: [Int]
+    patAt: [Int]
+    patLab: [Int]
+    patKind: [Int]
+    patVal: [Int]
+    patVal2: [Int]
+    fnName: [Str]
+    fnRet: [Str]
+    fnPar: [Int]
+    fnBody: [Int]
+    fnLab: [Int]
+    fnNPar: [Int]
+    gName: [Str]
+    gType: [Str]
+    cName: [Str]
+    cVal: [Int]
+    cIsStr: [Int]
+    cStr: [Str]
+    topId: Int
+    rtExit: Int
+    rtWrite: Int
+    rtPrintInt: Int
+    rtPutc: Int
+    rtStrEq: Int
+    rtStrCmp: Int
+    rtPanicDiv: Int
+    heapIdx: Int
+    rtBump: Int
+    rtCat: Int
+    rtStrInt: Int
+    rtBoolStr: Int
+    rtMakeArr: Int
+    rtPush: Int
+    rtPop: Int
+    rtArrGet: Int
+    rtArrSet: Int
+    rtPanicIdx: Int
+    rtPanicPop: Int
+    rtPanicOom: Int
+    rtStrSlice: Int
+    rtArrSlice: Int
+    rtReadFile: Int
+    rtWriteFile: Int
+    rtFileExists: Int
+    rtRemoveFile: Int
+    rtRenameFile: Int
+    rtBytesToStr: Int
+    rtPanicRead: Int
+    rtPanicWrite: Int
+    startLab: Int
+    rtFloatToStr: Int
+    fnLine: [Int]
+    srcOff: [Int]
+    srcLine: [Int]
+    srcCol: [Int]
+    st: Structs
+    en: Enums
+    rtRunWait: Int
+    rtPipe: Int
+    rtSpawn: Int
+    rtProcWait: Int
+    clScopes: [[Int]]
+    rtThreadSpawn: Int
+    rtThreadJoin: Int
+    fnEsc: [Int]
+    fnFlow: [Int]
+    cpOkCache: [Int]
+    threaded: Int
+    retHsKey: [Str]
+    retHsMask: [Int]
+    rtBumpBuf: Int
+    rtPanicNull: Int
+    rtPanicFree: Int
+    stKind: [Int]
+    stLine: [Int]
+    stFile: [Str]
+    stFunc: [Str]
+    stLoop: [Int]
+    stReg: [Int]
+    inHelper: Int
+    curFn: Int
+    regDepth: Int
+    rtTkSpawn: Int
+    rtTkJoin: Int
+    rtTkYield: Int
+    rtTkCancel: Int
+    rtTkSleep: Int
+    rtTkSched: Int
+    rtTkFinish: Int
+    rtTkStub: Int
+    rtTkCurInit: Int
+    rtTkEnq: Int
+    rtPanicRt: Int
+    rtPanicUser: Int
+    rtChNew: Int
+    rtChSend: Int
+    rtChRecv: Int
+    rtChTrySend: Int
+    rtChTryRecv: Int
+    rtChClose: Int
+    rtChIsClosed: Int
+    rtChSel2: Int
+    rtChSel3: Int
+    rtNetListen: Int
+    rtNetAccept: Int
+    rtNetRead: Int
+    rtNetWrite: Int
+    rtNetConnect: Int
+    rtNetClose: Int
+    rtTkIoWait: Int
+    rtNetConnStart: Int
+    rtNetRaiseLim: Int
+    rtNetPoll: Int
+    rtNetConnectTo: Int
+    rtNetSetopt: Int
+    rtNetUdp: Int
+    roHashHead: [Int]
+    roHashNext: [Int]
+    fnHashHead: [Int]
+    fnHashNext: [Int]
+    // Hash index over gName (same 8192-bucket chains as fnHashHead):
+    // glHashNext is parallel to gName, hooked at both registration sites
+    // in agCollect. Empty until the first global registers.
+    glHashHead: [Int]
+    glHashNext: [Int]
+    // --explain-memory counters and the per-site reclaim flag used by
+    // --mem=region (mirrors x64 Cg).
+    nRegion: Int
+    nStmt: Int
+    stProof: [Int]
+    hasArr: Int
+    rtArrRollback: Int
+    rtMakeRec: Int
+    cpDepth: Int
+    checkMem: Int
+    // Extern (FFI) functions: fnExt[i] is extern ordinal + 1 (0 = ordinary),
+    // fnLib[i] the library name from the extern block. The resolved pointer
+    // lives in the global slot EXT base + ordinal.
+    fnExt: [Int]
+    fnLib: [Str]
+    interp: Str
+    rtPanicStack: Int
+    rtStrJoin: Int
+    rtStrCase: Int
+    // Live Float-promotion mapping of the function/top currently being
+    // emitted (parallel arrays, slot -> d register 8..15), shared by
+    // reference with that AGFn so agLdSlot/agStSlot -- which take no AGFn --
+    // can dispatch a promoted slot to its register. Cleared between
+    // functions so runtime-helper emission never sees a stale mapping.
+    promSlot: [Int]
+    promReg: [Int]
+    // Live GP-promotion mapping (slot -> x register 19..26), same sharing
+    // discipline as promSlot/promReg. anyGpProm is set once any function
+    // or the top level promotes a GP local; runtime helpers are emitted
+    // after user code, so agSet can then wrap every helper entry with an
+    // x19-x26 save/restore (helpers use those registers as scratch).
+    // rtLabLo/rtLabHi bound the runtime-helper label range allocated
+    // consecutively in agBegin.
+    gpromSlot: [Int]
+    gpromReg: [Int]
+    anyGpProm: Int
+    rtLabLo: Int
+    rtLabHi: Int
+    // Growable-string accumulator (mirrors x64 cgAcc*): rtStrAppend is
+    // the in-place append helper; accKey/accVal cache the uniqueness
+    // proof verdict per variable ("glob:<name>", "top:<name>",
+    // "<fnidx>:<name>").
+    rtStrAppend: Int
+    accKey: [Str]
+    accVal: [Int]
+    rtStrSplit: Int
+    rtStrBuf: Int
+    // Panic source-location table (back/common/panloc.velo), the flat
+    // line of the function currently being emitted (stack-guard site),
+    // and the lookup helper label.
+    pn: PnTab
+    pnFnLine: Int
+    rtPanicLoc: Int
+    rtExtend: Int
+    // FP constant pool: distinct Float literal bit patterns interned in
+    // rodata (fpBits[i] at ro offset fpOff[i]), so a literal needing
+    // 2+ movz/movk chunks loads with adrp+ldr instead. usesArgs is set
+    // by agProgram when the AST can call args()/@args; the entry then
+    // builds the argv array, otherwise it skips that work entirely.
+    fpBits: [Int]
+    fpOff: [Int]
+    usesArgs: Int
+    rtBufFree: Int
+    rtBufGrow: Int
+
+struct AGFn:
+    ret: Str
+    isTop: Int
+    epiLab: Int
+    vn: [Str]
+    vt: [Str]
+    // Slot of each visible name, parallel to vn/vt. Checkpoint slots are
+    // reserved with nloc alone (no name), so vn index and slot number drift;
+    // the map keeps reads pointing at the slot the declaration used
+    // (mirrors the x64 Fn.vs).
+    vs: [Int]
+    marks: [Int]
+    nloc: Int
+    maxloc: Int
+    loopTop: [Int]
+    loopEnd: [Int]
+    subAt: Int
+    depth: Int
+    loopClDepth: [Int]
+    loopCp: [Int]
+    pnDiv: Int
+    pnIdx: Int
+    pnPop: Int
+    pnOom: Int
+    pnNull: Int
+    pnFree: Int
+    // Active region checkpoints (innermost last) and the cleanup-scope depth
+    // each region was entered at, so break/continue unwind exactly the regions
+    // they leave (mirrors x64 Fn.regCp/regClDepth).
+    regCp: [Int]
+    regClDepth: [Int]
+    frameCp: Int
+    // Hash index over vn for agLocalIdx (mirrors x64 Fn.vHash*): 8192-bucket
+    // chains of declaration-event nodes, newest first; a node is live only
+    // while its index is < len(vn) and vn[index] still holds the name, so
+    // scope pops and index reuse cannot resurrect stale declarations.
+    vHashHead: [Int]
+    vHashIdx: [Int]
+    vHashNext: [Int]
+    chkAt: Int
+    // Float register promotion (d8-d15, the AAPCS64 callee-saved FP regs):
+    // promName holds the pre-scan decision (hottest Float local names,
+    // hottest first, at most 8); promSlot/promReg are the live slot ->
+    // register mapping maintained by agDeclare/agPopScope and shared with
+    // AGCg during emission; promSave[k] is the frame slot holding the
+    // caller's d(8+k) for k < len(promName) (empty at top level, which
+    // never returns and so has nothing to restore).
+    promName: [Str]
+    promSlot: [Int]
+    promReg: [Int]
+    promSave: [Int]
+    // GP register promotion (x19-x26, AAPCS64 callee-saved; x27 stays
+    // helper scratch and x28 is the stack guard): same shape as the
+    // Float fields above. gpromSave[k] holds the caller's x(19+k).
+    gpromName: [Str]
+    gpromSlot: [Int]
+    gpromReg: [Int]
+    gpromSave: [Int]
+    // Pending per-site panic trampolines (div/index/null/free checks):
+    // label, target panic stub, and the check's flat source line. The
+    // stub is a bl at the function end so x30 names the site.
+    pnStubLab: [Int]
+    pnStubTgt: [Int]
+    pnStubLine: [Int]
+
+dfn agBegin(p: Parse) -> AGCg:
+    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0)
+    stReg(g.st, p.ast)
+    cgEnReg(g.en, p.ast)
+    g.rtExit = agLab(g)
+    g.rtWrite = agLab(g)
+    g.rtPrintInt = agLab(g)
+    g.rtPutc = agLab(g)
+    g.rtStrEq = agLab(g)
+    g.rtStrCmp = agLab(g)
+    g.rtPanicDiv = agLab(g)
+    g.rtBump = agLab(g)
+    g.rtBumpBuf = agLab(g)
+    g.rtArrRollback = agLab(g)
+    g.rtMakeRec = agLab(g)
+    g.rtCat = agLab(g)
+    g.rtStrInt = agLab(g)
+    g.rtBoolStr = agLab(g)
+    g.rtMakeArr = agLab(g)
+    g.rtPush = agLab(g)
+    g.rtPop = agLab(g)
+    g.rtArrGet = agLab(g)
+    g.rtArrSet = agLab(g)
+    g.rtPanicIdx = agLab(g)
+    g.rtPanicPop = agLab(g)
+    g.rtPanicOom = agLab(g)
+    g.rtPanicNull = agLab(g)
+    g.rtPanicFree = agLab(g)
+    g.rtPanicStack = agLab(g)
+    g.rtStrSlice = agLab(g)
+    g.rtArrSlice = agLab(g)
+    g.rtReadFile = agLab(g)
+    g.rtWriteFile = agLab(g)
+    g.rtFileExists = agLab(g)
+    g.rtRemoveFile = agLab(g)
+    g.rtRenameFile = agLab(g)
+    g.rtBytesToStr = agLab(g)
+    g.rtStrJoin = agLab(g)
+    g.rtStrCase = agLab(g)
+    g.rtStrSplit = agLab(g)
+    g.rtStrBuf = agLab(g)
+    g.rtStrAppend = agLab(g)
+    g.rtPanicRead = agLab(g)
+    g.rtPanicWrite = agLab(g)
+    g.rtFloatToStr = agLab(g)
+    g.rtRunWait = agLab(g)
+    g.rtPipe = agLab(g)
+    g.rtSpawn = agLab(g)
+    g.rtProcWait = agLab(g)
+    g.rtThreadSpawn = agLab(g)
+    g.rtThreadJoin = agLab(g)
+    g.rtTkSpawn = agLab(g)
+    g.rtTkJoin = agLab(g)
+    g.rtTkYield = agLab(g)
+    g.rtTkCancel = agLab(g)
+    g.rtTkSleep = agLab(g)
+    g.rtTkSched = agLab(g)
+    g.rtTkFinish = agLab(g)
+    g.rtTkStub = agLab(g)
+    g.rtTkCurInit = agLab(g)
+    g.rtTkEnq = agLab(g)
+    g.rtPanicRt = agLab(g)
+    g.rtPanicUser = agLab(g)
+    g.rtChNew = agLab(g)
+    g.rtChSend = agLab(g)
+    g.rtChRecv = agLab(g)
+    g.rtChTrySend = agLab(g)
+    g.rtChTryRecv = agLab(g)
+    g.rtChClose = agLab(g)
+    g.rtChIsClosed = agLab(g)
+    g.rtChSel2 = agLab(g)
+    g.rtChSel3 = agLab(g)
+    g.rtNetListen = agLab(g)
+    g.rtNetAccept = agLab(g)
+    g.rtNetRead = agLab(g)
+    g.rtNetWrite = agLab(g)
+    g.rtNetConnect = agLab(g)
+    g.rtNetClose = agLab(g)
+    g.rtTkIoWait = agLab(g)
+    g.rtNetConnStart = agLab(g)
+    g.rtNetRaiseLim = agLab(g)
+    g.rtNetPoll = agLab(g)
+    g.rtNetConnectTo = agLab(g)
+    g.rtNetSetopt = agLab(g)
+    g.rtNetUdp = agLab(g)
+    g.rtExtend = agLab(g)
+    g.rtBufFree = agLab(g)
+    g.rtBufGrow = agLab(g)
+    g.rtPanicLoc = agLab(g)
+    g.rtLabLo = g.rtExit
+    g.rtLabHi = g.rtPanicLoc
+    g.startLab = agLab(g)
+    return g
+
+dfn agErr(g: AGCg, msg: Str, line: Int) -> Unit:
+    if g.fail != 0:
+        return
+    g.fail = 1
+    g.diag.failed = 1
+    g.diag.code = "VLE4901"
+    g.diag.msg = msg
+    g.diag.line = line
+
+dfn agLab(g: AGCg) -> Int:
+    push(g.labPos, -1)
+    return len(g.labPos)
+
+dfn agSet(g: AGCg, lab: Int) -> Unit:
+    g.labPos[lab - 1] = bcur(g.code)
+    // GP-promotion helper wrapper: runtime helpers use x19-x27 as
+    // scratch, so when any user code promotes GP locals into x19-x26
+    // every helper entry first saves those registers, calls the real
+    // body (which follows the wrapper), restores, and returns. This
+    // keeps the AAPCS64 callee-saved contract for promoted locals
+    // across helper calls from any frame, including frames that
+    // promote nothing themselves. Helpers are emitted after all user
+    // code, so anyGpProm is final here; programs without GP promotion
+    // emit no wrapper and stay byte-identical. Panic/exit helpers
+    // never return through the wrapper (process exit or task unwind
+    // abandons the frame), which is harmless.
+    // Panic-path helpers never return, so they need no GP save wrapper;
+    // skipping it also keeps the frame chain intact for the panic
+    // location walk (the wrapper would hide the caller's return address).
+    var pnLab = lab == g.rtPanicDiv or lab == g.rtPanicIdx or lab == g.rtPanicPop or lab == g.rtPanicOom or lab == g.rtPanicNull or lab == g.rtPanicFree or lab == g.rtPanicStack or lab == g.rtPanicRead or lab == g.rtPanicWrite or lab == g.rtPanicRt or lab == g.rtPanicUser or lab == g.rtPanicLoc
+    if g.inHelper != 0 and g.anyGpProm != 0 and lab >= g.rtLabLo and lab <= g.rtLabHi and not pnLab:
+        aStpPre(g.code, 27, 30, 31, -16)
+        aStpPre(g.code, 25, 26, 31, -16)
+        aStpPre(g.code, 23, 24, 31, -16)
+        aStpPre(g.code, 21, 22, 31, -16)
+        aStpPre(g.code, 19, 20, 31, -16)
+        var inner = agLab(g)
+        agPat(g, aBl(g.code), inner, 0, 0, 0)
+        aLdpPost(g.code, 19, 20, 31, 16)
+        aLdpPost(g.code, 21, 22, 31, 16)
+        aLdpPost(g.code, 23, 24, 31, 16)
+        aLdpPost(g.code, 25, 26, 31, 16)
+        aLdpPost(g.code, 27, 30, 31, 16)
+        aRet(g.code)
+        g.labPos[inner - 1] = bcur(g.code)
+
+dfn agLabSet(g: AGCg, y: Int) -> Int:
+    var l = agLab(g)
+    agSet(g, y)
+    return l
+dfn agMark(g: AGCg) -> Int:
+    var l = agLab(g)
+    agSet(g, l)
+    return l
+
+dfn agEnterFrame(g: AGCg, n: Int) -> Unit:
+    aStpPre(g.code, 29, 30, 31, -16)
+    aAddImm(g.code, 29, 31, 0)
+    aSubImm(g.code, 31, 31, n)
+
+dfn agPushFrame(g: AGCg) -> Unit:
+    aStpPre(g.code, 29, 30, 31, -16)
+    aAddImm(g.code, 29, 31, 0)
+
+dfn agLeaveFrame(g: AGCg) -> Unit:
+    aAddImm(g.code, 31, 29, 0)
+    aLdpPost(g.code, 29, 30, 31, 16)
+    aRet(g.code)
+dfn agPat(g: AGCg, at: Int, lab: Int, kind: Int, val: Int, val2: Int) -> Unit:
+    push(g.patAt, at)
+    push(g.patLab, lab)
+    push(g.patKind, kind)
+    push(g.patVal, val)
+    push(g.patVal2, val2)
+
+// Branch emit + patch-site helpers: every runtime branch records one agPat
+// entry right after its instruction, so the pair lives here once.
+dfn agEmitB(g: AGCg, x: Bytes, lab: Int) -> Unit:
+    agPat(g, aB(x), lab, 0, 0, 0)
+
+// agPnCurLine is the flat line of the statement being emitted (the
+// last agStmt source mark), or the function line before its first
+// statement (the stack-guard call in the prologue).
+dfn agPnCurLine(g: AGCg) -> Int:
+    if len(g.srcLine) > 0:
+        return g.srcLine[len(g.srcLine) - 1]
+    return g.pnFnLine
+
+// Helpers whose call sites can raise a panic with a user location:
+// array get/set/pop, slices, file read/write, float print range,
+// panic/assert, task spawn, channel send/select, stack guard. Pure
+// allocation helpers are excluded (an OOM panic has no location),
+// mirroring the x64 cgPnKind set.
+dfn agPnTarget(g: AGCg, target: Int) -> Bool:
+    return target == g.rtArrGet or target == g.rtArrSet or target == g.rtPop or target == g.rtStrSlice or target == g.rtArrSlice or target == g.rtReadFile or target == g.rtWriteFile or target == g.rtFloatToStr or target == g.rtPanicUser or target == g.rtPanicRt or target == g.rtTkSpawn or target == g.rtChSend or target == g.rtChTrySend or target == g.rtChSel2 or target == g.rtChSel3 or target == g.rtPanicStack
+
+dfn agEmitBl(g: AGCg, x: Bytes, target: Int) -> Unit:
+    var at = aBl(x)
+    agPat(g, at, target, 0, 0, 0)
+    if g.inHelper == 0 and agPnTarget(g, target):
+        pnRecord(g.pn, g.diag, at + 4, agPnCurLine(g))
+
+// agPnBranch registers a per-site panic trampoline for an inline
+// check (div/index/null/free): the check branches to the returned
+// label, and agPanicStubs emits a bl to the panic stub there at the
+// function end, so the saved x30 names this exact site. It replaces
+// the shared per-function trampoline for these checks; the shared
+// stubs remain for any other branch that still targets them.
+dfn agPnBranch(g: AGCg, f: AGFn, target: Int) -> Int:
+    var lab = agLab(g)
+    push(f.pnStubLab, lab)
+    push(f.pnStubTgt, target)
+    push(f.pnStubLine, agPnCurLine(g))
+    return lab
+
+dfn agEmitBcond(g: AGCg, x: Bytes, cond: Int, lab: Int) -> Unit:
+    agPat(g, aBcond(x, cond), lab, 1, 0, 0)
+
+dfn agEmitCbz(g: AGCg, x: Bytes, reg: Int, lab: Int) -> Unit:
+    agPat(g, aCbz(x, reg), lab, 2, 0, 0)
+
+dfn agEmitCbnz(g: AGCg, x: Bytes, reg: Int, lab: Int) -> Unit:
+    agPat(g, aCbnz(x, reg), lab, 2, 0, 0)
+
+dfn agSite(g: AGCg, f: AGFn, kind: Int) -> Unit:
+    if g.inHelper != 0:
+        return
+    if not allocKind(kind):
+        return
+    var ln = 1
+    var file = g.diag.path
+    if len(g.srcLine) > 0:
+        var flat = g.srcLine[len(g.srcLine) - 1]
+        ln = diagLineAt(g.diag, flat)
+        var fi2 = diagFileIdx(g.diag, flat)
+        if fi2 >= 0 and fi2 < len(g.diag.paths):
+            file = g.diag.paths[fi2]
+    var fname = "<top>"
+    if g.curFn >= 0 and g.curFn < len(g.fnName):
+        fname = g.fnName[g.curFn]
+    var inLoop = 0
+    if len(f.loopCp) > 0:
+        inLoop = 1
+    var inReg = 0
+    if g.regDepth > 0:
+        inReg = 1
+    // An enclosing checkpoint (frame, region, or any active loop) is what
+    // --mem=region requires; syntax flags alone are not proof.
+    var proved = 0
+    if f.frameCp != 0:
+        proved = 1
+    if len(f.regCp) > 0:
+        proved = 1
+    if g.cpDepth > 0:
+        proved = 1
+    var pi = 0
+    while pi < len(f.loopCp):
+        if f.loopCp[pi] > 0:
+            proved = 1
+        pi = pi + 1
+    siteAppend(g.stKind, g.stLine, g.stFile, g.stFunc, g.stLoop, g.stReg, g.stProof, AllocSite(kind, ln, file, fname, inLoop, inReg, proved))
+
+dfn agTextHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+dfn agStrLit(g: AGCg, text: Str) -> Int:
+    // Hash-indexed interning (same shape as the x64 cgLit): a linear scan
+    // over every literal made codegen quadratic in the literal count.
+    if len(g.roHashHead) == 0 or len(g.roHashNext) != len(g.roText):
+        g.roHashHead = make_array(8192, 0 - 1)
+        g.roHashNext = make_array(0, 0)
+        var r = 0
+        while r < len(g.roText):
+            var rh = agTextHash(g.roText[r])
+            push(g.roHashNext, g.roHashHead[rh])
+            g.roHashHead[rh] = r
+            r = r + 1
+    var h = agTextHash(text)
+    var e = g.roHashHead[h]
+    while e >= 0:
+        if g.roText[e] == text:
+            return g.roOff[e]
+        e = g.roHashNext[e]
+    // Every Str block carries a header word at ptr-8 (0 for plain
+    // strings and literals; growable magic+capacity for accumulator
+    // blocks, see rtStrAppend). The returned offset points at the
+    // length word, so all [len][payload] readers are unchanged.
+    bqword(g.ro, 0)
+    var off = bcur(g.ro)
+    bqword(g.ro, len(text))
+    var k = 0
+    while k < len(text):
+        bbyte(g.ro, text[k])
+        k = k + 1
+    while (bcur(g.ro) - off) % 8 != 0:
+        bbyte(g.ro, 0)
+    push(g.roText, text)
+    push(g.roOff, off)
+    push(g.roHashNext, g.roHashHead[h])
+    g.roHashHead[h] = len(g.roText) - 1
+    return off
+
+dfn agAddrRo(g: AGCg, reg: Int, roOff: Int) -> Unit:
+    var at = aAdrp(g.code, reg)
+    var addAt = bcur(g.code)
+    aAddImm(g.code, reg, reg, 0)
+    agPat(g, at, 0, 3, roOff, addAt)
+
+dfn agAddrGlob(g: AGCg, reg: Int, idx: Int) -> Unit:
+    var at = aAdrp(g.code, reg)
+    var addAt = bcur(g.code)
+    aAddImm(g.code, reg, reg, 0)
+    agPat(g, at, 0, 4, idx, addAt)
+
+dfn agAddrFn(g: AGCg, reg: Int, lab: Int) -> Unit:
+    var at = aAdrp(g.code, reg)
+    var addAt = bcur(g.code)
+    aAddImm(g.code, reg, reg, 0)
+    agPat(g, at, lab, 5, 0, addAt)
+
+// agFpPoolOff interns a Float literal's bit pattern in rodata and
+// returns its offset. The pool entry is 8-aligned; rodata is kept
+// 8-aligned by every other writer, the pad loop is belt-and-braces.
+dfn agFpPoolOff(g: AGCg, bits: Int) -> Int:
+    var i = 0
+    while i < len(g.fpBits):
+        if g.fpBits[i] == bits:
+            return g.fpOff[i]
+        i = i + 1
+    while bcur(g.ro) % 8 != 0:
+        bbyte(g.ro, 0)
+    var off = bcur(g.ro)
+    bqword(g.ro, bits)
+    push(g.fpBits, bits)
+    push(g.fpOff, off)
+    return off
+
+// agFpImm8 returns the FP-immediate encoding of a double bit pattern,
+// or -1 when it is not encodable: value = sign * (16+frac4)/16 *
+// 2^e with e in [-3,4] and only the top 4 fraction bits set.
+// imm8 = sign<<7 | ((e+3) ^ 4)<<4 | frac4 (clang-verified).
+dfn agFpImm8(bits: Int) -> Int:
+    var exp = (bits >> 52) & 2047
+    var e = exp - 1023
+    if e < -3 or e > 4:
+        return 0 - 1
+    var frac = bits & 4503599627370495
+    if frac & 281474976710655 != 0:
+        return 0 - 1
+    var sign = 0
+    if bits < 0:
+        sign = 128
+    return sign + (((e + 3) ^ 4) << 4) + (frac >> 48)
+
+// agMovChunks is the instruction count aMovImm needs for v,
+// including its movn form for negative values.
+dfn agMovChunks(v: Int) -> Int:
+    var n = aChunks(v)
+    if v < 0:
+        var nn = aChunks(0 - v - 1)
+        if nn < n:
+            n = nn
+    if n == 0:
+        n = 1
+    return n
+
+// agEmitFpConstD materializes a Float literal into dDest: one fmov
+// immediate when encodable, movz+fmov for a single-chunk pattern,
+// otherwise adrp+ldr from the rodata pool (patch kind 9 folds the
+// page offset into the ldr's scaled immediate). Clobbers x9 only on
+// the movz/pool paths, exactly like the old aMovImm+fmov sequence.
+dfn agEmitFpConstD(g: AGCg, dest: Int, bits: Int) -> Unit:
+    var imm8 = agFpImm8(bits)
+    if imm8 >= 0:
+        aFmovImm(g.code, dest, imm8)
+        return
+    if agMovChunks(bits) <= 1:
+        aMovImm(g.code, 9, bits)
+        aFmovG2F(g.code, dest, 9)
+        return
+    var at = aAdrp(g.code, 9)
+    var ldrAt = bcur(g.code)
+    aLdrDImm(g.code, dest, 9, 0)
+    agPat(g, at, 0, 9, agFpPoolOff(g, bits), ldrAt)
+
+// agEmitFpConstX is the GP-register twin (generic expression path,
+// result bits in reg): movz/movk up to two chunks, pool beyond that.
+// An FP-immediate value is always a single chunk, so it never needs
+// the pool here.
+dfn agEmitFpConstX(g: AGCg, reg: Int, bits: Int) -> Unit:
+    if agMovChunks(bits) <= 2:
+        aMovImm(g.code, reg, bits)
+        return
+    var at = aAdrp(g.code, reg)
+    var ldrAt = bcur(g.code)
+    aLdrImm(g.code, reg, reg, 0)
+    agPat(g, at, 0, 9, agFpPoolOff(g, bits), ldrAt)
+
+// Cooperative task runtime cells (ADR-017 Fase B ARM64): 16 synthetic
+// globals appended after the user globals at collect time; cell slot s
+// lives at globals index (heapIdx - TK_NCELL + s). heapIdx is final by
+// emission time, so the base is derived, never stored.
+
+// agPromRegOf returns the d register (8..15) holding the promoted Float
+// local in frame slot `slot`, or 0 when the slot is an ordinary memory
+// slot. The mapping lives on AGCg (shared with the AGFn being emitted)
+// because agLdSlot/agStSlot take no AGFn; at most 8 entries, linear scan.
+dfn agPromRegOf(g: AGCg, slot: Int) -> Int:
+    var i = 0
+    while i < len(g.promSlot):
+        if g.promSlot[i] == slot:
+            return g.promReg[i]
+        i = i + 1
+    return 0
+
+// agGpromRegOf is the GP twin of agPromRegOf: the x register (19..26)
+// holding the promoted GP local in frame slot `slot`, or 0.
+dfn agGpromRegOf(g: AGCg, slot: Int) -> Int:
+    var i = 0
+    while i < len(g.gpromSlot):
+        if g.gpromSlot[i] == slot:
+            return g.gpromReg[i]
+        i = i + 1
+    return 0
+
+dfn agLdSlot(g: AGCg, rd: Int, slot: Int) -> Unit:
+    var pr = agPromRegOf(g, slot)
+    if pr != 0:
+        aFmovF2G(g.code, rd, pr)
+        return
+    var gr = agGpromRegOf(g, slot)
+    if gr != 0:
+        if rd != gr:
+            aMovReg(g.code, rd, gr)
+        return
+    var disp = -8 * slot
+    if disp >= -256:
+        aLdUn(g.code, rd, 29, disp)
+    else:
+        aMovImm(g.code, 9, disp)
+        aAddReg(g.code, 9, 29, 9)
+        aLdrImm(g.code, rd, 9, 0)
+
+dfn agStSlot(g: AGCg, rs: Int, slot: Int) -> Unit:
+    var pr = agPromRegOf(g, slot)
+    if pr != 0:
+        aFmovG2F(g.code, pr, rs)
+        return
+    var gr = agGpromRegOf(g, slot)
+    if gr != 0:
+        if rs != gr:
+            aMovReg(g.code, gr, rs)
+        return
+    var disp = -8 * slot
+    if disp >= -256:
+        aStUn(g.code, rs, 29, disp)
+    else:
+        var tx = 9
+        if rs == 9:
+            tx = 10
+        aMovImm(g.code, tx, disp)
+        aAddReg(g.code, tx, 29, tx)
+        aStrImm(g.code, rs, tx, 0)
+
+// Direct FP slot access for the promotion save area and for Float
+// expression evaluation: the value moves between a d register and the
+// frame slot without a GP round-trip. These slots are never themselves
+// promoted, so no mapping dispatch applies.
+dfn agStDSlot(g: AGCg, rs: Int, slot: Int) -> Unit:
+    var disp = -8 * slot
+    if disp >= -256:
+        aSturD(g.code, rs, 29, disp)
+    else:
+        aMovImm(g.code, 9, disp)
+        aAddReg(g.code, 9, 29, 9)
+        aStrDImm(g.code, rs, 9, 0)
+
+dfn agLdDSlot(g: AGCg, rd: Int, slot: Int) -> Unit:
+    var disp = -8 * slot
+    if disp >= -256:
+        aLdurD(g.code, rd, 29, disp)
+    else:
+        aMovImm(g.code, 9, disp)
+        aAddReg(g.code, 9, 29, 9)
+        aLdrDImm(g.code, rd, 9, 0)
+
+// Save/restore the caller's d8..d(7+len(promName)) around a function that
+// promotes Float locals. The save slots are reserved by agEmitFn before
+// captures/parameters so their numbers are stable; restore runs on the
+// epilogue path and on the tail-call path (the re-entered prologue saves
+// again). Top level promotes without saving: it never returns.
+dfn agPromSave(g: AGCg, f: AGFn) -> Unit:
+    var k = 0
+    while k < len(f.promSave):
+        agStDSlot(g, 8 + k, f.promSave[k])
+        k = k + 1
+    // GP twin: save the caller's x19.. before parameters/captures that
+    // may themselves be promoted overwrite them. The save slots are
+    // ordinary memory slots (never promoted: declared with no name).
+    var j = 0
+    while j < len(f.gpromSave):
+        var disp = -8 * f.gpromSave[j]
+        if disp >= -256:
+            aStUn(g.code, 19 + j, 29, disp)
+        else:
+            aMovImm(g.code, 9, disp)
+            aAddReg(g.code, 9, 29, 9)
+            aStrImm(g.code, 19 + j, 9, 0)
+        j = j + 1
+
+dfn agPromRestore(g: AGCg, f: AGFn) -> Unit:
+    var k = 0
+    while k < len(f.promSave):
+        agLdDSlot(g, 8 + k, f.promSave[k])
+        k = k + 1
+    var j = 0
+    while j < len(f.gpromSave):
+        var disp = -8 * f.gpromSave[j]
+        if disp >= -256:
+            aLdUn(g.code, 19 + j, 29, disp)
+        else:
+            aMovImm(g.code, 9, disp)
+            aAddReg(g.code, 9, 29, 9)
+            aLdrImm(g.code, 19 + j, 9, 0)
+        j = j + 1
+
+// agStSpOff stores rs at [sp+off] for any off: the scaled imm12 form only
+// reaches 32760, so stack-argument stores past that materialize the offset
+// in x10 (sp itself flows through an add-imm move; ADD shifted-reg cannot
+// name SP as Rn). Clobbers x10 only on the large-offset path.
+dfn agStSpOff(g: AGCg, rs: Int, off: Int) -> Unit:
+    if off <= 32760:
+        aStrImm(g.code, rs, 31, off)
+    else:
+        aMovImm(g.code, 10, off)
+        aAddImm(g.code, 11, 31, 0)
+        aAddReg(g.code, 10, 11, 10)
+        aStrImm(g.code, rs, 10, 0)
+
+// Anonymous closures are registered under a synthetic function name no
+// source identifier can collide with; the node id is encoded in the name so
+// the prologue can read the checker capture list and the literal can find
+// its own function label.
+dfn agLamName(id: Int) -> Str:
+    return "<closure#" + str(id) + ">"
+
+dfn agIsLamName(n: Str) -> Bool:
+    if len(n) < 10:
+        return false
+    return n[0] == 60 and n[1] == 99 and n[2] == 108 and n[3] == 111 and n[4] == 115 and n[5] == 117 and n[6] == 114 and n[7] == 101 and n[8] == 35
+
+dfn agLamNodeId(n: Str) -> Int:
+    var v = 0
+    var i = 9
+    while i < len(n):
+        var ch = n[i]
+        if ch == 62:
+            break
+        if ch >= 48 and ch <= 57:
+            v = v * 10 + (ch - 48)
+        i = i + 1
+    return v
+
+dfn agFnFind(g: AGCg, name: Str) -> Int:
+    // Hash-indexed like the x64 cgFnFind: a linear scan over every function
+    // made each call/identifier lookup cost O(functions), which is quadratic
+    // for a whole program. The index is rebuilt whenever fnName changed
+    // length: agCollect itself calls agGuess (which lands here) while it is
+    // still registering functions, and a cached partial index would then hide
+    // every function declared after that point.
+    if len(g.fnHashNext) != len(g.fnName):
+        while len(g.fnHashNext) > 0:
+            pop(g.fnHashNext)
+        if len(g.fnHashHead) == 0:
+            g.fnHashHead = make_array(8192, 0 - 1)
+        else:
+            var z = 0
+            while z < len(g.fnHashHead):
+                g.fnHashHead[z] = 0 - 1
+                z = z + 1
+        var r = 0
+        while r < len(g.fnName):
+            var rh = agTextHash(g.fnName[r])
+            push(g.fnHashNext, g.fnHashHead[rh])
+            g.fnHashHead[rh] = r
+            r = r + 1
+    // With no functions yet the index above was never allocated; indexing it
+    // would read past the end. agCollect calls agGuess before any function is
+    // registered, so this is a real path (a struct global in a function-less
+    // module).
+    if len(g.fnHashHead) == 0:
+        return 0 - 1
+    var h = agTextHash(name)
+    var e = g.fnHashHead[h]
+    while e >= 0:
+        if g.fnName[e] == name:
+            return e
+        e = g.fnHashNext[e]
+    return 0 - 1
+
+dfn agGlobFind(g: AGCg, name: Str) -> Int:
+    if len(g.glHashHead) == 0:
+        var i = 0
+        while i < len(g.gName):
+            if g.gName[i] == name:
+                return i
+            i = i + 1
+        return -1
+    // Chains are prepended at registration, so a bucket walks newest-first;
+    // keep the smallest matching index so duplicate global names (which the
+    // checker rejects, but codegen should not silently reinterpret) resolve
+    // to the same first match the old linear scan returned. Hooking at
+    // registration (not lazy rebuild like agFnFind) keeps the index current
+    // while agCollect is still registering: agGuess lands here mid-collect.
+    var best = -1
+    var i = g.glHashHead[agTextHash(name)]
+    while i >= 0:
+        if g.gName[i] == name and (best < 0 or i < best):
+            best = i
+        i = g.glHashNext[i]
+    return best
+
+// agAccClearX0 clears the growable-string marker on the Str value in
+// x0, but only when the marker is present (the value may be a literal
+// or an ordinary string; both carry header 0 at ptr-8). x0 is
+// preserved; x9-x11 and the flags are clobbered. This is the
+// transfer-point clear that sanctions aliasing a uniqueness-proven
+// accumulator: once the marker is gone, the next append allocates a
+// fresh marked block instead of extending the aliased one in place.
+// Header layout: (capacity << 32) | RT_STR_GROW_MAGIC.
+dfn agAccClearX0(g: AGCg) -> Unit:
+    var lskip = agLab(g)
+    aLdUn(g.code, 9, 0, 0 - 8)
+    aMovImm(g.code, 10, 4294967295)
+    aAndReg(g.code, 11, 9, 10)
+    aMovImm(g.code, 10, RT_STR_GROW_MAGIC)
+    aCmpReg(g.code, 11, 10)
+    agEmitBcond(g, g.code, 1, lskip)
+    aStUn(g.code, 31, 0, 0 - 8)
+    agSet(g, lskip)
+
+// agAccClearTransfer emits the marker clear when expression e -- just
+// evaluated into x0 with type ty -- is a plain Str variable whose
+// value is about to become observable under another name or owner
+// (stored, passed, pushed, returned). The runtime-conditional clear
+// needs no eligibility proof at the transfer site: only accumulator
+// blocks carry the marker, and clearing any other string is a no-op.
+// Threaded programs never mark accumulator blocks, so they emit
+// nothing (mirrors x64 cgAccClearTransfer).
+dfn agAccClearTransfer(g: AGCg, f: AGFn, e: Int, ty: Str) -> Unit:
+    if g.threaded != 0 or ty != "Str" or e == 0:
+        return
+    if g.ast.ntag[e - 1] != N_ID:
+        return
+    var name = g.ast.nx[e - 1]
+    if agLocalFind(f, name) <= 0 and agGlobFind(g, name) < 0:
+        return
+    agAccClearX0(g)
+
+dfn agConstFind(g: AGCg, name: Str) -> Int:
+    var i = 0
+    while i < len(g.cName):
+        if g.cName[i] == name:
+            return i
+        i = i + 1
+    return -1
+
+dfn agLocalIdx(f: AGFn, name: Str) -> Int:
+    if len(f.vHashHead) == 0:
+        var i = len(f.vn) - 1
+        while i >= 0:
+            if f.vn[i] == name:
+                return i
+            i = i - 1
+        return 0 - 1
+    var node = f.vHashHead[agTextHash(name)]
+    while node >= 0:
+        var idx = f.vHashIdx[node]
+        if idx < len(f.vn) and f.vn[idx] == name:
+            return idx
+        node = f.vHashNext[node]
+    return 0 - 1
+
+dfn agLocalFind(f: AGFn, name: Str) -> Int:
+    var i = agLocalIdx(f, name)
+    if i < 0:
+        return 0 - 1
+    return f.vs[i]
+
+// GP-promotable types (mirrors x64 cgPromTypeOk): every one-word
+// handle/scalar except Float, which has its own register file.
+dfn agGpPromTy(g: AGCg, ty: Str) -> Bool:
+    if ty == "Int" or ty == "Bool" or ty == "Str" or ty == "Ptr":
+        return true
+    if len(ty) > 1 and ty[0] == 91 and ty[len(ty) - 1] == 93:
+        return true
+    if stIsStruct(g.st, ty):
+        return true
+    if cgEnIsEnum(g.en, ty):
+        return true
+    return false
+
+dfn agDeclare(g: AGCg, f: AGFn, name: Str, ty: Str) -> Int:
+    push(f.vn, name)
+    push(f.vt, ty)
+    // Lazy hash index, mirroring x64 cgDeclare: built only past 128
+    // declarations so ordinary functions keep the reverse scan and do
+    // not pay an 8192-bucket allocation each.
+    if len(f.vHashHead) > 0:
+        var vh = agTextHash(name)
+        push(f.vHashIdx, len(f.vn) - 1)
+        push(f.vHashNext, f.vHashHead[vh])
+        f.vHashHead[vh] = len(f.vHashIdx) - 1
+    elif len(f.vn) >= 128:
+        f.vHashHead = make_array(8192, 0 - 1)
+        var bi = 0
+        while bi < len(f.vn):
+            var bh = agTextHash(f.vn[bi])
+            push(f.vHashIdx, bi)
+            push(f.vHashNext, f.vHashHead[bh])
+            f.vHashHead[bh] = len(f.vHashIdx) - 1
+            bi = bi + 1
+    f.nloc = f.nloc + 1
+    push(f.vs, f.nloc)
+    if f.nloc > f.maxloc:
+        f.maxloc = f.nloc
+    // Float promotion: a reused slot number must drop any stale mapping
+    // first (scope pops already removed it; this keeps the invariant
+    // local), then a Float declaration whose name the pre-scan picked
+    // takes the lowest free d register in d8..d(7+len(promName)). A
+    // shadowing declaration of the same name gets a second register
+    // while both are live; if none is free it stays a memory slot.
+    // Because the mapping is dynamic, mixed-type slot reuse across
+    // sibling scopes needs no x64-style slotBadF guard.
+    var pi = 0
+    while pi < len(f.promSlot):
+        if f.promSlot[pi] == f.nloc:
+            f.promSlot[pi] = f.promSlot[len(f.promSlot) - 1]
+            f.promReg[pi] = f.promReg[len(f.promReg) - 1]
+            pop(f.promSlot)
+            pop(f.promReg)
+        else:
+            pi = pi + 1
+    if ty == "Float" and len(name) > 0 and len(f.promName) > 0:
+        var want = false
+        var ni = 0
+        while ni < len(f.promName):
+            if f.promName[ni] == name:
+                want = true
+            ni = ni + 1
+        if want:
+            var reg = 8
+            while reg < 8 + len(f.promName):
+                var used = false
+                var ui = 0
+                while ui < len(f.promReg):
+                    if f.promReg[ui] == reg:
+                        used = true
+                    ui = ui + 1
+                if not used:
+                    push(f.promSlot, f.nloc)
+                    push(f.promReg, reg)
+                    reg = 99
+                else:
+                    reg = reg + 1
+    // GP promotion twin: drop any stale GP mapping for the reused slot,
+    // then a GP declaration whose name the pre-scan picked takes the
+    // lowest free x register in x19..x(18+len(gpromName)).
+    var gi = 0
+    while gi < len(f.gpromSlot):
+        if f.gpromSlot[gi] == f.nloc:
+            f.gpromSlot[gi] = f.gpromSlot[len(f.gpromSlot) - 1]
+            f.gpromReg[gi] = f.gpromReg[len(f.gpromReg) - 1]
+            pop(f.gpromSlot)
+            pop(f.gpromReg)
+        else:
+            gi = gi + 1
+    if len(name) > 0 and len(f.gpromName) > 0 and agGpPromTy(g, ty):
+        var gwant = false
+        var gni = 0
+        while gni < len(f.gpromName):
+            if f.gpromName[gni] == name:
+                gwant = true
+            gni = gni + 1
+        if gwant:
+            var greg = 19
+            while greg < 19 + len(f.gpromName):
+                var gused = false
+                var gui = 0
+                while gui < len(f.gpromReg):
+                    if f.gpromReg[gui] == greg:
+                        gused = true
+                    gui = gui + 1
+                if not gused:
+                    push(f.gpromSlot, f.nloc)
+                    push(f.gpromReg, greg)
+                    greg = 99
+                else:
+                    greg = greg + 1
+    return f.nloc
+
+// agCpSlot reserves two adjacent hidden slots for one checkpoint: the arena
+// cursor and the checkpoint array-buffer-list head (agCpSave/agCpRestore).
+dfn agCpSlot(g: AGCg, f: AGFn) -> Int:
+    var s = agDeclare(g, f, "", "Int")
+    var s2 = agDeclare(g, f, "", "Int")
+    return s
+
+dfn agIsArr(ty: Str) -> Bool:
+    return tyIsArr(ty)
+
+dfn agElemType(ty: Str) -> Str:
+    if tyIsArr(ty):
+        return tyElem(ty)
+    return ""
+
+dfn agManagedTy(g: AGCg, t: Str) -> Bool:
+    return tyManaged(t, g.st)
+
+dfn agPushScope(f: AGFn) -> Unit:
+    // Two marks per scope: the frame slot count and the visible-name count.
+    // They differ because checkpoint slots are reserved without a name.
+    push(f.marks, f.nloc)
+    push(f.marks, len(f.vn))
+
+dfn agPopScope(f: AGFn) -> Unit:
+    var vnMark = f.marks[len(f.marks) - 1]
+    pop(f.marks)
+    var ncMark = f.marks[len(f.marks) - 1]
+    pop(f.marks)
+    while len(f.vn) > vnMark:
+        pop(f.vn)
+        pop(f.vt)
+        pop(f.vs)
+    f.nloc = ncMark
+    // Promoted locals declared inside the popped scope lose their
+    // register mapping; the register is free for a sibling declaration.
+    var pi = 0
+    while pi < len(f.promSlot):
+        if f.promSlot[pi] > ncMark:
+            f.promSlot[pi] = f.promSlot[len(f.promSlot) - 1]
+            f.promReg[pi] = f.promReg[len(f.promReg) - 1]
+            pop(f.promSlot)
+            pop(f.promReg)
+        else:
+            pi = pi + 1
+    var gi = 0
+    while gi < len(f.gpromSlot):
+        if f.gpromSlot[gi] > ncMark:
+            f.gpromSlot[gi] = f.gpromSlot[len(f.gpromSlot) - 1]
+            f.gpromReg[gi] = f.gpromReg[len(f.gpromReg) - 1]
+            pop(f.gpromSlot)
+            pop(f.gpromReg)
+        else:
+            gi = gi + 1
+
+dfn agRegFnNode(g: AGCg, fid: Int, nm: Str) -> Unit:
+    push(g.fnName, nm)
+    push(g.fnExt, 0)
+    push(g.fnLib, "")
+    push(g.fnLine, g.ast.nl[fid - 1])
+    var rt = g.ast.nt[fid - 1]
+    if rt == "":
+        rt = "Unit"
+    push(g.fnRet, rt)
+    push(g.fnPar, g.ast.na[fid - 1])
+    push(g.fnBody, g.ast.nc[fid - 1])
+    push(g.fnLab, agLab(g))
+    var np = 0
+    var pr = g.ast.na[fid - 1]
+    while pr != 0:
+        np = np + 1
+        pr = g.ast.nn[pr - 1]
+    push(g.fnNPar, np)
+
+// agRegFnExtern registers one N_EXTERN dfn: like a normal fn but with an
+// extern ordinal (parallel to x64 fnExt) and its library name, and fnBody
+// pointing at the declaration node so the DFE reachability scan can index it.
+dfn agRegFnExtern(g: AGCg, fid: Int, nm: Str, lib: Str) -> Unit:
+    agRegFnNode(g, fid, nm)
+    var k = len(g.fnExt) - 1
+    var eord = 1
+    var xi = 0
+    while xi < len(g.fnExt):
+        if g.fnExt[xi] > 0:
+            eord = eord + 1
+        xi = xi + 1
+    g.fnExt[k] = eord
+    g.fnLib[k] = lib
+    g.fnBody[k] = fid
+
+dfn agCollect(g: AGCg) -> Unit:
+    var id = g.ast.ihead
+    while id != 0:
+        var tag = g.ast.ntag[id - 1]
+        if tag == N_FN:
+            agRegFnNode(g, id, g.ast.nx[id - 1])
+        if tag == N_EXTERN:
+            var qx = g.ast.na[id - 1]
+            while qx != 0:
+                agRegFnExtern(g, qx, g.ast.nx[qx - 1], g.ast.nx[id - 1])
+                qx = g.ast.nn[qx - 1]
+        if tag == N_CONST:
+            push(g.cName, g.ast.nx[id - 1])
+            if g.ast.nd[id - 1] == T_INT:
+                push(g.cVal, g.ast.nb[id - 1])
+                push(g.cIsStr, 0)
+                push(g.cStr, "")
+            else:
+                push(g.cVal, 0)
+                push(g.cIsStr, 1)
+                push(g.cStr, g.ast.nt[id - 1])
+        if tag == N_LET or tag == N_VAR:
+            var gt = g.ast.nt[id - 1]
+            if gt == "" and g.ast.na[id - 1] != 1:
+                gt = agGuess(g, g.ast.nb[id - 1])
+            push(g.gName, g.ast.nx[id - 1])
+            push(g.gType, gt)
+            if len(g.glHashHead) == 0:
+                g.glHashHead = make_array(8192, 0 - 1)
+            var gh = agTextHash(g.gName[len(g.gName) - 1])
+            push(g.glHashNext, g.glHashHead[gh])
+            g.glHashHead[gh] = len(g.gName) - 1
+        id = g.ast.nn[id - 1]
+    // Anonymous closure nodes live in expressions, not in the top-level item
+    // chain; register each one under its synthetic name after named functions.
+    var lscan = 1
+    while lscan <= g.ast.nnode:
+        if g.ast.ntag[lscan - 1] == N_FN and g.ast.nx[lscan - 1] == "":
+            agRegFnNode(g, lscan, agLamName(lscan))
+        lscan = lscan + 1
+    // Task runtime cells (synthetic globals, see TKC_* above): names
+    // contain '<' so no user identifier can collide. Appended before
+    // heapIdx is taken so the bump heap slots (heapIdx..+8) and the
+    // segment size ((heapIdx+11)*8+4096) cover them automatically.
+    var tkc = 0
+    while tkc < TK_NCELL:
+        push(g.gName, "<tk" + str(tkc) + ">")
+        push(g.gType, "Int")
+        if len(g.glHashHead) == 0:
+            g.glHashHead = make_array(8192, 0 - 1)
+        var tkh = agTextHash(g.gName[len(g.gName) - 1])
+        push(g.glHashNext, g.glHashHead[tkh])
+        g.glHashHead[tkh] = len(g.gName) - 1
+        tkc = tkc + 1
+    g.heapIdx = len(g.gName)

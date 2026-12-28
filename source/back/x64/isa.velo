@@ -1,0 +1,1309 @@
+// Velocodex self-host: x86-64 instruction encodings used by the code generator.
+// Every helper appends bytes; displacement and immediate fields are patched
+// later through Bytes.patch, so the emitter never guesses an address.
+
+import "bytes.velo"
+
+dfn iPushRbp(x: Bytes) -> Unit:
+    bbyte(x, 85)
+
+dfn iPopRbp(x: Bytes) -> Unit:
+    bbyte(x, 93)
+
+dfn iRet(x: Bytes) -> Unit:
+    bbyte(x, 195)
+
+dfn iMovRbpRsp(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 229)
+
+dfn iMovRspRbp(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 236)
+
+// mov rax, imm64
+dfn iMovRax(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 184)
+    bqword(x, v)
+
+// mov rcx, imm64
+dfn iMovRcx(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 185)
+    bqword(x, v)
+
+// mov rdx, imm64
+dfn iMovRdx(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 186)
+    bqword(x, v)
+
+// mov rcx, rax / mov rdx, rax
+dfn iMovRcxRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 193)
+
+dfn iXorEdxEdx(x: Bytes) -> Unit:
+    bseq2(x, 49, 210)
+
+dfn iMovRdxRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 194)
+
+dfn iMovRcxRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 209)
+
+// sub rsp, imm32 / add rsp, imm32; returns the displacement offset.
+dfn iSubRsp(x: Bytes, v: Int) -> Int:
+    bseq3(x, 72, 129, 236)
+    var at = bcur(x)
+    bdword(x, v)
+    return at
+
+dfn iAddRsp(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 129, 196)
+    bdword(x, v)
+
+// Stack locals and temporaries addressed as [rbp + disp32].
+dfn iLoadRax(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 139, 133)
+    bdword(x, d)
+
+dfn iStoreRax(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 137, 133)
+    bdword(x, d)
+
+dfn iLoadRcx(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 139, 141)
+    bdword(x, d)
+
+dfn iLoadRdx(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 139, 149)
+    bdword(x, d)
+
+dfn iLoadR8(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 139, 133)
+    bdword(x, d)
+
+dfn iLoadR9(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 139, 141)
+    bdword(x, d)
+
+// r10/r11 carry the fifth and sixth internal arguments. They are volatile
+// scratch registers, so no caller keeps anything live in them across a call and
+// the extended convention stays invisible to the Win64 ABI.
+dfn iLoadR10(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 139, 149)
+    bdword(x, d)
+
+dfn iLoadR11(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 139, 157)
+    bdword(x, d)
+
+// mov rax, imm32 (sign-extended): the short form for fitting literals.
+dfn iMovRaxImm32(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 199, 192)
+    bdword(x, v)
+
+// mov rax, reg / mov reg, rax for reg in {rbx=3, r12=12, r13=13, r14=14}:
+// the callee-saved registers the promoted-local fast path lives in.
+dfn iMovRaxReg(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = 76
+    bbyte(x, rex)
+    bbyte(x, 137)
+    bbyte(x, 192 + ((r & 7) << 3))
+
+dfn iMovRegRax(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = 73
+    bbyte(x, rex)
+    bbyte(x, 137)
+    bbyte(x, 192 + (r & 7))
+
+// mov reg, [rbp+disp32]: reload a spilled parameter into its promoted register.
+dfn iPushReg(x: Bytes, r: Int) -> Unit:
+    if r >= 8:
+        bseq2(x, 65, 80 + (r & 7))
+    else:
+        bbyte(x, 80 + r)
+
+dfn iPopReg(x: Bytes, r: Int) -> Unit:
+    if r >= 8:
+        bseq2(x, 65, 88 + (r & 7))
+    else:
+        bbyte(x, 88 + r)
+
+// rax <- rax op imm32 for the immediate fast path (mirrors seed encodings).
+dfn iAddRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 5)
+    bdword(x, v)
+
+dfn iSubRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 45)
+    bdword(x, v)
+
+dfn iAndRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 37)
+    bdword(x, v)
+
+dfn iOrRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 13)
+    bdword(x, v)
+
+dfn iXorRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 53)
+    bdword(x, v)
+
+dfn iImulRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 105, 192)
+    bdword(x, v)
+
+dfn iShlRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 193, 224)
+    bbyte(x, v & 63)
+
+dfn iSarRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 193, 248)
+    bbyte(x, v & 63)
+
+// Register-register and register-immediate forms used by fused compare/
+// branch (cgCondJump) and the affine-loop unroller (seed parity).
+// The immediate forms pick the sign-extended imm8 encoding (83 /digit)
+// whenever the value fits, the imm32 form (81 /digit) otherwise: same
+// semantics, three fewer bytes in hot loops.
+dfn iCmpRegImm(x: Bytes, r: Int, v: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    if v >= 0 - 128 and v <= 127:
+        bbyte(x, 131)
+        bbyte(x, 248 + (r & 7))
+        bbyte(x, v)
+    else:
+        bbyte(x, 129)
+        bbyte(x, 248 + (r & 7))
+        bdword(x, v)
+
+dfn iCmpRaxReg(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 59)
+    bbyte(x, 192 + (r & 7))
+
+dfn iCmpRegReg(x: Bytes, a: Int, b: Int) -> Unit:
+    var rex = 72
+    if b >= 8:
+        rex = rex + 4
+    if a >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 57)
+    bbyte(x, 192 + ((b & 7) * 8) + (a & 7))
+
+dfn iCmpRegSlot(x: Bytes, r: Int, d: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 4
+    bbyte(x, rex)
+    bbyte(x, 59)
+    bbyte(x, 133 + ((r & 7) * 8))
+    bdword(x, d)
+
+dfn iSubRaxReg(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 4
+    bbyte(x, rex)
+    bbyte(x, 41)
+    bbyte(x, 192 + ((r & 7) * 8))
+
+// add rax, r64 (REX.R carries the source register)
+dfn iAddRaxReg(x: Bytes, r: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 4
+    bbyte(x, rex)
+    bbyte(x, 1)
+    bbyte(x, 192 + ((r & 7) * 8))
+
+dfn iSubRaxSlot(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 43, 133)
+    bdword(x, d)
+
+dfn iAddRegImm(x: Bytes, r: Int, v: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    if v >= 0 - 128 and v <= 127:
+        bbyte(x, 131)
+        bbyte(x, 192 + (r & 7))
+        bbyte(x, v)
+    else:
+        bbyte(x, 129)
+        bbyte(x, 192 + (r & 7))
+        bdword(x, v)
+
+dfn iSubRegImm(x: Bytes, r: Int, v: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    if v >= 0 - 128 and v <= 127:
+        bbyte(x, 131)
+        bbyte(x, 232 + (r & 7))
+        bbyte(x, v)
+    else:
+        bbyte(x, 129)
+        bbyte(x, 232 + (r & 7))
+        bdword(x, v)
+
+dfn iAndRegImm(x: Bytes, r: Int, v: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    if v >= 0 - 128 and v <= 127:
+        bbyte(x, 131)
+        bbyte(x, 224 + (r & 7))
+        bbyte(x, v)
+    else:
+        bbyte(x, 129)
+        bbyte(x, 224 + (r & 7))
+        bdword(x, v)
+
+dfn iImulRegImm(x: Bytes, r: Int, v: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 5
+    bbyte(x, rex)
+    if v >= 0 - 128 and v <= 127:
+        bbyte(x, 107)
+        bbyte(x, 192 + ((r & 7) * 8) + (r & 7))
+        bbyte(x, v)
+    else:
+        bbyte(x, 105)
+        bbyte(x, 192 + ((r & 7) * 8) + (r & 7))
+        bdword(x, v)
+
+dfn iImulRegReg(x: Bytes, dst: Int, src: Int) -> Unit:
+    var rex = 72
+    if dst >= 8:
+        rex = rex + 4
+    if src >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bseq2(x, 15, 175)
+    bbyte(x, 192 + ((dst & 7) * 8) + (src & 7))
+
+dfn iAddRegReg(x: Bytes, dst: Int, src: Int) -> Unit:
+    var rex = 72
+    if src >= 8:
+        rex = rex + 4
+    if dst >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 1)
+    bbyte(x, 192 + ((src & 7) * 8) + (dst & 7))
+
+dfn iSubRegReg(x: Bytes, dst: Int, src: Int) -> Unit:
+    var rex = 72
+    if src >= 8:
+        rex = rex + 4
+    if dst >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 41)
+    bbyte(x, 192 + ((src & 7) * 8) + (dst & 7))
+
+dfn iAndRegReg(x: Bytes, dst: Int, src: Int) -> Unit:
+    var rex = 72
+    if src >= 8:
+        rex = rex + 4
+    if dst >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 33)
+    bbyte(x, 192 + ((src & 7) * 8) + (dst & 7))
+
+dfn iMovRegImm64(x: Bytes, r: Int, v: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 184 + (r & 7))
+    bqword(x, v)
+
+dfn iMovRegReg(x: Bytes, dst: Int, src: Int) -> Unit:
+    var rex = 72
+    if src >= 8:
+        rex = rex + 4
+    if dst >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 137)
+    bbyte(x, 192 + ((src & 7) * 8) + (dst & 7))
+
+// lea dst, [src+disp]: one-instruction argument arithmetic (fib(n-1)
+// into rcx). disp8 form when the displacement fits (src rsp/r12 need
+// a SIB byte either way), disp32 otherwise.
+dfn iLeaRegRegImm(x: Bytes, dst: Int, src: Int, d: Int) -> Unit:
+    var rex = 72
+    if dst >= 8:
+        rex = rex + 4
+    if src >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 141)
+    if d >= 0 - 128 and d <= 127:
+        bbyte(x, 64 + ((dst & 7) * 8) + (src & 7))
+        if (src & 7) == 4:
+            bbyte(x, 36)
+        bbyte(x, d)
+    else:
+        bbyte(x, 128 + ((dst & 7) * 8) + (src & 7))
+        if (src & 7) == 4:
+            bbyte(x, 36)
+        bdword(x, d)
+
+// rax <- rax op rcx for the integer operators.
+dfn iAdd(x: Bytes) -> Unit:
+    bseq3(x, 72, 1, 200)
+
+dfn iSub(x: Bytes) -> Unit:
+    bseq3(x, 72, 41, 200)
+
+dfn iImul(x: Bytes) -> Unit:
+    bseq3(x, 72, 15, 175)
+    bbyte(x, 193)
+
+dfn iAnd(x: Bytes) -> Unit:
+    bseq3(x, 72, 33, 200)
+
+dfn iOr(x: Bytes) -> Unit:
+    bseq3(x, 72, 9, 200)
+
+dfn iXor(x: Bytes) -> Unit:
+    bseq3(x, 72, 49, 200)
+
+dfn iShl(x: Bytes) -> Unit:
+    bseq3(x, 72, 211, 224)
+
+dfn iSar(x: Bytes) -> Unit:
+    bseq3(x, 72, 211, 248)
+
+// shr rax, 32: the high-half test for 4 GiB file sizes. The CL form was the
+// wrong encoding here because the count must be the literal 32.
+dfn iShr32(x: Bytes) -> Unit:
+    bseq3(x, 72, 193, 232)
+    bbyte(x, 32)
+
+dfn iCqo(x: Bytes) -> Unit:
+    bseq2(x, 72, 153)
+
+dfn iIdiv(x: Bytes) -> Unit:
+    bseq3(x, 72, 247, 249)
+
+dfn iNeg(x: Bytes) -> Unit:
+    bseq3(x, 72, 247, 216)
+
+dfn iNot(x: Bytes) -> Unit:
+    bseq3(x, 72, 247, 208)
+
+dfn iCmp(x: Bytes) -> Unit:
+    bseq3(x, 72, 57, 200)
+
+dfn iTestRax(x: Bytes) -> Unit:
+    bseq3(x, 72, 133, 192)
+
+// test rcx, rcx: the divisor check in / and % has to look at rcx, because the
+// left operand is already in rax and the right one is in rcx.
+dfn iTestRcxRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 133, 201)
+
+// cmp rax, -1 / test eax, eax: CreateFileA reports failure with
+// INVALID_HANDLE_VALUE, while the Win32 calls report success in eax.
+// iCmpRaxImm compares rax against a 32-bit immediate: cmp rax, imm32.
+dfn iCmpRaxImm(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 61)
+    bdword(x, v)
+
+// iLoadRcxRaxNeg8 loads the word at [rax-8] into rcx.
+dfn iLoadRcxRaxNeg8(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 72)
+    bbyte(x, 248)
+
+dfn iLoadRcxRaxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 72)
+    bbyte(x, 240)
+
+// iCmpRcxImm compares rcx against an 8-bit immediate.
+dfn iCmpRcxImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 131, 249)
+    bbyte(x, v)
+
+dfn iCmpRaxNeg1(x: Bytes) -> Unit:
+    bseq3(x, 72, 131, 248)
+    bbyte(x, 255)
+
+dfn iTestEax(x: Bytes) -> Unit:
+    bseq2(x, 133, 192)
+
+// cmp eax, imm32 reads a Win32 wait result without another register.
+dfn iCmpEaxImm(x: Bytes, v: Int) -> Unit:
+    bbyte(x, 61)
+    bdword(x, v)
+
+// mov edx, imm32 / xor r9d, r9d for the Win32 argument registers.
+dfn iMovEdxImm(x: Bytes, v: Int) -> Unit:
+    bbyte(x, 186)
+    bdword(x, v)
+
+dfn iXorR9d(x: Bytes) -> Unit:
+    bseq3(x, 69, 49, 201)
+
+// setcc al; movzx eax, al  (cc: 0..15 per the x86 condition-code table)
+dfn iSetcc(x: Bytes, cc: Int) -> Unit:
+    bbyte(x, 15)
+    bbyte(x, 144 + cc)
+    bseq3(x, 192, 15, 182)
+    bbyte(x, 192)
+
+// iMaskOrdered ANDs the comparison result in rax with "not unordered" after a
+// UCOMISD. SETcc/MOVZX leave PF intact, so SETNP reads the NaN flag; rcx is
+// scratch because the caller already saved the comparison result in rax.
+dfn iMaskOrdered(x: Bytes) -> Unit:
+    iMovRcxRax(x)
+    bseq3(x, 15, 155, 192)
+    bseq3(x, 15, 182, 192)
+    iAnd(x)
+
+// xor r, r (zero a 64-bit register, either encoding form)
+// test r, r: sign/zero flags of a register without a compare.
+dfn iTestReg(x: Bytes, r: Int) -> Unit:
+    if r >= 8:
+        bseq3(x, 77, 133, 192 + (r - 8) * 9)
+    else:
+        bseq3(x, 72, 133, 192 + r * 9)
+
+// lea dst, [base + index + disp]: index must not be rsp (encoding
+// reserves it for "no index"); disp8 when it fits, disp32 otherwise.
+dfn iLeaRegRegRegImm(x: Bytes, dst: Int, base: Int, index: Int, d: Int) -> Unit:
+    var rex = 72
+    if dst >= 8:
+        rex = rex + 4
+    if index >= 8:
+        rex = rex + 2
+    if base >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+    bbyte(x, 141)
+    if d >= 0 - 128 and d <= 127:
+        bbyte(x, 64 + ((dst & 7) * 8) + 4)
+        bbyte(x, ((index & 7) * 8) + (base & 7))
+        bbyte(x, d)
+    else:
+        bbyte(x, 128 + ((dst & 7) * 8) + 4)
+        bbyte(x, ((index & 7) * 8) + (base & 7))
+        bdword(x, d)
+
+dfn iXorReg(x: Bytes, r: Int) -> Unit:
+    if r >= 8:
+        bseq3(x, 77, 49, 192 + (r - 8) * 9)
+    else:
+        bseq3(x, 72, 49, 192 + r * 9)
+
+dfn iXorEaxEax(x: Bytes) -> Unit:
+    bseq2(x, 49, 192)
+
+dfn iXorEcxEcx(x: Bytes) -> Unit:
+    bseq2(x, 49, 201)
+
+// jmp / jcc rel32: the returned offset is the field to patch.
+dfn iJbe(x: Bytes) -> Int:
+    bseq2(x, 15, 134)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJmp(x: Bytes) -> Int:
+    bbyte(x, 233)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJz(x: Bytes) -> Int:
+    bseq2(x, 15, 132)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJnz(x: Bytes) -> Int:
+    bseq2(x, 15, 133)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJns(x: Bytes) -> Int:
+    bseq2(x, 15, 137)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// Signed bounds: `for i in -3..-1` must not be read as two huge unsigned
+// values, so the range loop compares with jg/jge rather than ja/jae.
+dfn iJg(x: Bytes) -> Int:
+    bseq2(x, 15, 143)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJge(x: Bytes) -> Int:
+    bseq2(x, 15, 141)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJle(x: Bytes) -> Int:
+    bseq2(x, 15, 142)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJl(x: Bytes) -> Int:
+    bseq2(x, 15, 140)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iJne(x: Bytes) -> Int:
+    bseq2(x, 15, 133)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// jno: neg rax sets OF exactly when the operand was INT64_MIN, which is the one
+// input where dividing by -1 would overflow instead of producing a quotient.
+dfn iJe(x: Bytes) -> Int:
+    bseq2(x, 15, 132)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// jno: neg rax sets OF exactly when the operand was INT64_MIN, which is the one
+// input where dividing by -1 would overflow instead of producing a quotient.
+dfn iJno(x: Bytes) -> Int:
+    bseq2(x, 15, 129)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iCallRel(x: Bytes) -> Int:
+    bbyte(x, 232)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// call qword [rip + disp32]. The displacement depends on the final .idata RVA,
+// which is only known once the code is complete, so the writer patches it; the
+// returned offset is where that patch goes.
+dfn iCallIatRaw(x: Bytes) -> Int:
+    bseq2(x, 255, 21)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+// Generic frame and stack-slot moves used by the process helpers. The
+// displacement is a signed 32-bit byte offset from rbp or rsp.
+dfn iLeaRbpRdx(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 141, 149)
+    bdword(x, d)
+
+dfn iLeaRspRax(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 141, 132)
+    bbyte(x, 36)
+    bdword(x, d)
+
+dfn iStoreRspRax(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 137, 132)
+    bbyte(x, 36)
+    bdword(x, d)
+
+dfn iLoadRspRcx(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 139, 140)
+    bbyte(x, 36)
+    bdword(x, d)
+
+// mov rax, rdx / mov rdx, rax (used by the integer formatter).
+dfn iMovRaxRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 208)
+
+// mov [rbp-8], rcx / mov rcx, [rbp-8] (helper frame slots).
+dfn iStoreRbp8Rcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 77)
+    bbyte(x, 248)
+
+dfn iLoadRcxRbp8(x: Bytes) -> Unit:
+    bseq3(x, 72, 139, 77)
+    bbyte(x, 248)
+
+dfn iLeaRdxRbp24(x: Bytes) -> Unit:
+    bseq3(x, 72, 141, 85)
+    bbyte(x, 232)
+
+dfn iLeaR8Rbp24(x: Bytes) -> Unit:
+    bseq3(x, 76, 141, 69)
+    bbyte(x, 232)
+
+dfn iLeaR9Rbp16(x: Bytes) -> Unit:
+    bseq3(x, 76, 141, 77)
+    bbyte(x, 240)
+
+dfn iLeaR8Rbp32(x: Bytes) -> Unit:
+    bseq3(x, 76, 141, 69)
+    bbyte(x, 224)
+
+dfn iLeaR10Rbp32(x: Bytes) -> Unit:
+    bseq3(x, 76, 141, 85)
+    bbyte(x, 224)
+
+dfn iDecR8(x: Bytes) -> Unit:
+    bseq3(x, 73, 255, 200)
+
+dfn iDecR10(x: Bytes) -> Unit:
+    bseq3(x, 73, 255, 202)
+
+dfn iStoreByteR10(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 65, 198, 2)
+    bbyte(x, v)
+
+dfn iStoreR10Dl(x: Bytes) -> Unit:
+    bseq3(x, 65, 136, 18)
+
+dfn iMovRdxR10(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 210)
+
+dfn iSubR8R10(x: Bytes) -> Unit:
+    bseq3(x, 77, 41, 208)
+
+dfn iXorR8d(x: Bytes) -> Unit:
+    bseq3(x, 69, 49, 192)
+
+// iMovEdxOne sets edx to 1 (`BA 01 00 00 00`), the newline flag every print
+// call site passes beside the handle and the string.
+dfn iMovEdxOne(x: Bytes) -> Unit:
+    bseq3(x, 186, 1, 0)
+    bseq2(x, 0, 0)
+
+dfn iMovR8dOne(x: Bytes) -> Unit:
+    bseq3(x, 65, 184, 1)
+    bseq3(x, 0, 0, 0)
+
+dfn iMovR11Ten(x: Bytes) -> Unit:
+    bseq3(x, 73, 199, 195)
+    bseq3(x, 10, 0, 0)
+    bbyte(x, 0)
+
+dfn iTestR8(x: Bytes) -> Unit:
+    bseq3(x, 77, 133, 192)
+
+dfn iXorEdx(x: Bytes) -> Unit:
+    bseq2(x, 49, 210)
+
+dfn iDivR11(x: Bytes) -> Unit:
+    bseq3(x, 73, 247, 243)
+
+dfn iAddDl48(x: Bytes) -> Unit:
+    bseq3(x, 128, 194, 48)
+
+// iAndRspNeg16 rounds rsp down to a 16-byte boundary. The Win32 ABI wants it
+// at every call site, and helpers are reached both from generated code and from
+// other helpers, so the alignment is enforced instead of assumed.
+dfn iAndRspNeg16(x: Bytes) -> Unit:
+    bseq2(x, 72, 131)
+    bseq2(x, 228, 240)
+
+dfn iRsp32Zero(x: Bytes) -> Unit:
+    iStoreRspImm(x, 32, 0)
+
+// mov qword [rsp+disp8], imm32: the fifth and later Win32 arguments in the
+// caller's shadow space. Displacements here are 32, 40, and 48.
+dfn iStoreRspImm(x: Bytes, d: Int, v: Int) -> Unit:
+    if d >= 0 - 128 and d <= 127:
+        bseq3(x, 72, 199, 68)
+        bbyte(x, 36)
+        bbyte(x, d)
+    else:
+        bseq3(x, 72, 199, 132)
+        bbyte(x, 36)
+        bdword(x, d)
+    bdword(x, v)
+
+// lea r10, [rbp-25]: the formatter writes its trailing newline at this slot
+// first, then prepends digits, so the buffer reads digits-then-newline.
+dfn iLeaR10Rbp25(x: Bytes) -> Unit:
+    bseq3(x, 76, 141, 85)
+    bbyte(x, 231)
+
+// Parameter spills: mov [rbp+disp32], rcx/rdx/r8/r9.
+dfn iStoreRcxAt(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 137, 141)
+    bdword(x, d)
+
+dfn iStoreRdxAt(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 137, 149)
+    bdword(x, d)
+
+dfn iStoreR8At(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 137, 133)
+    bdword(x, d)
+
+dfn iStoreR9At(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 137, 141)
+    bdword(x, d)
+
+dfn iStoreR10At(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 137, 149)
+    bdword(x, d)
+
+dfn iStoreR11At(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 76, 137, 157)
+    bdword(x, d)
+// Float values travel in rax as raw IEEE-754 bits, so every SSE step begins
+// with a movq into an xmm register and the result comes back the same way.
+dfn iMovqXmm0Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 192)
+
+dfn iMovqXmm1Rcx(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 201)
+
+dfn iMovqRaxXmm0(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 126, 192)
+
+// Generic xmm helpers for Float register promotion (xmm8-xmm11 hold the
+// hottest Float locals; see cgDecideProm). REX.R extends the xmm reg field,
+// REX.B the r/m field; encodings verified against GNU as.
+dfn iXmmRex(x: Bytes, r: Int, b: Int) -> Unit:
+    var rex = 64
+    if r >= 8:
+        rex = rex + 4
+    if b >= 8:
+        rex = rex + 1
+    if rex != 64:
+        bbyte(x, rex)
+
+dfn iXmmRexW(x: Bytes, r: Int, b: Int) -> Unit:
+    var rex = 72
+    if r >= 8:
+        rex = rex + 4
+    if b >= 8:
+        rex = rex + 1
+    bbyte(x, rex)
+
+dfn iMovqGpXmm(x: Bytes, gp: Int, r: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRexW(x, r, gp)
+    bseq2(x, 15, 126)
+    bbyte(x, 192 + (r % 8) * 8 + (gp % 8))
+
+dfn iMovqXmmGp(x: Bytes, r: Int, gp: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRexW(x, r, gp)
+    bseq2(x, 15, 110)
+    bbyte(x, 192 + (r % 8) * 8 + (gp % 8))
+
+// movapd d, s: a full-register copy. movsd d, s would merge into the
+// old destination (upper bits preserved), chaining a false dependency
+// through every copy in a hot loop; movapd breaks it.
+dfn iMovsdXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 40)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+// movq d, [rbp+disp]: zero-extending load. movsd d, mem merges into
+// the old destination and also defeats store-to-load forwarding in
+// accumulator loops (measured 2x on a dot product); movq does neither.
+dfn iMovsdXmmMem(x: Bytes, d: Int, disp: Int) -> Unit:
+    bbyte(x, 243)
+    iXmmRex(x, d, 0)
+    bseq2(x, 15, 126)
+    bbyte(x, 133 + (d % 8) * 8)
+    bdword(x, disp)
+
+dfn iMovsdMemXmm(x: Bytes, disp: Int, s: Int) -> Unit:
+    bbyte(x, 242)
+    iXmmRex(x, s, 0)
+    bseq2(x, 15, 17)
+    bbyte(x, 133 + (s % 8) * 8)
+    bdword(x, disp)
+
+dfn iMovsdRspXmm(x: Bytes, disp: Int, s: Int) -> Unit:
+    bbyte(x, 242)
+    iXmmRex(x, s, 0)
+    bseq2(x, 15, 17)
+    bbyte(x, 68 + (s % 8) * 8)
+    bbyte(x, 36)
+    bbyte(x, disp)
+
+dfn iMovsdXmmRsp(x: Bytes, d: Int, disp: Int) -> Unit:
+    bbyte(x, 243)
+    iXmmRex(x, d, 0)
+    bseq2(x, 15, 126)
+    bbyte(x, 68 + (d % 8) * 8)
+    bbyte(x, 36)
+    bbyte(x, disp)
+
+// op: 88 addsd, 92 subsd, 89 mulsd, 94 divsd (second opcode byte).
+dfn iOpSdXmmXmm(x: Bytes, op: Int, d: Int, s: Int) -> Unit:
+    bbyte(x, 242)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, op)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+dfn iOpSdXmmMem(x: Bytes, op: Int, d: Int, disp: Int) -> Unit:
+    bbyte(x, 242)
+    iXmmRex(x, d, 0)
+    bseq2(x, 15, op)
+    bbyte(x, 133 + (d % 8) * 8)
+    bdword(x, disp)
+
+// Indexed element forms with the element buffer in rcx and the index in
+// register r: opSd d, [rcx + r*8] and movq d, [rcx + r*8]. The SIB byte
+// is scale=11, index=r, base=001 (rcx); REX.X extends the index and
+// REX.R the xmm destination. Fusing the load into the SSE op removes
+// the rax round-trip, the park spill, and the xmm shuffles around an
+// array element operand in Float loops.
+dfn iOpSdXmmMemIdx(x: Bytes, op: Int, d: Int, r: Int) -> Unit:
+    bbyte(x, 242)
+    var rex = 64
+    if d >= 8:
+        rex = rex + 4
+    if r >= 8:
+        rex = rex + 2
+    if rex != 64:
+        bbyte(x, rex)
+    bseq2(x, 15, op)
+    bbyte(x, 4 + (d % 8) * 8)
+    bbyte(x, 192 + ((r & 7) * 8) + 1)
+
+dfn iMovqXmmMemIdx(x: Bytes, d: Int, r: Int) -> Unit:
+    bbyte(x, 243)
+    var rex = 72
+    if d >= 8:
+        rex = rex + 4
+    if r >= 8:
+        rex = rex + 2
+    bbyte(x, rex)
+    bseq2(x, 15, 126)
+    bbyte(x, 4 + (d % 8) * 8)
+    bbyte(x, 192 + ((r & 7) * 8) + 1)
+
+// Packed-pair forms for the dot-product loop (cgTryDotVec): movupd
+// d, [base + index*8] loads two adjacent Float elements; mulpd multiplies
+// both lanes (each lane bit-identical to mulsd); addpd accumulates the
+// even/odd lanes independently (two-accumulator reduction, see the
+// rounding note at cgTryDotVec); shufpd swaps lanes for the final merge.
+dfn iMovupdXmmMemIdx(x: Bytes, d: Int, base: Int, index: Int) -> Unit:
+    bbyte(x, 102)
+    var rex = 64
+    if d >= 8:
+        rex = rex + 4
+    if index >= 8:
+        rex = rex + 2
+    if base >= 8:
+        rex = rex + 1
+    if rex != 64:
+        bbyte(x, rex)
+    bseq2(x, 15, 16)
+    bbyte(x, 4 + (d % 8) * 8)
+    bbyte(x, 192 + ((index & 7) * 8) + (base & 7))
+
+dfn iMulpdXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 89)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+// addpd d, s: packed pair add, the two-accumulator dot reduction step.
+// pxor d, d zeroes a packed accumulator; the true movsd d, s (F2 0F 10)
+// merges the scalar seed into the low lane, preserving the high lane.
+dfn iAddpdXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 88)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+dfn iPxorXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 239)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+dfn iMovsdMergeXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 242)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 16)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+dfn iShufpdXmm(x: Bytes, d: Int, s: Int, imm: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 198)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+    bbyte(x, imm)
+
+// Packed-pair forms for the two-pixel escape-time loop
+// (cgTryEscapeVec): each lane is an independent scalar iteration, so
+// mulpd/addpd/subpd/cmppd lane results are bit-identical to the
+// mulsd/addsd/subsd/ucomisd sequence they replace -- no reassociation,
+// no FMA, rounding per lane is exactly the scalar rounding.
+dfn iOpPdXmmXmm(x: Bytes, op: Int, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, op)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+// cmppd d, s, imm: imm 1 = LT, 2 = LE; NaN lanes compare false,
+// exactly like the scalar ucomisd ja/jp exit.
+dfn iCmpPdXmmXmm(x: Bytes, d: Int, s: Int, imm: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 194)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+    bbyte(x, imm)
+
+dfn iAndpdXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 84)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+// psrlq d, imm: turns an all-ones lane mask into a 0/1 count step.
+dfn iPsrlqXmmImm(x: Bytes, d: Int, imm: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, 0, d)
+    bseq2(x, 15, 115)
+    bbyte(x, 208 + (d % 8))
+    bbyte(x, imm)
+
+dfn iPcmpeqdXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 118)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+// unpcklpd d, s: d = [d.low, s.low]; with d == s it broadcasts the
+// low lane into both lanes.
+dfn iUnpcklpdXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 20)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+// movmskpd gp, s: lane sign bits into gp (bit0 = low lane). The GP
+// destination is the reg field, the xmm source the r/m field.
+dfn iMovmskpdRegXmm(x: Bytes, gp: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, gp, s)
+    bseq2(x, 15, 80)
+    bbyte(x, 192 + (gp % 8) * 8 + (s % 8))
+
+// cvtsi2sd xmm d, gp: signed 64-bit conversion, same rounding as the
+// generic float(int) path.
+dfn iCvtsi2sdXmmReg(x: Bytes, d: Int, gp: Int) -> Unit:
+    bbyte(x, 242)
+    iXmmRexW(x, d, gp)
+    bseq2(x, 15, 42)
+    bbyte(x, 192 + (d % 8) * 8 + (gp % 8))
+
+dfn iUcomisdXmmXmm(x: Bytes, d: Int, s: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, s)
+    bseq2(x, 15, 46)
+    bbyte(x, 192 + (d % 8) * 8 + (s % 8))
+
+dfn iUcomisdXmmMem(x: Bytes, d: Int, disp: Int) -> Unit:
+    bbyte(x, 102)
+    iXmmRex(x, d, 0)
+    bseq2(x, 15, 46)
+    bbyte(x, 133 + (d % 8) * 8)
+    bdword(x, disp)
+
+// movsd xmm, [rip + disp32]; returns the disp32 offset for cgDtFix.
+dfn iMovsdXmmRip(x: Bytes, d: Int) -> Int:
+    bbyte(x, 243)
+    iXmmRex(x, d, 0)
+    bseq2(x, 15, 126)
+    bbyte(x, 5 + (d % 8) * 8)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+// movsd [rip + disp32], xmm; returns the disp32 offset for cgDtFix.
+dfn iMovsdRipXmm(x: Bytes, s: Int) -> Int:
+    bbyte(x, 242)
+    iXmmRex(x, s, 0)
+    bseq2(x, 15, 17)
+    bbyte(x, 5 + (s % 8) * 8)
+    var at = bcur(x)
+    bdword(x, 0)
+    return at
+
+dfn iAddsd(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 88)
+    bbyte(x, 193)
+
+dfn iSubsd(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 92)
+    bbyte(x, 193)
+
+dfn iMulsd(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 89)
+    bbyte(x, 193)
+
+dfn iDivsd(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 94)
+    bbyte(x, 193)
+
+dfn iUcomisd(x: Bytes) -> Unit:
+    bseq3(x, 102, 15, 46)
+    bbyte(x, 193)
+
+dfn iCvttsd2siRax(x: Bytes) -> Unit:
+    bseq3(x, 242, 72, 15)
+    bseq2(x, 44, 192)
+
+dfn iCvtsi2sdXmm0Rax(x: Bytes) -> Unit:
+    bseq3(x, 242, 72, 15)
+    bseq2(x, 42, 192)
+
+
+// Float formatting needs a handful of moves and shifts on r10/r11, plus the
+// conversions between rax, rdi, rsi and the xmm registers.
+dfn iMovR10Rax(x: Bytes) -> Unit:
+    bseq3(x, 73, 137, 194)
+
+dfn iMovR11Rax(x: Bytes) -> Unit:
+    bseq3(x, 73, 137, 195)
+
+dfn iShrR10Imm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 73, 193, 234)
+    bbyte(x, v)
+
+dfn iShrR11Imm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 73, 193, 235)
+    bbyte(x, v)
+
+dfn iShlR10Imm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 73, 193, 226)
+    bbyte(x, v)
+
+dfn iAndR10Imm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 73, 129, 226)
+    bdword(x, v)
+
+dfn iCmpR10Imm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 73, 129, 250)
+    bdword(x, v)
+
+dfn iCmpRsiImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 129, 254)
+    bdword(x, v)
+
+dfn iSubRsiImm(x: Bytes, v: Int) -> Unit:
+    bseq3(x, 72, 129, 238)
+    bdword(x, v)
+
+dfn iCvttsd2siRdi(x: Bytes) -> Unit:
+    bseq3(x, 242, 72, 15)
+    bseq2(x, 44, 248)
+
+dfn iCvttsd2siRsi(x: Bytes) -> Unit:
+    bseq3(x, 242, 72, 15)
+    bseq2(x, 44, 240)
+
+dfn iCvtsi2sdXmm1Rdi(x: Bytes) -> Unit:
+    bseq3(x, 242, 72, 15)
+    bseq2(x, 42, 207)
+
+dfn iCvtsi2sdXmm1Rax(x: Bytes) -> Unit:
+    bseq3(x, 242, 72, 15)
+    bseq2(x, 42, 200)
+
+dfn iMovqXmm1Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 200)
+
+dfn iMovqXmm4Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 224)
+
+dfn iMovqXmm5Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 232)
+
+dfn iMovqXmm6Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 240)
+
+dfn iMovqXmm7Rax(x: Bytes) -> Unit:
+    bseq3(x, 102, 72, 15)
+    bseq2(x, 110, 248)
+
+// movsd xmm2, xmm0 (keep the original operand across the rounding guard)
+dfn iMovsdXmm2Xmm0(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 16)
+    bbyte(x, 208)
+
+// andpd xmm0, xmm1
+dfn iAndpdXmm0Xmm1(x: Bytes) -> Unit:
+    bseq3(x, 102, 15, 84)
+    bbyte(x, 193)
+
+// ucomisd xmm0, xmm1 (the existing iUcomisd emits the single-precision
+// 0F 2E form for the compare helpers; intrinsics need the double form)
+dfn iUcomisdXmm0Xmm1(x: Bytes) -> Unit:
+    bseq3(x, 102, 15, 47)
+    bbyte(x, 193)
+
+// ucomisd xmm1, xmm2
+dfn iUcomisdXmm1Xmm2(x: Bytes) -> Unit:
+    bseq3(x, 102, 15, 47)
+    bbyte(x, 202)
+
+// cvttsd2si rax, xmm2
+dfn iCvttsd2siRaxXmm2(x: Bytes) -> Unit:
+    bseq3(x, 242, 72, 15)
+    bseq2(x, 44, 194)
+
+// sqrtsd xmm0, xmm0
+dfn iSqrtsdXmm0(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 81)
+    bbyte(x, 192)
+
+// mov rcx, imm64
+dfn iMovRaxImm64(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 184)
+    bqword(x, v)
+
+dfn iMovRcxImm64(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 72, 185)
+    bqword(x, v)
+
+// rdtsc
+dfn iRdtsc(x: Bytes) -> Unit:
+    bseq2(x, 15, 49)
+
+// shl rdx, 32
+dfn iShlRdx32(x: Bytes) -> Unit:
+    bseq3(x, 72, 193, 226)
+    bbyte(x, 32)
+
+// or rax, rdx
+dfn iOrRaxRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 9, 208)
+
+// mfence
+dfn iMfence(x: Bytes) -> Unit:
+    bseq3(x, 15, 174, 240)
+
+// lock xadd [rax], rcx
+dfn iLockXaddRaxRcx(x: Bytes) -> Unit:
+    bbyte(x, 240)
+    bseq3(x, 72, 15, 193)
+    bbyte(x, 8)
+
+// lock cmpxchg [r8], rdx
+dfn iLockCmpxchgR8Rdx(x: Bytes) -> Unit:
+    bseq2(x, 240, 73)
+    bseq3(x, 15, 177, 16)
+
+dfn iSubsdXmm0Xmm1(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 92)
+    bbyte(x, 193)
+
+dfn iMulsdXmm0Xmm1(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 89)
+    bbyte(x, 193)
+
+dfn iAddsdXmm0Xmm1(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 88)
+    bbyte(x, 193)
+
+dfn iMovRaxRdi(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 248)
+
+dfn iMovRaxRsi(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 240)
+
+dfn iMovRsiRdx(x: Bytes) -> Unit:
+    bseq3(x, 72, 137, 214)
+
+dfn iLoadR10RaxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 76, 139, 80)
+    bbyte(x, 240)
+
+dfn iCmpRbp16Zero(x: Bytes) -> Unit:
+    bseq3(x, 72, 131, 125)
+    bseq2(x, 240, 0)
+
+dfn iAddAl48(x: Bytes) -> Unit:
+    bseq2(x, 4, 48)
+
+dfn iStoreRdiAl(x: Bytes) -> Unit:
+    bseq2(x, 136, 7)
+
+dfn iStoreByteRdi(x: Bytes, v: Int) -> Unit:
+    bseq2(x, 198, 7)
+    bbyte(x, v)
+
+dfn iCmpByteRdiPrev48(x: Bytes) -> Unit:
+    bseq3(x, 128, 127, 255)
+    bbyte(x, 48)
+
+dfn iDecRdi(x: Bytes) -> Unit:
+    bseq3(x, 72, 255, 207)
+
+dfn iDivRcx(x: Bytes) -> Unit:
+    bseq3(x, 72, 247, 241)
+
+dfn iAddR11One(x: Bytes) -> Unit:
+    bseq3(x, 73, 131, 195)
+    bbyte(x, 1)
+
+dfn iAddR11R10(x: Bytes) -> Unit:
+    bseq3(x, 77, 1, 211)
+
+
+dfn iStoreRbpRsi(x: Bytes, d: Int) -> Unit:
+    bseq3(x, 72, 137, 117)
+    // A negative displacement is one signed byte, so -40 becomes 0xD8.
+    bbyte(x, 256 + d)
+
+dfn iMovRcxR10(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 209)
+
+dfn iAddRcx10(x: Bytes) -> Unit:
+    bseq3(x, 72, 131, 193)
+    bbyte(x, 10)
+
+dfn iStoreR11RaxNeg16(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 88)
+    bbyte(x, 240)
+
+dfn iStoreR11RaxNeg8(x: Bytes) -> Unit:
+    bseq3(x, 76, 137, 88)
+    bbyte(x, 248)
+
+dfn iInt3(x: Bytes) -> Unit:
+    bbyte(x, 204)
+
+
+dfn iShlRaxOne(x: Bytes) -> Unit:
+    bseq3(x, 72, 209, 224)
+
+dfn iShrRaxOne(x: Bytes) -> Unit:
+    bseq3(x, 72, 209, 232)

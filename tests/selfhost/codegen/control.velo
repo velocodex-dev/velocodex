@@ -1,0 +1,50 @@
+dfn fact(n: Int) -> Int:
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+dfn fib(n: Int) -> Int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+dfn add3(a: Int, b: Int, c: Int) -> Int:
+    return a + b + c
+
+dfn isEven(n: Int) -> Bool:
+    if n == 0:
+        return true
+    return isOdd(n - 1)
+
+dfn isOdd(n: Int) -> Bool:
+    if n == 0:
+        return false
+    return isEven(n - 1)
+
+let i = 1
+let s = 0
+while i <= 10:
+    s = s + i
+    if i == 5:
+        println(s)
+    i = i + 1
+println(s)
+println(fact(6))
+println(fib(12))
+println(add3(1, 2, 3))
+if isEven(10):
+    println(1)
+else:
+    println(0)
+let b = (3 < 5) and (2 == 2)
+if b:
+    println(99)
+let j = 0
+while j < 10:
+    j = j + 1
+    if j == 3:
+        continue
+    if j == 6:
+        break
+    println(j)
+exit(0)

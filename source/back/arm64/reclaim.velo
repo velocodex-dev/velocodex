@@ -1,0 +1,139 @@
+// linux_arm64 bump-arena reclaim: loop checkpoints and frame
+// checkpoints restored at returns, ported from the x64 backend proof
+// (selfhost/back/x64/cg/stmt.velo: cgCp* loop walker, cgFr* capture
+// summaries, cgSum* fixpoint driver) with ARM names. Managed returns
+// are compacted inline in cg/emit.velo (leaf answers down-copy to the
+// frame watermark; composites copy above the cursor so their nested
+// handles stay valid). Threaded programs (@thread_spawn /
+// @thread_create / @task_spawn anywhere) never checkpoint, mirroring
+// the x64 rule for threads/tasks: a save/restore pair in one thread
+// would rewind the shared cursor over blocks another thread allocated
+// in between.
+
+import "../common/tables.velo"
+import "../common/types.velo"
+import "../common/reclaim.velo"
+
+// agCpSave/agCpRestore snapshot and rewind the bump cursor cell
+// (globals slot heapIdx) into frame slot `slot`.
+dfn agCpSave(g: AGCg, slot: Int) -> Unit:
+    agAddrGlob(g, 9, g.heapIdx)
+    aLdrImm(g.code, 9, 9, 0)
+    agStSlot(g, 9, slot)
+    if g.hasArr != 0:
+        agAddrGlob(g, 9, g.heapIdx + H_SLOT_BUF_SEQ)
+        aLdrImm(g.code, 9, 9, 0)
+        agStSlot(g, 9, slot + 1)
+
+dfn agCpRestore(g: AGCg, slot: Int) -> Unit:
+    if g.hasArr != 0:
+        aPush16(g.code, 0)
+        agLdSlot(g, 0, slot + 1)
+        agEmitBl(g, g.code, g.rtArrRollback)
+        aPop16(g.code, 0)
+    if g.checkMem != 0:
+        // --check-mem: poison every byte the cursor rewinds over (0xA5,
+        // matching x64) so a dangling read becomes an obvious value.
+        var skip = agLab(g)
+        var loop = agLab(g)
+        aPush16(g.code, 0)
+        agLdSlot(g, 11, slot)
+        agAddrGlob(g, 12, g.heapIdx)
+        aLdrImm(g.code, 12, 12, 0)
+        aCmpReg(g.code, 11, 12)
+        agEmitBcond(g, g.code, 10, skip)
+        aMovImm(g.code, 13, 165)
+        agSet(g, loop)
+        aStrbImm(g.code, 13, 11, 0)
+        aAddImm(g.code, 11, 11, 1)
+        aCmpReg(g.code, 11, 12)
+        agEmitBcond(g, g.code, 11, loop)
+        agSet(g, skip)
+        aPop16(g.code, 0)
+    // A saved cursor of 0 means the heap reservation did not exist
+    // yet at save time (entry no longer builds args() unconditionally,
+    // which used to initialize it first): the frame initialized it,
+    // and rewinding to 0 would make the next allocation re-mmap a
+    // fresh reservation over the live one. Keep the current cursor.
+    agLdSlot(g, 9, slot)
+    var lKeepCursor = agLab(g)
+    agEmitCbz(g, g.code, 9, lKeepCursor)
+    agAddrGlob(g, 10, g.heapIdx)
+    aStrImm(g.code, 9, 10, 0)
+    agSet(g, lKeepCursor)
+
+// agFrameOk decides whether function idx may run under a frame bump
+// checkpoint: never in threaded programs, never for Ptr returns, and a
+// managed return must be compactable; fnEsc == 0 proves no fresh value
+// lands in caller-owned memory.
+dfn agFrameOk(g: AGCg, idx: Int) -> Bool:
+    return rcFrameOk(agCtxNoFn(g), idx)
+
+dfn agArenaPtrTy(g: AGCg, t: Str, depth: Int) -> Bool:
+    return rcArenaPtrTy(g.st, g.en, t, depth)
+
+dfn agExplainFn(g: AGCg, idx: Int) -> Str:
+    return rcExplainFn(agCtxNoFn(g), idx)
+
+// agCpRootName walks a field/index chain to its root identifier, or ""
+// when the base is not a plain local read.
+dfn agCtx(g: AGCg, f: AGFn) -> ReclaimCtx:
+    return ReclaimCtx(g.ast, 1, g.threaded, f.vn, f.vt, g.gName, g.gType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNPar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, f.vHashHead, f.vHashIdx, f.vHashNext, g.st, g.en)
+
+dfn agCtxNoFn(g: AGCg) -> ReclaimCtx:
+    return ReclaimCtx(g.ast, 1, g.threaded, make_array(0, ""), make_array(0, ""), g.gName, g.gType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNPar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, make_array(0, 0), make_array(0, 0), make_array(0, 0), g.st, g.en)
+
+dfn agCpIsFresh(g: AGCg, f: AGFn, e: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
+    return rcCpIsFresh(agCtx(g, f), e, inner, itype, fresh)
+
+// agCpWalkExpr checks one expression tree for anything that would break
+// the checkpoint proof: calls to user functions (unknown retention),
+// escaping intrinsics, and stores through intrinsics of fresh values.
+dfn agCpWalkExpr(g: AGCg, f: AGFn, e: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
+    return rcCpWalkExpr(agCtx(g, f), e, inner, itype, fresh)
+
+// agCpPatNames collects pattern binders into the inner sets, marking
+// them fresh exactly when the matched subject is fresh.
+dfn agCpWalkBlock(g: AGCg, f: AGFn, bid: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
+    return rcCpWalkBlock(agCtx(g, f), bid, inner, itype, fresh)
+
+// agCpFreshBlock refines agCpIsFresh for the checkpoint assign rule:
+// it reports whether the VALUE of e is a fresh arena block (which
+// would dangle if stored outside the loop), as opposed to a scalar
+// computed from fresh operands (an index byte, an arithmetic result).
+dfn agCpAllocExpr(g: AGCg, f: AGFn, e: Int) -> Bool:
+    return rcCpAllocExpr(agCtx(g, f), e)
+
+dfn agCpAnyAllocBlock(g: AGCg, f: AGFn, bid: Int) -> Bool:
+    return rcCpAnyAllocBlock(agCtx(g, f), bid)
+
+// agLoopReclaimOk decides whether a loop body may run under a bump
+// checkpoint. varName, when set, is the loop variable (declared by the
+// loop itself); varFresh marks its subject as allocated in-loop.
+// agLoopCpOk memoizes agLoopReclaimOk per loop-body node id across
+// the counting and emission passes (the proof is pass-independent).
+dfn agLoopCpOk(g: AGCg, f: AGFn, bodyId: Int, varName: Str, varFresh: Bool) -> Bool:
+    if g.threaded != 0:
+        return false
+    if bodyId <= 0:
+        return false
+    if len(g.cpOkCache) == 0:
+        g.cpOkCache = make_array(len(g.ast.nt), 0 - 1)
+    var cached = g.cpOkCache[bodyId - 1]
+    if cached >= 0:
+        return cached == 1
+    var ok = agLoopReclaimOk(g, f, bodyId, varName, varFresh)
+    if ok:
+        g.cpOkCache[bodyId - 1] = 1
+    else:
+        g.cpOkCache[bodyId - 1] = 0
+    return ok
+
+dfn agLoopReclaimOk(g: AGCg, f: AGFn, bodyId: Int, varName: Str, varFresh: Bool) -> Bool:
+    return rcLoopReclaimOk(agCtx(g, f), bodyId, varName, varFresh)
+
+// agAgFrCxFor builds the walker context for one function: parameters are
+// known up front, start out derived (their backing blocks predate this
+// frame), and are never fresh.
+dfn agSumLiteCompute(g: AGCg) -> Unit:
+    rcSumLiteCompute(agCtxNoFn(g))

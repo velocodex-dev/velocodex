@@ -1,0 +1,1614 @@
+// Velocodex self-host: command entry point.
+
+import "back/build.velo"
+import "back/common/build.velo"
+import "back/pe/link.velo"
+import "back/common/report.velo"
+import "back/pe/image.velo"
+import "back/dis.velo"
+import "core/diag.velo"
+import "front/ast/arena.velo"
+import "front/check/state.velo"
+import "front/check/stmt.velo"
+import "front/bridge/cmd.velo"
+import "front/lex/scan.velo"
+import "front/load/graph.velo"
+import "front/parse/cursor.velo"
+import "front/parse/program.velo"
+import "front/doc/doc.velo"
+import "front/fmt/fmt.velo"
+import "front/host.velo"
+import "front/lsp/lsp.velo"
+import "front/opt/inline.velo"
+import "front/opt/scalar.velo"
+import "front/project/project.velo"
+import "front/target.velo"
+
+dfn dirOf(path: Str) -> Str:
+    var cut = -1
+    var i = 0
+    while i < len(path):
+        if path[i] == 47 or path[i] == 92:
+            cut = i
+        i = i + 1
+    if cut <= 0:
+        return ""
+    return slice(path, 0, cut)
+
+// ensureOutDir creates the output directory chain when -o points into a
+// directory that does not exist yet. On PE one cmd.exe mkdir builds every
+// level (its "already exists" complaint is discarded); on ELF makeDir is
+// one level per call, so each prefix is created in turn and an existing
+// level's error is ignored.
+//
+// The PE mkdir is a whole process spawn (~1.6 ms), so it only runs when the
+// directory is really absent: a non-empty listing proves it exists, and an
+// empty listing costs at most a redundant mkdir (which fails harmlessly on
+// an existing empty directory). Five outputs (image + sidecars) in the same
+// directory used to pay five spawns on every single build.
+dfn ensureOutDir(path: Str) -> Unit:
+    var dir = dirOf(path)
+    if len(dir) == 0:
+        return
+    if hostElfDefault() == 0:
+        if len(list_dir(dir + "\\*")) > 0:
+            return
+        run_wait_max("cmd.exe /c mkdir \"" + dir + "\" 2> nul", 60000)
+        return
+    var i = 1
+    while i <= len(dir):
+        if i == len(dir) or dir[i] == 47 or dir[i] == 92:
+            var part = slice(dir, 0, i)
+            if len(part) > 0:
+                makeDir(part)
+        i = i + 1
+
+// readSource is the top-level file read: a missing source is exit 66 with
+// a `cannot read` line (the seed's contract), not a panic from read_file.
+// Imported modules go through modLoad instead, which reports VLE6001.
+dfn readSource(path: Str) -> Str:
+    if not file_exists(path):
+        eprintln("velocodex: cannot read " + path)
+        exit(66)
+    return read_file(path)
+
+// hasGuiHeader reports a `[GUI-APP]` directive on one of the two prologue
+// lines. The lexer skips that line, so the marker never reaches the parser.
+dfn hasGuiHeader(src: Str) -> Bool:
+    var marker = "[GUI-APP]"
+    var line = 1
+    var start = 0
+    var i = 0
+    while i <= len(src) and line <= 2:
+        if i == len(src) or src[i] == 10:
+            var t = slice(src, start, i)
+            var a = 0
+            while a < len(t) and (t[a] == 32 or t[a] == 9 or t[a] == 13):
+                a = a + 1
+            if len(t) - a >= len(marker):
+                if slice(t, a, a + len(marker)) == marker:
+                    return true
+            line = line + 1
+            start = i + 1
+        i = i + 1
+    return false
+
+dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
+    // Incremental phase clocks for --stats=time (ns): manifest hash
+    // check, graph/manifest construction, and the closing cache write.
+    var tmManifest = 0
+    var tmGraph = 0
+    var tmCacheWrite = 0
+    // A manifest hit skips the whole build, sidecars included, so it is
+    // only a hit when every requested output is already on disk: a
+    // deleted (or newly requested) .velomap/.velosrc must fall through
+    // to the backend, where unit reuse still makes it cheap.
+    // Fail closed on a wasm host whose cache directories cannot be
+    // created inside the WASI preopen (an absolute project root or a
+    // read-only mount): trusting a manifest hit, or writing a fresh
+    // manifest whose unit records then fail to flush, would leave a
+    // cache that claims builds it cannot reproduce. The plain
+    // one-shot build is always correct, so drop incremental instead
+    // of panicking on the closing cache write.
+    if bo.incMode != 0 and @platform() == "wasm":
+        if len(bo.unitCacheDir) > 0:
+            ensureOutDir(bo.unitCacheDir + "/u.velounit")
+        ensureOutDir(bo.incManifest)
+        var manDir = dirOf(bo.incManifest)
+        if (len(bo.unitCacheDir) > 0 and not file_exists(bo.unitCacheDir)) or (len(manDir) > 0 and not file_exists(manDir)):
+            bo.incMode = 0
+            bo.unitCacheDir = ""
+    var manHit = false
+    if bo.incMode != 0 and file_exists(bo.exe) and (len(bo.map) == 0 or file_exists(bo.map)) and (len(bo.src) == 0 or file_exists(bo.src)):
+        var tmh0 = @time_ns()
+        manHit = incManifestHit(bo.incManifest, bo.incTag)
+        tmManifest = @time_ns() - tmh0
+    if manHit:
+        if bo.statsTime != 0:
+            println("inc-detail: manifest=" + msText(tmManifest) + " graph=0.0 cachewrite=0.0 hit=1 (ms)")
+        return
+    pkgEnsureForFile(path)
+    ensureOutDir(bo.exe)
+    ensureOutDir(bo.map)
+    ensureOutDir(bo.src)
+    ensureOutDir(bo.bytes)
+    ensureOutDir(bo.asm)
+    var t0 = @time_ns()
+    var srcText = readSource(path)
+    if hasGuiHeader(srcText):
+        bo.gui = 1
+    var t1 = @time_ns()
+    let d = newDiag()
+    d.path = path
+    let lx = lex(srcText, d, 0)
+    if d.failed != 0:
+        die(d)
+    var t2 = @time_ns()
+    let p = newParse(lx, d, path)
+    p.mod.unlockCli = bo.unlockSafety
+    if bo.incMode != 0:
+        p.mod.hashOn = 1
+    if bo.incMode != 0 and len(bo.unitCacheDir) > 0:
+        astcConfigure(bo.unitCacheDir)
+        ensureOutDir(bo.unitCacheDir + "/u.velounit")
+    else:
+        astcConfigure("")
+    parse(p)
+    // Incremental cache only pays off above this total module line count;
+    // keep small programs on the plain one-shot path (no cache files).
+    if bo.incMode != 0 and p.diag.next - 1 < 2000:
+        bo.incMode = 0
+        bo.unitCacheDir = ""
+    var tmg0 = @time_ns()
+    if bo.incMode != 0 and len(bo.unitCacheDir) > 0:
+        cachePrune(dirOf(bo.unitCacheDir))
+        ensureOutDir(bo.unitCacheDir + "/u.velounit")
+    var incMan = ""
+    var incExeCache = ""
+    if bo.incMode != 0 and p.diag.failed == 0:
+        let g = graphFromParse(p, 0)
+        incMan = graphManifest(g, bo.incTag)
+        bo.modHashes = g.hashes
+        let ckey = graphHex8(graphFnv1a(incMan))
+        incExeCache = dirOf(bo.incManifest) + "/exe-" + ckey + ".exe"
+        // The exe cache holds no sidecars, so taking it would skip
+        // writing a requested .velomap/.velosrc. Sidecar builds go
+        // through the backend instead, where unchanged modules are
+        // still reused from their units.
+        if len(bo.map) == 0 and len(bo.src) == 0 and file_exists(incExeCache):
+            write_file(bo.exe, read_file(incExeCache))
+            // Refresh the manifest too: without this, reverting a file
+            // to a previously cached state left the manifest pointing
+            // at the intermediate state, so every later build re-parsed
+            // the whole graph (~400ms on self-host) instead of hitting.
+            // Flush unit records before the manifest: a manifest must
+            // never claim a build whose units failed to land (that
+            // left a hit with an empty units/ behind).
+            astcFlushPending()
+            ensureOutDir(bo.incManifest)
+            write_file(bo.incManifest, incMan)
+            if bo.statsTime != 0:
+                println("inc-detail: manifest=" + msText(tmManifest) + " graph=" + msText(@time_ns() - tmg0) + " cachewrite=0.0 hit=exe (ms)")
+                println(astcStatsText())
+            return
+    tmGraph = @time_ns() - tmg0
+    var tsc0 = @time_ns()
+    scalarRun(p.ast)
+    var tsc1 = @time_ns()
+    p.ast.nnode = inlRun(p.ast, p.diag)
+    if bo.incMode != 0:
+        var ifi = 0
+        while ifi < len(p.diag.paths):
+            if inlTouchedFile(ifi):
+                astcChkNoteInline(ifi)
+            ifi = ifi + 1
+    astcChkEnable(bo.incMode)
+    var t3 = @time_ns()
+    if bo.statsTime != 0:
+        var accounted = p.mod.tmResolve + p.mod.tmRead + p.mod.tmLex + p.mod.tmHash + p.mod.tmStamp + p.mod.tmLink + tmGraph + (tsc1 - tsc0) + (t3 - tsc1)
+        println("parse-detail: resolve=" + msText(p.mod.tmResolve) + " read=" + msText(p.mod.tmRead) + " lexmod=" + msText(p.mod.tmLex) + " hash=" + msText(p.mod.tmHash) + " stamp=" + msText(p.mod.tmStamp) + " link=" + msText(p.mod.tmLink) + " scalar=" + msText(tsc1 - tsc0) + " inline=" + msText(t3 - tsc1) + " parsepure=" + msText(t3 - t2 - accounted) + " (ms)")
+    let k = newChk(p)
+    k.unlockCli = bo.unlockSafety
+    k.manualMode = bo.manualMode
+    check(k)
+    if k.diag.failed != 0:
+        die(k.diag)
+    if bo.statsTime != 0:
+        println("check-detail: reg=" + msText(chkTmReg()) + " fns=" + msText(chkTmFns()) + " top=" + msText(chkTmTop()) + " (ms)")
+        println(astcChkStatsText())
+    var t4 = @time_ns()
+    buildBackend(p, bo, t0, t1, t2, t3, t4)
+    if bo.incMode != 0:
+        var tcw0 = @time_ns()
+        // Unit records first, manifest last (see the exe-cache path):
+        // if the flush fails, no manifest claims this build.
+        astcFlushPending()
+        ensureOutDir(bo.incManifest)
+        write_file(bo.incManifest, incMan)
+        if len(incExeCache) > 0:
+            write_file(incExeCache, read_file(bo.exe))
+        tmCacheWrite = @time_ns() - tcw0
+    if bo.statsTime != 0 and bo.incMode != 0:
+        println("inc-detail: manifest=" + msText(tmManifest) + " graph=" + msText(tmGraph) + " cachewrite=" + msText(tmCacheWrite) + " hit=0 (ms)")
+        println(astcStatsText())
+
+dfn lexFile(path: Str) -> Lex:
+    let d = newDiag()
+    d.path = path
+    let lx = lex(readSource(path), d, 0)
+    if d.failed != 0:
+        die(d)
+    return lx
+
+dfn parseFile(path: Str) -> Parse:
+    let lx = lexFile(path)
+    let p = newParse(lx, lx.diag, path)
+    parse(p)
+    return p
+
+dfn parseCheckManual(s: Str) -> Int:
+    if s == "off":
+        return 0
+    if s == "warn":
+        return 1
+    if s == "error":
+        return 2
+    if s == "strict":
+        return 3
+    return 0 - 1
+
+dfn checkFileMode(path: Str, json: Int, manualMode: Int) -> Chk:
+    pkgEnsureForFile(path)
+    let d = newDiag()
+    d.path = path
+    d.json = json
+    let lx = lex(readSource(path), d, 0)
+    if d.failed != 0:
+        die(d)
+    let p = newParse(lx, d, path)
+    parse(p)
+    scalarRun(p.ast)
+    let k = newChk(p)
+    k.manualMode = manualMode
+    check(k)
+    if k.diag.failed != 0:
+        die(k.diag)
+    if json != 0:
+        println("{\"ok\":true,\"diags\":[]}")
+    else:
+        println("check ok: " + path)
+    return k
+
+dfn cmdLex(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex lex <file.velo>")
+        exit(1)
+    let lx = lexFile(av[1])
+    println("lex ok: " + av[1] + ", " + str(lx.ntok) + " tokens")
+
+dfn cmdParse(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex parse <file.velo>")
+        exit(1)
+    let p = parseFile(av[1])
+    if p.diag.failed != 0:
+        die(p.diag)
+    println("parse ok: " + av[1] + ", " + str(p.ast.nnode) + " AST nodes")
+
+dfn cmdCheck(av: [Str]) -> Unit:
+    var path = ""
+    var starti = 2
+    var isProj = 0
+    if len(av) < 2:
+        isProj = 1
+        starti = 1
+    else:
+        if not pkgHasVeloSuffix(av[1]) and pkgProbe(av[1]):
+            isProj = 1
+    if isProj != 0:
+        var pdir = "."
+        if len(av) > 1:
+            pdir = av[1]
+        var pst = pkgLoadOrDie(pdir, 0)
+        path = pkgEntryPath(pst)
+    else:
+        if len(av) < 2:
+            eprintln("usage: velocodex check <file.velo> [--json]")
+            exit(1)
+        path = av[1]
+    var json = 0
+    var manualMode = 1
+    var i = starti
+    while i < len(av):
+        if av[i] == "--json":
+            json = 1
+        else:
+            if len(av[i]) >= 15 and slice(av[i], 0, 15) == "--check-manual=":
+                var mv = parseCheckManual(slice(av[i], 15, len(av[i])))
+                if mv < 0:
+                    eprintln("velocodex: check: --check-manual expects off|warn|error|strict")
+                    exit(1)
+                manualMode = mv
+            else:
+                eprintln("velocodex: unexpected check argument " + av[i])
+                exit(1)
+        i = i + 1
+    checkFileMode(path, json, manualMode)
+
+// runQuote wraps one argv element for CreateProcessA. Embedded quotes are
+// escaped; ordinary paths and flags need nothing more.
+dfn runQuote(s: Str) -> Str:
+    var q = "\""
+    var start = 0
+    var i = 0
+    while i < len(s):
+        if s[i] == 34:
+            q = q + slice(s, start, i) + "\\\""
+            start = i + 1
+        i = i + 1
+    return q + slice(s, start, len(s)) + "\""
+
+// The run verb's default wait is NOT a wall-clock budget: -1 asks the
+// runtime for stall detection (kill only a child that keeps using the CPU
+// while producing no output for 10 s -- a spinning no-progress loop).
+// Elapsed time alone never kills: a program waiting on stdin, sleeping, or
+// printing runs as long as it needs, exactly like running the built binary
+// directly, with no flag to type. `--timeout-ms <n>` opts into a hard
+// wall-clock limit instead, and `--timeout-ms 0` disables everything
+// (wait forever, like python).
+
+// parseNonNegInt parses a plain decimal non-negative integer for CLI flags;
+// returns -1 for anything else (empty, sign, non-digit).
+dfn parseNonNegInt(s: Str) -> Int:
+    if len(s) == 0:
+        return 0 - 1
+    var v = 0
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c < 48 or c > 57:
+            return 0 - 1
+        v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+
+// runBudgetText words the budget the way the seed does (a whole number of
+// seconds as `10s`, anything else in milliseconds), so a hang diagnostic is
+// byte-identical between the two compilers instead of differing only in the
+// unit it happens to print.
+dfn runBudgetText(ms: Int) -> Str:
+    if ms % 1000 == 0:
+        return str(ms / 1000) + "s"
+    return str(ms) + " ms"
+
+// runCrashText names the NTSTATUS a crashing program reports, so the developer
+// reads 'access violation' instead of a bare negative exit code.
+dfn runCrashText(u: Int) -> Str:
+    if u == 3221225477:
+        return "crashed: 0xC0000005 (access violation)"
+    if u == 3221225781:
+        return "crashed: 0xC0000135 (DLL not found)"
+    if u == 3221225725:
+        return "crashed: 0xC00000FD (stack overflow)"
+    if u == 3221225620:
+        return "crashed: 0xC0000094 (integer divide by zero)"
+    if u == 3221225595:
+        return "crashed: 0xC000001D (illegal instruction)"
+    if u == 3221225786:
+        return "crashed: 0xC000013A (terminated by Ctrl-C)"
+    if u == 3221226505:
+        return "crashed: 0xC0000409 (stack buffer overrun)"
+    return "crashed: exit " + str(u - 4294967296)
+
+// cmdNew scaffolds a project: <name>/velo.toml, <name>/src/main.velo and
+// a fresh velo.lock. The name is restricted to a plain identifier so it is
+// safe to interpolate into the mkdir command line.
+dfn cmdNew(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex new <name>")
+        exit(1)
+    var name = av[1]
+    if not pkgNameOk(name):
+        eprintln("velocodex: new: invalid project name " + name)
+        exit(1)
+    if file_exists(name + "/velo.toml"):
+        eprintln("velocodex: new: " + name + " already exists")
+        exit(1)
+    var code = 0 - 1
+    if hostElfDefault() == 0:
+        code = run_wait_max("cmd.exe /c mkdir \"" + name + "\\src\"", 60000)
+    else:
+        if makeDir(name) == 0 and makeDir(name + "/src") == 0:
+            code = 0
+    if code != 0:
+        eprintln("velocodex: new: cannot create directory " + name)
+        exit(1)
+    write_file(name + "/velo.toml", "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n\n[dependencies]\n")
+    write_file(name + "/src/main.velo", "println(\"hello from " + name + "\")\n")
+    if not file_exists(name + "/.gitignore"):
+        write_file(name + "/.gitignore", ".velo/\n")
+    pkgLoadOrDie(name, 0)
+
+// cmdLock regenerates velo.lock for the project at or above the given
+// directory (the working directory by default).
+dfn cmdLock(av: [Str]) -> Unit:
+    var start = "."
+    if len(av) > 1:
+        start = av[1]
+    pkgLoadOrDie(start, 1)
+
+dfn cmdProjectForVerb() -> PkgState:
+    var st = pkgDiscoverLoad(".")
+    if not st.found:
+        pkgDie2("no velo.toml found (run `velocodex new <name>` first)")
+    if len(st.errMsg) > 0:
+        pkgDieManifest(st)
+    if len(st.name) == 0:
+        eprintln(st.mpath + ":1: error[VLE6002]: [package] name is required in velo.toml")
+        exit(1)
+    return st
+
+// cmdLocalRel computes a manifest-relative path from fromDir to toPath.
+dfn cmdLocalRel(fromDir: Str, toPath: Str) -> Str:
+    var a = modNorm(fromDir)
+    var b = modNorm(toPath)
+    if a == b:
+        return "."
+    var i = 0
+    var last = 0 - 1
+    while i < len(a) and i < len(b) and a[i] == b[i]:
+        if a[i] == 47:
+            last = i
+        i = i + 1
+    if i == len(a) and len(b) > i and b[i] == 47:
+        return slice(b, i + 1, len(b))
+    if last < 0:
+        return b
+    var baseRest = slice(a, last + 1, len(a))
+    var rel = ""
+    if len(baseRest) > 0:
+        var cnt = 0
+        var start = last + 1
+        var j = start
+        while j <= len(a):
+            if j == len(a) or a[j] == 47:
+                if j > start:
+                    cnt = cnt + 1
+                start = j + 1
+            j = j + 1
+        var t = 0
+        while t < cnt:
+            rel = rel + "../"
+            t = t + 1
+    rel = rel + slice(b, last + 1, len(b))
+    if len(rel) == 0:
+        return "."
+    return rel
+
+// cmdAdd adds a dependency to the project manifest, resolves its ref to a
+// commit SHA, fetches it (and its own dependencies) into .velo/cache, and
+// pins the SHAs in velo.lock:
+//   velocodex add <alias>[@<ref>] [name]
+//   velocodex add github:<owner>/<repo>[@<ref>] [name]
+//   velocodex add local:<path> [name]
+//   velocodex add <path> [name]
+dfn cmdAdd(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex add github:<owner>/<repo>[@<ref>] [name] | velocodex add local:<path> [name]")
+        exit(1)
+    var spec = av[1]
+    var localPath = ""
+    if len(spec) >= 6 and slice(spec, 0, 6) == "local:":
+        localPath = slice(spec, 6, len(spec))
+    else:
+        if len(spec) > 0 and (spec[0] == 46 or spec[0] == 47 or spec[0] == 92 or (len(spec) > 1 and spec[1] == 58)):
+            localPath = spec
+    if len(localPath) == 0 and len(spec) < 7:
+        if file_exists(modJoin(modJoin(cwd(), spec), "velo.toml")):
+            localPath = spec
+    if len(localPath) > 0:
+        var st0 = cmdProjectForVerb()
+        var target = modJoin(cwd(), localPath)
+        if not file_exists(modJoin(target, "velo.toml")):
+            pkgDie2("local package not found: " + localPath + " (missing velo.toml)")
+        var mst = pkgParseManifest(read_file(modJoin(target, "velo.toml")), modJoin(target, "velo.toml"))
+        if len(mst.errMsg) > 0:
+            pkgDieManifest(mst)
+        var lname = mst.name
+        if len(av) > 2:
+            lname = av[2]
+        if not pkgNameOk(lname):
+            pkgDie2("invalid package name \"" + lname + "\" (pass an explicit name: velocodex add local:" + localPath + " <name>)")
+        var rel = cmdLocalRel(modJoin(cwd(), st0.dir), target)
+        var k0 = 0
+        while k0 < len(st0.depNames):
+            if st0.depNames[k0] == lname:
+                if st0.depPaths[k0] == rel:
+                    println("already added: " + lname)
+                    return
+                pkgDie2("dependency " + lname + " already declared as \"" + pkgDepSpec(st0, k0) + "\" (remove it first with `velocodex remove " + lname + "`)")
+            k0 = k0 + 1
+        var text2l = pkgAddDepLine(st0.text, lname, rel)
+        write_file(st0.mpath, text2l)
+        var stl = pkgParseManifest(text2l, st0.mpath)
+        if len(stl.errMsg) > 0:
+            pkgDieManifest(stl)
+        pkgLockHandle(stl, 1)
+        println("added " + lname + " (local " + rel + ")")
+        return
+    var alias = ""
+    // A bare alias resolves through the official registry: `add ui`, with an
+    // optional ref: `add ui@v1.2.3`.
+    if len(spec) < 7 or slice(spec, 0, 7) != "github:":
+        var wantRef = ""
+        var at = -1
+        var q = 0
+        while q < len(spec):
+            if spec[q] == 64:
+                at = q
+            q = q + 1
+        if at > 0:
+            wantRef = slice(spec, at + 1, len(spec))
+            spec = slice(spec, 0, at)
+        alias = spec
+        var resolved = pkgRegistryResolve(spec)
+        if len(resolved) == 0:
+            pkgDie2("unknown package \"" + spec + "\" (not in the registry; use github:<owner>/<repo>[@<ref>])")
+        spec = resolved
+        if len(wantRef) > 0:
+            var base = spec
+            var bAt = -1
+            q = 0
+            while q < len(spec):
+                if spec[q] == 64:
+                    bAt = q
+                q = q + 1
+            if bAt > 0:
+                base = slice(spec, 0, bAt)
+            spec = base + "@" + wantRef
+    var parts = ghParseSpec(spec)
+    if len(parts) == 0:
+        pkgDie2("invalid dependency spec \"" + spec + "\" (expected github:<owner>/<repo>[@<ref>]; local path deps are declared directly in velo.toml)")
+    var name = parts[1]
+    // the alias is the dependency name, so the import matches the package
+    if len(alias) > 0:
+        name = alias
+    if len(av) > 2:
+        name = av[2]
+    if not pkgNameOk(name):
+        pkgDie2("invalid dependency name \"" + name + "\" (pass an explicit name: velocodex add " + spec + " <name>)")
+    var st0 = cmdProjectForVerb()
+    var k = 0
+    while k < len(st0.depNames):
+        if st0.depNames[k] == name:
+            if pkgDepSpec(st0, k) == spec:
+                println("already added: " + name)
+                return
+            pkgDie2("dependency " + name + " already declared as \"" + pkgDepSpec(st0, k) + "\" (remove it first with `velocodex remove " + name + "`)")
+        k = k + 1
+    var text2 = pkgAddDepLine(st0.text, name, spec)
+    write_file(st0.mpath, text2)
+    var st = pkgParseManifest(text2, st0.mpath)
+    if len(st.errMsg) > 0:
+        pkgDieManifest(st)
+    pkgEnsureEnv(st)
+    var sha = ""
+    k = 0
+    while k < len(st.depNames):
+        if st.depNames[k] == name:
+            sha = pkgDepSha(st, k)
+        k = k + 1
+    pkgLockHandle(st, 1)
+    if len(sha) == 40:
+        println("added " + name + " (" + spec + "@" + sha + ")")
+    else:
+        println("added " + name + " (" + spec + ")")
+    return
+
+// cmdRemove drops a dependency from velo.toml and rewrites velo.lock
+// (the cached copy under .velo/cache is left in place).
+dfn cmdRemove(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex remove <name>")
+        exit(1)
+    var name = av[1]
+    var st0 = cmdProjectForVerb()
+    var res = pkgRemoveDepLine(st0.text, name)
+    if res[1] != "1":
+        pkgDie2("no dependency named " + name + " in velo.toml")
+    write_file(st0.mpath, res[0])
+    var st = pkgParseManifest(res[0], st0.mpath)
+    if len(st.errMsg) > 0:
+        pkgDieManifest(st)
+    pkgFillShas(st)
+    write_file(modJoin(st.dir, "velo.lock"), pkgLockText(st))
+    println("removed " + name)
+    return
+
+// cmdInstall resolves and fetches every github: dependency and
+// normalizes velo.lock.
+dfn cmdInstall(av: [Str]) -> Unit:
+    var st = cmdProjectForVerb()
+    var li = 0
+    while li < len(st.depNames):
+        if not pkgIsGithubSpec(pkgDepSpec(st, li)):
+            var ldir = modJoin(st.dir, st.depPaths[li])
+            if not file_exists(modJoin(ldir, "velo.toml")):
+                pkgDie2("local dependency " + st.depNames[li] + " not found at " + st.depPaths[li] + " (missing velo.toml)")
+        li = li + 1
+    pkgEnsureEnv(st)
+    pkgLockHandle(st, 1)
+    println("installed " + str(len(st.depNames)) + " dependencies")
+    return
+
+// cmdFmt formats one source file: to stdout by default, in place with
+// -w, or as a check (exit 1 and a `not formatted` line) with --check.
+dfn cmdFmt(av: [Str]) -> Unit:
+    var writeBack = 0
+    var checkOnly = 0
+    var path = ""
+    var i = 1
+    while i < len(av):
+        if av[i] == "-w":
+            writeBack = 1
+        else:
+            if av[i] == "--check":
+                checkOnly = 1
+            else:
+                if path != "":
+                    eprintln("usage: velocodex fmt [-w | --check] <file.velo>")
+                    exit(1)
+                path = av[i]
+        i = i + 1
+    if path == "":
+        eprintln("usage: velocodex fmt [-w | --check] <file.velo>")
+        exit(1)
+    if not file_exists(path):
+        eprintln("velocodex: fmt: cannot read " + path)
+        exit(1)
+    var src = read_file(path)
+    var out = fmtRender(src)
+    if checkOnly != 0:
+        if out != src:
+            eprintln(path + ": not formatted")
+            exit(1)
+        return
+    if writeBack != 0:
+        write_file(path, out)
+        return
+    print(out)
+
+// cmdDoc renders Markdown documentation for one source file: to stdout
+// by default, or to the -o file. Generation needs lex+parse only.
+// docProjectMd renders the combined document for the project rooted at
+// pdir (entry plus its transitive imports). The lockfile is not
+// consulted: documentation must not fail on a stale lock.
+dfn docProjectMd(pdir: Str) -> Str:
+    var pst = pkgDiscoverLoad(pdir)
+    if not pst.found:
+        eprintln("velocodex: doc: no velo.toml found (looked upward from " + pdir + ")")
+        exit(1)
+    if len(pst.errMsg) > 0:
+        pkgDieManifest(pst)
+    if len(pst.name) == 0:
+        eprintln(pst.mpath + ":1: error[VLE6002]: [package] name is required in velo.toml")
+        exit(1)
+    var entry = pkgEntryPath(pst)
+    var files = docProjectFiles(entry)
+    if len(files) == 0:
+        eprintln("velocodex: doc: cannot read " + entry)
+        exit(1)
+    var titles: [Str] = make_array(0, "")
+    var i = 0
+    while i < len(files):
+        push(titles, docTitle(pst.dir, files[i]))
+        i = i + 1
+    return docCombined(pst.name, files, titles)
+
+dfn docDirMd(dir: Str) -> Str:
+    var i = 0
+    while i < len(dir):
+        if dir[i] == 34:
+            eprintln("velocodex: doc: path may not contain a quote: " + dir)
+            exit(1)
+        i = i + 1
+    var files = docListDir(dir)
+    if len(files) == 0:
+        eprintln("velocodex: doc: no .velo files under " + dir)
+        exit(1)
+    var titles: [Str] = make_array(0, "")
+    var k = 0
+    while k < len(files):
+        push(titles, docTitle(dir, files[k]))
+        k = k + 1
+    var title = docStem(docStripTrail(dir))
+    if dir == "." or dir == "./" or dir == ".\\":
+        title = "Documentation"
+    return docCombined(title, files, titles)
+
+dfn cmdDoc(av: [Str]) -> Unit:
+    var path = ""
+    var out = ""
+    var i = 1
+    while i < len(av):
+        if av[i] == "-o":
+            if i + 1 >= len(av):
+                eprintln("usage: velocodex doc [<file.velo>|<dir>] [-o <out.md>]")
+                exit(1)
+            out = av[i + 1]
+            i = i + 2
+        else:
+            if path != "":
+                eprintln("usage: velocodex doc [<file.velo>|<dir>] [-o <out.md>]")
+                exit(1)
+            path = av[i]
+            i = i + 1
+    var md = ""
+    if path == "":
+        md = docProjectMd(".")
+    else if pkgHasVeloSuffix(path):
+        if not file_exists(path):
+            eprintln("velocodex: doc: cannot read " + path)
+            exit(1)
+        md = docRenderFile(path)
+    else if pkgProbe(path):
+        md = docProjectMd(path)
+    else:
+        md = docDirMd(path)
+    if out != "":
+        write_file(out, md)
+        return
+    print(md)
+
+// incremental cache manifests and cache-hit helpers.
+// Format: INC2 / tag / one `hash<TAB>path` line per module. A hit only
+// hashes the recorded module files -- no lex/parse/codegen.
+dfn incSplitLines(s: Str) -> [Str]:
+    // Slice whole lines; building each line char by char made the
+    // manifest-hit check quadratic in manifest size.
+    var out = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i < len(s):
+        if s[i] == 10:
+            var end = i
+            if end > start and s[end - 1] == 13:
+                end = end - 1
+            push(out, slice(s, start, end))
+            start = i + 1
+        i = i + 1
+    push(out, slice(s, start, len(s)))
+    return out
+
+dfn incManifestHit(mpath: Str, tag: Str) -> Bool:
+    if not file_exists(mpath):
+        return false
+    let lines = incSplitLines(read_file(mpath))
+    if len(lines) < 3:
+        return false
+    if lines[0] != "INC2":
+        return false
+    if lines[1] != tag:
+        return false
+    var count = 0
+    var i = 2
+    while i < len(lines):
+        let line = lines[i]
+        if len(line) > 0:
+            var tab = -1
+            var j = 0
+            while j < len(line):
+                if line[j] == 9:
+                    tab = j
+                    break
+                j = j + 1
+            if tab < 0:
+                return false
+            let stored = slice(line, 0, tab)
+            let mpathOne = slice(line, tab + 1, len(line))
+            if not file_exists(mpathOne):
+                return false
+            if graphHex8(graphFnv1a(read_file(mpathOne))) != stored:
+                return false
+            count = count + 1
+        i = i + 1
+    return count > 0
+
+dfn incManifestNew(path: Str, tag: Str) -> Str:
+    pkgEnsureForFile(path)
+    let lx = lexFile(path)
+    lx.diag.path = path
+    let p = newParse(lx, lx.diag, path)
+    parse(p)
+    if p.diag.failed != 0:
+        die(p.diag)
+    let g = graphFromParse(p, 0)
+    var m = "INC2\n" + tag + "\n"
+    var i = 0
+    while i < len(g.paths):
+        m = m + g.hashes[i] + "\t" + g.paths[i] + "\n"
+        i = i + 1
+    return m
+
+// cmdRun builds one source file (or project), runs the image with the
+// remaining arguments, and preserves the child exit code.
+dfn cmdRun(avIn: [Str]) -> Unit:
+    var exp = 1
+    var av = make_array(0, "")
+    var ai0 = 0
+    while ai0 < len(avIn):
+        // --experimental is kept as an accepted compatibility alias.
+        if avIn[ai0] != "--experimental":
+            push(av, avIn[ai0])
+        ai0 = ai0 + 1
+    if len(env("VELOCODEX_NO_CACHE")) > 0:
+        exp = 0
+    var path = ""
+    var argStart = 2
+    var isProj = 0
+    if len(av) < 2:
+        isProj = 1
+        argStart = 1
+    else:
+        if not pkgHasVeloSuffix(av[1]) and pkgProbe(av[1]):
+            isProj = 1
+    if isProj != 0:
+        var pdir = "."
+        if len(av) > 1:
+            pdir = av[1]
+        var pst = pkgLoadOrDie(pdir, 0)
+        path = pkgEntryPath(pst)
+    else:
+        path = av[1]
+        if not file_exists(path):
+            eprintln("velocodex: run: cannot read " + path)
+            exit(66)
+    var exe = path + ".run.exe"
+    var unlockSafety = 0
+    if len(av) > argStart:
+        if av[argStart] == "--unlock-safety" or av[argStart] == "-unlock-safety" or av[argStart] == "--unlock-memory" or av[argStart] == "-unlock-memory":
+            unlockSafety = 1
+            argStart = argStart + 1
+    var budgetMs = 0 - 1
+    if len(av) > argStart:
+        var flag = av[argStart]
+        var flagVal = ""
+        var isTimeoutFlag = 0
+        if flag == "--timeout-ms" or flag == "-timeout-ms":
+            isTimeoutFlag = 1
+            if len(av) > argStart + 1:
+                flagVal = av[argStart + 1]
+                argStart = argStart + 1
+        else:
+            if len(flag) > 13 and slice(flag, 0, 13) == "--timeout-ms=":
+                isTimeoutFlag = 1
+                flagVal = slice(flag, 13, len(flag))
+            if len(flag) > 12 and slice(flag, 0, 12) == "-timeout-ms=":
+                isTimeoutFlag = 1
+                flagVal = slice(flag, 12, len(flag))
+        if isTimeoutFlag == 1:
+            var parsed = parseNonNegInt(flagVal)
+            if parsed < 0:
+                eprintln("velocodex: run: --timeout-ms expects a non-negative integer (0 = no limit), got: " + flagVal)
+                exit(1)
+            budgetMs = parsed
+            argStart = argStart + 1
+    var runExpTag = ""
+    if exp != 0:
+        runExpTag = "inc8|run|" + str(unlockSafety)
+        var cbase = incCacheBase(path)
+        var leaf = "run-" + graphHex8(graphFnv1a(path + "|" + runExpTag))
+        if hostElfDefault() == 0:
+            leaf = leaf + ".exe"
+        exe = cbase + "/" + leaf
+    else:
+        remove_file(exe)
+    var bo = buildOutNew(exe)
+    bo.unlockSafety = unlockSafety
+    if exp != 0:
+        bo.incMode = 1
+        bo.incTag = runExpTag
+        bo.incManifest = exe + ".veloinc"
+        bo.unitCacheDir = incCacheBase(path) + "/units"
+    buildFileOut(path, bo)
+    if exp != 0 and bo.incMode == 0:
+        exp = 0
+    var line = runQuote(exe)
+    if len(exe) > 0 and exe[0] != 47 and not (len(exe) > 1 and exe[1] == 58):
+        line = runQuote("./" + exe)
+    var i = argStart
+    while i < len(av):
+        line = line + " " + runQuote(av[i])
+        i = i + 1
+    // Default (-1): stall detection in the runtime -- the child is killed
+    // only when it burns CPU in silence for 10 s (PE; other backends wait
+    // forever). An explicit budget is a hard wall-clock limit, 0 disables
+    // all detection. Either way `velocodex run` behaves like the built
+    // binary unless the program is demonstrably not progressing.
+    let code = run_wait_max(line, budgetMs)
+    if exp == 0:
+        remove_file(exe)
+    if code == 0 - 2:
+        if budgetMs < 0:
+            eprintln("velocodex: run: " + path + " produced no output while using the CPU for 10s and was killed (likely an infinite loop; --timeout-ms 0 disables hang detection)")
+        else:
+            eprintln("velocodex: run: " + path + " did not finish within " + runBudgetText(budgetMs) + " and was killed")
+        exit(1)
+    if code < 0:
+        eprintln("velocodex: run: cannot start " + exe)
+        exit(67)
+    if code > 255:
+        eprintln("velocodex: run: " + path + " " + runCrashText(code - 4294967296))
+        exit(1)
+    exit(code)
+
+// cmdModules prints the parsed module graph with content hashes (M-mod-0).
+dfn cmdModules(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex modules <file.velo>")
+        exit(1)
+    var path = av[1]
+    if not file_exists(path):
+        eprintln("velocodex: modules: cannot read " + path)
+        exit(66)
+    pkgEnsureForFile(path)
+    let lx = lexFile(path)
+    lx.diag.path = path
+    let p = newParse(lx, lx.diag, path)
+    parse(p)
+    if p.diag.failed != 0:
+        die(p.diag)
+    let g = graphFromParse(p, 1)
+    println("modules: " + str(len(g.paths)))
+    var i = 0
+    while i < len(g.paths):
+        println("  " + g.hashes[i] + "  " + g.paths[i])
+        i = i + 1
+    var e = 0
+    while e < len(g.edgeFrom):
+        let fi = g.edgeFrom[e]
+        let ti = g.edgeTo[e]
+        if fi >= 0 and fi < len(g.paths) and ti >= 0:
+            println("  edge " + g.paths[fi] + " -> " + g.paths[ti])
+        e = e + 1
+    println("exports: " + str(len(g.symName)))
+    var si = 0
+    while si < len(g.symName):
+        let mi = g.symMod[si]
+        if mi >= 0 and mi < len(g.paths):
+            var vis = "private"
+            if g.symPub[si] != 0:
+                vis = "export"
+            println("  " + vis + " " + g.symKind[si] + " " + g.symName[si] + "  @" + g.paths[mi])
+        si = si + 1
+
+// cmdUnitMap prints the function/module ownership and relocation census.
+dfn cmdUnitMap(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex unitmap <file.velo>")
+        exit(1)
+    var path = av[1]
+    if not file_exists(path):
+        eprintln("velocodex: unitmap: cannot read " + path)
+        exit(66)
+    var bo = buildOutNew("")
+    bo.unitMap = 1
+    buildFileOut(path, bo)
+
+// cmdUnitObjs emits one VELOUNIT2 code object per module.
+dfn cmdUnitObjs(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex unitobjs <file.velo> [-o <dir>]")
+        exit(1)
+    var path = av[1]
+    if not file_exists(path):
+        eprintln("velocodex: unitobjs: cannot read " + path)
+        exit(66)
+    var dir = "build/unitobjs"
+    var i = 2
+    while i < len(av):
+        if av[i] == "-o" and i + 1 < len(av):
+            dir = av[i + 1]
+            i = i + 2
+        else:
+            i = i + 1
+    ensureOutDir(dir + "/u.velounit")
+    var bo = buildOutNew("")
+    bo.unitObjsDir = dir
+    buildFileOut(path, bo)
+
+
+// ---- incremental cache location ----
+// A project (velo.toml discovered upward from the source file, or an
+// existing .velo/ directory from dependency installs) keeps its
+// incremental cache inside the project: <root>/.velo/incremental/
+// (units/ + manifests + exe cache), next to .velo/cache (dependencies)
+// and .velo/registry, which are never touched here. Per-project caches
+// stay organized, survive temp cleaning, and are removed with the
+// project (.gitignore already covers .velo/). A monolith with no
+// manifest falls back to the shared temp cache as before. Old temp
+// entries are simply not consulted for projects, so no stale hit can
+// cross the move; the first project build refills .velo/incremental.
+dfn tempCacheBase() -> Str:
+    var c = env("TEMP")
+    if len(c) == 0:
+        c = env("TMP")
+    if @platform() == "wasm":
+        // A WASI host only preopens the working directory, so an
+        // absolute host TEMP/TMP ("/tmp", "C:\...") or the "/tmp"
+        // fallback names a path outside the sandbox: directory
+        // creation and every cache write there fail, the manifest
+        // write panicked after an otherwise successful build, and
+        // the unit records were never flushed. Only a relative
+        // TEMP/TMP is reachable; otherwise the cache lives under
+        // the preopen, next to the sources being built.
+        if len(c) == 0 or c[0] == 47 or c[0] == 92 or (len(c) > 1 and c[1] == 58):
+            return ".velocodex-cache"
+        return c + "/velocodex-cache"
+    if len(c) == 0:
+        c = "/tmp"
+    return c + "/velocodex-cache"
+
+// incProjectRoot returns the project root owning src, or "" for a
+// monolith. A source inside .velo/cache/<sha>/ resolves to the
+// enclosing project, never a cache inside the dependency cache.
+dfn incProjectRoot(src: Str) -> Str:
+    var mp = pkgFindFrom(modDir(src))
+    if len(mp) > 0:
+        var root = modDir(mp)
+        if len(root) == 0:
+            root = "."
+        return pkgProjectRoot(root)
+    var d = modDir(src)
+    var lvl = 0
+    while lvl < 8:
+        if file_exists(modJoin(d, ".velo")):
+            if len(d) == 0:
+                return "."
+            return pkgProjectRoot(d)
+        var up = modJoin(d, "..")
+        if up == d:
+            break
+        d = up
+        lvl = lvl + 1
+    return ""
+
+dfn incCacheBase(src: Str) -> Str:
+    var root = incProjectRoot(src)
+    if len(root) > 0:
+        return modJoin(modJoin(root, ".velo"), "incremental")
+    return tempCacheBase()
+
+// cachePrune bounds one incremental cache base (file count; no stat
+// builtin). Runs only on incremental cache misses so small builds pay
+// nothing. Only the incremental base is removed: a project's
+// .velo/cache dependencies and .velo/registry are never pruned here.
+dfn cachePrune(base: Str) -> Unit:
+    var dir = base
+    var cnt = 0
+    if hostElfDefault() == 0:
+        cnt = len(list_dir(dir + "\\*"))
+        cnt = cnt + len(list_dir(dir + "\\units\\*"))
+    else:
+        cnt = len(list_dir(dir + "/*"))
+        cnt = cnt + len(list_dir(dir + "/units/*"))
+    // Self-host alone caches ~145 module units plus exe variants, and
+    // each module now also has an AST slice record (plus one per
+    // environment variant after signature edits); the old 256-file
+    // bound wiped the whole cache after a few edits.
+    if cnt > 8192:
+        if hostElfDefault() == 0:
+            run_wait_max("cmd.exe /c rmdir /s /q \"" + dir + "\" 2> nul", 60000)
+        else:
+            run_wait_max("rm -rf \"" + dir + "\"", 60000)
+
+// cmdClean removes the managed incremental caches: the shared temp
+// cache and, when run inside a project, <root>/.velo/incremental.
+// Dependency caches (.velo/cache, .velo/registry) are left in place.
+dfn cmdClean(av: [Str]) -> Unit:
+    var dirs = make_array(0, "")
+    push(dirs, tempCacheBase())
+    var root = incProjectRoot("main.velo")
+    if len(root) > 0:
+        push(dirs, modJoin(modJoin(root, ".velo"), "incremental"))
+    var i = 0
+    while i < len(dirs):
+        if hostElfDefault() == 0:
+            run_wait_max("cmd.exe /c rmdir /s /q \"" + dirs[i] + "\" 2> nul", 60000)
+        else:
+            run_wait_max("rm -rf \"" + dirs[i] + "\"", 60000)
+        println("cache cleared: " + dirs[i])
+        i = i + 1
+
+// cmdLink reads VELOUNIT2 object files, links their code and writes raw bytes.
+dfn cmdLink(av: [Str]) -> Unit:
+    var out = "build/linked.bin"
+    var files = make_array(0, "")
+    var i = 1
+    while i < len(av):
+        if av[i] == "-o" and i + 1 < len(av):
+            out = av[i + 1]
+            i = i + 2
+        else:
+            push(files, av[i])
+            i = i + 1
+    if len(files) == 0:
+        eprintln("usage: velocodex link <unit...> [-o <out.bin>]")
+        exit(1)
+    var units = make_array(1, linkReadUnit(read_file(files[0])))
+    var fi = 1
+    while fi < len(files):
+        push(units, linkReadUnit(read_file(files[fi])))
+        fi = fi + 1
+    let code = linkCode(units)
+    ensureOutDir(out)
+    write_bytes(out, code)
+    println("linked: " + str(len(units)) + " unit(s), " + str(len(code)) + " bytes -> " + out)
+
+// cmdUnits writes one .velounit descriptor per module (M-mod-3 scaffold):
+// hash, source path, exports and outgoing module imports. Codegen will later
+// fill the code/rodata/relocation sections of the same unit format.
+dfn cmdUnits(av: [Str]) -> Unit:
+    if len(av) < 2:
+        eprintln("usage: velocodex units <file.velo> [-o <dir>]")
+        exit(1)
+    var path = av[1]
+    if not file_exists(path):
+        eprintln("velocodex: units: cannot read " + path)
+        exit(66)
+    var outDir = "build/units"
+    var ui = 2
+    while ui < len(av):
+        if av[ui] == "-o" and ui + 1 < len(av):
+            outDir = av[ui + 1]
+            ui = ui + 2
+        else:
+            ui = ui + 1
+    pkgEnsureForFile(path)
+    let lx = lexFile(path)
+    lx.diag.path = path
+    let p = newParse(lx, lx.diag, path)
+    p.mod.hashOn = 1
+    parse(p)
+    if p.diag.failed != 0:
+        die(p.diag)
+    let g = graphFromParse(p, 1)
+    ensureOutDir(outDir + "/u.velounit")
+    var i = 0
+    while i < len(g.paths):
+        var t = "VELOUNIT1\nhash " + g.hashes[i] + "\npath " + g.paths[i] + "\n"
+        var si = 0
+        while si < len(g.symName):
+            if g.symMod[si] == i:
+                var vis = "private"
+                if g.symPub[si] != 0:
+                    vis = "export"
+                t = t + vis + " " + g.symKind[si] + " " + g.symName[si] + "\n"
+            si = si + 1
+        var e = 0
+        while e < len(g.edgeFrom):
+            if g.edgeFrom[e] == i:
+                let ti = g.edgeTo[e]
+                if ti >= 0 and ti < len(g.hashes):
+                    t = t + "import " + g.hashes[ti] + "\n"
+            e = e + 1
+        write_file(outDir + "/" + g.hashes[i] + "-" + str(i) + ".velounit", t)
+        i = i + 1
+    println("units: " + str(len(g.paths)) + " written to " + outDir)
+
+// cmdRunMem is the in-memory AOT path: compile the file to a PE image
+// buffer, map it into this process and jump to the entry point without
+// writing a .exe or spawning a child.
+dfn cmdRunMem(av: [Str]) -> Unit:
+    if hostElfDefault() != 0:
+        eprintln("velocodex: mem: in-memory loader is currently Windows x64 PE only")
+        exit(1)
+    if len(av) < 2:
+        eprintln("usage: velocodex mem <file.velo>")
+        exit(1)
+    var path = av[1]
+    if not file_exists(path):
+        eprintln("velocodex: mem: cannot read " + path)
+        exit(66)
+    var bo = buildOutNew("")
+    bo.runMem = 1
+    buildFileOut(path, bo)
+
+// printUsage is the one help text: shown on --help (stdout, exit 0) and on
+// any argument that matches no verb (stderr, exit 1). An unmatched arg must
+// land here, never in a read_file panic on a path that was never a file.
+dfn printUsage(toErr: Int) -> Unit:
+    var lines = make_array(0, "")
+    push(lines, "usage: velocodex <file.velo>")
+    push(lines, "       velocodex <lex|parse|check|build|run> <file.velo> [<out.exe> | -o <out.exe>] [--emit-map <out.velomap>] [--emit-src <out.velosrc>] [--emit-bytes <out.velobytes>] [--emit-asm <out.asm>]")
+    push(lines, "       velocodex run <file.velo> [--timeout-ms <ms>|--timeout-ms=<ms>] [args...]   (default: hang detection kills only a silent CPU loop after 10s; --timeout-ms <ms> = hard limit, 0 = no limit)")
+    push(lines, "       velocodex mem <file.velo>   (in-memory AOT: map the PE image and jump to entry, no file written)")
+    push(lines, "       velocodex modules <file.velo>   (print the module graph and content hashes)")
+    push(lines, "       velocodex units <file.velo> [-o <dir>]   (write per-module .velounit descriptors)")
+    push(lines, "       velocodex link <unit...> [-o <out.bin>]   (link VELOUNIT2 code objects)")
+    push(lines, "       velocodex clean   (remove the managed incremental cache)")
+    push(lines, "       velocodex unitmap <file.velo>   (function/module code map + relocation census)")
+    push(lines, "       velocodex unitobjs <file.velo> [-o <dir>]   (emit per-module VELOUNIT2 code objects)")
+    push(lines, "       incremental cache is enabled automatically for module graphs >= 2000 lines (project: .velo/incremental/, monolith: temp); VELOCODEX_NO_CACHE=1 disables it")
+    push(lines, "       velocodex new <name>")
+    push(lines, "       velocodex lock [dir]")
+    push(lines, "       velocodex add github:<owner>/<repo>[@<ref>] [name]   (fetch a GitHub dependency into .velo/cache)")
+    push(lines, "       velocodex add local:<path> [name]   |   velocodex add <path> [name]   (declare a local path dependency)")
+    push(lines, "       velocodex remove <name>   |   velocodex install")
+    push(lines, "       velocodex build|check|run [<dir>]   (project mode when no .velo file is given)")
+    push(lines, "       velocodex check <file.velo> [--json]")
+    push(lines, "       velocodex fmt [-w | --check] <file.velo>")
+    push(lines, "       velocodex doc [<file.velo>|<dir>|<project>] [-o <out.md>]")
+    push(lines, "       velocodex lsp")
+    push(lines, "       velocodex bridge <init|build|sync|check|clean> ...")
+    push(lines, "       velocodex dis <image.exe|file.hex|file.velobytes> [--at <addr>] [--count <n>] [--map <out.velomap> --symbol <name>] [--src <out.velosrc>]")
+    push(lines, "       velocodex --emit-stub <out.exe>")
+    push(lines, "       velocodex --help | --version")
+    var i = 0
+    while i < len(lines):
+        if toErr != 0:
+            eprintln(lines[i])
+        else:
+            println(lines[i])
+        i = i + 1
+
+let av = args()
+if len(av) < 1:
+    printUsage(1)
+    exit(1)
+if av[0] == "--help" or av[0] == "-h" or av[0] == "help":
+    printUsage(0)
+    exit(0)
+if av[0] == "--version" or av[0] == "-version" or av[0] == "version":
+    println("velocodex 0.3.0 (Alpha)")
+    exit(0)
+if av[0] == "--emit-stub":
+    if len(av) < 2:
+        eprintln("usage: velocodex --emit-stub <out.exe>")
+        exit(1)
+    ensureOutDir(av[1])
+    emitExitStub(av[1])
+    exit(0)
+// Same verb set the seed exposes. `build` writes an image; `lex`, `parse`, and
+// `check` run the pipeline as far as the named stage and stop there.
+if av[0] == "lex":
+    cmdLex(av)
+    exit(0)
+if av[0] == "parse":
+    cmdParse(av)
+    exit(0)
+if av[0] == "check":
+    cmdCheck(av)
+    exit(0)
+if av[0] == "dis":
+    cmdDis(av)
+    exit(0)
+if av[0] == "run":
+    cmdRun(av)
+    exit(0)
+if av[0] == "mem" or av[0] == "run-mem":
+    cmdRunMem(av)
+    exit(0)
+if av[0] == "modules":
+    cmdModules(av)
+    exit(0)
+if av[0] == "units":
+    cmdUnits(av)
+    exit(0)
+if av[0] == "link":
+    cmdLink(av)
+    exit(0)
+if av[0] == "clean":
+    cmdClean(av)
+    exit(0)
+if av[0] == "unitmap":
+    cmdUnitMap(av)
+    exit(0)
+if av[0] == "unitobjs":
+    cmdUnitObjs(av)
+    exit(0)
+if av[0] == "bridge":
+    cmdBridge(av)
+    exit(0)
+if av[0] == "new":
+    cmdNew(av)
+    exit(0)
+if av[0] == "lock":
+    cmdLock(av)
+    exit(0)
+if av[0] == "add":
+    cmdAdd(av)
+    exit(0)
+if av[0] == "remove":
+    cmdRemove(av)
+    exit(0)
+if av[0] == "install":
+    cmdInstall(av)
+    exit(0)
+if av[0] == "fmt":
+    cmdFmt(av)
+    exit(0)
+if av[0] == "lsp":
+    cmdLsp(av)
+    exit(0)
+if av[0] == "doc":
+    cmdDoc(av)
+    exit(0)
+if av[0] == "build":
+    // --experimental is kept as an accepted compatibility alias (cache is default).
+    var experimental = 0
+    var qi = 0
+    while qi < len(av):
+        if av[qi] == "--experimental":
+            experimental = 1
+            var qj = qi
+            while qj + 1 < len(av):
+                av[qj] = av[qj + 1]
+                qj = qj + 1
+            pop(av)
+        else:
+            qi = qi + 1
+    var srcFile = ""
+    var projOut = ""
+    var argStart = 2
+    var isProj = 0
+    if len(av) < 2:
+        isProj = 1
+        argStart = 1
+    else:
+        if not pkgHasVeloSuffix(av[1]) and pkgProbe(av[1]):
+            isProj = 1
+    if isProj != 0:
+        var pdir = "."
+        if len(av) > 1:
+            pdir = av[1]
+        var pst = pkgLoadOrDie(pdir, 0)
+        srcFile = pkgEntryPath(pst)
+        projOut = pkgDefaultOut(pst)
+    else:
+        if len(av) < 3:
+            eprintln("usage: velocodex build <file.velo> <out.exe> [--check] [--json] [--emit-map <out.velomap>] [--emit-src <out.velosrc>] [--emit-bytes <out.velobytes>] [--emit-asm <out.asm>]")
+            exit(1)
+        srcFile = av[1]
+    // --check turns build into the same pipeline stop as the check verb; the
+    // seed accepts it next to the output flags and ignores them.
+    var checkOnly = 0
+    var jsonCheck = 0
+    var checkManual = 0 - 1
+    var ci = argStart
+    while ci < len(av):
+        if av[ci] == "--check":
+            checkOnly = 1
+        if av[ci] == "--json":
+            jsonCheck = 1
+        if len(av[ci]) >= 15 and slice(av[ci], 0, 15) == "--check-manual=":
+            checkManual = parseCheckManual(slice(av[ci], 15, len(av[ci])))
+            if checkManual < 0:
+                eprintln("velocodex: build: --check-manual expects off|warn|error|strict")
+                exit(1)
+        ci = ci + 1
+    if checkOnly != 0:
+        if checkManual < 0:
+            checkManual = 1
+        checkFileMode(srcFile, jsonCheck, checkManual)
+        exit(0)
+    var out = ""
+    var mapOut = ""
+    var srcOut = ""
+    var bytesOut = ""
+    var asmOut = ""
+    var memRegion = 0
+    var checkMem = 0
+    var trace = 0
+    var unlockSafety = 0
+    var tgt = 0 - 1
+    var tgtSet = 0
+    var target = ""
+    var interp = ""
+    var explain = 0
+    var explainJson = 0
+    var stats = 0
+    var quiet = 0
+    var manualMode = 0
+    var i = argStart
+    while i < len(av):
+        if av[i] == "--quiet" or av[i] == "-q":
+            quiet = 1
+            i = i + 1
+            continue
+        if av[i] == "-o":
+            if i + 1 >= len(av):
+                eprintln("usage: velocodex build <file.velo> -o <out.exe>")
+                exit(1)
+            out = av[i + 1]
+            i = i + 2
+        else:
+            if av[i] == "--emit-map":
+                if i + 1 >= len(av):
+                    eprintln("usage: velocodex build <file.velo> <out.exe> --emit-map <out.velomap>")
+                    exit(1)
+                mapOut = av[i + 1]
+                i = i + 2
+            else:
+                if av[i] == "--emit-src":
+                    if i + 1 >= len(av):
+                        eprintln("usage: velocodex build <file.velo> <out.exe> --emit-src <out.velosrc>")
+                        exit(1)
+                    srcOut = av[i + 1]
+                    i = i + 2
+                else:
+                    if av[i] == "--emit-bytes":
+                        if i + 1 >= len(av):
+                            eprintln("usage: velocodex build <file.velo> <out.exe> --emit-bytes <out.velobytes>")
+                            exit(1)
+                        bytesOut = av[i + 1]
+                        i = i + 2
+                    else:
+                        if av[i] == "--emit-asm":
+                            if i + 1 >= len(av):
+                                eprintln("usage: velocodex build <file.velo> <out.exe> --emit-asm <out.asm>")
+                                exit(1)
+                            asmOut = av[i + 1]
+                            i = i + 2
+                        else:
+                            if av[i] == "--unlock-safety" or av[i] == "-unlock-safety" or av[i] == "--unlock-memory" or av[i] == "-unlock-memory":
+                                unlockSafety = 1
+                                i = i + 1
+                            else:
+                                if len(av[i]) >= 15 and slice(av[i], 0, 15) == "--check-manual=":
+                                    manualMode = parseCheckManual(slice(av[i], 15, len(av[i])))
+                                    if manualMode < 0:
+                                        eprintln("velocodex: build: --check-manual expects off|warn|error|strict")
+                                        exit(1)
+                                    i = i + 1
+                                else:
+                                    if av[i] == "--mem=auto" or av[i] == "--mem=region" or av[i] == "--check-mem" or av[i] == "--trace":
+                                        if av[i] == "--mem=region":
+                                            memRegion = 1
+                                        if av[i] == "--check-mem":
+                                            checkMem = 1
+                                        if av[i] == "--trace":
+                                            trace = 1
+                                        i = i + 1
+                                    else:
+                                        if av[i] == "--explain-memory" or av[i] == "--explain-memory=text" or av[i] == "--memory-diagnostic" or av[i] == "--memory-diagnostic=text":
+                                            explain = 1
+                                            i = i + 1
+                                        else:
+                                            if av[i] == "--explain-memory=json" or av[i] == "--memory-diagnostic=json":
+                                                explain = 1
+                                                explainJson = 1
+                                                i = i + 1
+                                            else:
+                                                if av[i] == "--stats=memory":
+                                                    stats = 1
+                                                    i = i + 1
+                                                else:
+                                                    if av[i] == "--stats=alloc" or av[i] == "--stats=time":
+                                                        if av[i] == "--stats=alloc":
+                                                            stats = 2
+                                                        else:
+                                                            stats = 3
+                                                        i = i + 1
+                                                    else:
+                                                        if av[i] == "--elf":
+                                                            tgt = TGT_LINUX_X64
+                                                            tgtSet = 1
+                                                            i = i + 1
+                                                        else:
+                                                            if av[i] == "-t" or av[i] == "--target":
+                                                                if i + 1 >= len(av):
+                                                                    eprintln("usage: velocodex build <file.velo> -t <" + targetUsagePipe() + "> -o <out>")
+                                                                    exit(1)
+                                                                target = av[i + 1]
+                                                                i = i + 2
+                                                            else:
+                                                                if av[i] == "--interp":
+                                                                    if i + 1 >= len(av):
+                                                                        eprintln("usage: velocodex build <file.velo> -t linux_x64 --interp <path>")
+                                                                        exit(1)
+                                                                    interp = av[i + 1]
+                                                                    i = i + 2
+                                                                else:
+                                                                    if len(out) == 0:
+                                                                        out = av[i]
+                                                                        i = i + 1
+                                                                    else:
+                                                                        eprintln("velocodex: unexpected build argument " + av[i])
+                                                                        exit(1)
+    if len(target) > 0:
+        var pt = targetParse(target)
+        if pt < 0:
+            eprintln("velocodex: build: unsupported target " + target + " (supported: " + targetUsageComma() + ")")
+            exit(1)
+        tgt = pt
+    else:
+        if tgtSet == 0:
+            tgt = targetHostDefault()
+    if len(out) == 0 and len(projOut) > 0:
+        out = projOut
+    if len(out) == 0:
+        eprintln("usage: velocodex build <file.velo> <out.exe> [-t <" + targetUsagePipe() + ">] [--elf] [--emit-map <out.velomap>] [--emit-src <out.velosrc>] [--emit-bytes <out.velobytes>] [--emit-asm <out.asm>] [--explain-memory[=json]]")
+        exit(1)
+    out = targetOutName(out, tgt)
+    var incEnabled = 0
+    // --emit-map/--emit-src stay incremental: .velomap derives from the
+    // fnOff table unit reuse restores, and .velosrc marks are stored in
+    // the unit as #sm# relocations and replayed on reuse (a markless
+    // unit is refused and rewritten). The remaining outputs still need
+    // a full codegen (census, listings), so they keep the plain path.
+    // --stats=time (stats == 3) also stays incremental: it only records
+    // phase clocks (and LIR records, which never change emitted bytes),
+    // and profiling an edit build is exactly when the cache must stay on
+    // or the numbers describe a different build than the user ran.
+    if len(bytesOut) == 0 and len(asmOut) == 0 and memRegion == 0 and checkMem == 0 and trace == 0 and explain == 0 and (stats == 0 or stats == 3):
+        incEnabled = 1
+    if len(env("VELOCODEX_NO_CACHE")) > 0:
+        incEnabled = 0
+    var bo = buildOutNew(out)
+    if incEnabled != 0:
+        bo.incMode = 1
+        // Sidecar paths are part of the tag: a cache hit must never
+        // stand in for writing a .velomap/.velosrc at a path this
+        // build was asked for (buildFileOut also checks existence).
+        bo.incTag = "inc8|build|" + str(unlockSafety) + "|" + str(manualMode) + "|" + str(tgt) + "|map=" + mapOut + "|src=" + srcOut
+        var cb = incCacheBase(srcFile)
+        bo.incManifest = cb + "/build-" + graphHex8(graphFnv1a(out)) + ".veloinc"
+        bo.unitCacheDir = cb + "/units"
+    bo.map = mapOut
+    bo.src = srcOut
+    bo.bytes = bytesOut
+    bo.asm = asmOut
+    bo.memRegion = memRegion
+    bo.checkMem = checkMem
+    bo.trace = trace
+    bo.unlockSafety = unlockSafety
+    bo.manualMode = manualMode
+    bo.tgt = tgt
+    bo.interp = interp
+    if stats == 3:
+        bo.statsTime = 1
+    bo.needExplain = explain
+    if stats == 1 or stats == 2 or explain != 0 or memRegion != 0:
+        bo.needCensus = 1
+    var buildT0 = @time_ns()
+    buildFileOut(srcFile, bo)
+    var buildMs = @time_ns() - buildT0
+    if memRegion != 0:
+        var badSites = reportBuildUnproven(bo.report)
+        if badSites > 0:
+            remove_file(bo.exe)
+            eprintln("velocodex: --mem=region: " + str(badSites) + " allocation site(s) have no reclaim checkpoint (see --explain-memory)")
+            exit(1)
+    if stats == 1:
+        reportBuildMemory(bo.report)
+    if stats == 2:
+        reportBuildAlloc(bo.report)
+    if explain != 0:
+        reportBuildExplain(explainJson, bo.report)
+    if quiet == 0 and hostStderrTty() != 0:
+        eprintln("built " + bo.exe + " (" + str(len(read_file(bo.exe))) + " B) in " + msText(buildMs) + " ms")
+    exit(0)
+
+// Every verb above exits inside its branch, so reaching here with an arg
+// that is not a .velo file means the command matched nothing: send it to
+// help instead of letting read_file panic on a word like `--version`.
+// A .velo path that does not exist reports through readSource (exit 66).
+if not pkgHasVeloSuffix(av[0]):
+    eprintln("velocodex: unknown command or argument: " + av[0])
+    printUsage(1)
+    exit(1)
+
+// A bare .velo path runs the file, exactly like the `run` verb: this is
+// how a shebang script (#!/usr/bin/env velocodex) reaches the compiler,
+// and it is what the usage text has always advertised. cmdRun exits on
+// every path; the trailing exit is unreachable safety.
+var nav = make_array(0, "")
+push(nav, "run")
+var ai = 0
+while ai < len(av):
+    push(nav, av[ai])
+    ai = ai + 1
+cmdRun(nav)
+exit(0)
+

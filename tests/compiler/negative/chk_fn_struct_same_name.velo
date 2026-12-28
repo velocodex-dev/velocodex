@@ -1,0 +1,4 @@
+struct Foo:
+    a: Int
+dfn Foo() -> Int:
+    return 1

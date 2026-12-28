@@ -1,0 +1,12 @@
+// `()` is the Unit value: usable as an expression, an argument, and a return.
+dfn nothing() -> Unit:
+    return ()
+
+dfn take(u: Unit) -> Unit:
+    return u
+
+nothing()
+take(())
+let u = ()
+var v: Unit = ()
+println("unit-ok")

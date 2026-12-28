@@ -1,0 +1,19 @@
+enum Color:
+    Red
+    Green
+    Blue
+
+enum Opt:
+    None
+    Some(Int)
+
+dfn show(o: Opt) -> Int:
+    return o.Some
+
+let c = Color.Red
+println(c == Color.Red)
+println(c == Color.Blue)
+println(int(c))
+let o = Opt.Some(41)
+println(o.Some + 1)
+println(show(o))

@@ -1,0 +1,361 @@
+// Velocodex bridge: the .veloi manifest model (design/06 section 3),
+// its parser over the JSON reader, schema validation, and the FNV-1a
+// integrity lock written by `bridge build`.
+
+import "json.velo"
+
+struct BParam:
+    name: Str
+    ty: Str
+
+struct BFunc:
+    name: Str
+    symbol: Str
+    params: [BParam]
+    ret: Str
+
+struct BHandle:
+    name: Str
+    create: Str
+    destroy: Str
+    params: [BParam]
+
+struct Manifest:
+    schema: Int
+    abi: Str
+    crateName: Str
+    version: Str
+    libWin: Str
+    libLinux: Str
+    funcs: [BFunc]
+    handles: [BHandle]
+    // Optional toolchain-agnostic build commands. build_windows/build_linux
+    // win over build on their platform; an empty command means "use the
+    // library that is already there" (or cargo when Cargo.toml exists).
+    build: Str
+    buildWin: Str
+    buildLin: Str
+
+struct MResult:
+    m: Manifest
+    err: Str
+
+dfn mEmpty() -> Manifest:
+    return Manifest(0 - 1, "", "", "", "", "", make_array(0, BFunc("", "", make_array(0, BParam("", "")), "")), make_array(0, BHandle("", "", "", make_array(0, BParam("", "")))), "", "", "")
+
+dfn bIsIdent(s: Str) -> Bool:
+    if len(s) == 0:
+        return false
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        var ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+        if i > 0 and c >= 48 and c <= 57:
+            ok = true
+        if not ok:
+            return false
+        i = i + 1
+    return true
+
+dfn bIsSymbol(s: Str) -> Bool:
+    if len(s) == 0:
+        return false
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        var ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+        if not ok:
+            return false
+        i = i + 1
+    return true
+
+dfn bTypeOk(t: Str) -> Bool:
+    return t == "Int" or t == "Float" or t == "Bool" or t == "Ptr" or t == "Str" or t == "CStr"
+
+dfn bRetOk(t: Str) -> Bool:
+    return bTypeOk(t) or t == "Unit"
+
+dfn parseManifest(src: Str) -> MResult:
+    var s = JScan(src, 0, false)
+    var m = mEmpty()
+    if not jExpect(s, 123):
+        return MResult(m, "manifest is not a JSON object")
+    var done = false
+    while not done and not s.failed:
+        jWs(s)
+        if s.pos < len(s.src) and s.src[s.pos] == 125:
+            s.pos = s.pos + 1
+            done = true
+        else:
+            var key = jString(s)
+            jExpect(s, 58)
+            if key == "schema":
+                m.schema = jNumber(s)
+            else:
+                if key == "abi":
+                    m.abi = jString(s)
+                else:
+                    if key == "crate" or key == "name":
+                        m.crateName = jString(s)
+                    else:
+                        if key == "version":
+                            m.version = jString(s)
+                        else:
+                            if key == "library":
+                                jWs(s)
+                                if s.pos < len(s.src) and s.src[s.pos] == 34:
+                                    m.libWin = jString(s)
+                                else:
+                                    if jExpect(s, 123):
+                                        var ldone = false
+                                        while not ldone and not s.failed:
+                                            jWs(s)
+                                            if s.pos < len(s.src) and s.src[s.pos] == 125:
+                                                s.pos = s.pos + 1
+                                                ldone = true
+                                            else:
+                                                var lk = jString(s)
+                                                jExpect(s, 58)
+                                                if lk == "windows":
+                                                    m.libWin = jString(s)
+                                                else:
+                                                    if lk == "linux":
+                                                        m.libLinux = jString(s)
+                                                    else:
+                                                        jSkipValue(s)
+                                                jWs(s)
+                                                if s.pos < len(s.src) and s.src[s.pos] == 44:
+                                                    s.pos = s.pos + 1
+                                                else:
+                                                    if s.pos < len(s.src) and s.src[s.pos] == 125:
+                                                        s.pos = s.pos + 1
+                                                        ldone = true
+                            else:
+                                if key == "functions":
+                                    m.funcs = parseFuncs(s)
+                                else:
+                                                    if key == "handles":
+                                                        m.handles = parseHandles(s)
+                                                    else:
+                                                        if key == "build":
+                                                            m.build = jString(s)
+                                                        else:
+                                                            if key == "build_windows":
+                                                                m.buildWin = jString(s)
+                                                            else:
+                                                                if key == "build_linux":
+                                                                    m.buildLin = jString(s)
+                                                                else:
+                                                                    jSkipValue(s)
+            jWs(s)
+            if s.pos < len(s.src) and s.src[s.pos] == 44:
+                s.pos = s.pos + 1
+            else:
+                if s.pos < len(s.src) and s.src[s.pos] == 125:
+                    s.pos = s.pos + 1
+                    done = true
+    if s.failed:
+        return MResult(m, "manifest JSON is malformed")
+    var err = validateManifest(m)
+    return MResult(m, err)
+
+dfn parseFuncs(s: JScan) -> [BFunc]:
+    var out = make_array(0, BFunc("", "", make_array(0, BParam("", "")), ""))
+    if not jExpect(s, 91):
+        return out
+    jWs(s)
+    if s.pos < len(s.src) and s.src[s.pos] == 93:
+        s.pos = s.pos + 1
+        return out
+    while not s.failed:
+        var f = BFunc("", "", make_array(0, BParam("", "")), "")
+        if not jExpect(s, 123):
+            return out
+        var fdone = false
+        while not fdone and not s.failed:
+            jWs(s)
+            if s.pos < len(s.src) and s.src[s.pos] == 125:
+                s.pos = s.pos + 1
+                fdone = true
+            else:
+                var k = jString(s)
+                jExpect(s, 58)
+                if k == "name":
+                    f.name = jString(s)
+                else:
+                    if k == "symbol":
+                        f.symbol = jString(s)
+                    else:
+                        if k == "ret" or k == "returns":
+                            f.ret = jString(s)
+                        else:
+                            if k == "params":
+                                f.params = parseParams(s)
+                            else:
+                                jSkipValue(s)
+                jWs(s)
+                if s.pos < len(s.src) and s.src[s.pos] == 44:
+                    s.pos = s.pos + 1
+                else:
+                    if s.pos < len(s.src) and s.src[s.pos] == 125:
+                        s.pos = s.pos + 1
+                        fdone = true
+        push(out, f)
+        jWs(s)
+        if s.pos < len(s.src) and s.src[s.pos] == 44:
+            s.pos = s.pos + 1
+        else:
+            if s.pos < len(s.src) and s.src[s.pos] == 93:
+                s.pos = s.pos + 1
+                return out
+    return out
+
+dfn parseParams(s: JScan) -> [BParam]:
+    var out = make_array(0, BParam("", ""))
+    if not jExpect(s, 91):
+        return out
+    jWs(s)
+    if s.pos < len(s.src) and s.src[s.pos] == 93:
+        s.pos = s.pos + 1
+        return out
+    while not s.failed:
+        var prm = BParam("", "")
+        if not jExpect(s, 123):
+            return out
+        var pdone = false
+        while not pdone and not s.failed:
+            jWs(s)
+            if s.pos < len(s.src) and s.src[s.pos] == 125:
+                s.pos = s.pos + 1
+                pdone = true
+            else:
+                var k = jString(s)
+                jExpect(s, 58)
+                if k == "name":
+                    prm.name = jString(s)
+                else:
+                    if k == "type":
+                        prm.ty = jString(s)
+                    else:
+                        jSkipValue(s)
+                jWs(s)
+                if s.pos < len(s.src) and s.src[s.pos] == 44:
+                    s.pos = s.pos + 1
+                else:
+                    if s.pos < len(s.src) and s.src[s.pos] == 125:
+                        s.pos = s.pos + 1
+                        pdone = true
+        push(out, prm)
+        jWs(s)
+        if s.pos < len(s.src) and s.src[s.pos] == 44:
+            s.pos = s.pos + 1
+        else:
+            if s.pos < len(s.src) and s.src[s.pos] == 93:
+                s.pos = s.pos + 1
+                return out
+    return out
+
+dfn parseHandles(s: JScan) -> [BHandle]:
+    var out = make_array(0, BHandle("", "", "", make_array(0, BParam("", ""))))
+    if not jExpect(s, 91):
+        return out
+    jWs(s)
+    if s.pos < len(s.src) and s.src[s.pos] == 93:
+        s.pos = s.pos + 1
+        return out
+    while not s.failed:
+        var h = BHandle("", "", "", make_array(0, BParam("", "")))
+        if not jExpect(s, 123):
+            return out
+        var hdone = false
+        while not hdone and not s.failed:
+            jWs(s)
+            if s.pos < len(s.src) and s.src[s.pos] == 125:
+                s.pos = s.pos + 1
+                hdone = true
+            else:
+                var k = jString(s)
+                jExpect(s, 58)
+                if k == "name":
+                    h.name = jString(s)
+                else:
+                    if k == "create":
+                        h.create = jString(s)
+                    else:
+                        if k == "destroy":
+                            h.destroy = jString(s)
+                        else:
+                            if k == "params":
+                                h.params = parseParams(s)
+                            else:
+                                jSkipValue(s)
+                jWs(s)
+                if s.pos < len(s.src) and s.src[s.pos] == 44:
+                    s.pos = s.pos + 1
+                else:
+                    if s.pos < len(s.src) and s.src[s.pos] == 125:
+                        s.pos = s.pos + 1
+                        hdone = true
+        push(out, h)
+        jWs(s)
+        if s.pos < len(s.src) and s.src[s.pos] == 44:
+            s.pos = s.pos + 1
+        else:
+            if s.pos < len(s.src) and s.src[s.pos] == 93:
+                s.pos = s.pos + 1
+                return out
+    return out
+
+dfn validateManifest(m: Manifest) -> Str:
+    if m.schema != 1:
+        return "schema must be 1, got " + str(m.schema)
+    if m.abi != "velo-c-1":
+        return "abi must be \"velo-c-1\", got \"" + m.abi + "\""
+    if not bIsIdent(m.crateName):
+        return "crate name must be an identifier, got \"" + m.crateName + "\""
+    if len(m.libWin) == 0:
+        return "library.windows is required"
+    var i = 0
+    while i < len(m.funcs):
+        var f = m.funcs[i]
+        if not bIsIdent(f.name):
+            return "function name must be an identifier, got \"" + f.name + "\""
+        if not bIsSymbol(f.symbol):
+            return "symbol of " + f.name + " must be a plain C identifier, got \"" + f.symbol + "\""
+        if not bRetOk(f.ret):
+            return f.name + ": unsupported return type \"" + f.ret + "\""
+        var j = 0
+        while j < len(f.params):
+            var prm = f.params[j]
+            if not bIsIdent(prm.name):
+                return f.name + ": parameter name must be an identifier, got \"" + prm.name + "\""
+            if not bTypeOk(prm.ty):
+                return f.name + ": unsupported parameter type \"" + prm.ty + "\""
+            j = j + 1
+        i = i + 1
+    i = 0
+    while i < len(m.handles):
+        var h = m.handles[i]
+        if not bIsIdent(h.name):
+            return "handle name must be an identifier, got \"" + h.name + "\""
+        if not bIsSymbol(h.create) or not bIsSymbol(h.destroy):
+            return "handle " + h.name + ": create/destroy must be plain C identifiers"
+        i = i + 1
+    return ""
+
+// fnv32hex is an FNV-1a 32-bit integrity hash (not cryptographic), used
+// for the bridge lockfile's change detection.
+dfn fnv32hex(data: Str) -> Str:
+    var h = 2166136261
+    var i = 0
+    while i < len(data):
+        h = h ^ data[i]
+        h = (h * 16777619) & 4294967295
+        i = i + 1
+    var hexd = "0123456789abcdef"
+    var out = ""
+    var shift = 28
+    while shift >= 0:
+        out = out + slice(hexd, (h >> shift) & 15, ((h >> shift) & 15) + 1)
+        shift = shift - 4
+    return out

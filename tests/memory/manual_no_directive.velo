@@ -1,0 +1,4 @@
+// No unlock-memory directive and no -unlock-safety: raw access outside an
+// [unlock-memory-partial] block is rejected.
+var p = @alloc(8)
+println(str(@load_u64(p)))

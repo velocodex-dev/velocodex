@@ -1,0 +1,7 @@
+// for-in over an outer array with a fresh local per iteration: the loop
+// watermark must make every iteration reuse the same address.
+var xs = [10, 20, 30]
+for x in xs:
+    let p = [x]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))

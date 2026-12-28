@@ -1,0 +1,24 @@
+enum Color:
+    Red
+    Green
+    Blue
+dfn name(c: Color) -> Str:
+    match c:
+        case Color.Red:
+            return "red"
+        case Color.Green:
+            return "green"
+        case _:
+            return "other"
+dfn word(s: Str) -> Int:
+    match s:
+        case "a":
+            return 1
+        case "b":
+            return 2
+        case _:
+            return 0
+println(name(Color.Green))
+println(name(Color.Blue))
+println(word("a"))
+println(word("z"))

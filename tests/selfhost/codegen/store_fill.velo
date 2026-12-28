@@ -1,0 +1,9 @@
+// Indexed stores through identifier base/index take the fast lane; the
+// bounds check stays because the condition is i < 5, not i < len(a).
+
+var a = make_array(5, 0)
+var i = 0
+while i < 5:
+    a[i] = i * 2
+    i = i + 1
+println(a[0] + a[1] + a[2] + a[3] + a[4])

@@ -1,0 +1,3 @@
+dfn f() -> Unit:
+    return 1
+f()

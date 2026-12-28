@@ -1,0 +1,7 @@
+// pop on an empty array must fail closed with the seed exit status 70, after
+// the previous operations have already printed their results.
+
+let a = make_array(0, 0)
+println(len(a))
+println(pop(a))
+println("unreachable")

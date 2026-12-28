@@ -1,0 +1,20 @@
+enum Color:
+    Red
+    Green
+    Blue
+
+println(str(Color.Red))
+println(str(Color.Blue))
+println(int(Color.Green))
+
+var c = Color.Green
+c = Color.Blue
+println(c)
+println(int(c))
+
+if c == Color.Blue:
+    println("blue")
+if c != Color.Red:
+    println("not red")
+if Color.Red < Color.Green:
+    println("red before green")

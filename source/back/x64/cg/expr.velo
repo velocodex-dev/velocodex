@@ -1,0 +1,4566 @@
+// Velocodex self-host: expression code generation for Int, Bool, Str, [T], and
+// struct values.
+// Left operands spill to fixed frame temporaries, so the machine stack never
+// moves and every call site keeps the 16-byte alignment the ABI requires.
+
+import "../../common/runtime.velo"
+import "../../../core/f128.velo"
+import "../../../core/intr.velo"
+import "../../../core/manual.velo"
+import "../../../core/str.velo"
+import "../../../core/types.velo"
+import "../../pe/layout.velo"
+import "../bytes.velo"
+import "arr.velo"
+import "enum.velo"
+import "equal.velo"
+import "io.velo"
+import "rodata.velo"
+import "str.velo"
+import "state.velo"
+import "types.velo"
+import "struct.velo"
+import "../isa.velo"
+import "../isa/arr.velo"
+import "../isa/slot.velo"
+import "../isa/str.velo"
+import "../rt/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+
+dfn cgExpr(g: Cg, f: Fn, id: Int) -> Str:
+    if id == 0:
+        cgerr(g, "VLE4901", "codegen: missing expression", 1)
+        return "<error>"
+    var t = g.ast.ntag[id - 1]
+    // Per-operand mark at the operand's first token. Binary nodes are the
+    // exception: their recorded position is the operator token, marked at
+    // the operator instruction in cgBin/cgLogic instead.
+    if t != N_BIN:
+        cgSrcMark(g, g.ast.nl[id - 1], g.ast.ncol[id - 1])
+    if t == N_INT:
+        var v = g.ast.nb[id - 1]
+        if v >= 0 - 2147483648 and v <= 2147483647:
+            iMovRaxImm32(g.code, v)
+        else:
+            iMovRax(g.code, v)
+        return "Int"
+    if t == N_FLOAT:
+        // A float literal is its IEEE-754 bit pattern: every float value in
+        // this backend rides in rax as raw bits and reaches xmm through movq.
+        iMovRax(g.code, decToBits(g.ast.nx[id - 1]))
+        return "Float"
+    if t == N_BOOL:
+        if g.ast.nd[id - 1] == 1:
+            iMovRax(g.code, 1)
+        else:
+            iMovRax(g.code, 0)
+        return "Bool"
+    if t == N_FN:
+        return cgLamLit(g, f, id)
+    if t == N_STR:
+        return cgStrExpr(g, id)
+    if t == N_ID:
+        return cgIdent(g, f, id)
+    if t == N_UNARY:
+        return cgUnary(g, f, id)
+    if t == N_BIN:
+        if cgBinSpineDeep(g, id):
+            return cgBinSpine(g, f, id)
+        return cgBin(g, f, id)
+    if t == N_INDEX:
+        if cgPostSpineDeep(g, id):
+            return cgPostSpine(g, f, id)
+        return cgIndex(g, f, id)
+    if t == N_FIELD:
+        if cgPostSpineDeep(g, id):
+            return cgPostSpine(g, f, id)
+        return cgField(g, f, id)
+    if t == N_ARRAY:
+        return cgArrLit(g, f, id)
+    if t == N_TUPLE:
+        return cgTupleLit(g, f, id)
+    if t == N_CALL:
+        return cgCall(g, f, id)
+    if t == N_INTRINSIC:
+        return cgIntrinsic(g, f, id)
+    if t == N_MATCH:
+        return cgMatchExpr(g, f, id)
+    cgerr(g, "VLE4901", "codegen: unsupported expression", g.ast.nl[id - 1])
+    return "<error>"
+
+dfn cgIdent(g: Cg, f: Fn, id: Int) -> Str:
+    var name = g.ast.nx[id - 1]
+    var slot = cgFind(f, name)
+    if slot != 0:
+        if f.counting == 1 and slot < len(f.acc):
+            cgAccBump(f, slot)
+        cgLoadVar(g, f, slot)
+        return cgType(f, name)
+    var ci = cgConstFind(g, name)
+    if ci >= 0:
+        if len(g.cns[ci]) > 0:
+            cgLeaRax(g, cgLit(g, g.cns[ci]))
+            return "Str"
+        iMovRax(g.code, g.cni[ci])
+        return "Int"
+    var gj = cgGlobFind(g, name)
+    if gj >= 0:
+        cgDtFix(g, iRipLoadRax(g.code), g.glOff + gj * 8)
+        return g.glType[gj]
+    var fni = cgFnFind(g, name)
+    if fni >= 0:
+        cgCallFix(g, iRipLeaRax(g.code), fni)
+        return "Ptr"
+    cgerr(g, "VLE3301", "codegen: unknown name " + name, g.ast.nl[id - 1])
+    return "<error>"
+
+// cgField reads one 8-byte field: the base evaluates to the struct handle and
+// the field index is the word offset, so one displacement load serves every
+// scalar field type and a nested struct field hands back its handle unchanged.
+dfn cgField(g: Cg, f: Fn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var base = g.ast.na[id - 1]
+    // A variant is a compile-time ordinal word, not a payload read.
+    if g.ast.ntag[base - 1] == N_ID:
+        var ei = cgEnFind(g.en, g.ast.nx[base - 1])
+        if ei >= 0:
+            var ord = cgEnOrd(g.en, ei, g.ast.nx[id - 1])
+            var en = g.ast.nx[base - 1]
+            if ord < 0:
+                cgerr(g, "VLE3302", "codegen: enum " + en + " has no variant " + g.ast.nx[id - 1], line)
+                return "<error>"
+            var pty = cgEnPayTy(g.en, ei, ord)
+            var vname = g.ast.nx[id - 1]
+            if pty == "":
+                if g.ast.nc[id - 1] != 0:
+                    cgerr(g, "VLE4001", "codegen: variant " + en + "." + vname + " takes no payload", line)
+                    return "<error>"
+                // A fat enum stores every variant as [tag, payload], so a unit
+                // variant still allocates a record; a thin enum is its ordinal.
+                if not cgEnFat(g.en, ei):
+                    iMovRax(g.code, ord)
+                    return en
+                var base3 = f.tmpd
+                f.tmpd = base3 + 1
+                if f.tmpd > f.maxtmp:
+                    f.maxtmp = f.tmpd
+                iMovRcx(g.code, 2)
+                cgFix(g, 10)
+                iStoreRax(g.code, cgTmp(g, f, base3))
+                iLoadRax(g.code, cgTmp(g, f, base3))
+                iMovRcxRax(g.code)
+                iMovRax(g.code, ord)
+                cgRawStoreAt(g, 0)
+                iLoadRax(g.code, cgTmp(g, f, base3))
+                iMovRcxRax(g.code)
+                iMovRax(g.code, 0)
+                cgRawStoreAt(g, 8)
+                iLoadRax(g.code, cgTmp(g, f, base3))
+                f.tmpd = base3
+                return en
+            var parg = g.ast.nc[id - 1]
+            if parg == 0 or g.ast.nn[parg - 1] != 0:
+                cgerr(g, "VLE4001", "codegen: variant " + en + "." + vname + " needs exactly one payload", line)
+                return "<error>"
+            var aty = cgExpr(g, f, parg)
+            cgAccClearTransfer(g, f, parg, aty)
+            if aty == "<error>":
+                return "<error>"
+            if aty != pty:
+                cgerr(g, "VLE4001", "codegen: payload of " + en + "." + vname + " must be " + pty + ", got " + aty, g.ast.nl[parg - 1])
+                return "<error>"
+            // The payload is parked before the record allocation, because the
+            // allocator clobbers rcx/rdx/r8/r9 and cannot see rax.
+            var base2 = f.tmpd
+            f.tmpd = base2 + 2
+            if f.tmpd > f.maxtmp:
+                f.maxtmp = f.tmpd
+            iStoreRax(g.code, cgTmp(g, f, base2))
+            iMovRcx(g.code, 2)
+            cgFix(g, 10)
+            iStoreRax(g.code, cgTmp(g, f, base2 + 1))
+            // cgRawStoreAt writes rax through rcx, so each word loads the
+            // record handle into rcx first and the value into rax second.
+            iLoadRax(g.code, cgTmp(g, f, base2 + 1))
+            iMovRcxRax(g.code)
+            iMovRax(g.code, ord)
+            cgRawStoreAt(g, 0)
+            iLoadRax(g.code, cgTmp(g, f, base2 + 1))
+            iMovRcxRax(g.code)
+            iLoadRax(g.code, cgTmp(g, f, base2))
+            cgRawStoreAt(g, 8)
+            iLoadRax(g.code, cgTmp(g, f, base2 + 1))
+            f.tmpd = base2
+            return en
+    var bt = cgExpr(g, f, base)
+    if bt == "<error>":
+        return "<error>"
+    return cgFieldApply(g, f, id, bt)
+
+// cgIndex loads one element or byte: the base spills to a frame temporary so
+// the index can use the same temporaries as any other right operand.
+dfn cgIndex(g: Cg, f: Fn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    // Promoted-index fast lane (seed tryFastIndex parity): with the index
+    // already in a register, the base goes straight to rcx and the load
+    // uses [rcx+reg] — no index move, no base park. Bounds are skipped
+    // only when a len-guard covers this exact base/index pair.
+    var idxId0 = g.ast.nb[id - 1]
+    var baseId0 = g.ast.na[id - 1]
+    if idxId0 != 0 and g.ast.ntag[idxId0 - 1] == N_ID:
+        var ireg0 = cgPromReg(f, cgFind(f, g.ast.nx[idxId0 - 1]))
+        if ireg0 != 0:
+            var bt0 = ""
+            var bslot0 = 0
+            if baseId0 != 0 and g.ast.ntag[baseId0 - 1] == N_ID:
+                bslot0 = cgFind(f, g.ast.nx[baseId0 - 1])
+            if bslot0 != 0:
+                if f.counting == 1 and bslot0 < len(f.acc):
+                    cgAccBump(f, bslot0)
+                bt0 = cgType(f, g.ast.nx[baseId0 - 1])
+                cgSrcMark(g, g.ast.nl[baseId0 - 1], g.ast.ncol[baseId0 - 1])
+                var breg0 = cgPromReg(f, bslot0)
+                if breg0 != 0:
+                    iMovRegReg(g.code, 1, breg0)
+                else:
+                    iLoadRcx(g.code, cgSlot(bslot0))
+            else:
+                bt0 = cgExpr(g, f, baseId0)
+                if bt0 == "<error>":
+                    return "<error>"
+                iMovRcxRax(g.code)
+            cgSrcMark(g, g.ast.nl[idxId0 - 1], g.ast.ncol[idxId0 - 1])
+            if bt0 == "Str":
+                if not cgGuardCovers(g, f, baseId0, idxId0):
+                    var lok0 = cgLab(g)
+                    iCmpRegRcxNeg16(g.code, ireg0)
+                    cgPatch(g, iJb(g.code), lok0)
+                    cgFix(g, 3)
+                    cgSet(g, lok0)
+                iMovzxRaxRcxReg(g.code, ireg0)
+                return "Int"
+            if cgIsArr(bt0):
+                if not cgGuardCovers(g, f, baseId0, idxId0):
+                    var lok1 = cgLab(g)
+                    iCmpRegRcxNeg16(g.code, ireg0)
+                    cgPatch(g, iJb(g.code), lok1)
+                    cgFix(g, 3)
+                    cgSet(g, lok1)
+                iLoadRcxRcx0(g.code)
+                iArrElemRaxRcxReg(g.code, ireg0)
+                return cgElemOf(bt0)
+            cgerr(g, "VLE4901", "codegen: indexing " + bt0 + " is not implemented yet", line)
+            return "<error>"
+    var bt = cgExpr(g, f, g.ast.na[id - 1])
+    if bt == "<error>":
+        return "<error>"
+    var frt = cgBinRightType(g, f, g.ast.nb[id - 1])
+    if frt == "Int":
+        cgSrcMark(g, g.ast.nl[g.ast.nb[id - 1] - 1], g.ast.ncol[g.ast.nb[id - 1] - 1])
+        cgEmitRightSimple(g, f, g.ast.nb[id - 1])
+    else:
+        var base = f.tmpd
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        iStoreRax(g.code, cgTmp(g, f, base))
+        var it = cgExpr(g, f, g.ast.nb[id - 1])
+        f.tmpd = base
+        if it == "<error>":
+            return "<error>"
+        if it != "Int":
+            cgerr(g, "VLE4901", "codegen: index must be Int, got " + it, line)
+            return "<error>"
+        iMovRcxRax(g.code)
+        iLoadRax(g.code, cgTmp(g, f, base))
+    if bt == "Str":
+        if cgGuardCovers(g, f, g.ast.na[id - 1], g.ast.nb[id - 1]):
+            cgStrIndexOpNB(g)
+        else:
+            cgStrIndexOp(g)
+        return "Int"
+    if cgIsArr(bt):
+        if cgGuardCovers(g, f, g.ast.na[id - 1], g.ast.nb[id - 1]):
+            cgArrIndexOpNB(g)
+        else:
+            cgArrIndexOp(g)
+        return cgElemOf(bt)
+    cgerr(g, "VLE4901", "codegen: indexing " + bt + " is not implemented yet", line)
+    return "<error>"
+
+// cgArrLit is the one array operation that recurses into cgExpr, so it lives in
+// this module: a module that imported expr.velo instead would close an import
+// cycle, which the front end rejects. Elements evaluate left to right with the
+// handle parked in a frame temporary one level below them, so a nested literal
+// or a call cannot clobber it.
+dfn cgArrLit(g: Cg, f: Fn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var cnt = g.ast.nb[id - 1]
+    var e = g.ast.na[id - 1]
+    iMovRcx(g.code, cnt)
+    iMovRdx(g.code, cnt)
+    cgFix(g, 4)
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var et = ""
+    var idx = 0
+    while e != 0:
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var xt = cgExpr(g, f, g.ast.na[e - 1])
+        cgAccClearTransfer(g, f, g.ast.na[e - 1], xt)
+        f.tmpd = base
+        if xt == "<error>":
+            return "<error>"
+        if idx == 0:
+            et = xt
+        else:
+            if xt != et:
+                cgerr(g, "VLE4901", "codegen: array elements must share one type, got " + et + " and " + xt, line)
+                return "<error>"
+        iLoadRcx(g.code, cgTmp(g, f, base))
+        cgArrStoreAt(g, idx * 8)
+        idx = idx + 1
+        e = g.ast.nb[e - 1]
+    iLoadRax(g.code, cgTmp(g, f, base))
+    return "[" + et + "]"
+
+// cgTupleLit builds a fixed inline payload like a struct: .struct_new reserves
+// one word per element and the elements evaluate left to right into it.
+dfn cgTupleLit(g: Cg, f: Fn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var cnt = g.ast.nb[id - 1]
+    // `()` is the Unit value: no payload, and the result word is zero.
+    if cnt == 0:
+        iXorEaxEax(g.code)
+        return "Unit"
+    if cnt < 2:
+        cgerr(g, "VLE4001", "codegen: a tuple needs at least two elements", line)
+        return "<error>"
+    iMovRcx(g.code, cnt)
+    cgFix(g, 10)
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var ty = "("
+    var idx = 0
+    var e = g.ast.na[id - 1]
+    while e != 0:
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var et = cgExpr(g, f, g.ast.na[e - 1])
+        cgAccClearTransfer(g, f, g.ast.na[e - 1], et)
+        f.tmpd = base
+        if et == "<error>":
+            return "<error>"
+        if idx > 0:
+            ty = ty + ", "
+        ty = ty + et
+        iLoadRcx(g.code, cgTmp(g, f, base))
+        cgRawStoreAt(g, idx * 8)
+        idx = idx + 1
+        e = g.ast.nb[e - 1]
+    iLoadRax(g.code, cgTmp(g, f, base))
+    return ty + ")"
+
+dfn cgUnary(g: Cg, f: Fn, id: Int) -> Str:
+    var op = g.ast.nd[id - 1]
+    var line = g.ast.nl[id - 1]
+    var ty = cgExpr(g, f, g.ast.na[id - 1])
+    if ty == "<error>":
+        return "<error>"
+    if op == T_MINUS:
+        if ty == "Float":
+            // Negating a float is flipping the sign bit, which keeps NaN
+            // payloads and zero signs intact.
+            iMovRcx(g.code, -9223372036854775807 - 1)
+            iXor(g.code)
+            return "Float"
+        if ty != "Int":
+            cgerr(g, "VLE4901", "codegen: unary minus requires Int, got " + ty, line)
+            return "<error>"
+        iNeg(g.code)
+        return "Int"
+    if op == T_NOT:
+        if ty != "Bool":
+            cgerr(g, "VLE4901", "codegen: not requires Bool, got " + ty, line)
+            return "<error>"
+        iTestRax(g.code)
+        iSetcc(g.code, 4)
+        return "Bool"
+    if op == T_TILDE:
+        if ty != "Int":
+            cgerr(g, "VLE4901", "codegen: ~ requires Int, got " + ty, line)
+            return "<error>"
+        iNot(g.code)
+        return "Int"
+    cgerr(g, "VLE4901", "codegen: unsupported unary operator", line)
+    return "<error>"
+
+dfn cgCc(op: Int) -> Int:
+    if op == T_EQ:
+        return 4
+    if op == T_NE:
+        return 5
+    if op == T_LT:
+        return 12
+    if op == T_LE:
+        return 14
+    if op == T_GT:
+        return 15
+    return 13
+
+// cgCcU is the unsigned condition index for float comparisons: UCOMISD
+// sets CF/ZF (SF/OF are undefined), so LT/LE/GT/GE need the unsigned
+// codes (setb/setbe/seta/setae), not the signed ones cgCc returns.
+dfn cgCcU(op: Int) -> Int:
+    if op == T_EQ:
+        return 4
+    if op == T_NE:
+        return 5
+    if op == T_LT:
+        return 2
+    if op == T_LE:
+        return 6
+    if op == T_GT:
+        return 7
+    return 3
+
+// cgFloatOrdered masks a UCOMISD comparison result with "not unordered".
+// UCOMISD sets PF for NaN, and every ordered predicate must be false there
+// (only != stays true). SETcc/MOVZX do not touch flags, so PF is still valid.
+dfn cgFloatOrdered(g: Cg) -> Unit:
+    iMaskOrdered(g.code)
+
+// cgIntrinsic emits the raw-memory intrinsics.
+// @alloc rides the shared bump arena (.arena_alloc fixup kind 5) with the
+// user size stored in the payload's first word; the returned Ptr is
+// payload+8, so @realloc reads the old size at [ptr-8]. @free stamps DEAD
+// and returns blocks <=127 B to their exact-size bin so the next @alloc of
+// that size can reuse the block. Operand values ride frame temporaries,
+// like cgBin, so nested calls cannot clobber them.
+// Manual-mode safety checks run only for intrinsics in an `unlock-memory`
+// module (the checker has already enforced -unlock-safety); locked code
+// pays nothing. The magic words live at [ptr-16] of @alloc blocks (header
+// word 2 of the arena block; user pointer is payload+8): @alloc stamps
+// LIVE, @free stamps DEAD after checking, so double free is caught.
+dfn cgUnlockedNode(g: Cg, id: Int) -> Bool:
+    return id > 0 and id <= g.ast.nnode and (g.ast.ncol[id - 1] & 25769803776) != 0
+
+// The bump arena only guarantees byte alignment (its base is odd
+// and @alloc user pointers sit at payload+8), so there is no
+// alignment check to make -- x86 tolerates the unaligned accesses.
+dfn cgUnlockPtrCheck(g: Cg, f: Fn, id: Int) -> Unit:
+    if not cgUnlockedNode(g, id):
+        return
+    var lok = cgLab(g)
+    cgTestJnz(g, lok)
+    emitPanicMsg(g, RT_PANIC_NULL)
+    cgSet(g, lok)
+
+dfn cgUnlockMagicStore(g: Cg, f: Fn, id: Int, magic: Int) -> Unit:
+    if not cgUnlockedNode(g, id):
+        return
+    var base9 = f.tmpd
+    f.tmpd = base9 + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base9))
+    iMovRcxRax(g.code)
+    iMovRaxImm64(g.code, magic)
+    iStoreRaxRcxNeg16(g.code)
+    iLoadRax(g.code, cgTmp(g, f, base9))
+    f.tmpd = base9
+
+dfn cgUnlockMagicCheck(g: Cg, f: Fn, id: Int) -> Unit:
+    if not cgUnlockedNode(g, id):
+        return
+    var base8 = f.tmpd
+    f.tmpd = base8 + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base8))
+    iMovRcxRax(g.code)
+    iLoadRcxRcxNeg16(g.code)
+    iMovRaxImm64(g.code, MAN_MAGIC_LIVE)
+    iCmpRegReg(g.code, 1, 0)
+    var lok = cgLab(g)
+    cgPatch(g, iJe(g.code), lok)
+    emitPanicMsg(g, RT_PANIC_INVALID_FREE)
+    cgSet(g, lok)
+    iLoadRax(g.code, cgTmp(g, f, base8))
+    f.tmpd = base8
+
+// cgCallPtrArgs moves @call_ptr arguments from their frame temporaries
+// (base + 1 + i) into argument registers/stack. Mode 0 = PE (MS-x64:
+// rcx/rdx/r8/r9 or xmm0-3 by position, stack past the 32-byte shadow
+// space; native and internal share it for the first four arguments),
+// mode 1 = ELF internal ABI (six GP registers rcx/rdx/r8/r9/r10/r11,
+// Float passed as bits in the GP register like cgUserCall, seventh
+// argument onward at rsp), mode 2 = ELF native SysV (rdi/rsi/rdx/rcx/
+// r8/r9 and xmm0-7 counted per class, overflow stack at rsp in
+// argument order). Returns the Float argument count (the SysV AL
+// value, capped by the caller).
+dfn cgCallPtrArgs(g: Cg, f: Fn, base: Int, tys: [Str], mode: Int) -> Int:
+    var fltN = 0
+    if mode == 2:
+        var intIdx = 0
+        var fltIdx = 0
+        var stkIdx = 0
+        var k = 0
+        while k < len(tys):
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 1 + k))
+            if tys[k] == "Float":
+                if fltIdx < 8:
+                    if fltIdx == 0:
+                        iMovqXmm0Rax(g.code)
+                    if fltIdx == 1:
+                        iMovqXmm1Rax(g.code)
+                    if fltIdx == 2:
+                        iMovqXmm2Rax(g.code)
+                    if fltIdx == 3:
+                        iMovqXmm3Rax(g.code)
+                    if fltIdx == 4:
+                        iMovqXmm4Rax(g.code)
+                    if fltIdx == 5:
+                        iMovqXmm5Rax(g.code)
+                    if fltIdx == 6:
+                        iMovqXmm6Rax(g.code)
+                    if fltIdx == 7:
+                        iMovqXmm7Rax(g.code)
+                else:
+                    iStoreRspRax(g.code, 8 * stkIdx)
+                    stkIdx = stkIdx + 1
+                fltIdx = fltIdx + 1
+            else:
+                if intIdx < 6:
+                    if intIdx == 0:
+                        iMovRdiRax(g.code)
+                    if intIdx == 1:
+                        iMovRsiRax(g.code)
+                    if intIdx == 2:
+                        iMovRdxRax(g.code)
+                    if intIdx == 3:
+                        iMovRcxRax(g.code)
+                    if intIdx == 4:
+                        iMovR8Rax(g.code)
+                    if intIdx == 5:
+                        iMovR9Rax(g.code)
+                else:
+                    iStoreRspRax(g.code, 8 * stkIdx)
+                    stkIdx = stkIdx + 1
+                intIdx = intIdx + 1
+            k = k + 1
+        return fltIdx
+    if mode == 1:
+        var bi = 0
+        while bi < len(tys):
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 1 + bi))
+            if tys[bi] == "Float":
+                fltN = fltN + 1
+            if bi < 6:
+                iMovRegRax(g.code, cgParamReg(bi))
+            else:
+                iStoreRspRax(g.code, 8 * (bi - 6))
+            bi = bi + 1
+        return fltN
+    var ai = 1
+    while ai <= len(tys):
+        iLoadRbpRax(g.code, cgTmp(g, f, base + ai))
+        if tys[ai - 1] == "Float":
+            fltN = fltN + 1
+        if ai > 4:
+            iStoreRspRax(g.code, 32 + 8 * (ai - 5))
+        else:
+            if tys[ai - 1] == "Float":
+                if ai == 1:
+                    iMovqXmm0Rax(g.code)
+                if ai == 2:
+                    iMovqXmm1Rax(g.code)
+                if ai == 3:
+                    iMovqXmm2Rax(g.code)
+                if ai == 4:
+                    iMovqXmm3Rax(g.code)
+            else:
+                if ai == 1:
+                    iMovRcxRax(g.code)
+                if ai == 2:
+                    iMovRdxRax(g.code)
+                if ai == 3:
+                    iMovR8Rax(g.code)
+                if ai == 4:
+                    iMovR9Rax(g.code)
+        ai = ai + 1
+    return fltN
+
+dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var name = g.ast.nx[id - 1]
+    var argv = cgList(g, g.ast.na[id - 1])
+    // The same signature table the checker uses: codegen never invents a
+    // name the checker does not know (and vice versa).
+    if not intrKnown(name):
+        cgerr(g, "VLE4901", "codegen: intrinsic @" + name + " is not implemented yet", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 4
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    if name == "simd_add_f64" or name == "simd_mul_f64" or name == "simd_dot_f64" or name == "simd_sum_f64" or name == "sse_add_f64" or name == "sse_mul_f64" or name == "sse_dot_f64" or name == "sse_sum_f64":
+        f.tmpd = base + 12
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var si = 0
+        while si < len(argv):
+            cgExpr(g, f, argv[si])
+            iStoreRax(g.code, cgTmp(g, f, base + si))
+            si = si + 1
+        cgSimdIntrinsic(g, f, base, name)
+        f.tmpd = base
+        if name == "simd_dot_f64" or name == "simd_sum_f64" or name == "sse_dot_f64" or name == "sse_sum_f64":
+            return "Float"
+        return "Unit"
+    if name == "alloc":
+        cgExpr(g, f, argv[0])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        // Manual mode reuses freed blocks: @free pushes exact-size blocks
+        // (<= 127 B) into the reserved .bss bins and @alloc pops one before
+        // bumping the arena. The push/pop are CAS loops, so threads stay safe.
+        var nobin = cgLab(g)
+        var pretry = cgLab(g)
+        var pgot = cgLab(g)
+        var adone = cgLab(g)
+        if cgUnlockedNode(g, id):
+            iLoadRbpRax(g.code, cgTmp(g, f, base))
+            iCmpRaxImm(g.code, MAN_BIN_LIMIT)
+            cgPatch(g, iJa(g.code), nobin)
+            iLoadRbpRdx(g.code, cgTmp(g, f, base))
+            cgDtFix(g, iRipLeaR10(g.code), RC_BINS_OFF)
+            // r8 must be the address of THIS size's bin: compute it from the
+            // size (rcx) before rcx is overwritten with the list head.
+            iMovRegReg(g.code, 1, 2)
+            iLeaR8R10Rcx8(g.code)
+            iMovRcxR10Idx(g.code)
+            iTestRcx(g.code)
+            cgPatch(g, iJz(g.code), nobin)
+            cgSet(g, pretry)
+            iMovRaxRcx(g.code)
+            iMovRdxRax(g.code)
+            iLoadRdxRdx0(g.code)
+            iLockCmpxchgR8Rdx(g.code)
+            cgPatch(g, iJe(g.code), pgot)
+            iMovRcxRax(g.code)
+            cgJmp(g, pretry)
+            cgSet(g, pgot)
+            cgUnlockMagicStore(g, f, id, MAN_MAGIC_LIVE)
+            cgJmp(g, adone)
+            cgSet(g, nobin)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iAddRaxImm8(g.code, 8)
+        iMovRcxRax(g.code)
+        cgFix(g, 5)
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iStoreRaxRcx0(g.code)
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
+        iAddRaxImm8(g.code, 8)
+        cgUnlockMagicStore(g, f, id, MAN_MAGIC_LIVE)
+        cgSet(g, adone)
+        f.tmpd = base
+        return "Ptr"
+    if name == "free":
+        cgExpr(g, f, argv[0])
+        if cgUnlockedNode(g, id):
+            var lf9 = cgLab(g)
+            var nobin2 = cgLab(g)
+            var qretry = cgLab(g)
+            cgTestJz(g, lf9)
+            cgUnlockMagicCheck(g, f, id)
+            cgUnlockMagicStore(g, f, id, MAN_MAGIC_DEAD)
+            // Return the block to its exact-size bin so the next @alloc of the
+            // same size reuses it instead of growing the arena forever.
+            iLoadRcxRaxNeg8(g.code)
+            iCmpRcxImm(g.code, MAN_BIN_LIMIT)
+            cgPatch(g, iJa(g.code), nobin2)
+            iMovRegReg(g.code, 2, 0)
+            cgDtFix(g, iRipLeaR10(g.code), RC_BINS_OFF)
+            iLeaR8R10Rcx8(g.code)
+            cgSet(g, qretry)
+            iMovRaxR8(g.code)
+            iLoadRaxRax0(g.code)
+            iStoreRaxRdx0(g.code)
+            iLockCmpxchgR8Rdx(g.code)
+            cgPatch(g, iJne(g.code), qretry)
+            cgSet(g, nobin2)
+            cgSet(g, lf9)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "realloc":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        var lnull = cgLab(g)
+        var lhave = cgLab(g)
+        var lnew = cgLab(g)
+        var ldone = cgLab(g)
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
+        iTestRax(g.code)
+        cgJz(g, lnull)
+        if cgUnlockedNode(g, id):
+            cgUnlockMagicCheck(g, f, id)
+            cgUnlockMagicStore(g, f, id, MAN_MAGIC_DEAD)
+        iLoadRcxRaxNeg8(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        iCmpRcxRdx(g.code)
+        cgPatch(g, iJa(g.code), lnew)
+        iStoreRbpRcx(g.code, cgTmp(g, f, base + 2))
+        cgJmp(g, lhave)
+        cgSet(g, lnew)
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iStoreRbpRcx(g.code, cgTmp(g, f, base + 2))
+        cgSet(g, lhave)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iAddRaxImm8(g.code, 8)
+        iMovRcxRax(g.code)
+        cgFix(g, 5)
+        iStoreRax(g.code, cgTmp(g, f, base + 3))
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iStoreRaxRcx0(g.code)
+        iAddRaxImm8(g.code, 8)
+        iMovRdiRax(g.code)
+        iLoadRbpRsi(g.code, cgTmp(g, f, base + 1))
+        iLoadRbpRcx(g.code, cgTmp(g, f, base + 2))
+        iRepMovsb(g.code)
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 3))
+        iAddRaxImm8(g.code, 8)
+        cgJmp(g, ldone)
+        cgSet(g, lnull)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iAddRaxImm8(g.code, 8)
+        iMovRcxRax(g.code)
+        cgFix(g, 5)
+        iStoreRax(g.code, cgTmp(g, f, base + 3))
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iStoreRaxRcx0(g.code)
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 3))
+        iAddRaxImm8(g.code, 8)
+        cgSet(g, ldone)
+        cgUnlockMagicStore(g, f, id, MAN_MAGIC_LIVE)
+        f.tmpd = base
+        return "Ptr"
+    if name == "load_u64":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadRaxRax0(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "load_u8":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadAlRax0(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "store_u64" or name == "store_u8" or name == "store_i8":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        if name == "store_u64":
+            iStoreRaxRcx0(g.code)
+        else:
+            iStoreClRax0(g.code)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "memcpy":
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iMovRdiRax(g.code)
+        iLoadRbpRsi(g.code, cgTmp(g, f, base + 1))
+        iMovRaxRsi(g.code)
+        cgUnlockPtrCheck(g, f, id)
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iRepMovsb(g.code)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "memset":
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iMovRdiRax(g.code)
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iRepStosb(g.code)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "load_i8":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        bseq3(g.code, 72, 15, 190)
+        bbyte(g.code, 0)
+        f.tmpd = base
+        return "Int"
+    if name == "load_i16":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        bseq3(g.code, 72, 15, 191)
+        bbyte(g.code, 0)
+        f.tmpd = base
+        return "Int"
+    if name == "load_i32":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        bseq2(g.code, 72, 99)
+        bbyte(g.code, 0)
+        f.tmpd = base
+        return "Int"
+    if name == "load_u16":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadU16Rax0(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "load_u32":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadEaxRax0(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "store_u16" or name == "store_u32" or name == "store_i16" or name == "store_i32":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        if name == "store_u16" or name == "store_i16":
+            iStoreCxRax0(g.code)
+        else:
+            iStoreEcxRax0(g.code)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "load_f64":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadRaxRax0(g.code)
+        f.tmpd = base
+        return "Float"
+    if name == "load_f32":
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        bseq3(g.code, 243, 15, 16)
+        bbyte(g.code, 0)
+        bseq3(g.code, 243, 15, 90)
+        bbyte(g.code, 192)
+        iMovqRaxXmm0(g.code)
+        f.tmpd = base
+        return "Float"
+    if name == "store_f64":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iStoreRaxRcx0(g.code)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "store_f32":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        cgUnlockPtrCheck(g, f, id)
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iMovqXmm1Rcx(g.code)
+        bseq3(g.code, 242, 15, 90)
+        bbyte(g.code, 201)
+        bseq3(g.code, 243, 15, 17)
+        bbyte(g.code, 8)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "syscall":
+        if g.elf != 0:
+            // Linux x86_64 syscall: nr in rax, a1..a6 in rdi, rsi, rdx,
+            // r10, r8, r9, then 0F 05. Args spill reverse-order into tmp
+            // slots (the @write pattern): a6..a1 land in base+0..base+5,
+            // the number last in base+6. Reserve all seven slots before
+            // evaluating any argument so nested expressions start above them.
+            f.tmpd = base + 7
+            if f.tmpd > f.maxtmp:
+                f.maxtmp = f.tmpd
+            var sj = 6
+            while sj >= 1:
+                cgExpr(g, f, argv[sj])
+                iStoreRax(g.code, cgTmp(g, f, base + 6 - sj))
+                sj = sj - 1
+            cgExpr(g, f, argv[0])
+            iStoreRax(g.code, cgTmp(g, f, base + 6))
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 5))
+            iMovRdiRax(g.code)
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 4))
+            iMovRsiRax(g.code)
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 3))
+            iMovRdxRax(g.code)
+            iLoadRbpR10(g.code, cgTmp(g, f, base + 2))
+            iLoadR8Rbp(g.code, cgTmp(g, f, base + 1))
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 0))
+            iMovR9Rax(g.code)
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 6))
+            bseq2(g.code, 15, 5)
+            f.tmpd = base
+            return "Int"
+        var si2 = 0
+        while si2 < len(argv):
+            cgExpr(g, f, argv[si2])
+            si2 = si2 + 1
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "addr":
+        var an = argv[0]
+        var fnIdx = 0 - 1
+        if g.ast.ntag[an - 1] == N_ID and cgFind(f, g.ast.nx[an - 1]) == 0 and cgConstFind(g, g.ast.nx[an - 1]) < 0:
+            fnIdx = cgFnFind(g, g.ast.nx[an - 1])
+        if fnIdx >= 0 and g.fnExt[fnIdx] > 0:
+            cgerr(g, "VLE4901", "codegen: @addr of extern function " + g.fnName[fnIdx] + " is not supported (no addressable body)", g.ast.nl[an - 1])
+            iXorEaxEax(g.code)
+            f.tmpd = base
+            return "Ptr"
+        if fnIdx >= 0:
+            cgCallFix(g, iRipLeaRax(g.code), fnIdx)
+        else:
+            cgExpr(g, f, argv[0])
+        f.tmpd = base
+        return "Ptr"
+    if name == "str_ptr":
+        cgExpr(g, f, argv[0])
+        f.tmpd = base
+        return "Ptr"
+    if name == "str_len":
+        cgExpr(g, f, argv[0])
+        iLoadRaxRaxNeg16(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "fbits":
+        cgExpr(g, f, argv[0])
+        f.tmpd = base
+        return "Int"
+    if name == "ffrombits":
+        cgExpr(g, f, argv[0])
+        f.tmpd = base
+        return "Float"
+    if name == "rdtsc":
+        iRdtsc(g.code)
+        iShlRdx32(g.code)
+        iOrRaxRdx(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "fround":
+        cgExpr(g, f, argv[0])
+        iMovqXmm0Rax(g.code)
+        bseq3(g.code, 242, 15, 90)
+        bbyte(g.code, 192)
+        bseq3(g.code, 243, 15, 90)
+        bbyte(g.code, 192)
+        iMovqRaxXmm0(g.code)
+        f.tmpd = base
+        return "Float"
+    if name == "udiv" or name == "umod":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        if name == "udiv":
+            udiv_guarded(g, 0)
+        else:
+            udiv_guarded(g, 1)
+        f.tmpd = base
+        return "Int"
+    if name == "sqrt":
+        cgExpr(g, f, argv[0])
+        iMovqXmm0Rax(g.code)
+        iSqrtsdXmm0(g.code)
+        iMovqRaxXmm0(g.code)
+        f.tmpd = base
+        return "Float"
+    if name == "fabs":
+        cgExpr(g, f, argv[0])
+        iMovRcxImm64(g.code, 0x7FFFFFFFFFFFFFFF)
+        iAndRegReg(g.code, 0, 1)
+        f.tmpd = base
+        return "Float"
+    if name == "copysign":
+        cgExpr(g, f, argv[0])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iMovRcxImm64(g.code, 0 - 9223372036854775807 - 1)
+        iAndRegReg(g.code, 0, 1)
+        iMovRdxRax(g.code)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iMovRcxImm64(g.code, 0x7FFFFFFFFFFFFFFF)
+        iAndRegReg(g.code, 0, 1)
+        iOrRaxRdx(g.code)
+        f.tmpd = base
+        return "Float"
+    if name == "floor" or name == "ceil" or name == "trunc":
+        cgExpr(g, f, argv[0])
+        iMovqXmm0Rax(g.code)
+        iMovsdXmm2Xmm0(g.code)
+        var fdone = cgLab(g)
+        iMovRcxImm64(g.code, 0x7FFFFFFFFFFFFFFF)
+        iMovqXmm1Rcx(g.code)
+        iAndpdXmm0Xmm1(g.code)
+        iMovRcxImm64(g.code, 0x43E0000000000000)
+        iMovqXmm1Rcx(g.code)
+        iUcomisdXmm0Xmm1(g.code)
+        cgPatch(g, iJae(g.code), fdone)
+        cgPatch(g, iJp(g.code), fdone)
+        iCvttsd2siRaxXmm2(g.code)
+        if name != "trunc":
+            var adj = cgLab(g)
+            var fin = cgLab(g)
+            iCvtsi2sdXmm1Rax(g.code)
+            iUcomisdXmm1Xmm2(g.code)
+            if name == "floor":
+                cgPatch(g, iJa(g.code), adj)
+                cgJmp(g, fin)
+                cgSet(g, adj)
+                iDecRax(g.code)
+            else:
+                cgPatch(g, iJb(g.code), adj)
+                cgJmp(g, fin)
+                cgSet(g, adj)
+                iIncRax(g.code)
+            cgSet(g, fin)
+        iCvtsi2sdXmm0Rax(g.code)
+        iMovqRaxXmm0(g.code)
+        cgSet(g, fdone)
+        f.tmpd = base
+        return "Float"
+    if name == "atomic_add":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        iLockXaddRaxRcx(g.code)
+        iMovRaxRcx(g.code)
+        f.tmpd = base
+        return "Int"
+    if name == "cas":
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        iMovR8Rax(g.code)
+        iLoadRbpRcx(g.code, cgTmp(g, f, base + 1))
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        iMovRaxRcx(g.code)
+        iLockCmpxchgR8Rdx(g.code)
+        iSetcc(g.code, 4)
+        f.tmpd = base
+        return "Bool"
+    if name == "fence":
+        iMfence(g.code)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "exit":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgCallIat(g, IAT_EXIT)
+        iRet(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "panic":
+        cgExpr(g, f, argv[0])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgPanicCall(g, f, base)
+        f.tmpd = base
+        return "Unit"
+    if name == "args":
+        cgArgsCall(g)
+        f.tmpd = base
+        return "[Str]"
+    if name == "pipe":
+        cgPipeCall(g)
+        f.tmpd = base
+        return "[Int]"
+    if name == "spawn":
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        iLoadR8dRbp(g.code, cgTmp(g, f, base))
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+        iMovRcxRax(g.code)
+        cgSpawnCall(g)
+        f.tmpd = base
+        return "Int"
+    if name == "wait":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgWaitCall(g)
+        f.tmpd = base
+        return "Int"
+    if name == "write" or name == "read":
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        var fdone = cgLab(g)
+        var fbad = cgLab(g)
+        var fhave = cgLab(g)
+        var fstd = cgLab(g)
+        iCmpRaxImm(g.code, 2)
+        cgPatch(g, iJbe(g.code), fstd)
+        // Table descriptor from @open: index = fd-3, handle in rcx.
+        iMovRdxRax(g.code)
+        iSubRdxImm8(g.code, 3)
+        iCmpRdxImm8(g.code, 64)
+        cgPatch(g, iJae(g.code), fbad)
+        cgDtFix(g, iRipLeaR10(g.code), FD_TAB_OFF)
+        iMovRcxR10Idx(g.code)
+        iTestRcx(g.code)
+        cgPatch(g, iJz(g.code), fbad)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+        iLoadR8dRbp(g.code, cgTmp(g, f, base))
+        if name == "write":
+            cgFdWriteHandleCall(g)
+        else:
+            cgFdReadHandleCall(g)
+        cgJmp(g, fdone)
+        cgSet(g, fstd)
+        if name == "write":
+            var fout = cgLab(g)
+            var ferr = cgLab(g)
+            iCmpRaxImm(g.code, 1)
+            cgPatch(g, iJz(g.code), fout)
+            iCmpRaxImm(g.code, 2)
+            cgPatch(g, iJz(g.code), ferr)
+            cgJmp(g, fbad)
+            cgSet(g, fout)
+            iMovRcx(g.code, 0 - 11)
+            cgJmp(g, fhave)
+            cgSet(g, ferr)
+            iMovRcx(g.code, 0 - 12)
+        else:
+            var fin = cgLab(g)
+            iCmpRaxImm(g.code, 0)
+            cgPatch(g, iJz(g.code), fin)
+            cgJmp(g, fbad)
+            cgSet(g, fin)
+            iMovRcx(g.code, 0 - 10)
+        cgJmp(g, fhave)
+        cgSet(g, fbad)
+        iMovRax(g.code, 0 - 1)
+        cgJmp(g, fdone)
+        cgSet(g, fhave)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+        iLoadR8dRbp(g.code, cgTmp(g, f, base))
+        if name == "write":
+            cgFdWriteCall(g)
+        else:
+            cgFdReadCall(g)
+        cgSet(g, fdone)
+        f.tmpd = base
+        return "Int"
+    if name == "open":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iMovR8Rax(g.code)
+        var odone = cgLab(g)
+        var ofail = cgLab(g)
+        var oread = cgLab(g)
+        var owrite = cgLab(g)
+        var orw = cgLab(g)
+        var ocall = cgLab(g)
+        iMovR10Imm(g.code, 3)
+        iCmpR8Imm8(g.code, 0)
+        cgPatch(g, iJz(g.code), oread)
+        iCmpR8Imm8(g.code, 1)
+        cgPatch(g, iJz(g.code), owrite)
+        iCmpR8Imm8(g.code, 2)
+        cgPatch(g, iJz(g.code), orw)
+        cgJmp(g, ofail)
+        cgSet(g, oread)
+        iMovEdxImm(g.code, 0 - 2147483648)
+        cgJmp(g, ocall)
+        cgSet(g, owrite)
+        iMovEdxImm(g.code, 1073741824)
+        iMovR10Imm(g.code, 2)
+        cgJmp(g, ocall)
+        cgSet(g, orw)
+        iMovEdxImm(g.code, 0 - 1073741824)
+        iMovR10Imm(g.code, 4)
+        cgSet(g, ocall)
+        iMovR8dImm(g.code, 3)
+        iXorR9d(g.code)
+        iSubRsp(g.code, 64)
+        iStoreRspR10(g.code, 32)
+        iStoreRspImm(g.code, 40, 128)
+        iStoreRspImm(g.code, 48, 0)
+        cgCallIat(g, IAT_CREATE)
+        iAddRsp(g.code, 64)
+        iCmpRaxNeg1(g.code)
+        cgPatch(g, iJz(g.code), ofail)
+        cgDtFix(g, iRipLeaR10(g.code), FD_TAB_OFF)
+        iXorEdxEdx(g.code)
+        var oscan = cgLab(g)
+        var ostore = cgLabSet(g, oscan)
+        iCmpRdxImm8(g.code, 64)
+        cgPatch(g, iJae(g.code), ofail)
+        iMovRcxR10Idx(g.code)
+        iTestRcx(g.code)
+        cgPatch(g, iJz(g.code), ostore)
+        iIncRdx(g.code)
+        cgJmp(g, oscan)
+        cgSet(g, ostore)
+        iStoreRaxR10Idx(g.code)
+        iMovRaxRdx(g.code)
+        iAddRaxImm8(g.code, 3)
+        cgJmp(g, odone)
+        cgSet(g, ofail)
+        iMovRax(g.code, 0 - 1)
+        cgSet(g, odone)
+        f.tmpd = base
+        return "Int"
+    if name == "close":
+        cgExpr(g, f, argv[0])
+        var cdone = cgLab(g)
+        var cfail = cgLab(g)
+        iSubRaxImm8(g.code, 3)
+        iCmpRaxImm(g.code, 64)
+        cgPatch(g, iJae(g.code), cfail)
+        iMovRdxRax(g.code)
+        cgDtFix(g, iRipLeaR10(g.code), FD_TAB_OFF)
+        iMovRcxR10Idx(g.code)
+        iTestRcx(g.code)
+        cgPatch(g, iJz(g.code), cfail)
+        iStoreZeroR10Idx(g.code)
+        iSubRsp(g.code, 32)
+        cgCallIat(g, IAT_CLOSE)
+        iAddRsp(g.code, 32)
+        iXorEaxEax(g.code)
+        cgJmp(g, cdone)
+        cgSet(g, cfail)
+        iMovRax(g.code, 0 - 1)
+        cgSet(g, cdone)
+        f.tmpd = base
+        return "Int"
+    if name == "call_ptr":
+        var nargs = len(argv) - 1
+        f.tmpd = base + 4 + len(argv)
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var tys: [Str] = make_array(0, "")
+        var ai = 1
+        while ai <= nargs:
+            var at = cgExpr(g, f, argv[ai])
+            push(tys, at)
+            iStoreRax(g.code, cgTmp(g, f, base + ai))
+            ai = ai + 1
+        cgExpr(g, f, argv[0])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        var nstack = nargs - 4
+        if g.elf != 0:
+            // Internal ELF path stacks only from the seventh argument.
+            nstack = nargs - 6
+        if nstack < 0:
+            nstack = 0
+        if g.elf != 0:
+            // The SysV path may need more stack slots than the internal
+            // path (e.g. 9 Floats spill 1 SysV slot but 5 internal).
+            var intN = 0
+            var fltN = 0
+            var ti = 0
+            while ti < len(tys):
+                if tys[ti] == "Float":
+                    fltN = fltN + 1
+                else:
+                    intN = intN + 1
+                ti = ti + 1
+            var nstackSysV = 0
+            if intN > 6:
+                nstackSysV = nstackSysV + intN - 6
+            if fltN > 8:
+                nstackSysV = nstackSysV + fltN - 8
+            if nstackSysV > nstack:
+                nstack = nstackSysV
+        var subAmt = 32 + 8 * nstack
+        if subAmt % 16 != 0:
+            subAmt = subAmt + 8
+        if g.elf == 0:
+            // PE: internal and native share the MS-x64 convention.
+            iSubRsp(g.code, subAmt)
+            var peFlt = cgCallPtrArgs(g, f, base, tys, 0)
+            iLoadRbpRax(g.code, cgTmp(g, f, base))
+            iMovR10Rax(g.code)
+            cgFpromSpill(g)
+            iCallR10(g.code)
+            cgFpromReload(g)
+            iAddRsp(g.code, subAmt)
+            f.tmpd = base
+            return "Int"
+        // ELF: @call_ptr serves two ABIs. A Velocodex function address
+        // (@addr, std:sort comparator) expects the internal MS-x64-shaped
+        // convention the prologues read; a native pointer from
+        // @dlopen/@dlsym (bridge wrappers) expects SysV. The image is a
+        // non-PIE EXEC at 0x400000 with code below 2^31 (emitElf enforces
+        // the rel32 bound), while dlopen mappings live far above 2^31,
+        // so the pointer value itself selects the convention.
+        iPushReg(g.code, 3)
+        iMovRbxRsp(g.code)
+        iAndRspNeg16(g.code)
+        iSubRsp(g.code, subAmt)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iMovR10Rax(g.code)
+        iCmpRaxImm(g.code, 2147483647)
+        var natLab = cgLab(g)
+        var doneLab = cgLab(g)
+        cgPatch(g, iJa(g.code), natLab)
+        var inFlt = cgCallPtrArgs(g, f, base, tys, 1)
+        // r10/r11 carry internal arguments 5/6, so the callee pointer
+        // is reloaded into rax (free in the internal ABI) for the call.
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        cgFpromSpill(g)
+        iCallRax(g.code)
+        cgFpromReload(g)
+        cgJmp(g, doneLab)
+        cgSet(g, natLab)
+        var natFlt = cgCallPtrArgs(g, f, base, tys, 2)
+        if natFlt > 8:
+            natFlt = 8
+        iMovRaxImm32(g.code, natFlt)
+        cgFpromSpill(g)
+        iCallR10(g.code)
+        cgFpromReload(g)
+        cgSet(g, doneLab)
+        iAddRsp(g.code, subAmt)
+        iMovRspRbx(g.code)
+        iPopReg(g.code, 3)
+        f.tmpd = base
+        return "Int"
+    if name == "pbits":
+        cgExpr(g, f, argv[0])
+        f.tmpd = base
+        return "Int"
+    if name == "pfrombits":
+        cgExpr(g, f, argv[0])
+        f.tmpd = base
+        return "Ptr"
+    if name == "dlopen":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iMovRdiRax(g.code)
+        iMovEdxImm(g.code, 2)
+        iMovRsiRdx(g.code)
+        if g.elf != 0:
+            iPushReg(g.code, 3)
+            iMovRbxRsp(g.code)
+            iAndRspNeg16(g.code)
+        iSubRsp(g.code, 32)
+        if g.elf != 0:
+            // libc dlopen may clobber xmm8-xmm15 (all caller-saved in
+            // SysV); promoted Float locals spill like at extern calls.
+            cgFpromSpill(g)
+        cgCallIat(g, IAT_LOADLIB)
+        if g.elf != 0:
+            cgFpromReload(g)
+        iAddRsp(g.code, 32)
+        if g.elf != 0:
+            iMovRspRbx(g.code)
+            iPopReg(g.code, 3)
+        f.tmpd = base
+        return "Ptr"
+    if name == "dlsym":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iMovRdiRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        iMovRsiRdx(g.code)
+        if g.elf != 0:
+            iPushReg(g.code, 3)
+            iMovRbxRsp(g.code)
+            iAndRspNeg16(g.code)
+        iSubRsp(g.code, 32)
+        if g.elf != 0:
+            cgFpromSpill(g)
+        cgCallIat(g, IAT_GETPROC)
+        if g.elf != 0:
+            cgFpromReload(g)
+        iAddRsp(g.code, 32)
+        if g.elf != 0:
+            iMovRspRbx(g.code)
+            iPopReg(g.code, 3)
+        f.tmpd = base
+        return "Ptr"
+    if name == "thread_spawn":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        if g.elf == 0:
+            // PE: spawn through the kind-85 wrapper so the worker starts
+            // in the trampoline that plants the r15 stack limit
+            // (rt/thread.velo). rcx = entry, rdx = arg.
+            iMovRcxRax(g.code)
+            iLoadRbpRax(g.code, cgTmp(g, f, base))
+            iMovRdxRax(g.code)
+            cgFix(g, 85)
+            f.tmpd = base
+            return "Ptr"
+        iMovR8Rax(g.code)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iMovR9Rax(g.code)
+        iXorEcxEcx(g.code)
+        iXorEdxEdx(g.code)
+        iSubRsp(g.code, 48)
+        iStoreRspImm(g.code, 32, 0)
+        iStoreRspImm(g.code, 40, 0)
+        cgCallIat(g, IAT_THREAD)
+        iAddRsp(g.code, 48)
+        f.tmpd = base
+        return "Ptr"
+    if name == "thread_join":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iSubRsp(g.code, 32)
+        iMovEdxImm(g.code, 0 - 1)
+        cgCallIat(g, IAT_WAIT)
+        iAddRsp(g.code, 32)
+        iXorEaxEax(g.code)
+        f.tmpd = base
+        return "Unit"
+    if name == "task_spawn":
+        // rcx = entry, rdx = arg, r8 = arg bytes (copied into the task
+        // arena by the helper); rax returns the task handle. See
+        // rt/task.velo (ADR-017 Fase B).
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+        iLoadR8(g.code, cgTmp(g, f, base))
+        cgFix(g, 35)
+        f.tmpd = base
+        return "Ptr"
+    if name == "task_join":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 36)
+        f.tmpd = base
+        return "Unit"
+    if name == "task_yield":
+        cgFix(g, 37)
+        f.tmpd = base
+        return "Unit"
+    if name == "task_cancel":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 42)
+        f.tmpd = base
+        return "Bool"
+    if name == "chan_new":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 61)
+        f.tmpd = base
+        return "Ptr"
+    if name == "chan_send" or name == "chan_try_send":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        if name == "chan_send":
+            cgFix(g, 62)
+            f.tmpd = base
+            return "Unit"
+        cgFix(g, 64)
+        f.tmpd = base
+        return "Bool"
+    if name == "chan_recv":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 63)
+        f.tmpd = base
+        return "Int"
+    if name == "chan_try_recv":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        cgFix(g, 65)
+        f.tmpd = base
+        return "Bool"
+    if name == "chan_close":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 66)
+        f.tmpd = base
+        return "Unit"
+    if name == "chan_is_closed":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 69)
+        f.tmpd = base
+        return "Bool"
+    if name == "chan_select2":
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+        iLoadR8(g.code, cgTmp(g, f, base))
+        cgFix(g, 67)
+        f.tmpd = base
+        return "Int"
+    if name == "chan_select3":
+        cgExpr(g, f, argv[3])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 2))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 2))
+        iLoadR8(g.code, cgTmp(g, f, base + 1))
+        iLoadR9(g.code, cgTmp(g, f, base))
+        cgFix(g, 68)
+        f.tmpd = base
+        return "Int"
+    if name == "net_listen" or name == "net_connect" or name == "net_accept" or name == "net_close":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        if name == "net_listen":
+            cgFix(g, 43)
+        if name == "net_connect":
+            cgFix(g, 47)
+        if name == "net_accept":
+            cgFix(g, 44)
+        if name == "net_close":
+            cgFix(g, 48)
+        f.tmpd = base
+        return "Int"
+    if name == "net_read" or name == "net_write":
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+        iLoadR8(g.code, cgTmp(g, f, base))
+        if name == "net_read":
+            cgFix(g, 45)
+        if name == "net_write":
+            cgFix(g, 46)
+        f.tmpd = base
+        return "Int"
+    if name == "io_wait":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        cgFix(g, 49)
+        f.tmpd = base
+        return "Unit"
+    if name == "net_connect_start":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        cgFix(g, 50)
+        f.tmpd = base
+        return "Int"
+    if name == "net_connect_to":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        cgFix(g, 72)
+        f.tmpd = base
+        return "Int"
+    if name == "net_udp":
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        cgFix(g, 74)
+        f.tmpd = base
+        return "Int"
+    if name == "net_raise_fd_limit":
+        cgFix(g, 51)
+        f.tmpd = base
+        return "Int"
+    if name == "net_poll":
+        cgExpr(g, f, argv[3])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 2))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 2))
+        iLoadR8(g.code, cgTmp(g, f, base + 1))
+        iLoadR9(g.code, cgTmp(g, f, base))
+        cgFix(g, 52)
+        f.tmpd = base
+        return "Int"
+    if name == "net_setopt":
+        cgExpr(g, f, argv[3])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgExpr(g, f, argv[2])
+        iStoreRax(g.code, cgTmp(g, f, base + 1))
+        cgExpr(g, f, argv[1])
+        iStoreRax(g.code, cgTmp(g, f, base + 2))
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 2))
+        iLoadR8(g.code, cgTmp(g, f, base + 1))
+        iLoadR9(g.code, cgTmp(g, f, base))
+        cgFix(g, 73)
+        f.tmpd = base
+        return "Int"
+    if name == "platform":
+        var plat = "windows"
+        if g.elf == 1:
+            plat = "linux"
+        cgLeaRax(g, cgLit(g, plat))
+        f.tmpd = base
+        return "Str"
+    if name == "exe_path":
+        if len(argv) != 0:
+            cgerr(g, "VLE4001", "codegen: exe_path expects no arguments", line)
+            return "<error>"
+        cgExeCall(g)
+        f.tmpd = base
+        return "Str"
+    if name == "wall_ns":
+        cgFix(g, 33)
+        f.tmpd = base
+        return "Int"
+    if name == "sleep_ms":
+        // Task-aware: inside a fiber task the wait registers a timer
+        // deadline and yields the worker (kind 38); on the main flow
+        // (and in OS-thread workers, whose CUR cell read is the known
+        // Fase B v1 limitation — see rt/task.velo) it is the plain
+        // blocking sleep (kind 32) exactly as before.
+        cgExpr(g, f, argv[0])
+        iStoreRax(g.code, cgTmp(g, f, base))
+        cgDtFix(g, iRipLoadRax(g.code), TASK_CUR_OFF)
+        iTestRax(g.code)
+        var lmain = cgLab(g)
+        var ldone = cgLab(g)
+        cgPatch(g, iJz(g.code), lmain)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        cgFix(g, 38)
+        cgPatch(g, iJmp(g.code), ldone)
+        cgSet(g, lmain)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        cgFix(g, 32)
+        cgSet(g, ldone)
+        f.tmpd = base
+        return "Unit"
+    if name == "time_ns":
+        cgFix(g, 31)
+        f.tmpd = base
+        return "Int"
+    if name == "time_ms":
+        iSubRsp(g.code, 32)
+        cgCallIat(g, IAT_TICK)
+        iAddRsp(g.code, 32)
+        f.tmpd = base
+        return "Int"
+    f.tmpd = base
+    cgerr(g, "VLE4901", "codegen: intrinsic @" + name + " is not implemented yet", line)
+    return "<error>"
+
+// cgBinRightType returns the type of a right operand that can be loaded
+// straight into rcx without evaluation (local, int/bool/float literal,
+// int constant), or "" when the generic park-and-evaluate path applies.
+dfn cgBinRightType(g: Cg, f: Fn, rn: Int) -> Str:
+    var t = g.ast.ntag[rn - 1]
+    if t == N_ID:
+        var name = g.ast.nx[rn - 1]
+        var slot = cgFind(f, name)
+        if slot != 0:
+            return cgType(f, name)
+        var ci = cgConstFind(g, name)
+        if ci >= 0:
+            if len(g.cns[ci]) > 0:
+                return "Str"
+            return "Int"
+        return ""
+    if t == N_INT:
+        return "Int"
+    if t == N_BOOL:
+        return "Bool"
+    if t == N_FLOAT:
+        return "Float"
+    if t == N_STR:
+        return "Str"
+    return ""
+
+// cgEmitRightSimple loads a cgBinRightType-approved operand into rcx.
+// The left operand stays live in rax across the load (locals and
+// promoted registers survive any call the left side made).
+dfn cgEmitRightSimple(g: Cg, f: Fn, rn: Int) -> Unit:
+    var t = g.ast.ntag[rn - 1]
+    if t == N_ID:
+        var name = g.ast.nx[rn - 1]
+        var slot = cgFind(f, name)
+        if slot != 0:
+            if f.counting == 1 and slot < len(f.acc):
+                cgAccBump(f, slot)
+            var fr = cgFpromReg(f, slot)
+            if fr != 0:
+                iMovqGpXmm(g.code, 1, fr)
+                return
+            var r = cgPromReg(f, slot)
+            if r != 0:
+                iMovRegReg(g.code, 1, r)
+            else:
+                iLoadRcx(g.code, cgSlot(slot))
+            return
+        var ci = cgConstFind(g, name)
+        if ci >= 0:
+            if len(g.cns[ci]) > 0:
+                cgLeaRcx(g, cgLit(g, g.cns[ci]))
+            else:
+                iMovRcxImm64(g.code, g.cni[ci])
+        return
+    if t == N_INT:
+        iMovRcxImm64(g.code, g.ast.nb[rn - 1])
+        return
+    if t == N_BOOL:
+        iMovRcxImm64(g.code, g.ast.nd[rn - 1])
+        return
+    if t == N_FLOAT:
+        iMovRcxImm64(g.code, decToBits(g.ast.nx[rn - 1]))
+        return
+    if t == N_STR:
+        cgLeaRcx(g, cgLit(g, g.ast.nx[rn - 1]))
+        return
+
+// cgFatEnumEq compares two fat-enum records deeply: tag first, then the
+// payload of the shared variant. rax holds the left record, rcx the right.
+dfn cgFatEnumEq(g: Cg, f: Fn, ei: Int, op: Int) -> Str:
+    return cgEqFatCall(g, f, ei, op)
+
+// cgPow2Divisor returns the right operand's value when it is a
+// compile-time constant (int literal or named int constant, not shadowed
+// by a local) and a positive power of two, else 0. % 1 qualifies: the
+// mask is 0 and the sequence below yields 0 for every dividend.
+dfn cgPow2Divisor(g: Cg, f: Fn, rn: Int) -> Int:
+    var v = 0
+    if g.ast.ntag[rn - 1] == N_INT:
+        v = g.ast.nb[rn - 1]
+    else:
+        if g.ast.ntag[rn - 1] != N_ID:
+            return 0
+        var name = g.ast.nx[rn - 1]
+        if cgFind(f, name) != 0:
+            return 0
+        var ci = cgConstFind(g, name)
+        if ci < 0 or len(g.cns[ci]) > 0:
+            return 0
+        v = g.cni[ci]
+    if v > 0 and (v & (v - 1)) == 0:
+        return v
+    return 0
+
+// cgBinModPow2 emits x % 2^k without idiv. % is truncated, so the
+// remainder takes the dividend's sign ((-7) % 8 == -7) and a plain AND
+// would be wrong for negatives. Negating first makes the mask exact:
+//   test rax, rax / jns pos / neg rax / and rax, mask / neg rax /
+//   jmp done / pos: and rax, mask / done:
+// INT64_MIN negates to itself, but its low k bits are all zero for
+// k <= 62, so the masked result is 0 and the second neg keeps 0 --
+// correct, since INT64_MIN % 2^k == 0. The divisor is a nonzero
+// constant, so no div-by-zero or overflow guard is needed. The mask
+// fits imm32 up to 2^31 - 1; larger masks ride in rcx.
+dfn cgBinModPow2(g: Cg, f: Fn, id: Int, d: Int) -> Str:
+    var lt = cgExpr(g, f, g.ast.nb[id - 1])
+    if lt == "<error>":
+        return "<error>"
+    return cgBinModPow2Apply(g, f, id, d, lt)
+
+dfn cgBinModPow2Apply(g: Cg, f: Fn, id: Int, d: Int, lt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    var rn = g.ast.nc[id - 1]
+    cgSrcMark(g, g.ast.nl[rn - 1], g.ast.ncol[rn - 1])
+    cgSrcMark(g, line, g.ast.ncol[id - 1])
+    if lt == "Str":
+        cgerr(g, "VLE4901", "codegen: cannot combine Str with Int", line)
+        return "<error>"
+    if lt == "Float":
+        cgerr(g, "VLE4901", "codegen: cannot combine Float with Int", line)
+        return "<error>"
+    if lt != "Int":
+        cgerr(g, "VLE4901", "codegen: operator requires Int operands", line)
+        return "<error>"
+    var mask = d - 1
+    var wide = 0
+    if d > 2147483648:
+        wide = 1
+        iMovRcxImm64(g.code, mask)
+    var lpos = cgLab(g)
+    var ldone = cgLab(g)
+    iTestRax(g.code)
+    cgJns(g, lpos)
+    iNeg(g.code)
+    if wide != 0:
+        iAnd(g.code)
+    else:
+        iAndRaxImm(g.code, mask)
+    iNeg(g.code)
+    cgJmp(g, ldone)
+    cgSet(g, lpos)
+    if wide != 0:
+        iAnd(g.code)
+    else:
+        iAndRaxImm(g.code, mask)
+    cgSet(g, ldone)
+    return "Int"
+
+// Float expression evaluation with the result in xmm0. Shapes that
+// stay in xmm: literals, Float locals/globals, unary minus, and
+// + - * / over Float shapes (right operand direct from a promoted
+// register, frame slot, or literal when possible; otherwise the left
+// value parks in a frame temp while the right evaluates). Anything
+// else (calls, index, intrinsics, conversions) falls back to the
+// generic rax path plus one movq, so semantics and evaluation order
+// are exactly the generic path's. IEEE behavior is unchanged: the
+// same addsd/subsd/mulsd/divsd instructions execute, only the moves
+// around them disappear. NaN payloads, -0.0, and inf ride through
+// movsd/movq bit-exactly, as they did through rax.
+dfn cgFloatShape(g: Cg, f: Fn, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_FLOAT:
+        return true
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        if cgFind(f, name) != 0:
+            return cgType(f, name) == "Float"
+        var gj = cgGlobFind(g, name)
+        if gj >= 0:
+            return g.glType[gj] == "Float"
+        return false
+    if t == N_UNARY and g.ast.nd[id - 1] == T_MINUS:
+        return cgFloatShape(g, f, g.ast.na[id - 1])
+    if t == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_SLASH:
+            return cgFloatShape(g, f, g.ast.nb[id - 1]) and cgFloatShape(g, f, g.ast.nc[id - 1])
+        return false
+    if t == N_INDEX:
+        var base = g.ast.na[id - 1]
+        if base != 0 and g.ast.ntag[base - 1] == N_ID and cgFind(f, g.ast.nx[base - 1]) != 0:
+            return cgType(f, g.ast.nx[base - 1]) == "[Float]"
+        return false
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var fi = cgFnFind(g, g.ast.nx[callee - 1])
+            if fi >= 0 and cgFind(f, g.ast.nx[callee - 1]) == 0:
+                return g.fnRet[fi] == "Float"
+        return false
+    return false
+
+// Pure Float shapes evaluate without calls, so a parked left operand
+// can live in xmm2/xmm3 (alternating by park depth) instead of memory.
+dfn cgFloatPure(g: Cg, f: Fn, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_FLOAT or t == N_ID:
+        return cgFloatShape(g, f, id)
+    if t == N_UNARY:
+        return cgFloatPure(g, f, g.ast.na[id - 1])
+    if t == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_SLASH:
+            return cgFloatPure(g, f, g.ast.nb[id - 1]) and cgFloatPure(g, f, g.ast.nc[id - 1])
+    if t == N_INDEX:
+        // a[i] over identifier base/index evaluates with no calls (the
+        // bounds trap never returns), so a parked left operand may stay
+        // in xmm2/xmm3 across it exactly as across a pure shape.
+        var base = g.ast.na[id - 1]
+        var idx = g.ast.nb[id - 1]
+        if base != 0 and idx != 0 and g.ast.ntag[base - 1] == N_ID and g.ast.ntag[idx - 1] == N_ID and cgFind(f, g.ast.nx[base - 1]) != 0 and cgFind(f, g.ast.nx[idx - 1]) != 0:
+            return cgType(f, g.ast.nx[base - 1]) == "[Float]" and cgType(f, g.ast.nx[idx - 1]) == "Int"
+    return false
+
+dfn cgFloatOpByte(op: Int) -> Int:
+    if op == T_PLUS:
+        return 88
+    if op == T_MINUS:
+        return 92
+    if op == T_STAR:
+        return 89
+    return 94
+
+// cgFloatIndexAddr emits the address setup for a[i] over a [Float]
+// identifier base and Int identifier index: handle into rcx, the same
+// unsigned bounds trap cgIndex emits (skipped only under a covering
+// len-guard), then rcx dereferenced to the element buffer. Returns the
+// index register (the promoted register, or rdx loaded from the slot),
+// or 0 having emitted nothing when the shape does not match. xmm0 is
+// preserved, so a left operand may already live there. Evaluation
+// order matches the generic path: the base/index identifiers have no
+// side effects and the trap fires exactly where cgIndex's would.
+dfn cgFloatIndexAddr(g: Cg, f: Fn, id: Int) -> Int:
+    var baseId = g.ast.na[id - 1]
+    var idxId = g.ast.nb[id - 1]
+    if baseId == 0 or idxId == 0:
+        return 0
+    if g.ast.ntag[baseId - 1] != N_ID or g.ast.ntag[idxId - 1] != N_ID:
+        return 0
+    var bslot = cgFind(f, g.ast.nx[baseId - 1])
+    var islot = cgFind(f, g.ast.nx[idxId - 1])
+    if bslot == 0 or islot == 0:
+        return 0
+    if cgType(f, g.ast.nx[baseId - 1]) != "[Float]" or cgType(f, g.ast.nx[idxId - 1]) != "Int":
+        return 0
+    if f.counting == 1:
+        if bslot < len(f.acc):
+            cgAccBump(f, bslot)
+        if islot < len(f.acc):
+            cgAccBump(f, islot)
+    cgSrcMark(g, g.ast.nl[baseId - 1], g.ast.ncol[baseId - 1])
+    var breg = cgPromReg(f, bslot)
+    if breg != 0:
+        iMovRegReg(g.code, 1, breg)
+    else:
+        iLoadRcx(g.code, cgSlot(bslot))
+    var ireg = cgPromReg(f, islot)
+    if ireg == 0:
+        ireg = 2
+        iLoadRdx(g.code, cgSlot(islot))
+    cgSrcMark(g, g.ast.nl[idxId - 1], g.ast.ncol[idxId - 1])
+    if not cgGuardCovers(g, f, baseId, idxId):
+        var lok = cgLab(g)
+        iCmpRegRcxNeg16(g.code, ireg)
+        cgPatch(g, iJb(g.code), lok)
+        cgFix(g, 3)
+        cgSet(g, lok)
+    iLoadRcxRcx0(g.code)
+    return ireg
+
+// Emit `xmm<dst> <op> right` when right loads directly (promoted Float
+// register, Float frame slot, Float literal via the other scratch
+// register, or a [Float] element fused into the SSE op). Returns false
+// having emitted nothing when the shape needs the park path. dst is
+// xmm0 or xmm1; the literal scratch is the other one.
+dfn cgFloatRightDirectTo(g: Cg, f: Fn, op: Int, rn: Int, dst: Int) -> Bool:
+    var t = g.ast.ntag[rn - 1]
+    if t == N_FLOAT:
+        // Literal scratch must not clobber the caller's left operand:
+        // dst xmm0 -> xmm1, dst xmm1 -> xmm2 (xmm0 holds the left),
+        // promoted dst -> xmm0.
+        var scratch = 1 - dst
+        if dst == 1:
+            scratch = 2
+        if dst > 1:
+            scratch = 0
+        iMovRax(g.code, decToBits(g.ast.nx[rn - 1]))
+        iMovqXmmGp(g.code, scratch, 0)
+        iOpSdXmmXmm(g.code, cgFloatOpByte(op), dst, scratch)
+        return true
+    if t == N_ID:
+        var name = g.ast.nx[rn - 1]
+        var slot = cgFind(f, name)
+        if slot != 0 and cgType(f, name) == "Float":
+            if f.counting == 1 and slot < len(f.acc):
+                cgAccBump(f, slot)
+            var fr = cgFpromReg(f, slot)
+            if fr != 0:
+                iOpSdXmmXmm(g.code, cgFloatOpByte(op), dst, fr)
+            else:
+                iOpSdXmmMem(g.code, cgFloatOpByte(op), dst, cgSlot(slot))
+            return true
+    if t == N_INDEX:
+        var ireg = cgFloatIndexAddr(g, f, rn)
+        if ireg != 0:
+            iOpSdXmmMemIdx(g.code, cgFloatOpByte(op), dst, ireg)
+            return true
+    return false
+
+dfn cgFloatRightDirect(g: Cg, f: Fn, op: Int, rn: Int) -> Bool:
+    return cgFloatRightDirectTo(g, f, op, rn, 0)
+
+
+
+
+// cgFloatRefsName reports whether a pure Float subtree reads local name.
+dfn cgFloatRefsName(g: Cg, id: Int, name: Str, depth: Int) -> Bool:
+    if id == 0 or depth > 64:
+        return false
+    if g.ast.ntag[id - 1] == N_ID and g.ast.nx[id - 1] == name:
+        return true
+    if cgFloatRefsName(g, g.ast.na[id - 1], name, depth + 1):
+        return true
+    if g.ast.ntag[id - 1] != N_INT and cgFloatRefsName(g, g.ast.nb[id - 1], name, depth + 1):
+        return true
+    if g.ast.ntag[id - 1] != N_BLOCK and cgFloatRefsName(g, g.ast.nc[id - 1], name, depth + 1):
+        return true
+    return cgFloatRefsName(g, g.ast.nn[id - 1], name, depth + 1)
+
+// cgFloatDirectShape mirrors cgFloatRightDirectTo's shapes without
+// emitting; cgFloatToSafe reports shapes cgFloatExprTo can evaluate
+// into one scratch register without clobbering the other: every binop
+// right operand must load directly, so no nested binop ever needs the
+// opposite scratch as its own temporary.
+dfn cgFloatDirectShape(g: Cg, f: Fn, id: Int) -> Bool:
+    var t = g.ast.ntag[id - 1]
+    if t == N_FLOAT:
+        return true
+    if t == N_ID:
+        var slot = cgFind(f, g.ast.nx[id - 1])
+        return slot != 0 and cgType(f, g.ast.nx[id - 1]) == "Float"
+    if t == N_INDEX:
+        var base = g.ast.na[id - 1]
+        var idx = g.ast.nb[id - 1]
+        if base != 0 and idx != 0 and g.ast.ntag[base - 1] == N_ID and g.ast.ntag[idx - 1] == N_ID and cgFind(f, g.ast.nx[base - 1]) != 0 and cgFind(f, g.ast.nx[idx - 1]) != 0:
+            return cgType(f, g.ast.nx[base - 1]) == "[Float]" and cgType(f, g.ast.nx[idx - 1]) == "Int"
+    return false
+
+dfn cgFloatToSafe(g: Cg, f: Fn, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_FLOAT or t == N_INDEX:
+        return cgFloatShape(g, f, id)
+    if t == N_ID:
+        return cgFloatShape(g, f, id)
+    if t == N_UNARY and g.ast.nd[id - 1] == T_MINUS:
+        return cgFloatToSafe(g, f, g.ast.na[id - 1])
+    if t == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_SLASH:
+            return cgFloatToSafe(g, f, g.ast.nb[id - 1]) and cgFloatDirectShape(g, f, g.ast.nc[id - 1])
+    return false
+
+// cgFloatExprTo evaluates a pure Float shape into xmm<dst> (0 or 1)
+// without touching the other scratch register, so a binop can keep its
+// left operand in xmm0 while the right lands in xmm1 -- no park shuffle
+// (x*x + y*y was three movapd through xmm2). Only pure shapes; anything
+// else returns false having emitted nothing the caller cannot redo --
+// callers check cgFloatPure first, so emission always succeeds here.
+dfn cgFloatExprTo(g: Cg, f: Fn, id: Int, dst: Int) -> Bool:
+    var t = g.ast.ntag[id - 1]
+    if t == N_FLOAT:
+        iMovRax(g.code, decToBits(g.ast.nx[id - 1]))
+        iMovqXmmGp(g.code, dst, 0)
+        return true
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        var slot = cgFind(f, name)
+        if slot != 0 and cgType(f, name) == "Float":
+            if f.counting == 1 and slot < len(f.acc):
+                cgAccBump(f, slot)
+            var fr = cgFpromReg(f, slot)
+            if fr != 0:
+                iMovsdXmmXmm(g.code, dst, fr)
+            else:
+                iMovsdXmmMem(g.code, dst, cgSlot(slot))
+            return true
+        var gj = cgGlobFind(g, name)
+        if gj >= 0 and g.glType[gj] == "Float":
+            cgDtFix(g, iMovsdXmmRip(g.code, dst), g.glOff + gj * 8)
+            return true
+        return false
+    if t == N_UNARY and g.ast.nd[id - 1] == T_MINUS:
+        if not cgFloatExprTo(g, f, g.ast.na[id - 1], dst):
+            return false
+        var scratch = 1 - dst
+        if dst == 1:
+            scratch = 2
+        if dst > 1:
+            scratch = 0
+        iMovRax(g.code, 0 - 9223372036854775807 - 1)
+        iMovqXmmGp(g.code, scratch, 0)
+        bbyte(g.code, 102)
+        iXmmRex(g.code, dst, scratch)
+        bseq2(g.code, 15, 87)
+        bbyte(g.code, 192 + (dst % 8) * 8 + scratch)
+        return true
+    if t == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op != T_PLUS and op != T_MINUS and op != T_STAR and op != T_SLASH:
+            return false
+        if not cgFloatExprTo(g, f, g.ast.nb[id - 1], dst):
+            return false
+        cgSrcMark(g, g.ast.nl[id - 1], g.ast.ncol[id - 1])
+        if cgFloatRightDirectTo(g, f, op, g.ast.nc[id - 1], dst):
+            return true
+        // A promoted destination leaves both scratches free, so a safe
+        // right operand can land in xmm1. For dst xmm0/xmm1 the right
+        // operand must load directly or it would clobber the caller.
+        if dst > 1 and cgFloatToSafe(g, f, g.ast.nc[id - 1]) and cgFloatExprTo(g, f, g.ast.nc[id - 1], 1):
+            iOpSdXmmXmm(g.code, cgFloatOpByte(op), dst, 1)
+            return true
+        return false
+    if t == N_INDEX:
+        var ireg = cgFloatIndexAddr(g, f, id)
+        if ireg != 0:
+            iMovqXmmMemIdx(g.code, dst, ireg)
+            return true
+    return false
+
+dfn cgFloatExpr(g: Cg, f: Fn, id: Int) -> Str:
+    if not cgFloatShape(g, f, id):
+        var ty = cgExpr(g, f, id)
+        if ty == "Float":
+            iMovqXmmGp(g.code, 0, 0)
+        return ty
+    var t = g.ast.ntag[id - 1]
+    if t == N_FLOAT:
+        iMovRax(g.code, decToBits(g.ast.nx[id - 1]))
+        iMovqXmmGp(g.code, 0, 0)
+        return "Float"
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        var slot = cgFind(f, name)
+        if slot != 0:
+            if f.counting == 1 and slot < len(f.acc):
+                cgAccBump(f, slot)
+            var fr = cgFpromReg(f, slot)
+            if fr != 0:
+                iMovsdXmmXmm(g.code, 0, fr)
+            else:
+                iMovsdXmmMem(g.code, 0, cgSlot(slot))
+            return "Float"
+        var gj = cgGlobFind(g, name)
+        cgDtFix(g, iMovsdXmmRip(g.code, 0), g.glOff + gj * 8)
+        return "Float"
+    if t == N_UNARY:
+        var uty = cgFloatExpr(g, f, g.ast.na[id - 1])
+        if uty == "<error>":
+            return "<error>"
+        iMovRax(g.code, 0 - 9223372036854775807 - 1)
+        iMovqXmmGp(g.code, 1, 0)
+        bseq3(g.code, 102, 15, 87)
+        bbyte(g.code, 193)
+        return "Float"
+    if t == N_BIN:
+        var op = g.ast.nd[id - 1]
+        var ln = g.ast.nb[id - 1]
+        var rn = g.ast.nc[id - 1]
+        var lty = cgFloatExpr(g, f, ln)
+        if lty == "<error>":
+            return "<error>"
+        cgSrcMark(g, g.ast.nl[id - 1], g.ast.ncol[id - 1])
+        if cgFloatRightDirect(g, f, op, rn):
+            return "Float"
+        if cgFloatToSafe(g, f, rn) and cgFloatExprTo(g, f, rn, 1):
+            iOpSdXmmXmm(g.code, cgFloatOpByte(op), 0, 1)
+            return "Float"
+        var base = f.tmpd
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var parkReg = 0
+        if base < 2 and cgFloatPure(g, f, rn):
+            parkReg = 2 + base
+            iMovsdXmmXmm(g.code, parkReg, 0)
+        else:
+            iMovsdMemXmm(g.code, cgTmp(g, f, base), 0)
+        var rty = cgFloatExpr(g, f, rn)
+        f.tmpd = base
+        if rty == "<error>":
+            return "<error>"
+        iMovsdXmmXmm(g.code, 1, 0)
+        if parkReg != 0:
+            iMovsdXmmXmm(g.code, 0, parkReg)
+        else:
+            iMovsdXmmMem(g.code, 0, cgTmp(g, f, base))
+        iOpSdXmmXmm(g.code, cgFloatOpByte(op), 0, 1)
+        return "Float"
+    if t == N_INDEX:
+        var ireg2 = cgFloatIndexAddr(g, f, id)
+        if ireg2 != 0:
+            iMovqXmmMemIdx(g.code, 0, ireg2)
+            return "Float"
+    var gty = cgExpr(g, f, id)
+    if gty == "Float":
+        iMovqXmmGp(g.code, 0, 0)
+    return gty
+
+dfn cgBin(g: Cg, f: Fn, id: Int) -> Str:
+    var op = g.ast.nd[id - 1]
+    var line = g.ast.nl[id - 1]
+    if op == T_AND or op == T_OR:
+        return cgLogic(g, f, id, op)
+    var rn = g.ast.nc[id - 1]
+    // Float arithmetic/comparison over Float shapes stays in xmm0;
+    // the result returns to rax bits for the generic consumer.
+    if op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_SLASH:
+        if cgFloatShape(g, f, g.ast.nb[id - 1]) and cgFloatShape(g, f, rn):
+            var fty = cgFloatExpr(g, f, id)
+            if fty == "<error>":
+                return "<error>"
+            iMovqGpXmm(g.code, 0, 0)
+            return "Float"
+    if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+        if cgFloatShape(g, f, g.ast.nb[id - 1]) and cgFloatShape(g, f, rn):
+            var lty2 = cgFloatExpr(g, f, g.ast.nb[id - 1])
+            if lty2 == "<error>":
+                return "<error>"
+            cgSrcMark(g, line, g.ast.ncol[id - 1])
+            var rdone = false
+            if g.ast.ntag[rn - 1] == N_FLOAT:
+                iMovRax(g.code, decToBits(g.ast.nx[rn - 1]))
+                iMovqXmmGp(g.code, 1, 0)
+                iUcomisdXmmXmm(g.code, 0, 1)
+                rdone = true
+            if not rdone and g.ast.ntag[rn - 1] == N_ID and cgFind(f, g.ast.nx[rn - 1]) != 0 and cgType(f, g.ast.nx[rn - 1]) == "Float":
+                var rslot = cgFind(f, g.ast.nx[rn - 1])
+                if f.counting == 1 and rslot < len(f.acc):
+                    cgAccBump(f, rslot)
+                var rfr = cgFpromReg(f, rslot)
+                if rfr != 0:
+                    iUcomisdXmmXmm(g.code, 0, rfr)
+                else:
+                    iUcomisdXmmMem(g.code, 0, cgSlot(rslot))
+                rdone = true
+            if not rdone:
+                var base2 = f.tmpd
+                f.tmpd = base2 + 1
+                if f.tmpd > f.maxtmp:
+                    f.maxtmp = f.tmpd
+                iMovsdMemXmm(g.code, cgTmp(g, f, base2), 0)
+                var rty2 = cgFloatExpr(g, f, rn)
+                f.tmpd = base2
+                if rty2 == "<error>":
+                    return "<error>"
+                iMovsdXmmXmm(g.code, 1, 0)
+                iMovsdXmmMem(g.code, 0, cgTmp(g, f, base2))
+                iUcomisdXmmXmm(g.code, 0, 1)
+            if op == T_NE:
+                iSetcc(g.code, 4)
+                cgFloatOrdered(g)
+                iXorRaxImm(g.code, 1)
+            else:
+                iSetcc(g.code, cgCcU(op))
+                cgFloatOrdered(g)
+            return "Bool"
+    if op == T_PCT:
+        var pd = cgPow2Divisor(g, f, rn)
+        if pd != 0:
+            return cgBinModPow2(g, f, id, pd)
+    if g.ast.ntag[rn - 1] == N_INT:
+        var immv = g.ast.nb[rn - 1]
+        if immv >= 0 - 2147483648 and immv <= 2147483647:
+            if op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_AMP or op == T_PIPE or op == T_CARET or op == T_SHL or op == T_SHR or op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+                return cgBinImm(g, f, id, op, immv)
+    var lt = ""
+    var rt = ""
+    var frt = cgBinRightType(g, f, rn)
+    if frt != "":
+        lt = cgExpr(g, f, g.ast.nb[id - 1])
+        if lt == "<error>":
+            return "<error>"
+        cgSrcMark(g, g.ast.nl[rn - 1], g.ast.ncol[rn - 1])
+        cgEmitRightSimple(g, f, rn)
+        rt = frt
+    else:
+        lt = cgExpr(g, f, g.ast.nb[id - 1])
+        if lt == "<error>":
+            return "<error>"
+        var base = f.tmpd
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        iStoreRax(g.code, cgTmp(g, f, base))
+        rt = cgExpr(g, f, g.ast.nc[id - 1])
+        f.tmpd = base
+        if rt == "<error>":
+            return "<error>"
+        iMovRcxRax(g.code)
+        iLoadRax(g.code, cgTmp(g, f, base))
+    return cgBinApply(g, f, id, op, lt, rt)
+
+// cgBinApply emits the operator itself once both operands are loaded
+// (left in rax, right in rcx). Split out of cgBin so a long left-deep
+// spine can be emitted iteratively: evaluate the leftmost operand, then
+// apply one operator at a time (see cgBinSpine).
+dfn cgBinApply(g: Cg, f: Fn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    cgSrcMark(g, line, g.ast.ncol[id - 1])
+    if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+        if lt != rt:
+            cgerr(g, "VLE4901", "codegen: cannot compare " + lt + " with " + rt, line)
+            return "<error>"
+        if lt == "Str":
+            if op == T_EQ or op == T_NE:
+                cgStrEqCall(g, op)
+                return "Bool"
+            // The three-way helper returns -1/0/1 in eax, so the same signed
+            // condition codes the Int path uses turn it into a Bool.
+            cgStrCmpCall(g)
+            cgStrCmpResult(g, cgCc(op))
+            return "Bool"
+        if lt == "Float":
+            iMovqXmm0Rax(g.code)
+            iMovqXmm1Rcx(g.code)
+            iUcomisd(g.code)
+            if op == T_NE:
+                iSetcc(g.code, 4)
+                cgFloatOrdered(g)
+                iXorRaxImm(g.code, 1)
+            else:
+                iSetcc(g.code, cgCcU(op))
+                cgFloatOrdered(g)
+            return "Bool"
+        if lt != "Int" and lt != "Bool" and not cgEnIsEnum(g.en, lt):
+            cgerr(g, "VLE4901", "codegen: comparison requires Int or Bool", line)
+            return "<error>"
+        if cgEnIsEnum(g.en, lt):
+            var eix = cgEnFind(g.en, lt)
+            if cgEnFat(g.en, eix):
+                if op == T_EQ or op == T_NE:
+                    return cgFatEnumEq(g, f, eix, op)
+                // Ordering on a fat enum is the variant ordinal (tag), not
+                // the address of the record.
+                iLoadRaxRax0(g.code)
+                iLoadRcxRcx0(g.code)
+        iCmp(g.code)
+        iSetcc(g.code, cgCc(op))
+        return "Bool"
+    if lt == "Str" or rt == "Str":
+        if lt != "Str" or rt != "Str":
+            cgerr(g, "VLE4901", "codegen: cannot combine " + lt + " with " + rt, line)
+            return "<error>"
+        if op != T_PLUS:
+            cgerr(g, "VLE4901", "codegen: only + is defined for Str", line)
+            return "<error>"
+        // .str_cat takes its operands in r8 and r9, so the right value leaves
+        // rcx before the left one is reloaded from its temp over rax.
+        iMovR9Rcx(g.code)
+        iMovR8Rax(g.code)
+        cgStrCatCall(g)
+        return "Str"
+    if lt == "Float" or rt == "Float":
+        if lt != "Float" or rt != "Float":
+            cgerr(g, "VLE4901", "codegen: cannot combine " + lt + " with " + rt, line)
+            return "<error>"
+        if op != T_PLUS and op != T_MINUS and op != T_STAR and op != T_SLASH:
+            cgerr(g, "VLE4901", "codegen: unsupported float operator", line)
+            return "<error>"
+        iMovqXmm0Rax(g.code)
+        iMovqXmm1Rcx(g.code)
+        if op == T_PLUS:
+            iAddsd(g.code)
+        else:
+            if op == T_MINUS:
+                iSubsd(g.code)
+            else:
+                if op == T_STAR:
+                    iMulsd(g.code)
+                else:
+                    iDivsd(g.code)
+        iMovqRaxXmm0(g.code)
+        return "Float"
+    if lt != "Int" or rt != "Int":
+        cgerr(g, "VLE4901", "codegen: operator requires Int operands", line)
+        return "<error>"
+    if op == T_PLUS:
+        iAdd(g.code)
+        return "Int"
+    if op == T_MINUS:
+        iSub(g.code)
+        return "Int"
+    if op == T_STAR:
+        iImul(g.code)
+        return "Int"
+    // rax holds the left operand and rcx the right one, so the divisor is rcx.
+    // idiv raises #DE on a zero divisor and on INT64_MIN / -1, and the OS
+    // reports that as an access violation with no message, so div_guarded
+    // branches to a panic before either case can reach the instruction.
+    if op == T_SLASH:
+        div_guarded(g, 0)
+        return "Int"
+    if op == T_PCT:
+        div_guarded(g, 1)
+        return "Int"
+    if op == T_AMP:
+        iAnd(g.code)
+        return "Int"
+    if op == T_PIPE:
+        iOr(g.code)
+        return "Int"
+    if op == T_CARET:
+        iXor(g.code)
+        return "Int"
+    if op == T_SHL:
+        iShl(g.code)
+        return "Int"
+    if op == T_SHR:
+        iSar(g.code)
+        return "Int"
+    cgerr(g, "VLE4901", "codegen: unsupported binary operator", line)
+    return "<error>"
+
+// Immediate-right-operand fast path: the literal stays out of a register and
+// the operation encodes it as imm32 (seed parity). Type errors mirror the
+// generic path's messages exactly, because the right operand is Int here.
+dfn cgBinImm(g: Cg, f: Fn, id: Int, op: Int, immv: Int) -> Str:
+    var lt = cgExpr(g, f, g.ast.nb[id - 1])
+    if lt == "<error>":
+        return "<error>"
+    return cgBinImmApply(g, f, id, op, immv, lt)
+
+dfn cgBinImmApply(g: Cg, f: Fn, id: Int, op: Int, immv: Int, lt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    var rn = g.ast.nc[id - 1]
+    cgSrcMark(g, g.ast.nl[rn - 1], g.ast.ncol[rn - 1])
+    cgSrcMark(g, line, g.ast.ncol[id - 1])
+    if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+        if lt != "Int":
+            cgerr(g, "VLE4901", "codegen: cannot compare " + lt + " with Int", line)
+            return "<error>"
+        iCmpRaxImm(g.code, immv)
+        iSetcc(g.code, cgCc(op))
+        return "Bool"
+    if lt == "Str":
+        cgerr(g, "VLE4901", "codegen: cannot combine Str with Int", line)
+        return "<error>"
+    if lt == "Float":
+        cgerr(g, "VLE4901", "codegen: cannot combine Float with Int", line)
+        return "<error>"
+    if lt != "Int":
+        cgerr(g, "VLE4901", "codegen: operator requires Int operands", line)
+        return "<error>"
+    if op == T_PLUS:
+        iAddRaxImm(g.code, immv)
+    else:
+        if op == T_MINUS:
+            iSubRaxImm(g.code, immv)
+        else:
+            if op == T_STAR:
+                iImulRaxImm(g.code, immv)
+            else:
+                if op == T_AMP:
+                    iAndRaxImm(g.code, immv)
+                else:
+                    if op == T_PIPE:
+                        iOrRaxImm(g.code, immv)
+                    else:
+                        if op == T_CARET:
+                            iXorRaxImm(g.code, immv)
+                        else:
+                            if op == T_SHL:
+                                iShlRaxImm(g.code, immv)
+                            else:
+                                iSarRaxImm(g.code, immv)
+    return "Int"
+
+dfn cgLogic(g: Cg, f: Fn, id: Int, op: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var lend = cgLab(g)
+    var lskip = cgLab(g)
+    var lt = cgExpr(g, f, g.ast.nb[id - 1])
+    if lt == "<error>":
+        return "<error>"
+    if lt != "Bool":
+        cgerr(g, "VLE4901", "codegen: logical operator requires Bool, got " + lt, line)
+        return "<error>"
+    cgSrcMark(g, line, g.ast.ncol[id - 1])
+    iTestRax(g.code)
+    if op == T_AND:
+        cgJz(g, lskip)
+    else:
+        cgJnz(g, lskip)
+    var rt = cgExpr(g, f, g.ast.nc[id - 1])
+    if rt == "<error>":
+        return "<error>"
+    if rt != "Bool":
+        cgerr(g, "VLE4901", "codegen: logical operator requires Bool, got " + rt, line)
+        return "<error>"
+    iTestRax(g.code)
+    iSetcc(g.code, 5)
+    cgJmp(g, lend)
+    cgSet(g, lskip)
+    if op == T_AND:
+        iXorEaxEax(g.code)
+    else:
+        iMovRax(g.code, 1)
+    cgSet(g, lend)
+    return "Bool"
+
+// Long left-deep spines (1 + 1 + ... thousands of terms, p.next.next...)
+// fold iteratively in the parser, so recursing down the spine in cgBin /
+// cgField overflowed the compiler stack (segfault near 3,351 terms in
+// build). The step functions below emit one spine node with the left
+// value already in rax; cgBinSpine/cgPostSpine walk a deep spine
+// bottom-up in exactly the order recursion emitted it, preserving
+// evaluation order, short-circuit jumps, and accumulator semantics.
+// Shallow spines keep the original recursive path unchanged.
+const CG_SPINE_GATE = 64
+
+dfn cgBinSpineDeep(g: Cg, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+        n = n + 1
+        if n > CG_SPINE_GATE:
+            return true
+        cur = g.ast.nb[cur - 1]
+    return false
+
+dfn cgLogicStep(g: Cg, f: Fn, id: Int, op: Int, lt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    var lend = cgLab(g)
+    var lskip = cgLab(g)
+    if lt != "Bool":
+        cgerr(g, "VLE4901", "codegen: logical operator requires Bool, got " + lt, line)
+        return "<error>"
+    cgSrcMark(g, line, g.ast.ncol[id - 1])
+    iTestRax(g.code)
+    if op == T_AND:
+        cgJz(g, lskip)
+    else:
+        cgJnz(g, lskip)
+    var rt = cgExpr(g, f, g.ast.nc[id - 1])
+    if rt == "<error>":
+        return "<error>"
+    if rt != "Bool":
+        cgerr(g, "VLE4901", "codegen: logical operator requires Bool, got " + rt, line)
+        return "<error>"
+    iTestRax(g.code)
+    iSetcc(g.code, 5)
+    cgJmp(g, lend)
+    cgSet(g, lskip)
+    if op == T_AND:
+        iXorEaxEax(g.code)
+    else:
+        iMovRax(g.code, 1)
+    cgSet(g, lend)
+    return "Bool"
+
+// owned=1 means the left value is a temporary produced by the previous
+// spine step, uniquely owned and unaliased. A Str + step may then use
+// .str_append (geometric in-place growth) instead of .str_cat: without
+// it a 100,000-term concatenation chain copies quadratically and exhausts
+// the arena at runtime even though it compiles. The first step always
+// uses .str_cat, because the base may be a variable holding a marked
+// accumulator block that must not be mutated through this read.
+dfn cgBinStep(g: Cg, f: Fn, id: Int, lt: Str, owned: Int) -> Str:
+    var op = g.ast.nd[id - 1]
+    if op == T_AND or op == T_OR:
+        return cgLogicStep(g, f, id, op, lt)
+    var rn = g.ast.nc[id - 1]
+    if owned != 0 and lt == "Str" and op == T_PLUS:
+        var abase = f.tmpd
+        f.tmpd = abase + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        iStoreRax(g.code, cgTmp(g, f, abase))
+        var arty = cgExpr(g, f, rn)
+        f.tmpd = abase
+        if arty == "<error>":
+            return "<error>"
+        if arty != "Str":
+            cgerr(g, "VLE4901", "codegen: cannot combine Str with " + arty, g.ast.nl[id - 1])
+            return "<error>"
+        cgSrcMark(g, g.ast.nl[id - 1], g.ast.ncol[id - 1])
+        iMovR9Rax(g.code)
+        iLoadRax(g.code, cgTmp(g, f, abase))
+        iMovR8Rax(g.code)
+        cgFix(g, 77)
+        return "Str"
+    if op == T_PCT:
+        var pd = cgPow2Divisor(g, f, rn)
+        if pd != 0:
+            return cgBinModPow2Apply(g, f, id, pd, lt)
+    if g.ast.ntag[rn - 1] == N_INT:
+        var immv = g.ast.nb[rn - 1]
+        if immv >= 0 - 2147483648 and immv <= 2147483647:
+            if op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_AMP or op == T_PIPE or op == T_CARET or op == T_SHL or op == T_SHR or op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+                return cgBinImmApply(g, f, id, op, immv, lt)
+    var rt = ""
+    var frt = cgBinRightType(g, f, rn)
+    if frt != "":
+        cgSrcMark(g, g.ast.nl[rn - 1], g.ast.ncol[rn - 1])
+        cgEmitRightSimple(g, f, rn)
+        rt = frt
+    else:
+        var base = f.tmpd
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        iStoreRax(g.code, cgTmp(g, f, base))
+        rt = cgExpr(g, f, rn)
+        f.tmpd = base
+        if rt == "<error>":
+            return "<error>"
+        iMovRcxRax(g.code)
+        iLoadRax(g.code, cgTmp(g, f, base))
+    return cgBinApply(g, f, id, op, lt, rt)
+
+dfn cgBinSpine(g: Cg, f: Fn, id: Int) -> Str:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+        push(spine, cur)
+        cur = g.ast.nb[cur - 1]
+    var lt = cgExpr(g, f, cur)
+    if lt == "<error>":
+        return "<error>"
+    var i = len(spine) - 1
+    var owned = 0
+    while i >= 0:
+        lt = cgBinStep(g, f, spine[i], lt, owned)
+        owned = 1
+        if lt == "<error>":
+            return "<error>"
+        i = i - 1
+    return lt
+
+dfn cgPostSpineDeep(g: Cg, id: Int) -> Bool:
+    var cur = id
+    var n = 0
+    while cur != 0 and (g.ast.ntag[cur - 1] == N_FIELD or g.ast.ntag[cur - 1] == N_INDEX):
+        n = n + 1
+        if n > CG_SPINE_GATE:
+            return true
+        cur = g.ast.na[cur - 1]
+    return false
+
+// cgFieldApply emits one field read with the base handle already in rax.
+// The enum-variant form (Color.Red) only occurs at a spine bottom and
+// goes through cgField for that single node.
+dfn cgFieldApply(g: Cg, f: Fn, id: Int, bt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    if isTuple(bt):
+        var tp = tupleTyParts(bt)
+        var tix = decInt(g.ast.nx[id - 1])
+        if tix < 0 or tix >= len(tp):
+            cgerr(g, "VLE3302", "codegen: tuple index out of range", line)
+            return "<error>"
+        cgRawElemAt(g, tix * 8)
+        return tp[tix]
+    var fname = g.ast.nx[id - 1]
+    var ei2 = cgEnFind(g.en, bt)
+    if ei2 >= 0:
+        var vo = cgEnOrd(g.en, ei2, fname)
+        if vo < 0:
+            cgerr(g, "VLE3302", "codegen: enum " + bt + " has no variant " + fname, line)
+            return "<error>"
+        var pty2 = cgEnPayTy(g.en, ei2, vo)
+        if pty2 == "":
+            cgerr(g, "VLE4001", "codegen: reading the payload of unit variant " + bt + "." + fname, line)
+            return "<error>"
+        cgRawElemAt(g, 8)
+        return pty2
+    var sx = stFind(g.st, bt)
+    if sx < 0:
+        cgerr(g, "VLE3302", "codegen: field access requires a struct, got " + bt, line)
+        return "<error>"
+    var fi = stField(g.st, sx, fname)
+    if fi < 0:
+        cgerr(g, "VLE3302", "codegen: struct " + bt + " has no field " + fname, line)
+        return "<error>"
+    cgRawElemAt(g, fi * 8)
+    return stFieldTy(g.st, sx, fi)
+
+// cgIndexStep emits one index read with the base already in rax. It uses
+// the generic cgIndex path (no promoted-index fast lane, whose guard
+// analysis keys on a named base); bounds checks are preserved.
+dfn cgIndexStep(g: Cg, f: Fn, id: Int, bt: Str) -> Str:
+    var line = g.ast.nl[id - 1]
+    var frt = cgBinRightType(g, f, g.ast.nb[id - 1])
+    if frt == "Int":
+        cgSrcMark(g, g.ast.nl[g.ast.nb[id - 1] - 1], g.ast.ncol[g.ast.nb[id - 1] - 1])
+        cgEmitRightSimple(g, f, g.ast.nb[id - 1])
+    else:
+        var base = f.tmpd
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        iStoreRax(g.code, cgTmp(g, f, base))
+        var it = cgExpr(g, f, g.ast.nb[id - 1])
+        f.tmpd = base
+        if it == "<error>":
+            return "<error>"
+        if it != "Int":
+            cgerr(g, "VLE4901", "codegen: index must be Int, got " + it, line)
+            return "<error>"
+        iMovRcxRax(g.code)
+        iLoadRax(g.code, cgTmp(g, f, base))
+    if bt == "Str":
+        if cgGuardCovers(g, f, g.ast.na[id - 1], g.ast.nb[id - 1]):
+            cgStrIndexOpNB(g)
+        else:
+            cgStrIndexOp(g)
+        return "Int"
+    if cgIsArr(bt):
+        if cgGuardCovers(g, f, g.ast.na[id - 1], g.ast.nb[id - 1]):
+            cgArrIndexOpNB(g)
+        else:
+            cgArrIndexOp(g)
+        return cgElemOf(bt)
+    cgerr(g, "VLE4901", "codegen: indexing " + bt + " is not implemented yet", line)
+    return "<error>"
+
+dfn cgPostSpine(g: Cg, f: Fn, id: Int) -> Str:
+    var spine: [Int] = make_array(0, 0)
+    var cur = id
+    while cur != 0 and (g.ast.ntag[cur - 1] == N_FIELD or g.ast.ntag[cur - 1] == N_INDEX):
+        push(spine, cur)
+        cur = g.ast.na[cur - 1]
+    var i = len(spine) - 1
+    var bt = ""
+    var bottom = spine[i]
+    if g.ast.ntag[bottom - 1] == N_FIELD and cur != 0 and g.ast.ntag[cur - 1] == N_ID and cgEnFind(g.en, g.ast.nx[cur - 1]) >= 0:
+        bt = cgField(g, f, bottom)
+        i = i - 1
+    else:
+        bt = cgExpr(g, f, cur)
+    if bt == "<error>":
+        return "<error>"
+    while i >= 0:
+        var node = spine[i]
+        cgSrcMark(g, g.ast.nl[node - 1], g.ast.ncol[node - 1])
+        if g.ast.ntag[node - 1] == N_INDEX:
+            bt = cgIndexStep(g, f, node, bt)
+        else:
+            bt = cgFieldApply(g, f, node, bt)
+        if bt == "<error>":
+            return "<error>"
+        i = i - 1
+    return bt
+
+// cgList materializes a linked AST child list (the nn chain starting at
+// head) into a plain [Int], the same helper cgArgs uses for call arguments.
+dfn cgList(g: Cg, head: Int) -> [Int]:
+    var a = make_array(0, 0)
+    var x = head
+    while x != 0:
+        push(a, x)
+        x = g.ast.nn[x - 1]
+    return a
+
+dfn cgArgs(g: Cg, id: Int) -> [Int]:
+    return cgList(g, g.ast.nc[id - 1])
+
+// cgExternCall calls a foreign function through its resolved-pointer
+// slot (EXT_SLOT_OFF + 8 * ordinal, filled by the entry resolver).
+// Only scalar types cross (checker enforced): Int/Bool/Ptr in integer
+// registers, Float in xmm0-7 (SysV) or the xmm shadow slots (Win64
+// passes floats in xmm0-3 mirroring the gp positions), returns in
+// rax / xmm0. Arguments are first evaluated into temporaries, then
+// moved into place, exactly like the @call_ptr path; alignment is
+// anchored through rbx so Win64 shadow space and SysV SSE both hold.
+dfn cgExternCall(g: Cg, f: Fn, fi: Int, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != g.fnNpar[fi]:
+        cgerr(g, "VLE4001", "codegen: " + g.fnName[fi] + " arity mismatch", line)
+        return "<error>"
+    var base = f.tmpd
+    var pr = g.fnPar[fi]
+    var nargs = len(argv)
+    var i = 0
+    while i < nargs:
+        f.tmpd = base + i + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var at = cgExpr(g, f, argv[i])
+        cgAccClearTransfer(g, f, argv[i], at)
+        if at == "<error>":
+            return "<error>"
+        var want = g.ast.nt[pr - 1]
+        if at != want:
+            cgerr(g, "VLE4901", "codegen: argument " + str(i + 1) + " of extern " + g.fnName[fi] + " must be " + want + ", got " + at, line)
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, base + i))
+        pr = g.ast.nn[pr - 1]
+        i = i + 1
+    f.tmpd = base
+    cgInvalidateAllGuards(g)
+    var slotOff = EXT_SLOT_OFF + 8 * (g.fnExt[fi] - 1)
+    var nstack = nargs - 4
+    if nstack < 0:
+        nstack = 0
+    var subAmt = 32 + 8 * nstack
+    if subAmt % 16 != 0:
+        subAmt = subAmt + 8
+    iPushReg(g.code, 3)
+    iMovRbxRsp(g.code)
+    iAndRspNeg16(g.code)
+    iSubRsp(g.code, subAmt)
+    var extFltN = 0
+    if g.elf == 0:
+        var pr2 = g.fnPar[fi]
+        var j = 0
+        while j < nargs:
+            iLoadRbpRax(g.code, cgTmp(g, f, base + j))
+            var pty = g.ast.nt[pr2 - 1]
+            if j > 3:
+                iStoreRspRax(g.code, 32 + 8 * (j - 4))
+            else:
+                if pty == "Float":
+                    if j == 0:
+                        iMovqXmm0Rax(g.code)
+                    if j == 1:
+                        iMovqXmm1Rax(g.code)
+                    if j == 2:
+                        iMovqXmm2Rax(g.code)
+                    if j == 3:
+                        iMovqXmm3Rax(g.code)
+                else:
+                    if j == 0:
+                        iMovRcxRax(g.code)
+                    if j == 1:
+                        iMovRdxRax(g.code)
+                    if j == 2:
+                        iMovR8Rax(g.code)
+                    if j == 3:
+                        iMovR9Rax(g.code)
+            pr2 = g.ast.nn[pr2 - 1]
+            j = j + 1
+    else:
+        var intN = 0
+        var fltN = 0
+        var pr3 = g.fnPar[fi]
+        while pr3 != 0:
+            if g.ast.nt[pr3 - 1] == "Float":
+                fltN = fltN + 1
+            else:
+                intN = intN + 1
+            pr3 = g.ast.nn[pr3 - 1]
+        var subAmt2 = 8 * nstack
+        if subAmt2 % 16 != 0:
+            if subAmt2 < 8:
+                subAmt2 = 8
+            else:
+                subAmt2 = subAmt2 + 8
+        if subAmt2 > subAmt:
+            subAmt = subAmt2
+        var intIdx = 0
+        var fltIdx = 0
+        var stkIdx = 0
+        var pr4 = g.fnPar[fi]
+        var k = 0
+        while k < nargs:
+            iLoadRbpRax(g.code, cgTmp(g, f, base + k))
+            var pty2 = g.ast.nt[pr4 - 1]
+            if pty2 == "Float":
+                if fltIdx < 8:
+                    if fltIdx == 0:
+                        iMovqXmm0Rax(g.code)
+                    if fltIdx == 1:
+                        iMovqXmm1Rax(g.code)
+                    if fltIdx == 2:
+                        iMovqXmm2Rax(g.code)
+                    if fltIdx == 3:
+                        iMovqXmm3Rax(g.code)
+                    if fltIdx == 4:
+                        iMovqXmm4Rax(g.code)
+                    if fltIdx == 5:
+                        iMovqXmm5Rax(g.code)
+                    if fltIdx == 6:
+                        iMovqXmm6Rax(g.code)
+                    if fltIdx == 7:
+                        iMovqXmm7Rax(g.code)
+                else:
+                    iStoreRspRax(g.code, 8 * stkIdx)
+                    stkIdx = stkIdx + 1
+                fltIdx = fltIdx + 1
+            else:
+                if intIdx < 6:
+                    if intIdx == 0:
+                        iMovRdiRax(g.code)
+                    if intIdx == 1:
+                        iMovRsiRax(g.code)
+                    if intIdx == 2:
+                        iMovRdxRax(g.code)
+                    if intIdx == 3:
+                        iMovRcxRax(g.code)
+                    if intIdx == 4:
+                        iMovR8Rax(g.code)
+                    if intIdx == 5:
+                        iMovR9Rax(g.code)
+                else:
+                    iStoreRspRax(g.code, 8 * stkIdx)
+                    stkIdx = stkIdx + 1
+                intIdx = intIdx + 1
+            pr4 = g.ast.nn[pr4 - 1]
+            k = k + 1
+        extFltN = fltIdx
+    cgDtFix(g, iRipLoadRax(g.code), slotOff)
+    iMovR10Rax(g.code)
+    if g.elf != 0:
+        // SysV AL = number of vector registers used (variadic callees
+        // such as printf read it). Set after the pointer load: the old
+        // xor eax before the load left AL = low byte of the address.
+        if extFltN > 8:
+            extFltN = 8
+        iMovRaxImm32(g.code, extFltN)
+        cgFpromSpill(g)
+    iCallR10(g.code)
+    if g.elf != 0:
+        cgFpromReload(g)
+    iAddRsp(g.code, subAmt)
+    iMovRspRbx(g.code)
+    iPopReg(g.code, 3)
+    var rt = g.fnRet[fi]
+    if rt == "Float":
+        iMovqRaxXmm0(g.code)
+    if rt == "Bool":
+        iTestRax(g.code)
+        iSetcc(g.code, 5)
+        iAndRaxImm(g.code, 1)
+    return rt
+
+// cgLamLit allocates a closure record [fnptr, cap0, cap1, ...] in the arena
+// and stores the function address plus the captured snapshot values. The
+// reclaim proofs treat a closure record like any other fresh arena value:
+// local records are reclaimed with their frame/loop, while escaping closure
+// values and indirect calls stay fail-closed (no reclaim).
+dfn cgLamLit(g: Cg, f: Fn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var fi = cgFnFind(g, cgLamName(id))
+    if fi < 0:
+        cgerr(g, "VLE4901", "codegen: closure function was not registered", line)
+        return "<error>"
+    var ncap = g.ast.ncol[id - 1] >> 35
+    var capHead = g.ast.nd[id - 1]
+    iMovRcx(g.code, ncap + 1)
+    cgFix(g, 10)
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    cgCallFix(g, iRipLeaRax(g.code), fi)
+    iLoadRcx(g.code, cgTmp(g, f, base))
+    cgRawStoreAt(g, 0)
+    var ci = 0
+    var capE = capHead
+    while capE != 0:
+        var capIdx = capE - 1
+        var cname = g.ast.capName[capIdx]
+        var cslot = cgFind(f, cname)
+        if cslot == 0:
+            cgerr(g, "VLE3301", "codegen: captured name " + cname + " is not a local in the enclosing function", line)
+            f.tmpd = base
+            return "<error>"
+        cgLoadVar(g, f, cslot)
+        iLoadRcx(g.code, cgTmp(g, f, base))
+        cgRawStoreAt(g, (ci + 1) * 8)
+        ci = ci + 1
+        capE = g.ast.capNext[capIdx]
+    iLoadRax(g.code, cgTmp(g, f, base))
+    f.tmpd = base
+    var ps = make_array(0, "")
+    var p = g.ast.na[id - 1]
+    while p != 0:
+        push(ps, g.ast.nt[p - 1])
+        p = g.ast.nn[p - 1]
+    return fnTyBuild(ps, g.ast.nt[id - 1])
+
+// cgClosureCall invokes a function value: the closure handle occupies the
+// hidden first argument (rcx) and explicit arguments shift one register to the
+// right (rdx, r8, r9, r10, r11; the sixth explicit argument onward goes on
+// the stack). The function pointer is loaded from [closure+0] and called.
+dfn cgClosureCall(g: Cg, f: Fn, callee: Int, id: Int, line: Int) -> Str:
+    var fty = cgExpr(g, f, callee)
+    if fty == "<error>":
+        return "<error>"
+    if not isFnTy(fty):
+        cgerr(g, "VLE4001", "codegen: callee is not a function, got " + fty, line)
+        return "<error>"
+    var ps = fnTyParams(fty)
+    var rt = fnTyRet(fty)
+    var argv = cgArgs(g, id)
+    var nargs = len(argv)
+    if nargs != len(ps):
+        cgerr(g, "VLE4001", "codegen: closure arity mismatch", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var i = 0
+    while i < nargs:
+        f.tmpd = base + 2 + i
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var at = cgExpr(g, f, argv[i])
+        cgAccClearTransfer(g, f, argv[i], at)
+        if at == "<error>":
+            f.tmpd = base
+            return "<error>"
+        if at != ps[i] and at != "<error>":
+            cgerr(g, "VLE4001", "codegen: closure argument " + str(i + 1) + " must be " + ps[i] + ", got " + at, g.ast.nl[argv[i] - 1])
+            f.tmpd = base
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, base + 1 + i))
+        i = i + 1
+    var nstack = nargs - 5
+    var stackPad = 0
+    if nstack > 0:
+        if nstack % 2 != 0:
+            stackPad = 8
+            iSubRsp(g.code, 8)
+        var si = nargs - 1
+        while si >= 5:
+            iLoadRbpRax(g.code, cgTmp(g, f, base + 1 + si))
+            iPushReg(g.code, 0)
+            si = si - 1
+    iLoadRcx(g.code, cgTmp(g, f, base))
+    if nargs > 0:
+        iLoadRdx(g.code, cgTmp(g, f, base + 1))
+    if nargs > 1:
+        iLoadR8(g.code, cgTmp(g, f, base + 2))
+    if nargs > 2:
+        iLoadR9(g.code, cgTmp(g, f, base + 3))
+    if nargs > 3:
+        iLoadR10(g.code, cgTmp(g, f, base + 4))
+    if nargs > 4:
+        iLoadR11(g.code, cgTmp(g, f, base + 5))
+    iLoadRax(g.code, cgTmp(g, f, base))
+    iLoadRaxRax0(g.code)
+    if g.hasTask != 0:
+        cgFpromSpill(g)
+    iCallRax(g.code)
+    if g.hasTask != 0:
+        cgFpromReload(g)
+    if nstack > 0:
+        iAddRsp(g.code, 8 * nstack + stackPad)
+    f.tmpd = base
+    cgInvalidateAllGuards(g)
+    return rt
+
+// cgSpawnSafe lowers spawn(fn, arg) to the existing @task_spawn runtime:
+// the function name becomes the entry pointer, a flat struct value is
+// already its arena payload pointer, and a scalar is parked in a frame
+// temporary. No @addr or unlock block is written by the user.
+dfn cgSpawnSafe(g: Cg, f: Fn, argv: [Int], line: Int) -> Str:
+    if len(argv) != 2:
+        cgerr(g, "VLE4001", "codegen: spawn expects two arguments", line)
+        return "<error>"
+    var an = argv[0]
+    var fnm = ""
+    if g.ast.ntag[an - 1] == N_ID:
+        fnm = g.ast.nx[an - 1]
+    else:
+        if g.ast.ntag[an - 1] == N_FN and g.ast.nx[an - 1] == "":
+            var wb = g.ast.nc[an - 1]
+            if wb >= 1:
+                var retn = g.ast.na[wb - 1]
+                if retn >= 1 and g.ast.ntag[retn - 1] == N_RETURN:
+                    var cn = g.ast.na[retn - 1]
+                    if cn >= 1 and g.ast.ntag[cn - 1] == N_CALL:
+                        var idn = g.ast.na[cn - 1]
+                        if idn >= 1 and g.ast.ntag[idn - 1] == N_ID:
+                            fnm = g.ast.nx[idn - 1]
+    if len(fnm) == 0 or cgFind(f, fnm) != 0 or cgConstFind(g, fnm) >= 0:
+        cgerr(g, "VLE4901", "codegen: spawn first argument must be a top-level function name", line)
+        return "<error>"
+    var fi = cgFnFind(g, fnm)
+    if fi < 0:
+        cgerr(g, "VLE4901", "codegen: spawn function was not found", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var at = cgExpr(g, f, argv[1])
+    var bytes = 8
+    if at == "<error>":
+        f.tmpd = base
+        return "<error>"
+    var sx = stFind(g.st, at)
+    if sx >= 0:
+        bytes = 8 * g.st.sc[sx]
+        if stFlat(g.st, sx) == 0:
+            cgerr(g, "VLE4901", "codegen: spawn argument struct fields must be flat", line)
+            f.tmpd = base
+            return "<error>"
+        iMovRdxRax(g.code)
+    else:
+        if at != "Int" and at != "Float" and at != "Bool" and at != "Ptr":
+            cgerr(g, "VLE4001", "codegen: spawn argument must be a flat struct or scalar, got " + at, line)
+            f.tmpd = base
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, base))
+        iLeaRbpRdx(g.code, cgTmp(g, f, base))
+    cgCallFix(g, iRipLeaRax(g.code), fi)
+    iMovRcxRax(g.code)
+    iMovRegImm64(g.code, 8, bytes)
+    cgFix(g, 35)
+    f.tmpd = base
+    cgInvalidateAllGuards(g)
+    return "Ptr"
+
+dfn cgCall(g: Cg, f: Fn, id: Int) -> Str:
+    var line = g.ast.nl[id - 1]
+    var callee = g.ast.na[id - 1]
+    // `Enum.Variant(payload)` builds a fat-enum record; cgField owns that path.
+    if g.ast.ntag[callee - 1] == N_FIELD:
+        var fb0 = g.ast.na[callee - 1]
+        if fb0 != 0 and g.ast.ntag[fb0 - 1] == N_ID and cgEnFind(g.en, g.ast.nx[fb0 - 1]) >= 0:
+            g.ast.nc[callee - 1] = g.ast.nc[id - 1]
+            return cgExpr(g, f, callee)
+        return cgClosureCall(g, f, callee, id, line)
+    if g.ast.ntag[callee - 1] == N_ID:
+        var cname0 = g.ast.nx[callee - 1]
+        if (cgFind(f, cname0) != 0 or cgGlobFind(g, cname0) >= 0) and g.ast.nd[callee - 1] == 0:
+            return cgClosureCall(g, f, callee, id, line)
+    else:
+        return cgClosureCall(g, f, callee, id, line)
+    if g.ast.ntag[callee - 1] != N_ID:
+        cgerr(g, "VLE4901", "codegen: only direct calls are implemented yet", line)
+        return "<error>"
+    var name = g.ast.nx[callee - 1]
+    var argv = cgArgs(g, id)
+    if name == "spawn":
+        return cgSpawnSafe(g, f, argv, line)
+    if name == "equal" or name == "same":
+        return cgEqualCall(g, f, argv, name == "same")
+    if name == "println" or name == "eprintln":
+        var h = 0 - 11
+        if name == "eprintln":
+            h = 0 - 12
+        return cgPrint(g, f, argv, h, 0)
+    if name == "print" or name == "eprint":
+        var h = 0 - 11
+        if name == "eprint":
+            h = 0 - 12
+        return cgPrint(g, f, argv, h, 1)
+    if name == "int":
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: int expects one argument", line)
+            return "<error>"
+        var it2 = cgExpr(g, f, argv[0])
+        if it2 == "<error>":
+            return "<error>"
+        if it2 == "Int" or it2 == "Bool":
+            return "Int"
+        if cgEnIsEnum(g.en, it2):
+            // A fat enum value is a [tag, payload] record: int() is its tag.
+            if cgEnFat(g.en, cgEnFind(g.en, it2)):
+                iLoadRaxRax0(g.code)
+            return "Int"
+        if it2 == "Float":
+            // cvttsd2si truncates toward zero, which is what int() promises;
+            // NaN and out-of-range values land on the architecture's
+            // indefinite value instead of trapping, exactly like the seed.
+            iMovqXmm0Rax(g.code)
+            iCvttsd2siRax(g.code)
+            return "Int"
+        if it2 == "Str":
+            // .str_to_int parses a decimal prefix (documented at the helper):
+            // the handle is already in rax, the result replaces it.
+            cgFix(g, 53)
+            return "Int"
+        cgerr(g, "VLE4901", "codegen: int of " + it2 + " is not implemented yet", line)
+        return "<error>"
+    if name == "float":
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: float expects one argument", line)
+            return "<error>"
+        var ft2 = cgExpr(g, f, argv[0])
+        if ft2 == "<error>":
+            return "<error>"
+        if ft2 == "Float":
+            return "Float"
+        if ft2 == "Str":
+            // .str_to_float parses a decimal prefix (documented at the
+            // helper): the handle is already in rax, the bits replace it.
+            cgFix(g, 54)
+            return "Float"
+        if ft2 != "Int":
+            cgerr(g, "VLE4901", "codegen: float of " + ft2 + " is not implemented yet", line)
+            return "<error>"
+        iCvtsi2sdXmm0Rax(g.code)
+        iMovqRaxXmm0(g.code)
+        return "Float"
+    if name == "str_from_bytes" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: str_from_bytes expects one argument", line)
+            return "<error>"
+        var bt = cgExpr(g, f, argv[0])
+        if bt == "<error>":
+            return "<error>"
+        if bt != "[Int]":
+            cgerr(g, "VLE4001", "codegen: str_from_bytes expects [Int], got " + bt, line)
+            return "<error>"
+        iMovR8Rax(g.code)
+        cgBytesToStrCall(g)
+        return "Str"
+    if name == "str_join" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 2:
+            cgerr(g, "VLE4001", "codegen: str_join expects two arguments", line)
+            return "<error>"
+        var jbase = f.tmpd
+        f.tmpd = jbase + 2
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var jt0 = cgExpr(g, f, argv[0])
+        if jt0 == "<error>":
+            return "<error>"
+        if jt0 != "[Str]":
+            cgerr(g, "VLE4001", "codegen: str_join expects [Str] parts, got " + jt0, line)
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, jbase))
+        f.tmpd = jbase + 2
+        var jt1 = cgExpr(g, f, argv[1])
+        f.tmpd = jbase
+        if jt1 == "<error>":
+            return "<error>"
+        if jt1 != "Str":
+            cgerr(g, "VLE4001", "codegen: str_join expects a Str separator, got " + jt1, line)
+            return "<error>"
+        iMovR9Rax(g.code)
+        iLoadR8(g.code, cgTmp(g, f, jbase))
+        cgStrJoinCall(g)
+        return "Str"
+    if name == "str_split" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 2:
+            cgerr(g, "VLE4001", "codegen: str_split expects two arguments", line)
+            return "<error>"
+        var sbase = f.tmpd
+        f.tmpd = sbase + 2
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var st0 = cgExpr(g, f, argv[0])
+        if st0 == "<error>":
+            return "<error>"
+        if st0 != "Str":
+            cgerr(g, "VLE4001", "codegen: str_split expects Str subject, got " + st0, line)
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, sbase))
+        f.tmpd = sbase + 2
+        var st1 = cgExpr(g, f, argv[1])
+        f.tmpd = sbase
+        if st1 == "<error>":
+            return "<error>"
+        if st1 != "Str":
+            cgerr(g, "VLE4001", "codegen: str_split expects a Str separator, got " + st1, line)
+            return "<error>"
+        iMovR9Rax(g.code)
+        iLoadR8(g.code, cgTmp(g, f, sbase))
+        cgStrSplitCall(g)
+        return "[Str]"
+    if (name == "str_upper" or name == "str_lower") and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: " + name + " expects one argument", line)
+            return "<error>"
+        var ut = cgExpr(g, f, argv[0])
+        if ut == "<error>":
+            return "<error>"
+        if ut != "Str":
+            cgerr(g, "VLE4001", "codegen: " + name + " expects Str, got " + ut, line)
+            return "<error>"
+        iMovR8Rax(g.code)
+        if name == "str_upper":
+            iMovRdx(g.code, 1)
+        else:
+            iXorEdxEdx(g.code)
+        cgStrCaseCall(g)
+        return "Str"
+    if (name == "str_buf_append" or name == "str_buf_append_byte") and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 2:
+            cgerr(g, "VLE4001", "codegen: " + name + " expects two arguments", line)
+            return "<error>"
+        var bbase = f.tmpd
+        f.tmpd = bbase + 2
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var bt0 = cgExpr(g, f, argv[0])
+        if bt0 == "<error>":
+            return "<error>"
+        if bt0 != "[Int]":
+            cgerr(g, "VLE4001", "codegen: " + name + " expects [Int] buffer, got " + bt0, line)
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, bbase))
+        f.tmpd = bbase + 2
+        var bt1 = cgExpr(g, f, argv[1])
+        f.tmpd = bbase
+        if bt1 == "<error>":
+            return "<error>"
+        var bwant = "Str"
+        if name == "str_buf_append_byte":
+            bwant = "Int"
+        if bt1 != bwant:
+            cgerr(g, "VLE4001", "codegen: " + name + " expects " + bwant + ", got " + bt1, line)
+            return "<error>"
+        iMovR9Rax(g.code)
+        iLoadR8(g.code, cgTmp(g, f, bbase))
+        if name == "str_buf_append_byte":
+            cgStrBufAppendByte(g)
+        else:
+            cgStrBufAppend(g)
+        return "Unit"
+    if name == "str_buf_str" and g.ast.nd[callee - 1] == 0:
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: str_buf_str expects one argument", line)
+            return "<error>"
+        var bst = cgExpr(g, f, argv[0])
+        if bst == "<error>":
+            return "<error>"
+        if bst != "[Int]":
+            cgerr(g, "VLE4001", "codegen: str_buf_str expects [Int], got " + bst, line)
+            return "<error>"
+        iMovR8Rax(g.code)
+        cgStrBufCall(g, 2)
+        return "Str"
+    if name == "str":
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: str expects one argument", line)
+            return "<error>"
+        var vt2 = cgExpr(g, f, argv[0])
+        if vt2 == "<error>":
+            return "<error>"
+        if vt2 == "Str":
+            // str(s) is the identity on Str: a transfer like any other.
+            cgAccClearTransfer(g, f, argv[0], vt2)
+            return "Str"
+        if vt2 == "Bool":
+            cgBoolToStr(g)
+            return "Str"
+        if vt2 == "Int":
+            cgIntToStrCall(g)
+            return "Str"
+        if vt2 == "Float":
+            cgFloatToStrCall(g)
+            return "Str"
+        if vt2 == "Ptr":
+            cgPtrToStrCall(g)
+            return "Str"
+        if cgEnIsEnum(g.en, vt2):
+            if cgEnFat(g.en, cgEnFind(g.en, vt2)):
+                iLoadRaxRax0(g.code)
+            cgIntToStrCall(g)
+            return "Str"
+        cgerr(g, "VLE4901", "codegen: str of " + vt2 + " is not implemented yet", line)
+        return "<error>"
+    if name == "read_file":
+        return cgReadFile(g, f, argv)
+    if name == "list_dir":
+        return cgListDir(g, f, argv)
+    if name == "env":
+        return cgEnv(g, f, argv)
+    if name == "cwd":
+        if len(argv) != 0:
+            cgerr(g, "VLE4001", "codegen: cwd expects no arguments", line)
+            return "<error>"
+        cgCwdCall(g)
+        return "Str"
+
+    if name == "file_exists":
+        return cgFileExists(g, f, argv)
+    if name == "run_wait":
+        return cgRunWait(g, f, argv)
+    if name == "run_wait_max":
+        return cgRunWaitMax(g, f, argv)
+    if name == "remove_file":
+        return cgRemoveFile(g, f, argv)
+    if name == "rename_file":
+        return cgRenameFile(g, f, argv)
+    if name == "write_file":
+        return cgWriteFile(g, f, argv)
+    if name == "write_bytes":
+        return cgWriteBytes(g, f, argv)
+    if name == "args":
+        if len(argv) != 0:
+            cgerr(g, "VLE4001", "codegen: args expects no arguments", line)
+            return "<error>"
+        cgArgsCall(g)
+        return "[Str]"
+    if name == "len":
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: len expects one argument", line)
+            return "<error>"
+        var lt2 = cgExpr(g, f, argv[0])
+        if lt2 == "<error>":
+            return "<error>"
+        if lt2 == "Str" or cgIsArr(lt2):
+            if lt2 == "Str":
+                cgStrLenOp(g)
+            else:
+                cgArrLenOp(g)
+            return "Int"
+        cgerr(g, "VLE4901", "codegen: len of " + lt2 + " is not implemented yet", line)
+        return "<error>"
+    if name == "exit":
+        if len(argv) != 1:
+            cgerr(g, "VLE4001", "codegen: exit expects one argument", line)
+            return "<error>"
+        var et = cgExpr(g, f, argv[0])
+        if et == "<error>":
+            return "<error>"
+        if et != "Int":
+            cgerr(g, "VLE4001", "codegen: exit expects Int, got " + et, line)
+            return "<error>"
+        iMovRcxRax(g.code)
+        cgCallIat(g, IAT_EXIT)
+        iRet(g.code)
+        return "Unit"
+    if name == "assert":
+        return cgAssert(g, f, argv, line)
+    if name == "panic":
+        return cgPanic(g, f, argv, line)
+    if name == "make_array":
+        return cgMakeArray(g, f, argv)
+    if name == "push":
+        return cgPush(g, f, argv)
+    if name == "arr_extend" and g.ast.nd[callee - 1] == 0:
+        return cgArrExtend(g, f, argv)
+    if name == "pop":
+        return cgPop(g, f, argv)
+    if name == "slice":
+        return cgSlice(g, f, argv)
+    var sx = stFind(g.st, name)
+    if sx >= 0:
+        return cgStructLit(g, f, sx, argv)
+    var fi = cgFnFind(g, name)
+    if fi < 0:
+        cgerr(g, "VLE4901", "codegen: builtin " + name + " is not implemented yet", line)
+        return "<error>"
+    if g.fnExt[fi] > 0:
+        return cgExternCall(g, f, fi, argv)
+    return cgUserCall(g, f, fi, argv)
+
+// cgStructLit builds a struct payload field by field. The handle is parked in a
+// frame temporary one level below the field expressions, so a nested literal or
+// call cannot clobber it; the payload itself comes from .struct_new, whose
+// inline fields need no element buffer.
+dfn cgStructLit(g: Cg, f: Fn, sx: Int, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    var cnt = g.st.sc[sx]
+    var name = g.st.sn[sx]
+    if len(argv) != cnt:
+        cgerr(g, "VLE4001", "codegen: struct " + name + " expects " + str(cnt) + " field value(s), got " + str(len(argv)), line)
+        return "<error>"
+    iMovRcx(g.code, cnt)
+    cgFix(g, 10)
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var i = 0
+    while i < cnt:
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var at = cgExpr(g, f, argv[i])
+        cgAccClearTransfer(g, f, argv[i], at)
+        f.tmpd = base
+        if at == "<error>":
+            return "<error>"
+        var want = stFieldTy(g.st, sx, i)
+        if at != want:
+            cgerr(g, "VLE4001", "codegen: field " + g.st.sf[g.st.so[sx] + i] + " of " + name + " must be " + want + ", got " + at, g.ast.nl[argv[i] - 1])
+            return "<error>"
+        iLoadRcx(g.code, cgTmp(g, f, base))
+        cgRawStoreAt(g, i * 8)
+        i = i + 1
+    iLoadRax(g.code, cgTmp(g, f, base))
+    return name
+
+// cgReadFile evaluates the path into rax and calls the helper, which returns
+// the managed content payload in rax.
+dfn cgReadFile(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: read_file expects one argument", line)
+        return "<error>"
+    var pt = cgExpr(g, f, argv[0])
+    if pt == "<error>":
+        return "<error>"
+    if pt != "Str":
+        cgerr(g, "VLE4001", "codegen: read_file path must be Str, got " + pt, line)
+        return "<error>"
+    cgReadFileCall(g)
+    return "Str"
+
+// cgListDir evaluates the search pattern (a directory plus a wildcard) into
+// rax and calls the helper, which returns a managed [Str] handle.
+dfn cgListDir(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: list_dir expects one argument", line)
+        return "<error>"
+    var pt = cgExpr(g, f, argv[0])
+    if pt == "<error>":
+        return "<error>"
+    if pt != "Str":
+        cgerr(g, "VLE4001", "codegen: list_dir pattern must be Str, got " + pt, line)
+        return "<error>"
+    cgListDirCall(g)
+    return "[Str]"
+
+// cgEnv evaluates the variable name into rax and calls the lookup helper.
+dfn cgEnv(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: env expects one argument", line)
+        return "<error>"
+    var et = cgExpr(g, f, argv[0])
+    if et == "<error>":
+        return "<error>"
+    if et != "Str":
+        cgerr(g, "VLE4001", "codegen: env name must be Str, got " + et, line)
+        return "<error>"
+    cgEnvCall(g)
+    return "Str"
+
+// cgFileExists evaluates the path into rax and calls the probe helper.
+dfn cgFileExists(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: file_exists expects one argument", line)
+        return "<error>"
+    var pt = cgExpr(g, f, argv[0])
+    if pt == "<error>":
+        return "<error>"
+    if pt != "Str":
+        cgerr(g, "VLE4001", "codegen: file_exists path must be Str, got " + pt, line)
+        return "<error>"
+    cgFileExistsCall(g)
+    return "Bool"
+
+// cgRunWait evaluates the command-line string into rax and calls the process
+// helper, which waits for the child and returns its exit code. The helper has
+// always taken a budget in rdx; zero keeps the old wait-forever behavior.
+dfn cgRunWait(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: run_wait expects one argument", line)
+        return "<error>"
+    var ct = cgExpr(g, f, argv[0])
+    if ct == "<error>":
+        return "<error>"
+    if ct != "Str":
+        cgerr(g, "VLE4001", "codegen: run_wait expects Str, got " + ct, line)
+        return "<error>"
+    // Zero field: the helper keeps writing the historical budget (0 = wait
+    // forever) at the call site, so no register setup is needed here.
+    cgRunWaitCall(g)
+    return "Int"
+
+// cgRunWaitMax is run_wait with a wall-clock budget in milliseconds. The line
+// goes through a temporary slot so the budget can be evaluated afterwards;
+// index 0 must be reserved by the enclosing expression's temp budget.
+dfn cgRunWaitMax(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 2:
+        cgerr(g, "VLE4001", "codegen: run_wait_max expects two arguments", line)
+        return "<error>"
+    var ct = cgExpr(g, f, argv[0])
+    if ct == "<error>":
+        return "<error>"
+    if ct != "Str":
+        cgerr(g, "VLE4001", "codegen: run_wait_max expects Str, got " + ct, line)
+        return "<error>"
+    // Reserve a real frame temporary. Hardcoding slot 0 clobbered an enclosing
+    // expression's parked left operand (e.g. `1 + run_wait_max(...)`).
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRbpRax(g.code, cgTmp(g, f, base))
+    var mt = cgExpr(g, f, argv[1])
+    f.tmpd = base
+    if mt == "<error>":
+        return "<error>"
+    if mt != "Int":
+        cgerr(g, "VLE4001", "codegen: run_wait_max expects Int budget, got " + mt, line)
+        return "<error>"
+    // The helper reads the line from rax and the budget from rdx: park the
+    // budget in rdx first, then reload the line into rax for the call.
+    iMovRdxRax(g.code)
+    iLoadRbpRax(g.code, cgTmp(g, f, base))
+    cgRunWaitCall(g)
+    return "Int"
+
+// cgRemoveFile evaluates the path and calls DeleteFileA through the helper.
+dfn cgRemoveFile(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: remove_file expects one argument", line)
+        return "<error>"
+    var rt = cgExpr(g, f, argv[0])
+    if rt == "<error>":
+        return "<error>"
+    if rt != "Str":
+        cgerr(g, "VLE4001", "codegen: remove_file expects Str, got " + rt, line)
+        return "<error>"
+    cgRemoveFileCall(g)
+    return "Bool"
+
+// cgRenameFile evaluates the source path before the destination, parks both
+// in frame temporaries, then moves them into the helper's rcx/rdx ABI.
+dfn cgRenameFile(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 2:
+        cgerr(g, "VLE4001", "codegen: rename_file expects (from, to)", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 2
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var ft = cgExpr(g, f, argv[0])
+    if ft == "<error>":
+        return "<error>"
+    if ft != "Str":
+        cgerr(g, "VLE4001", "codegen: rename_file from must be Str, got " + ft, line)
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base))
+    f.tmpd = base + 1
+    var tt = cgExpr(g, f, argv[1])
+    f.tmpd = base
+    if tt == "<error>":
+        return "<error>"
+    if tt != "Str":
+        cgerr(g, "VLE4001", "codegen: rename_file to must be Str, got " + tt, g.ast.nl[argv[1] - 1])
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base + 1))
+    iLoadRbpRcx(g.code, cgTmp(g, f, base))
+    iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+    cgRenameFileCall(g)
+    return "Bool"
+
+// cgWriteFile evaluates the path before the content, parks both in frame
+// temporaries, then moves them into the helper's rcx/rdx ABI.
+dfn cgWriteFile(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 2:
+        cgerr(g, "VLE4001", "codegen: write_file expects (path, content)", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 2
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var pt = cgExpr(g, f, argv[0])
+    if pt == "<error>":
+        return "<error>"
+    if pt != "Str":
+        cgerr(g, "VLE4001", "codegen: write_file path must be Str, got " + pt, line)
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base))
+    f.tmpd = base + 1
+    var ct = cgExpr(g, f, argv[1])
+    f.tmpd = base
+    if ct == "<error>":
+        return "<error>"
+    if ct != "Str":
+        cgerr(g, "VLE4001", "codegen: write_file content must be Str, got " + ct, g.ast.nl[argv[1] - 1])
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base + 1))
+    iLoadRbpRcx(g.code, cgTmp(g, f, base))
+    iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+    cgWriteFileCall(g)
+    return "Unit"
+
+// cgWriteBytes converts the [Int] bytes through .bytes_to_str, then writes the
+// resulting Str with the same helper as write_file.
+dfn cgWriteBytes(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 2:
+        cgerr(g, "VLE4001", "codegen: write_bytes expects (path, bytes)", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var pt = cgExpr(g, f, argv[0])
+    if pt == "<error>":
+        return "<error>"
+    if pt != "Str":
+        cgerr(g, "VLE4001", "codegen: write_bytes path must be Str, got " + pt, line)
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base))
+    f.tmpd = base + 1
+    var bt = cgExpr(g, f, argv[1])
+    f.tmpd = base
+    if bt == "<error>":
+        return "<error>"
+    if bt != "[Int]":
+        cgerr(g, "VLE4001", "codegen: write_bytes expects [Int], got " + bt, g.ast.nl[argv[1] - 1])
+        return "<error>"
+    iMovR8Rax(g.code)
+    cgBytesToStrCall(g)
+    iMovRdxRax(g.code)
+    iLoadRbpRcx(g.code, cgTmp(g, f, base))
+    cgWriteFileCall(g)
+    return "Unit"
+
+// cgPrint writes one argument to the handle selector h. raw selects print and
+// eprint, which add no newline; every other form needs the trailing newline
+// that println and eprintln promise.
+dfn cgPrint(g: Cg, f: Fn, argv: [Int], h: Int, raw: Int) -> Str:
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: print expects one argument", 1)
+        return "<error>"
+    var ty = cgExpr(g, f, argv[0])
+    if ty == "<error>":
+        return "<error>"
+    if ty == "Str":
+        cgStrOut(g, h, raw)
+        return "Unit"
+    if ty == "Bool":
+        cgBoolToStr(g)
+        cgStrOut(g, h, raw)
+        return "Unit"
+    if ty == "Float":
+        cgFloatToStrCall(g)
+        cgStrOut(g, h, raw)
+        return "Unit"
+    if ty != "Int" and not cgEnIsEnum(g.en, ty):
+        cgerr(g, "VLE4901", "codegen: printing " + ty + " is not implemented yet", g.ast.nl[argv[0] - 1])
+        return "<error>"
+    if cgEnIsEnum(g.en, ty):
+        var pei = cgEnFind(g.en, ty)
+        if cgEnFat(g.en, pei):
+            iLoadRaxRax0(g.code)
+    iMovRcx(g.code, h)
+    iMovRdxRax(g.code)
+    if raw != 0:
+        // .put_int_raw is the same decimal formatter with the trailing newline
+        // left off; rcx still selects the stream and rdx still carries the value.
+        var fat = iCallRel(g.code)
+        patch(g.code, fat, g.putIntRaw - (fat + 4))
+        return "Unit"
+    var at = iCallRel(g.code)
+    patch(g.code, at, g.putInt - (at + 4))
+    return "Unit"
+
+// cgSlice copies a Str or array range into a fresh managed value. The subject
+// and both bounds land in frame temporaries so a nested call cannot clobber
+// them, then move into r8/rcx/rdx, the ABI both slice helpers implement. The
+// type comes from the subject, so a slice of [Str] stays a [Str].
+dfn cgSlice(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 3:
+        cgerr(g, "VLE4001", "codegen: slice expects (subject, start, end)", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 3
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var sub = cgExpr(g, f, argv[0])
+    if sub == "<error>":
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base))
+    var i = 1
+    while i < 3:
+        f.tmpd = base + i + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var bt = cgExpr(g, f, argv[i])
+        if bt == "<error>":
+            return "<error>"
+        if bt != "Int":
+            cgerr(g, "VLE4001", "codegen: slice bounds must be Int, got " + bt, g.ast.nl[argv[i] - 1])
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, base + i))
+        i = i + 1
+    f.tmpd = base
+    iLoadR8(g.code, cgTmp(g, f, base))
+    iLoadRcx(g.code, cgTmp(g, f, base + 1))
+    iLoadRdx(g.code, cgTmp(g, f, base + 2))
+    if sub == "Str":
+        cgStrSliceCall(g)
+        return "Str"
+    if not cgIsArr(sub):
+        cgerr(g, "VLE4901", "codegen: slice of " + sub + " is not implemented yet", g.ast.nl[argv[0] - 1])
+        return "<error>"
+    cgArrSliceCall(g)
+    return sub
+
+// cgMakeArray builds make_array(count, value): it allocates a handle whose
+// length and capacity both equal count, then fills the heap buffer with rep
+// stosq. The count is evaluated before the value, so a side effect in the value
+// cannot change how many slots are reserved. A negative count traps through the
+// same bounds helper as an out-of-range index.
+dfn cgMakeArray(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 2:
+        cgerr(g, "VLE4001", "codegen: make_array expects (count, value)", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 3
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var ct = cgExpr(g, f, argv[0])
+    if ct == "<error>":
+        return "<error>"
+    if ct != "Int":
+        cgerr(g, "VLE4001", "codegen: make_array count must be Int, got " + ct, line)
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base))
+    f.tmpd = base + 1
+    var vt = cgExpr(g, f, argv[1])
+    cgAccClearTransfer(g, f, argv[1], vt)
+    f.tmpd = base
+    if vt == "<error>":
+        return "<error>"
+    if vt == "Unit":
+        cgerr(g, "VLE4001", "codegen: make_array value must have a type", g.ast.nl[argv[1] - 1])
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base + 1))
+    var ok = cgLab(g)
+    iLoadRbpRax(g.code, cgTmp(g, f, base))
+    iTestRax(g.code)
+    cgJns(g, ok)
+    cgFix(g, 3)
+    cgSet(g, ok)
+    iLoadRbpRcx(g.code, cgTmp(g, f, base))
+    iLoadRbpRdx(g.code, cgTmp(g, f, base))
+    cgFix(g, 4)
+    iStoreRax(g.code, cgTmp(g, f, base + 2))
+    iLoadRdiRax0(g.code)
+    iLoadRbpRcx(g.code, cgTmp(g, f, base))
+    iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
+    iRepStosq(g.code)
+    iLoadRbpRax(g.code, cgTmp(g, f, base + 2))
+    return "[" + vt + "]"
+
+// cgPush evaluates the subject and the value into frame temporaries because
+// either may call or allocate; the helper then appends the word and leaves the
+// handle untouched, so every alias sees the new length.
+dfn cgPush(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 2:
+        cgerr(g, "VLE4001", "codegen: push expects (array, value)", line)
+        return "<error>"
+    var a0 = argv[0]
+    var ident = a0 != 0 and g.ast.ntag[a0 - 1] == N_ID and cgFind(f, g.ast.nx[a0 - 1]) != 0
+    // Field-of-local subject (push(b.parts, s)): when the value is pure
+    // (identifier or literal, so it cannot reassign the field), the field
+    // load defers until after the value and no frame temporary is needed.
+    // Any other value keeps the capture-before-value semantics exactly.
+    var vtag = g.ast.ntag[argv[1] - 1]
+    var vpure = vtag == N_ID or vtag == N_INT or vtag == N_FLOAT or vtag == N_BOOL or vtag == N_STR
+    var field = false
+    var fslot = 0
+    var foff = 0
+    var fat = ""
+    if not ident and vpure and a0 != 0 and g.ast.ntag[a0 - 1] == N_FIELD:
+        var fbase = g.ast.na[a0 - 1]
+        if fbase != 0 and g.ast.ntag[fbase - 1] == N_ID and cgFind(f, g.ast.nx[fbase - 1]) != 0:
+            var bt = cgType(f, g.ast.nx[fbase - 1])
+            var sx = stFind(g.st, bt)
+            if sx >= 0:
+                var fi = stField(g.st, sx, g.ast.nx[a0 - 1])
+                if fi >= 0:
+                    field = true
+                    fslot = cgFind(f, g.ast.nx[fbase - 1])
+                    foff = fi * 8
+                    fat = stFieldTy(g.st, sx, fi)
+                    if f.counting == 1 and fslot < len(f.acc):
+                        cgAccBump(f, fslot)
+    var aslot = 0
+    var at = ""
+    var base = f.tmpd
+    if ident:
+        // The handle reloads from its slot/register after the value is
+        // evaluated, so neither operand needs a frame temporary. The
+        // counting pass records the reference the load would have made.
+        aslot = cgFind(f, g.ast.nx[a0 - 1])
+        at = cgType(f, g.ast.nx[a0 - 1])
+        if f.counting == 1 and aslot < len(f.acc):
+            cgAccBump(f, aslot)
+    elif field:
+        at = fat
+    else:
+        f.tmpd = base + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        at = cgExpr(g, f, a0)
+        if at == "<error>":
+            return "<error>"
+        iStoreRax(g.code, cgTmp(g, f, base))
+    if not cgIsArr(at):
+        cgerr(g, "VLE4901", "codegen: push requires an array, got " + at, line)
+        return "<error>"
+    // Promoted-identifier value (push(xs, i)): the word already lives in a
+    // callee-saved register, so it stores directly with no copy through
+    // rax. Str values keep the rax path because the accumulator-transfer
+    // clear operates on rax; Float locals live in xmm, not GP registers.
+    var vreg = 0
+    var vt = ""
+    if vtag == N_ID and cgFind(f, g.ast.nx[argv[1] - 1]) != 0:
+        var vslot = cgFind(f, g.ast.nx[argv[1] - 1])
+        var vty = cgType(f, g.ast.nx[argv[1] - 1])
+        if vty != "Str" and vty != "Float":
+            vreg = cgPromReg(f, vslot)
+            if vreg != 0:
+                vt = vty
+                if f.counting == 1 and vslot < len(f.acc):
+                    cgAccBump(f, vslot)
+    if vreg == 0:
+        vt = cgExpr(g, f, argv[1])
+    cgAccClearTransfer(g, f, argv[1], vt)
+    f.tmpd = base
+    if vt == "<error>":
+        return "<error>"
+    if vt != cgElemOf(at):
+        cgerr(g, "VLE4001", "codegen: push expects " + cgElemOf(at) + ", got " + vt, g.ast.nl[argv[1] - 1])
+        return "<error>"
+    var hreg = 0
+    if ident:
+        hreg = cgPromReg(f, aslot)
+        if hreg == 0:
+            iLoadRcx(g.code, cgSlot(aslot))
+    elif field:
+        var breg = cgPromReg(f, fslot)
+        if breg != 0:
+            iMovRegMemDisp(g.code, 1, breg, foff)
+        else:
+            iLoadRcx(g.code, cgSlot(fslot))
+            iMovRegMemDisp(g.code, 1, 1, foff)
+    else:
+        iLoadRcx(g.code, cgTmp(g, f, base))
+    cgInvalidateArrayGuards(g)
+    // Inline fast path: with room to spare the element stores in place and
+    // only the length word moves; the shared helper (which rechecks and
+    // grows) runs on the slow path, where rcx/rax are materialized into
+    // its ABI only when the operands live in promoted registers.
+    var lfast = cgLab(g)
+    var lend = cgLab(g)
+    if hreg != 0:
+        iMovRegMemDisp(g.code, 10, hreg, 0 - 16)
+        iPushCmpCapReg(g.code, hreg)
+    else:
+        iLoadR10RcxNeg16(g.code)
+        iPushFastCmpCap(g.code)
+    cgPatch(g, iJb(g.code), lfast)
+    if hreg != 0:
+        iMovRegReg(g.code, 1, hreg)
+    if vreg != 0:
+        iMovRegReg(g.code, 0, vreg)
+    cgPushCall(g)
+    cgJmp(g, lend)
+    cgSet(g, lfast)
+    if hreg != 0:
+        iMovRegMemDisp(g.code, 11, hreg, 0)
+    else:
+        iLoadR11Rcx0(g.code)
+    iPushStoreValReg(g.code, vreg)
+    iPushFastIncLen(g.code)
+    if hreg != 0:
+        iMovMemDispReg(g.code, 10, hreg, 0 - 16)
+        iMovRegReg(g.code, 0, hreg)
+    else:
+        iPushFastStoreLen(g.code)
+        iMovRegReg(g.code, 0, 1)
+    cgSet(g, lend)
+    return at
+
+// cgArrExtend evaluates arr_extend(array, count, value): appends count
+// copies of value in one helper call (bulk fill), so decode-style loops
+// pay one grow/fill per column instead of one push per element. A
+// negative count traps through the bounds helper, like make_array.
+dfn cgArrExtend(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 3:
+        cgerr(g, "VLE4001", "codegen: arr_extend expects (array, count, value)", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 3
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var at = cgExpr(g, f, argv[0])
+    if at == "<error>":
+        f.tmpd = base
+        return "<error>"
+    if not cgIsArr(at):
+        cgerr(g, "VLE4901", "codegen: arr_extend requires an array, got " + at, line)
+        f.tmpd = base
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base))
+    f.tmpd = base + 1
+    var ct = cgExpr(g, f, argv[1])
+    if ct == "<error>":
+        f.tmpd = base
+        return "<error>"
+    if ct != "Int":
+        cgerr(g, "VLE4001", "codegen: arr_extend count must be Int, got " + ct, g.ast.nl[argv[1] - 1])
+        f.tmpd = base
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base + 1))
+    f.tmpd = base + 2
+    var vt = cgExpr(g, f, argv[2])
+    cgAccClearTransfer(g, f, argv[2], vt)
+    f.tmpd = base
+    if vt == "<error>":
+        return "<error>"
+    if vt != cgElemOf(at):
+        cgerr(g, "VLE4001", "codegen: arr_extend expects " + cgElemOf(at) + ", got " + vt, g.ast.nl[argv[2] - 1])
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base + 2))
+    var ok = cgLab(g)
+    iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
+    iTestRax(g.code)
+    cgJns(g, ok)
+    cgFix(g, 3)
+    cgSet(g, ok)
+    iLoadRcx(g.code, cgTmp(g, f, base))
+    iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
+    iLoadR8(g.code, cgTmp(g, f, base + 2))
+    cgInvalidateArrayGuards(g)
+    cgExtendCall(g)
+    return at
+
+// cgPop removes the last word and returns it with the element type the checker
+// already recorded for the call expression.
+dfn cgPop(g: Cg, f: Fn, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: pop expects one argument", line)
+        return "<error>"
+    var at = cgExpr(g, f, argv[0])
+    if at == "<error>":
+        return "<error>"
+    if not cgIsArr(at):
+        cgerr(g, "VLE4901", "codegen: pop requires an array, got " + at, line)
+        return "<error>"
+    iMovRcxRax(g.code)
+    cgInvalidateArrayGuards(g)
+    cgPopCall(g)
+    return cgElemOf(at)
+
+// cgArgPure reports whether evaluating id cannot mutate any local: no
+// calls, intrinsics, closures, matches, or indexing -- only literals,
+// identifiers, and arithmetic over them. Used to defer a promoted
+// argument's register copy until after the remaining arguments run.
+dfn cgArgPure(g: Cg, id: Int, depth: Int) -> Bool:
+    if id == 0 or depth > 64:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT or t == N_ID:
+        return true
+    if t == N_BIN:
+        return cgArgPure(g, g.ast.nb[id - 1], depth + 1) and cgArgPure(g, g.ast.nc[id - 1], depth + 1)
+    if t == N_UNARY:
+        return cgArgPure(g, g.ast.na[id - 1], depth + 1)
+    return false
+
+dfn cgUserCall(g: Cg, f: Fn, fi: Int, argv: [Int]) -> Str:
+    var line = 1
+    if len(argv) > 0:
+        line = g.ast.nl[argv[0] - 1]
+    if len(argv) != g.fnNpar[fi]:
+        cgerr(g, "VLE4001", "codegen: " + g.fnName[fi] + " arity mismatch", line)
+        return "<error>"
+    var base = f.tmpd
+    var pr = g.fnPar[fi]
+    // Deferred arguments (<= 6 args): an Int literal or a promoted
+    // identifier whose later arguments are all pure materializes straight
+    // into its parameter register after the other arguments evaluate,
+    // skipping the frame-temporary store/load round trip.
+    var deferKind = make_array(6, 0)
+    var deferVal = make_array(6, 0)
+    var i = 0
+    while i < len(argv):
+        f.tmpd = base + i + 1
+        if f.tmpd > f.maxtmp:
+            f.maxtmp = f.tmpd
+        var at = ""
+        var deferred = false
+        if len(argv) <= 6:
+            var atag = g.ast.ntag[argv[i] - 1]
+            if atag == N_INT:
+                deferKind[i] = 1
+                deferVal[i] = g.ast.nb[argv[i] - 1]
+                at = "Int"
+                deferred = true
+            elif atag == N_ID and cgFind(f, g.ast.nx[argv[i] - 1]) != 0:
+                var aslot2 = cgFind(f, g.ast.nx[argv[i] - 1])
+                var areg = cgPromReg(f, aslot2)
+                var aty2 = cgType(f, g.ast.nx[argv[i] - 1])
+                if areg != 0 and aty2 != "Float" and aty2 != "Str":
+                    var laterPure = true
+                    var j = i + 1
+                    while j < len(argv):
+                        if not cgArgPure(g, argv[j], 0):
+                            laterPure = false
+                        j = j + 1
+                    if laterPure:
+                        deferKind[i] = 2
+                        deferVal[i] = areg
+                        at = aty2
+                        deferred = true
+                        if f.counting == 1 and aslot2 < len(f.acc):
+                            cgAccBump(f, aslot2)
+        if not deferred:
+            at = cgExpr(g, f, argv[i])
+        cgAccClearTransfer(g, f, argv[i], at)
+        if at == "<error>":
+            return "<error>"
+        var want = g.ast.nt[pr - 1]
+        if at != want:
+            cgerr(g, "VLE4901", "codegen: argument " + str(i + 1) + " of " + g.fnName[fi] + " must be " + want + ", got " + at, line)
+            return "<error>"
+        if deferred:
+            i = i
+        elif i == len(argv) - 1 and len(argv) <= 6:
+            iMovRegRax(g.code, cgParamReg(i))
+        else:
+            iStoreRax(g.code, cgTmp(g, f, base + i))
+        pr = g.ast.nn[pr - 1]
+        i = i + 1
+    var lastDirect = len(argv) > 0 and len(argv) <= 6
+    var li = 0
+    while li < len(argv) and li < 6:
+        if deferKind[li] == 1:
+            iMovRegImm64(g.code, cgParamReg(li), deferVal[li])
+        elif deferKind[li] == 2:
+            iMovRegReg(g.code, cgParamReg(li), deferVal[li])
+        elif not lastDirect or li < len(argv) - 1:
+            iMovRegMemDisp(g.code, cgParamReg(li), 5, cgTmp(g, f, base + li))
+        li = li + 1
+    // Arguments past the sixth go on the stack: pushed last-to-first so the
+    // seventh argument sits at [rsp] at the call, where the callee reads it
+    // at [rbp+16] (Win64-style order without shadow space -- this is the
+    // compiler's own ABI, identical on PE and ELF). One pad word keeps rsp
+    // 16-byte aligned when the count is odd; call sites are 16-aligned.
+    var nstack = len(argv) - 6
+    var stackPad = 0
+    if nstack > 0:
+        if nstack % 2 != 0:
+            stackPad = 8
+            iSubRsp(g.code, 8)
+        var si = len(argv) - 1
+        while si >= 6:
+            iLoadRbpRax(g.code, cgTmp(g, f, base + si))
+            iPushReg(g.code, 0)
+            si = si - 1
+    f.tmpd = base
+    cgInvalidateAllGuards(g)
+    cgCallFn(g, fi)
+    if nstack > 0:
+        iAddRsp(g.code, 8 * nstack + stackPad)
+    var rt = g.fnRet[fi]
+    if rt != "Int" and rt != "Bool" and rt != "Unit" and rt != "Str" and rt != "Float" and rt != "Ptr" and not cgIsArr(rt) and not isTuple(rt) and not isFnTy(rt) and not stIsStruct(g.st, rt) and not cgEnIsEnum(g.en, rt):
+        cgerr(g, "VLE4901", "codegen: function returns an unsupported type", line)
+        return "<error>"
+    return rt
+// div_guarded emits the zero-divisor and overflow checks for / and %, and
+// returns nothing: the caller declares the labels it jumps to. rax is the left
+// operand and rcx the divisor; both are preserved (neg rax is undone, and the
+// flags from test rcx, rcx are consumed by the branch).
+dfn udiv_guarded(g: Cg, isMod: Int) -> Unit:
+    var lz = cgLab(g)
+    var ldone = cgLab(g)
+    var lout = cgLab(g)
+    iTestRcxRcx(g.code)
+    cgJz(g, lz)
+    iXorEdxEdx(g.code)
+    iDivRcx(g.code)
+    if isMod == 1:
+        iMovRaxRdx(g.code)
+    cgJmp(g, ldone)
+    cgSet(g, lz)
+    cgFix(g, 21)
+    cgSet(g, ldone)
+    cgSet(g, lout)
+
+dfn div_guarded(g: Cg, isMod: Int) -> Unit:
+    var lz = cgLab(g)
+    var ld = cgLab(g)
+    var lsafe = cgLab(g)
+    var ldone = cgLab(g)
+    var lout = cgLab(g)
+    iTestRcxRcx(g.code)
+    cgJz(g, lz)
+    // A -1 divisor needs no idiv: a remainder is always zero, even for
+    // INT64_MIN, and a quotient is the negated dividend, which neg computes
+    // exactly except for INT64_MIN; OF marks that one input and it traps.
+    iCmpRcxImm(g.code, 0 - 1)
+    cgJnz(g, ld)
+    if isMod == 1:
+        iXorEaxEax(g.code)
+        cgJmp(g, ldone)
+    else:
+        iNeg(g.code)
+        cgJno(g, lsafe)
+        iNeg(g.code)
+        cgFix(g, 22)
+        cgSet(g, lsafe)
+        cgJmp(g, ldone)
+    cgSet(g, ld)
+    iCqo(g.code)
+    iIdiv(g.code)
+    if isMod == 1:
+        iMovRaxRdx(g.code)
+    cgSet(g, ldone)
+    cgJmp(g, lout)
+    cgSet(g, lz)
+    cgFix(g, 21)
+    cgSet(g, lout)
+// cgPanicCall raises the dynamic panic(RT_PANIC_PREFIX + msg + "\n") through
+// .panic_rt (fixup kind 60): the message Str is parked at tmp slot base;
+// three parts go to the helper (prefix literal, payload + length from the
+// managed header at [payload-16], newline literal). Outside a task the
+// helper writes the same bytes the old inline prefix/message/newline
+// sequence wrote and exits 70; inside a task it copies the parts to the
+// system heap, converts the task to panicked (state 8, message at task
+// +176/+184) and switches away, so task_join re-raises in the joiner —
+// which itself converts when the joiner is a task, chaining the panic
+// up to the main flow (ADR-017). The trailing ret is unreachable.
+dfn cgPanicCall(g: Cg, f: Fn, base: Int) -> Unit:
+    iLoadRax(g.code, cgTmp(g, f, base))
+    iMovRegReg(g.code, 8, 0)
+    iStrLen(g.code)
+    iMovRegReg(g.code, 9, 0)
+    var poff = cgLit(g, RT_PANIC_PREFIX)
+    bseq3(g.code, 72, 141, 13)
+    cgRoFix(g, bcur(g.code), poff)
+    bdword(g.code, 0)
+    iMovEdxImm(g.code, 7)
+    var noff = cgLit(g, "\n")
+    bseq3(g.code, 76, 141, 21)
+    cgRoFix(g, bcur(g.code), noff)
+    bdword(g.code, 0)
+    bbyte(g.code, 65)
+    bbyte(g.code, 187)
+    bdword(g.code, 1)
+    cgFix(g, 60)
+    iRet(g.code)
+    return
+
+// cgAssert tests the Bool in rax and aborts through .panic_str when it is zero.
+// The message is a managed literal, so the helper echoes it to stderr and exits
+// with status 70, the same shape the seed emits for assert.
+dfn cgPanic(g: Cg, f: Fn, argv: [Int], line: Int) -> Str:
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: panic expects one argument", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var at = cgExpr(g, f, argv[0])
+    if at == "<error>":
+        return "<error>"
+    iStoreRax(g.code, cgTmp(g, f, base))
+    cgPanicCall(g, f, base)
+    f.tmpd = base
+    return "Unit"
+
+dfn cgAssert(g: Cg, f: Fn, argv: [Int], line: Int) -> Str:
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: assert expects one argument", line)
+        return "<error>"
+    var at = cgExpr(g, f, argv[0])
+    if at == "<error>":
+        return "<error>"
+    if at != "Bool":
+        cgerr(g, "VLE4001", "codegen: assert expects Bool, got " + at, line)
+        return "<error>"
+    var ok = cgLab(g)
+    var msg = "assertion failed\n"
+    var off = cgLit(g, msg)
+    cgTestJnz(g, ok)
+    bseq3(g.code, 72, 141, 21)
+    cgRoFix(g, bcur(g.code), off)
+    bdword(g.code, 0)
+    cgFix(g, 23)
+    cgSet(g, ok)
+    return "Unit"
+
+// --- AVX2 / SSE2 SIMD intrinsics (x64) ---
+// Packed double operations use AVX2 ymm0/ymm1 with unaligned loads; the
+// remainder is handled with scalar SSE2 addsd/mulsd. The runtime assumes AVX2
+// is available on the target CPU (no CPUID dispatch).
+
+dfn _avx_load0(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 196, 225, 125)
+    bbyte(x, 16)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _avx_store0(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 196, 225, 125)
+    bbyte(x, 17)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _avx_op0mem(x: Bytes, op: Int, rm: Int) -> Unit:
+    bseq3(x, 196, 225, 125)
+    bbyte(x, op)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _avx_zero0(x: Bytes) -> Unit:
+    bseq3(x, 196, 225, 125)
+    bbyte(x, 87)
+    bbyte(x, 192)
+
+dfn _avx_load1(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 196, 225, 125)
+    bbyte(x, 16)
+    bbyte(x, 8 + (rm & 7))
+
+dfn _avx_add01(x: Bytes) -> Unit:
+    bseq3(x, 196, 225, 125)
+    bbyte(x, 88)
+    bbyte(x, 193)
+
+dfn _avx_dot_step(x: Bytes) -> Unit:
+    _avx_load1(x, 0)
+    bseq3(x, 196, 225, 117)
+    bbyte(x, 89)
+    bbyte(x, 9)
+    _avx_add01(x)
+
+dfn _sse_movsd_load0(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 242, 15, 16)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _sse_movsd_store0(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 242, 15, 17)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _sse_movsd_load1(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 242, 15, 16)
+    bbyte(x, 8 + (rm & 7))
+
+dfn _sse_mulsd_xmm1_mem(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 242, 15, 89)
+    bbyte(x, 8 + (rm & 7))
+
+dfn _sse_addsd_xmm0_xmm1(x: Bytes) -> Unit:
+    bseq3(x, 242, 15, 88)
+    bbyte(x, 193)
+
+dfn _loadCountR8(g: Cg, f: Fn, slot: Int) -> Unit:
+    iLoadRbpR10(g.code, cgTmp(g, f, slot))
+    iMovRegReg(g.code, 8, 10)
+    return
+
+dfn _sse_load0(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 102, 15, 16)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _sse_store0(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 102, 15, 17)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _sse_op0mem(x: Bytes, op: Int, rm: Int) -> Unit:
+    bseq3(x, 102, 15, op)
+    bbyte(x, 0 + (rm & 7))
+
+dfn _sse_zero0(x: Bytes) -> Unit:
+    bseq3(x, 102, 15, 87)
+    bbyte(x, 192)
+
+dfn _sse_load1(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 102, 15, 16)
+    bbyte(x, 8 + (rm & 7))
+
+dfn _sse_mul1mem(x: Bytes, rm: Int) -> Unit:
+    bseq3(x, 102, 15, 89)
+    bbyte(x, 8 + (rm & 7))
+
+dfn _sse_add01(x: Bytes) -> Unit:
+    bseq3(x, 102, 15, 88)
+    bbyte(x, 193)
+
+dfn cgSimdIntrinsic(g: Cg, f: Fn, base: Int, name: Str) -> Unit:
+    var is_sse = name == "sse_add_f64" or name == "sse_mul_f64" or name == "sse_dot_f64" or name == "sse_sum_f64"
+    var is_add = name == "simd_add_f64" or name == "sse_add_f64"
+    var is_mul = name == "simd_mul_f64" or name == "sse_mul_f64"
+    var is_dot = name == "simd_dot_f64" or name == "sse_dot_f64"
+    var is_sum = name == "simd_sum_f64" or name == "sse_sum_f64"
+    if is_add or is_mul:
+        iLoadRbpRdx(g.code, cgTmp(g, f, base + 0))
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
+        iLoadRbpRcx(g.code, cgTmp(g, f, base + 2))
+        _loadCountR8(g, f, base + 3)
+    elif is_dot:
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 0))
+        iLoadRbpRcx(g.code, cgTmp(g, f, base + 1))
+        _loadCountR8(g, f, base + 2)
+    else:
+        iLoadRbpRax(g.code, cgTmp(g, f, base + 0))
+        _loadCountR8(g, f, base + 1)
+    var loop = cgLab(g)
+    var scalar = cgLab(g)
+    var sloop = cgLab(g)
+    var done = cgLab(g)
+    var step_n = 4
+    var step_b = 32
+    if is_sse:
+        step_n = 2
+        step_b = 16
+    if is_dot or is_sum:
+        if is_sse:
+            _sse_zero0(g.code)
+        else:
+            _avx_zero0(g.code)
+    cgSet(g, loop)
+    iCmpRegImm(g.code, 8, step_n)
+    cgPatch(g, iJb(g.code), scalar)
+    if is_add or is_mul:
+        if is_sse:
+            _sse_load0(g.code, 0)
+            if is_add:
+                _sse_op0mem(g.code, 88, 1)
+            else:
+                _sse_op0mem(g.code, 89, 1)
+            _sse_store0(g.code, 2)
+        else:
+            _avx_load0(g.code, 0)
+            if is_add:
+                _avx_op0mem(g.code, 88, 1)
+            else:
+                _avx_op0mem(g.code, 89, 1)
+            _avx_store0(g.code, 2)
+    elif is_dot:
+        if is_sse:
+            _sse_load1(g.code, 0)
+            _sse_mul1mem(g.code, 1)
+            _sse_add01(g.code)
+        else:
+            _avx_dot_step(g.code)
+    else:
+        if is_sse:
+            _sse_load1(g.code, 0)
+            _sse_add01(g.code)
+        else:
+            _avx_load1(g.code, 0)
+            _avx_add01(g.code)
+    iAddRegImm(g.code, 0, step_b)
+    if is_add or is_mul or is_dot:
+        iAddRegImm(g.code, 1, step_b)
+    if is_add or is_mul:
+        iAddRegImm(g.code, 2, step_b)
+    iSubRegImm(g.code, 8, step_n)
+    cgPatch(g, iJmp(g.code), loop)
+    cgSet(g, scalar)
+    iCmpRegImm(g.code, 8, 0)
+    cgPatch(g, iJbe(g.code), done)
+    cgSet(g, sloop)
+    if is_add or is_mul:
+        _sse_movsd_load0(g.code, 0)
+        if is_add:
+            bseq3(g.code, 242, 15, 88)
+            bbyte(g.code, 1)
+        else:
+            bseq3(g.code, 242, 15, 89)
+            bbyte(g.code, 1)
+        _sse_movsd_store0(g.code, 2)
+    elif is_dot:
+        _sse_movsd_load1(g.code, 0)
+        _sse_mulsd_xmm1_mem(g.code, 1)
+        _sse_addsd_xmm0_xmm1(g.code)
+    else:
+        bseq3(g.code, 242, 15, 88)
+        bbyte(g.code, 0)
+    iAddRegImm(g.code, 0, 8)
+    if is_add or is_mul or is_dot:
+        iAddRegImm(g.code, 1, 8)
+    if is_add or is_mul:
+        iAddRegImm(g.code, 2, 8)
+    iSubRegImm(g.code, 8, 1)
+    iCmpRegImm(g.code, 8, 0)
+    cgPatch(g, iJa(g.code), sloop)
+    cgSet(g, done)
+    if is_dot or is_sum:
+        iLeaRbpRdx(g.code, cgTmp(g, f, base + 11))
+        if is_sse:
+            _sse_store0(g.code, 2)
+            bseq3(g.code, 242, 15, 16)
+            bbyte(g.code, 2)
+            bseq3(g.code, 242, 15, 88)
+            bbyte(g.code, 66)
+            bbyte(g.code, 8)
+        else:
+            _avx_store0(g.code, 2)
+            bseq3(g.code, 242, 15, 16)
+            bbyte(g.code, 2)
+            bseq3(g.code, 242, 15, 88)
+            bbyte(g.code, 66)
+            bbyte(g.code, 8)
+            bseq3(g.code, 242, 15, 88)
+            bbyte(g.code, 66)
+            bbyte(g.code, 16)
+            bseq3(g.code, 242, 15, 88)
+            bbyte(g.code, 66)
+            bbyte(g.code, 24)
+        iMovqRaxXmm0(g.code)
+    return

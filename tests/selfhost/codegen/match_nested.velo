@@ -1,0 +1,26 @@
+enum State:
+    Idle
+    Busy
+    Done
+
+var s = State.Busy
+match s:
+    case State.Busy:
+        println("busy")
+        match s:
+            case State.Idle:
+                println("idle?")
+            case _:
+                println("inner busy")
+    case _:
+        println("other")
+
+let xs = [0, 1, 2, 3]
+for x in xs:
+    match x:
+        case 0:
+            println("start")
+        case 1..2:
+            println("mid")
+        case _:
+            println("end")

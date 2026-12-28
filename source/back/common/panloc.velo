@@ -1,0 +1,173 @@
+// Velocodex self-host: panic source-location table (on-demand).
+//
+// A panic message keeps its old bytes as a prefix; the panic runtime
+// appends " at <path>:<line>\n" when it can name the site that raised
+// the panic. Sites are recorded at codegen time only for calls/branches
+// that can reach a panic helper (bounds/divide traps, pop/slice/file
+// helpers, panic/assert themselves, channel send, stack guard), never
+// for ordinary allocation helpers, so a program with no panic-capable
+// site carries no table at all and hello stays byte-identical.
+//
+// The table is one rodata blob, emitted only when at least one site was
+// recorded:
+//   u32 nEntries, u32 nFiles
+//   entries: { i32 key, u32 packed }   key = siteReturnOffset - anchorOffset
+//            packed = fileIdx * 1048576 + line   (line < 2^20, files < 2^12)
+//   files:   { u16 len, bytes } per referenced module path
+// The anchor is the panic runtime entry itself (x64 .panic_rt, ARM64
+// rtPanicRt): its runtime address is recoverable with one lea/adr, so
+// keys stay valid under any load base. At panic time the runtime walks
+// the frame-pointer chain, looks each return address up in the table
+// (linear scan; panic is cold), and formats the suffix for the first
+// (innermost) hit. Return addresses of ordinary user calls are never
+// recorded, so the walk cannot invent a location from an outer frame.
+
+import "../../core/diag.velo"
+import "../x64/bytes.velo"
+
+struct PnTab:
+    offs: [Int]
+    locs: [Int]
+    files: [Str]
+    fileMap: [Int]
+    blobOff: Int
+
+dfn newPnTab() -> PnTab:
+    return PnTab(make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0 - 1)
+
+// pnRecord notes one panic-capable site: retOff is the code offset of
+// the return address the panic runtime will see for this site (the
+// instruction after the call, or after a per-site trampoline branch),
+// flatLine is the site's line in the flat module line space.
+dfn pnRecord(t: PnTab, d: Diag, retOff: Int, flatLine: Int) -> Unit:
+    if flatLine <= 0:
+        return
+    var line = diagLineAt(d, flatLine)
+    if line <= 0 or line >= 1048576:
+        return
+    var di = diagFileIdx(d, flatLine)
+    if di < 0 or di >= len(d.paths):
+        di = len(d.paths)
+    while len(t.fileMap) <= di:
+        push(t.fileMap, 0 - 1)
+    var fi = t.fileMap[di]
+    if fi < 0:
+        if len(t.files) >= 4096:
+            return
+        var path = d.path
+        if di < len(d.paths):
+            path = d.paths[di]
+        if len(path) == 0 or len(path) > 65535:
+            return
+        fi = len(t.files)
+        push(t.files, path)
+        t.fileMap[di] = fi
+    push(t.offs, retOff)
+    push(t.locs, fi * 1048576 + line)
+
+// pnRecordLoc records a site whose path/line are already resolved (the
+// incremental unit cache stores them per module and replays them on
+// reuse, where no AST walk happens to call pnRecord).
+dfn pnRecordLoc(t: PnTab, d: Diag, path: Str, retOff: Int, line: Int) -> Unit:
+    if line <= 0 or line >= 1048576 or len(path) == 0 or len(path) > 65535:
+        return
+    var fi = 0 - 1
+    var i = 0
+    while i < len(t.files):
+        if t.files[i] == path:
+            fi = i
+        i = i + 1
+    if fi < 0:
+        if len(t.files) >= 4096:
+            return
+        fi = len(t.files)
+        push(t.files, path)
+    // Keep fileMap pointing at the same entry so a later pnRecord for
+    // this module reuses it instead of appending a duplicate file.
+    var di = 0
+    while di < len(d.paths):
+        if d.paths[di] == path:
+            while len(t.fileMap) <= di:
+                push(t.fileMap, 0 - 1)
+            if t.fileMap[di] < 0:
+                t.fileMap[di] = fi
+        di = di + 1
+    push(t.offs, retOff)
+    push(t.locs, fi * 1048576 + line)
+
+dfn pnBlobSize(t: PnTab) -> Int:
+    var n = 8 + 8 * len(t.offs)
+    var i = 0
+    while i < len(t.files):
+        n = n + 2 + len(t.files[i])
+        i = i + 1
+    return n
+
+// pnSerialize renders the blob with keys relative to anchorOff (the
+// panic runtime entry's final code offset). The caller either appends
+// the bytes to rodata or copies them into a reserved rodata slot when
+// the anchor offset only becomes final after a later compaction pass.
+dfn pnSerialize(t: PnTab, anchorOff: Int) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var n = len(t.offs)
+    var nf = len(t.files)
+    var hdr = make_array(2, 0)
+    hdr[0] = n
+    hdr[1] = nf
+    var h = 0
+    while h < 2:
+        var v = hdr[h]
+        push(out, v & 255)
+        push(out, (v >> 8) & 255)
+        push(out, (v >> 16) & 255)
+        push(out, (v >> 24) & 255)
+        h = h + 1
+    var i = 0
+    while i < n:
+        var key = t.offs[i] - anchorOff
+        push(out, key & 255)
+        push(out, (key >> 8) & 255)
+        push(out, (key >> 16) & 255)
+        push(out, (key >> 24) & 255)
+        var pk = t.locs[i]
+        push(out, pk & 255)
+        push(out, (pk >> 8) & 255)
+        push(out, (pk >> 16) & 255)
+        push(out, (pk >> 24) & 255)
+        i = i + 1
+    var f = 0
+    while f < nf:
+        var p = t.files[f]
+        push(out, len(p) & 255)
+        push(out, (len(p) >> 8) & 255)
+        var k = 0
+        while k < len(p):
+            push(out, p[k])
+            k = k + 1
+        f = f + 1
+    return out
+
+// pnAppendBlob appends the blob to rodata (8-aligned) and returns its
+// rodata offset, or -1 when no site was recorded.
+dfn pnAppendBlob(t: PnTab, ro: Bytes, anchorOff: Int) -> Int:
+    if len(t.offs) == 0:
+        return 0 - 1
+    while bcur(ro) % 8 != 0:
+        bbyte(ro, 0)
+    var off = bcur(ro)
+    var blob = pnSerialize(t, anchorOff)
+    var i = 0
+    while i < len(blob):
+        bbyte(ro, blob[i])
+        i = i + 1
+    t.blobOff = off
+    return off
+
+// diagLocStr formats "path:line" for a flat line; the wasm backend has
+// no frame chain to walk, so it bakes this into the panic site itself.
+dfn diagLocStr(d: Diag, flatLine: Int) -> Str:
+    var di = diagFileIdx(d, flatLine)
+    var path = d.path
+    if di >= 0 and di < len(d.paths):
+        path = d.paths[di]
+    return path + ":" + str(diagLineAt(d, flatLine))

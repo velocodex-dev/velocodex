@@ -1,0 +1,4 @@
+import "modules/shapes" as s
+let p = s.Point(3, 4)
+println(p.x)
+println(s.origin().y)

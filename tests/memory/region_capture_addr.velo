@@ -1,0 +1,16 @@
+// A region whose body hands a fresh value to a capturing helper must not
+// rewind: addresses grow and the stashed values stay readable.
+dfn stash(dst: [Str], s: Str) -> Unit:
+    push(dst, s)
+var keep = make_array(0, "")
+region:
+    let p = "x" + str(1)
+    stash(keep, p)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+region:
+    let q = "y" + str(2)
+    stash(keep, q)
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(q))))
+println(keep[0] + keep[1])

@@ -1,0 +1,18 @@
+var s = "awal"
+region:
+    s = "di dalam"
+    let t = [1, 2, 3]
+    println(len(t))
+println(s)
+region:
+    let a = "luar"
+    region:
+        let b = "dalam"
+        println(a + b)
+    println(a)
+let x = "outer"
+region:
+    let x = "inner"
+    println(x)
+println(x)
+exit(0)

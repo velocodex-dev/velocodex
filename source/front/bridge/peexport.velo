@@ -1,0 +1,74 @@
+// Velocodex bridge: PE export table reader for `bridge check`
+// (design/06 section 8). No dumpbin: the export directory is decoded
+// directly from the library bytes.
+
+struct PEResult:
+    names: [Str]
+    err: Str
+
+dfn _u16at(s: Str, i: Int) -> Int:
+    if i < 0 or i + 1 >= len(s):
+        return 0
+    return s[i] + s[i + 1] * 256
+
+dfn _u32at(s: Str, i: Int) -> Int:
+    if i < 0 or i + 3 >= len(s):
+        return 0
+    return s[i] + s[i + 1] * 256 + s[i + 2] * 65536 + s[i + 3] * 16777216
+
+dfn _rvaOff(s: Str, secOff: Int, nsec: Int, rva: Int) -> Int:
+    var i = 0
+    while i < nsec:
+        var o = secOff + i * 40
+        var vsize = _u32at(s, o + 8)
+        var va = _u32at(s, o + 12)
+        var rawSize = _u32at(s, o + 16)
+        var rawPtr = _u32at(s, o + 20)
+        var span = vsize
+        if rawSize > span:
+            span = rawSize
+        if rva >= va and rva < va + span:
+            return rawPtr + (rva - va)
+        i = i + 1
+    return 0 - 1
+
+dfn peExports(path: Str) -> PEResult:
+    var empty = make_array(0, "")
+    if not file_exists(path):
+        return PEResult(empty, "library not found: " + path)
+    var s = read_file(path)
+    if len(s) < 64:
+        return PEResult(empty, path + " is not a PE file")
+    var pe = _u32at(s, 60)
+    if pe + 24 > len(s) or s[pe] != 80 or s[pe + 1] != 69:
+        return PEResult(empty, path + " is not a PE file")
+    var nsec = _u16at(s, pe + 6)
+    var optSize = _u16at(s, pe + 20)
+    var opt = pe + 24
+    if _u16at(s, opt) != 523:
+        return PEResult(empty, path + ": only PE32+ libraries are supported")
+    var expRva = _u32at(s, opt + 112)
+    if expRva == 0:
+        return PEResult(empty, path + " has no export directory")
+    var secOff = opt + optSize
+    var expOff = _rvaOff(s, secOff, nsec, expRva)
+    if expOff < 0:
+        return PEResult(empty, path + ": export directory out of bounds")
+    var nNames = _u32at(s, expOff + 24)
+    var namesRva = _u32at(s, expOff + 32)
+    var namesOff = _rvaOff(s, secOff, nsec, namesRva)
+    if namesOff < 0:
+        return PEResult(empty, path + ": export names out of bounds")
+    var out = make_array(0, "")
+    var i = 0
+    while i < nNames:
+        var nameRva = _u32at(s, namesOff + i * 4)
+        var off = _rvaOff(s, secOff, nsec, nameRva)
+        if off < 0:
+            return PEResult(out, path + ": export name out of bounds")
+        var j = off
+        while j < len(s) and s[j] != 0:
+            j = j + 1
+        push(out, slice(s, off, j))
+        i = i + 1
+    return PEResult(out, "")

@@ -1,0 +1,4 @@
+// A field read requires a struct; a field on Int fails closed in the checker.
+
+let n = 5
+println(n.x)

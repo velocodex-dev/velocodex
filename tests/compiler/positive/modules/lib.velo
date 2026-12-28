@@ -1,0 +1,6 @@
+dfn add(a: Int, b: Int) -> Int:
+    return a + b
+dfn _hidden() -> Int:
+    return 99
+dfn hidden_wrap() -> Int:
+    return _hidden() + 1

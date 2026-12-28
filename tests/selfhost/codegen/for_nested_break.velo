@@ -1,0 +1,9 @@
+let rows = [1, 2, 3]
+let cols = [10, 20]
+for r in rows:
+    if r == 2:
+        continue
+    for c in cols:
+        if c == 20:
+            break
+        println(r * 100 + c)

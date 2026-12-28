@@ -1,0 +1,8 @@
+// A field the struct does not declare is a checker error, not a silent word
+// read at offset zero.
+
+struct P:
+    x: Int
+
+let p = P(1)
+println(p.z)

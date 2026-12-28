@@ -1,0 +1,39 @@
+var p = @alloc(16)
+[unlock-memory-partial]:
+    @store_u64(p, 123456789)
+    println(@load_u64(p))
+    @store_u8(p, 65)
+    println(@load_u8(p))
+    @store_u16(p, 513)
+    println(@load_u16(p))
+    @store_u32(p, 70000)
+    println(@load_u32(p))
+    @memset(p, 66, 4)
+    println(@load_u8(p))
+    var q = @alloc(8)
+    @memcpy(q, p, 4)
+    println(@load_u8(q))
+    println(@load_u64(q))
+var r = @alloc(8)
+[unlock-memory-partial]:
+    @store_u64(r, 10)
+    println(@atomic_add(r, 5))
+    println(@load_u64(r))
+    println(@cas(r, 15, 99))
+    println(@load_u64(r))
+    println(@cas(r, 15, 7))
+println(@sqrt(16.0))
+println(@floor(2.7))
+println(@ceil(2.1))
+println(@trunc(0.0 - 2.7))
+var s = "hello"
+[unlock-memory-partial]:
+    println(@str_len(s))
+    println(@load_u8(@str_ptr(s)))
+    println(@write(1, @str_ptr("xy"), 2))
+// @syscall(nr, a1..a6): uname returns 0 on both targets (the x64 stub
+// returns 0 without writing), so only the return value is printed.
+var ubuf = str_from_bytes(make_array(400, 0))
+[unlock-memory-partial]:
+    println(@syscall(160, @pbits(@str_ptr(ubuf)), 0, 0, 0, 0, 0))
+println("done")

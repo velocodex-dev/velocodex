@@ -1,0 +1,5 @@
+// The unlock-memory directive must be the first line; here it is second, so
+// the module is locked and raw access outside [unlock-memory-partial] is rejected.
+// unlock-memory
+var p = @alloc(8)
+println(str(@load_u64(p)))

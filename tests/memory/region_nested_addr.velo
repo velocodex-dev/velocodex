@@ -1,0 +1,14 @@
+// Nested regions restore LIFO: inner block returns to the outer watermark,
+// and the second outer region reuses the first outer region's start.
+region:
+    let a = ["a"]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(a))))
+    region:
+        let b = ["b"]
+        [unlock-memory-partial]:
+            println("addr " + str(@pbits(@addr(b))))
+region:
+    let c = ["c"]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(c))))

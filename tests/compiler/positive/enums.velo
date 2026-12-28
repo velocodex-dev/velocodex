@@ -1,0 +1,9 @@
+enum Color:
+    Red
+    Green
+    Blue
+let c = Color.Green
+println(int(c))
+println(c == Color.Green)
+println(c == Color.Red)
+println(c)

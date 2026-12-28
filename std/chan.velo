@@ -1,0 +1,59 @@
+// std:chan — blocking Int channels between tasks (ADR-017 Fase E,
+// x64 PE/ELF). A channel is a handle (Ptr to a runtime block);
+// send/recv suspend the calling TASK (state 9) when the channel is
+// full/empty instead of blocking the OS thread, exactly like
+// io_wait suspends on a socket. From the main flow they suspend the
+// main task the same way, so no OS thread is ever parked.
+//
+// Values are Int; pass a Ptr through @pbits/@pfrombits inside an
+// [unlock-memory-partial]: block at the call site. There are no typed channels in
+// v1.0 (generik monomorphized is a later fase — ADR-017 E), so the
+// element type is the caller's convention.
+//
+//   chan_new(cap)   cap >= 1 buffered; cap == 0 is a rendezvous
+//                   channel (send hands off and blocks until recv)
+//   chan_send       blocks while full; panics on a closed channel
+//   chan_recv       blocks while empty; returns 0 once closed+drained
+//   chan_try_send   never blocks; false when full (or closed)
+//   chan_try_recv   never blocks; on success stores the value into
+//                   the @alloc(8) cell `out` and returns true
+//   chan_close      wakes every waiter (senders then panic, receivers
+//                   drain then read 0); closing twice is harmless
+//   chan_select2/3  block until any listed channel can receive;
+//                   store the value into `out`, return its index
+//                   (0-based), or -1 when all are closed and empty
+//
+// Limits v1: 32 queued waiters per channel direction (further
+// senders/receivers yield-retry instead of queueing — correct but
+// slower under contention); cancel of a chan-blocked task takes
+// effect at its wake point; mixing with std:thread OS threads
+// shares the Fase B v1 limits of std:task.
+
+dfn chan_new(cap: Int) -> Ptr:
+    return @chan_new(cap)
+
+dfn chan_send(ch: Ptr, v: Int) -> Unit:
+    @chan_send(ch, v)
+    return
+
+dfn chan_recv(ch: Ptr) -> Int:
+    return @chan_recv(ch)
+
+dfn chan_try_send(ch: Ptr, v: Int) -> Bool:
+    return @chan_try_send(ch, v)
+
+dfn chan_try_recv(ch: Ptr, out: Ptr) -> Bool:
+    return @chan_try_recv(ch, out)
+
+dfn chan_close(ch: Ptr) -> Unit:
+    @chan_close(ch)
+    return
+
+dfn chan_is_closed(ch: Ptr) -> Bool:
+    return @chan_is_closed(ch)
+
+dfn chan_select2(a: Ptr, b: Ptr, out: Ptr) -> Int:
+    return @chan_select2(a, b, out)
+
+dfn chan_select3(a: Ptr, b: Ptr, c: Ptr, out: Ptr) -> Int:
+    return @chan_select3(a, b, c, out)

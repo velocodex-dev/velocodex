@@ -1,0 +1,421 @@
+#!/usr/bin/env velocode
+[GUI-APP]
+// Settings demo: the same screen as probe-tmp/demo_mock.html, drawn with
+// pkg:ui. Run it with no argument for the window, or `settings shot` to
+// render one frame headlessly to settings.ppm.
+
+import "pkg:ui"
+import "pkg:ui/win32"
+import "std:fs"
+
+const W = 884
+const H = 601
+
+dfn fontPath() -> Str:
+    var fa = args()
+    var i = 0
+    while i < len(fa):
+        if slice(fa[i], len(fa[i]) - 4, len(fa[i])) == ".ttf":
+            return fa[i]
+        i = i + 1
+    return "C:/Windows/Fonts/segoeui.ttf"
+
+// theme colours copied from the CSS mock
+dfn cBg() -> Int:
+    return color("#F4F5F7")
+dfn cCard() -> Int:
+    return color("#FFFFFF")
+dfn cBorder() -> Int:
+    return color("#E5E7EB")
+dfn cText() -> Int:
+    return color("#111827")
+dfn cMuted() -> Int:
+    return color("#6B7280")
+dfn cAccent() -> Int:
+    return color("#2563EB")
+dfn cFieldB() -> Int:
+    return color("#D1D5DB")
+dfn cTrack() -> Int:
+    return color("#E5E7EB")
+dfn cBadge() -> Int:
+    return color("#DBEAFE")
+dfn cBadgeFg() -> Int:
+    return color("#1D4ED8")
+
+// state lives in the app, the widgets report changes (immediate mode)
+struct MockState:
+    tab: Int
+    name: Str
+    email: Str
+    pass: Str
+    t1: Bool
+    t2: Bool
+    c1: Bool
+    c2: Bool
+    saved: Int
+
+dfn setupTheme(u: Ui) -> Unit:
+    var st = uiStyle(u)
+    st.bg = solid(cBg())
+    st.fg = cText()
+    st.accent = cAccent()
+    st.pad = 0
+    // spacing follows the CSS margins explicitly, not a container gap
+    st.gap = 0
+    // the root container has no padding: the chrome spans the window
+    var root = uiTop(u)
+    root.pad = 0
+    root.gap = 0
+
+// cardBegin draws a white card of w x h at the current flow position and
+// opens a padded container for its content.
+dfn cardBegin(u: Ui, w: Int, h: Int) -> Unit:
+    var st = uiStyle(u)
+    var rect = uiAlloc(u, w, h)
+    var cs = styleCopy(st)
+    cs.bg = solid(cCard())
+    cs.corner = 12
+    cs.border = solid(cBorder())
+    cs.borderW = 1
+    cs.sh = Shadow(argb(14, 17, 24, 39), 0, 1, 2, 0)
+    cs.sh2 = noShadow()
+    cs.pad = 0
+    dlRect(u.dl, rect[0], rect[1], rect[2], rect[3], cs)
+    push(u.conts, Cont(rect[0], rect[1], rect[2], rect[3], 0, 0, 0, 16, 0, 0, 0, 0))
+
+// cardBeginT is cardBegin with a title drawn in a larger font; the text is
+// drawn twice, one pixel apart, because the font has no bold face.
+// cardBeginT opens a card whose height comes from its content: no number to
+// keep in sync with what is inside.
+dfn cardBeginT(u: Ui, w: Int, title: Str, idx: Int) -> Unit:
+    uiPushStyle(u)
+    var cs = uiStyle(u)
+    cs.bg = solid(cCard())
+    cs.corner = 12
+    cs.border = solid(cBorder())
+    cs.borderW = 1
+    cs.sh = Shadow(argb(14, 17, 24, 39), 0, 1, 2, 0)
+    cs.sh2 = noShadow()
+    cs.pad = 16
+    uiPanelAutoBegin(u, w)
+    var c = uiTop(u)
+    var tx = c.x + c.pad
+    var ty = c.y + c.pad
+    dlTextFont(u.dl, tx, ty, title, uiStyle(u).fg, idx)
+    dlTextFont(u.dl, tx + 1, ty, title, uiStyle(u).fg, idx)
+    uiSpace(u, 19 + 12)
+
+dfn cardEnd(u: Ui, minH: Int) -> Unit:
+    uiPanelAutoEndMin(u, minH)
+    uiPopStyle(u)
+
+// textRow draws a label and a right-aligned value on one line of width w.
+dfn textRow(u: Ui, label: Str, value: Str, w: Int) -> Unit:
+    var st = uiStyle(u)
+    uiRowSized(u, 29)
+    uiLabel(u, label)
+    var rowc = uiTop(u)
+    var rest = w - rowc.used
+    var vw = textWidth(u.font, value)
+    uiBox(u, rest - vw, 1)
+    dlText(u.dl, rowc.x + rowc.pad + rowc.used - 0, rowc.y + rowc.pad, value, cMuted())
+    uiRowEnd(u)
+
+// toggleRow draws a label with a switch on the right of one line.
+dfn toggleRow(u: Ui, label: Str, on: Bool, w: Int) -> Bool:
+    uiRowSized(u, 29)
+    uiLabel(u, label)
+    var rowc = uiTop(u)
+    var rest = w - rowc.used
+    uiBox(u, rest - 36, 1)
+    var val = uiToggleSized(u, on, 36, 20)
+    uiRowEnd(u)
+    return val
+
+// storageRow is one line of the storage card: a label and a 120px bar.
+dfn storageRow(u: Ui, label: Str, pct: Int) -> Unit:
+    uiRowSized(u, 29)
+    uiLabel(u, label)
+    var rowc = uiTop(u)
+    var rest = 364 - rowc.used
+    uiBox(u, rest - 120, 1)
+    bar(u, pct, 120)
+    uiRowEnd(u)
+
+// field draws a label above a bordered input box.
+dfn field(u: Ui, label: Str, value: Str, hint: Str, w: Int, lidx: Int) -> Str:
+    var st = uiStyle(u)
+    var lx = uiTop(u).x + uiTop(u).pad
+    // -6 compensates the ascender leading: CSS line boxes put the ink closer
+    // to the top than the raster font metrics do
+    dlTextFont(u.dl, lx, uiTop(u).y + uiTop(u).pad + uiTop(u).used - 6, label, cMuted(), lidx)
+    uiSpace(u, 15 + 4)
+    // the real widget: focus, caret, typing, selection and clipboard
+    var out = uiInputHint(u, value, w, hint)
+    uiSpace(u, 12)
+    return out
+
+// pill draws a small rounded badge.
+dfn pill(u: Ui, text: Str) -> Unit:
+    var tw = textWidth(u.font, text)
+    var rect = uiAlloc(u, tw + 16, u.font.rows + 4)
+    var ps = styleCopy(uiStyle(u))
+    ps.bg = solid(cBadge())
+    ps.corner = (u.font.rows + 4) / 2
+    ps.pad = 0
+    ps.borderW = 0
+    ps.sh = noShadow()
+    ps.sh2 = noShadow()
+    dlRect(u.dl, rect[0], rect[1], rect[2], rect[3], ps)
+    dlText(u.dl, rect[0] + 8, rect[1] + 2, text, cBadgeFg())
+
+dfn bar(u: Ui, pct: Int, w: Int) -> Unit:
+    var rect = uiAlloc(u, w, 6)
+    var ts = styleCopy(uiStyle(u))
+    ts.bg = solid(cTrack())
+    ts.corner = 3
+    ts.pad = 0
+    ts.borderW = 0
+    ts.sh = noShadow()
+    ts.sh2 = noShadow()
+    dlRect(u.dl, rect[0], rect[1], rect[2], rect[3], ts)
+    var fs = styleCopy(ts)
+    fs.bg = solid(cAccent())
+    dlRect(u.dl, rect[0], rect[1], rect[2] * pct / 100, rect[3], fs)
+
+dfn topBar(u: Ui, bigIdx: Int, smallIdx: Int, ms: MockState) -> MockState:
+    var st = uiStyle(u)
+    var rect = uiAlloc(u, W, 64)
+    var ts = styleCopy(st)
+    ts.bg = solid(cCard())
+    ts.corner = 0
+    ts.pad = 0
+    ts.borderW = 0
+    ts.sh = noShadow()
+    ts.sh2 = noShadow()
+    dlRect(u.dl, rect[0], rect[1], rect[2], rect[3], ts)
+    dlRect(u.dl, rect[0], rect[1] + 63, rect[2], 1, ts)
+    dlTextFont(u.dl, rect[0] + 24, rect[1] + 12, "Settings", cText(), bigIdx)
+    dlTextFont(u.dl, rect[0] + 24, rect[1] + 38, "Velocode UI - standard theme", cMuted(), smallIdx)
+    // right side buttons, drawn directly
+    var bw2 = textWidth(u.font, "Save changes") + 28
+    var bx = rect[0] + rect[2] - 24 - bw2
+    var bs = styleCopy(st)
+    bs.bg = solid(cAccent())
+    bs.corner = 8
+    bs.pad = 0
+    bs.borderW = 0
+    bs.sh = noShadow()
+    bs.sh2 = noShadow()
+    dlRect(u.dl, bx, rect[1] + 16, bw2, 32, bs)
+    dlText(u.dl, bx + 14, rect[1] + 24, "Save changes", color("#FFFFFF"))
+    var fw = textWidth(u.font, "Cancel") + 28
+    var fx = bx - 8 - fw
+    var f2 = styleCopy(bs)
+    f2.bg = solid(cCard())
+    f2.border = solid(cFieldB())
+    f2.borderW = 1
+    dlRect(u.dl, fx, rect[1] + 16, fw, 32, f2)
+    dlText(u.dl, fx + 14, rect[1] + 24, "Cancel", cText())
+
+    return ms
+
+dfn tabsBar(u: Ui, midIdx: Int, ms: MockState) -> MockState:
+    var st = uiStyle(u)
+    var rect = uiAlloc(u, W, 44)
+    var ts = styleCopy(st)
+    ts.bg = solid(cCard())
+    ts.corner = 0
+    ts.pad = 0
+    ts.borderW = 0
+    ts.sh = noShadow()
+    ts.sh2 = noShadow()
+    dlRect(u.dl, rect[0], rect[1], rect[2], rect[3], ts)
+    dlRect(u.dl, rect[0], rect[1] + 43, rect[2], 1, ts)
+    var names: [Str] = ["General", "Appearance", "Advanced"]
+    var tx = rect[0] + 24
+    var i = 0
+    while i < len(names):
+        var tw = textWidth(u.font, names[i])
+        var col = cMuted()
+        if i == ms.tab:
+            col = cAccent()
+        var hit = [tx, rect[1], tw, rect[3]]
+        if uiHot(u, hit) != 0 and u.inp.click != 0:
+            ms.tab = i
+        if i == ms.tab:
+            dlTextFont(u.dl, tx + 1, rect[1] + 13, names[i], col, midIdx)
+            var us = styleCopy(st)
+            us.bg = solid(cAccent())
+            us.corner = 0
+            us.pad = 0
+            us.borderW = 0
+            us.sh = noShadow()
+            us.sh2 = noShadow()
+            dlRect(u.dl, tx, rect[1] + 42, tw, 2, us)
+        dlTextFont(u.dl, tx, rect[1] + 13, names[i], col, midIdx)
+        tx = tx + tw + 24
+        i = i + 1
+
+// colBegin opens an invisible column container of w x h (a row cell).
+    return ms
+
+dfn colBegin(u: Ui, w: Int, h: Int) -> Unit:
+    uiPushStyle(u)
+    var c = uiStyle(u)
+    c.bg = solid(0)
+    c.borderW = 0
+    c.sh = noShadow()
+    c.sh2 = noShadow()
+    c.pad = 0
+    uiPanelBegin(u, w, h)
+
+dfn colEnd(u: Ui) -> Unit:
+    uiPanelEnd(u)
+    uiPopStyle(u)
+
+dfn body(u: Ui, midIdx: Int, smallIdx: Int, ms: MockState) -> MockState:
+    // the CSS body padding is 20px 24px; the pad is uniform, so the 4px
+    // difference on the vertical axis is taken back before the row
+    uiTop(u).pad = 24
+    uiSpace(u, 0 - 4)
+    uiRowSized(u, 520)
+    // ---- left column ----
+    colBegin(u, 400, 520)
+    cardBeginT(u, 400, "Profile", midIdx)
+    uiSpace(u, 6)
+    ms.name = field(u, "Display name", ms.name, "", 364, smallIdx)
+    ms.email = field(u, "Email", ms.email, "you@example.com", 364, smallIdx)
+    ms.pass = field(u, "Password", ms.pass, "", 364, smallIdx)
+    cardEnd(u, 250)
+    uiSpace(u, 20)
+    cardBeginT(u, 400, "Notifications", midIdx)
+    uiSpace(u, 6)
+    ms.t1 = toggleRow(u, "Desktop alerts", ms.t1, 364)
+    ms.t2 = toggleRow(u, "Weekly digest", ms.t2, 364)
+    ms.c1 = uiCheckbox(u, "Build finished", ms.c1)
+    ms.c2 = uiCheckbox(u, "Marketing email", ms.c2)
+    cardEnd(u, 186)
+    colEnd(u)
+    // ---- right column ----
+    colBegin(u, 400, 520)
+    cardBeginT(u, 400, "Storage", midIdx)
+    // the badge sits on the title line, so it is placed absolutely
+    uiAt(u, 16 + textWidth(u.font, "Storage") + 10, 15)
+    pill(u, "beta")
+    uiSpace(u, 6)
+    storageRow(u, "Documents", 62)
+    storageRow(u, "Images", 38)
+    storageRow(u, "Cache", 81)
+    cardEnd(u, 156)
+    uiSpace(u, 20)
+    cardBeginT(u, 400, "Recent activity", midIdx)
+    uiSpace(u, 6)
+    var cells: [Str] = ["Build finished", "2 min ago", "Package added", "1 hour ago", "Login", "Yesterday"]
+    uiTable(u, ["Event", "When"], cells, 2, 23)
+    cardEnd(u, 186)
+    colEnd(u)
+    uiRowEnd(u)
+    uiTop(u).pad = 0
+
+    return ms
+
+dfn drawMock(u: Ui, bigIdx: Int, smallIdx: Int, midIdx: Int, ms: MockState) -> MockState:
+    var bgcv = uiBackground(u)
+    canvasRect(bgcv, 0, 0, u.w, u.h, solid(cBg()))
+    uiCanvasEnd(u)
+    // input state readout: what the widgets actually see this frame
+    var st2 = uiStyle(u)
+    var ms2 = topBar(u, bigIdx, smallIdx, ms)
+    ms2 = tabsBar(u, midIdx, ms2)
+    return body(u, midIdx, smallIdx, ms2)
+
+dfn writeLog(path: Str, s: Str) -> Unit:
+    var data = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        push(data, s[i])
+        i = i + 1
+    write_bytes(path, data)
+
+// writePpm saves a framebuffer (0xAARRGGBB per pixel) as a binary PPM.
+dfn writePpm(path: Str, fb: [Int], w: Int, h: Int) -> Unit:
+    var out = make_array(0, 0)
+    var hdr = "P6 " + str(w) + " " + str(h) + " 255 "
+    var i = 0
+    while i < len(hdr):
+        push(out, hdr[i])
+        i = i + 1
+    i = 0
+    while i < len(fb):
+        var px = fb[i]
+        push(out, (px >> 16) & 255)
+        push(out, (px >> 8) & 255)
+        push(out, px & 255)
+        i = i + 1
+    write_bytes(path, out)
+
+dfn main() -> Int:
+    var av = args()
+    var isShot = 0
+    var ai = 0
+    while ai < len(av):
+        if av[ai] == "shot":
+            isShot = 1
+        ai = ai + 1
+    var fbytes = read_bytes(fontPath())
+    var fo = fontOpen(fbytes, 13)
+    var foBig = fontOpen(fbytes, 20)
+    var foSmall = fontOpen(fbytes, 11)
+    var foMid = fontOpen(fbytes, 14)
+    if isShot != 0:
+        var u = uiNew(W, H, fo)
+        setupTheme(u)
+        var r = rasterNew(W, H, fo)
+        var bigIdx = rasterAddFont(r, foBig)
+        var smallIdx = rasterAddFont(r, foSmall)
+        var midIdx = rasterAddFont(r, foMid)
+        uiFrame(u)
+        var ms0 = MockState(0, "Zaki", "", "", true, false, true, false, 0)
+        drawMock(u, bigIdx, smallIdx, midIdx, ms0)
+        uiRenderInto(u, r)
+        writePpm("settings.ppm", r.fb, W, H)
+        return 0
+    var win = winOpen(W, H, "Settings")
+    if win.hwnd == 0:
+        return 1
+    var u = uiNew(win.cw, win.ch, fo)
+    var r = rasterNew(win.cw, win.ch, fo)
+    var bigIdx = rasterAddFont(r, foBig)
+    var smallIdx = rasterAddFont(r, foSmall)
+    var midIdx = rasterAddFont(r, foMid)
+    setupTheme(u)
+    var ms = MockState(0, "Zaki", "", "", true, false, true, false, 0)
+    var prevPresses = 0
+    // `settings log` records what the window really delivered so the
+    // interaction can be checked without watching the screen
+    var logMode = 0
+    var li = 0
+    while li < len(av):
+        if av[li] == "log":
+            logMode = 1
+        li = li + 1
+    var logStr = ""
+
+
+    // the backend owns the input plumbing: poll, resize, feed, start a frame
+    while winBegin(u, win) != false:
+        if r.w != u.w or r.h != u.h:
+            r = rasterNew(u.w, u.h, fo)
+            bigIdx = rasterAddFont(r, foBig)
+            smallIdx = rasterAddFont(r, foSmall)
+            midIdx = rasterAddFont(r, foMid)
+        ms = drawMock(u, bigIdx, smallIdx, midIdx, ms)
+        uiRenderInto(u, r)
+        winPresent(win, r.fb)
+        winEnd(u)
+        @sleep_ms(16)
+    return 0
+
+// Top-level statements are the entry point; main is called explicitly.
+exit(main())

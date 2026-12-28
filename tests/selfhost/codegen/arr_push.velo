@@ -1,0 +1,47 @@
+// push grows the element buffer behind a stable ADR-016 handle: every alias sees
+// the new length, capacity doubles from two, and pop removes the last word. The
+// same handle serves [Int], [Str], [Bool], and nested [T]; make_array fills a
+// fresh handle, and a slice copies instead of sharing growth.
+
+let a = [1, 2]
+let alias = a
+push(a, 3)
+println(len(alias))
+println(alias[2])
+push(alias, 4)
+println(len(a))
+println(a[3])
+push(a, 5)
+println(len(alias))
+println(alias[4])
+println(pop(a))
+println(pop(a))
+println(len(a))
+
+let part = slice(a, 0, 2)
+push(part, 99)
+println(len(a))
+println(len(part))
+println(part[2])
+println(a[2])
+
+let empty = make_array(0, 0)
+println(len(empty))
+push(empty, 9)
+println(empty[0])
+
+let words = make_array(2, "x")
+push(words, "y")
+println(words[2])
+
+let flags = make_array(1, true)
+push(flags, false)
+if flags[1]:
+    println(1)
+else:
+    println(0)
+
+let rows = [[1], [2]]
+push(rows, [3])
+println(rows[2][0])
+exit(0)

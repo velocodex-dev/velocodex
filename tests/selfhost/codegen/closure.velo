@@ -1,0 +1,49 @@
+struct Box:
+    cb: dfn(Int) -> Int
+
+dfn apply(f: dfn(Int) -> Int, x: Int) -> Int:
+    return f(x)
+
+dfn make2(a: Int) -> dfn(Int) -> dfn(Int) -> Int:
+    var b = a + 1
+    return dfn(c: Int) -> dfn(Int) -> Int:
+        return dfn(d: Int) -> Int:
+            return a + b + c + d
+
+let inc = dfn(x: Int) -> Int = x + 1
+println(str(apply(inc, 4)))
+println(str(Box(inc).cb(9)))
+
+dfn makeSnap() -> dfn(Int) -> Int:
+    var n = 5
+    return dfn(x: Int) -> Int = x + n
+
+let snap = makeSnap()
+println(str(snap(1)))
+
+let h = make2(10)
+let h2 = h(20)
+println(str(h2(3)))
+
+let base = dfn(x: Int) -> Int = x
+let fs = make_array(0, base)
+for i in 0..<3:
+    push(fs, dfn(x: Int) -> Int = x + i)
+println(str(fs[0](10)))
+println(str(fs[1](10)))
+println(str(fs[2](10)))
+
+let multi = dfn(x: Int) -> Int:
+    var y = x * 2
+    if y > 10:
+        return y - 1
+    return y
+println(str(multi(7)))
+println(str(multi(3)))
+
+let many = dfn(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int = a + b + c + d + e + f + g
+println(str(many(1, 2, 3, 4, 5, 6, 7)))
+
+let greet = dfn(x: Int) -> Unit:
+    println(str(x))
+greet(99)

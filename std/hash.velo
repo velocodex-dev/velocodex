@@ -1,0 +1,191 @@
+// Velocodex standard library: hash functions (std:hash). Pure native ports --
+// no compiler, runtime service, or external library involved; integer ops
+// only. Values are unsigned 32-bit results carried in Int (0..4294967295).
+
+dfn _rotr(x: Int, n: Int) -> Int:
+    return ((x >> n) | (x << (32 - n))) & 4294967295
+
+dfn _ktable() -> [Int]:
+    var k = make_array(64, 0)
+    k[0] = 0x428a2f98
+    k[1] = 0x71374491
+    k[2] = 0xb5c0fbcf
+    k[3] = 0xe9b5dba5
+    k[4] = 0x3956c25b
+    k[5] = 0x59f111f1
+    k[6] = 0x923f82a4
+    k[7] = 0xab1c5ed5
+    k[8] = 0xd807aa98
+    k[9] = 0x12835b01
+    k[10] = 0x243185be
+    k[11] = 0x550c7dc3
+    k[12] = 0x72be5d74
+    k[13] = 0x80deb1fe
+    k[14] = 0x9bdc06a7
+    k[15] = 0xc19bf174
+    k[16] = 0xe49b69c1
+    k[17] = 0xefbe4786
+    k[18] = 0x0fc19dc6
+    k[19] = 0x240ca1cc
+    k[20] = 0x2de92c6f
+    k[21] = 0x4a7484aa
+    k[22] = 0x5cb0a9dc
+    k[23] = 0x76f988da
+    k[24] = 0x983e5152
+    k[25] = 0xa831c66d
+    k[26] = 0xb00327c8
+    k[27] = 0xbf597fc7
+    k[28] = 0xc6e00bf3
+    k[29] = 0xd5a79147
+    k[30] = 0x06ca6351
+    k[31] = 0x14292967
+    k[32] = 0x27b70a85
+    k[33] = 0x2e1b2138
+    k[34] = 0x4d2c6dfc
+    k[35] = 0x53380d13
+    k[36] = 0x650a7354
+    k[37] = 0x766a0abb
+    k[38] = 0x81c2c92e
+    k[39] = 0x92722c85
+    k[40] = 0xa2bfe8a1
+    k[41] = 0xa81a664b
+    k[42] = 0xc24b8b70
+    k[43] = 0xc76c51a3
+    k[44] = 0xd192e819
+    k[45] = 0xd6990624
+    k[46] = 0xf40e3585
+    k[47] = 0x106aa070
+    k[48] = 0x19a4c116
+    k[49] = 0x1e376c08
+    k[50] = 0x2748774c
+    k[51] = 0x34b0bcb5
+    k[52] = 0x391c0cb3
+    k[53] = 0x4ed8aa4a
+    k[54] = 0x5b9cca4f
+    k[55] = 0x682e6ff3
+    k[56] = 0x748f82ee
+    k[57] = 0x78a5636f
+    k[58] = 0x84c87814
+    k[59] = 0x8cc70208
+    k[60] = 0x90befffa
+    k[61] = 0xa4506ceb
+    k[62] = 0xbef9a3f7
+    k[63] = 0xc67178f2
+    return k
+
+// CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320) of the bytes of s.
+dfn crc32(s: Str) -> Int:
+    var crc = 4294967295
+    var i = 0
+    while i < len(s):
+        crc = crc ^ s[i]
+        var j = 0
+        while j < 8:
+            if (crc & 1) != 0:
+                crc = (crc >> 1) ^ 3988292384
+            else:
+                crc = crc >> 1
+            j = j + 1
+        i = i + 1
+    return crc ^ 4294967295
+
+// FNV-1a 32-bit hash of the bytes of s.
+dfn fnv1a32(s: Str) -> Int:
+    var h = 2166136261
+    var i = 0
+    while i < len(s):
+        h = h ^ s[i]
+        h = (h * 16777619) & 4294967295
+        i = i + 1
+    return h
+
+// SHA-256 (FIPS 180-4) of the bytes of s, as 64 lowercase hex characters.
+// (Hex digits are pushed into a local array: pushing into an array handed
+// to a helper does not reliably grow the caller's handle.)
+dfn sha256_hex(s: Str) -> Str:
+    var mask = 4294967295
+    var n = len(s)
+    var padded = ((n + 9 + 63) / 64) * 64
+    var msg = make_array(padded, 0)
+    var i = 0
+    while i < n:
+        msg[i] = s[i]
+        i = i + 1
+    msg[n] = 128
+    var bitlen = n * 8
+    var j = 0
+    while j < 8:
+        msg[padded - 8 + j] = (bitlen >> (56 - j * 8)) & 255
+        j = j + 1
+    var hh = make_array(8, 0)
+    hh[0] = 0x6a09e667
+    hh[1] = 0xbb67ae85
+    hh[2] = 0x3c6ef372
+    hh[3] = 0xa54ff53a
+    hh[4] = 0x510e527f
+    hh[5] = 0x9b05688c
+    hh[6] = 0x1f83d9ab
+    hh[7] = 0x5be0cd19
+    var kk = _ktable()
+    var w = make_array(64, 0)
+    var base = 0
+    while base < padded:
+        var t = 0
+        while t < 16:
+            w[t] = (msg[base + t * 4] << 24) | (msg[base + t * 4 + 1] << 16) | (msg[base + t * 4 + 2] << 8) | msg[base + t * 4 + 3]
+            t = t + 1
+        while t < 64:
+            var x = w[t - 15]
+            var s0 = (_rotr(x, 7) ^ _rotr(x, 18) ^ (x >> 3)) & mask
+            var y = w[t - 2]
+            var s1 = (_rotr(y, 17) ^ _rotr(y, 19) ^ (y >> 10)) & mask
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & mask
+            t = t + 1
+        var a = hh[0]
+        var b = hh[1]
+        var c = hh[2]
+        var d = hh[3]
+        var e = hh[4]
+        var f = hh[5]
+        var g = hh[6]
+        var h = hh[7]
+        t = 0
+        while t < 64:
+            var big1 = (_rotr(e, 6) ^ _rotr(e, 11) ^ _rotr(e, 25)) & mask
+            var ch = (e & f) ^ ((mask ^ e) & g)
+            var t1 = (h + big1 + ch + kk[t] + w[t]) & mask
+            var big0 = (_rotr(a, 2) ^ _rotr(a, 13) ^ _rotr(a, 22)) & mask
+            var maj = (a & b) ^ (a & c) ^ (b & c)
+            var t2 = (big0 + maj) & mask
+            h = g
+            g = f
+            f = e
+            e = (d + t1) & mask
+            d = c
+            c = b
+            b = a
+            a = (t1 + t2) & mask
+            t = t + 1
+        hh[0] = (hh[0] + a) & mask
+        hh[1] = (hh[1] + b) & mask
+        hh[2] = (hh[2] + c) & mask
+        hh[3] = (hh[3] + d) & mask
+        hh[4] = (hh[4] + e) & mask
+        hh[5] = (hh[5] + f) & mask
+        hh[6] = (hh[6] + g) & mask
+        hh[7] = (hh[7] + h) & mask
+        base = base + 64
+    var out = make_array(0, 0)
+    var q = 0
+    while q < 8:
+        var word = hh[q]
+        var sh = 28
+        while sh >= 0:
+            var d = (word >> sh) & 15
+            if d < 10:
+                push(out, 48 + d)
+            else:
+                push(out, 87 + d)
+            sh = sh - 4
+        q = q + 1
+    return str_from_bytes(out)

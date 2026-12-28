@@ -1,0 +1,315 @@
+// Velocodex standard library: concrete maps (spec section 10.3, std:map).
+//
+// Hash maps with separate chaining over dense entry arrays:
+//   ks/vs   the live entries, parallel and contiguous (iteration order)
+//   head    bucket -> first entry index, -1 for an empty bucket
+//   next    entry -> next entry in the same bucket, -1 at the end
+// Lookup is O(1) average instead of the old linear scan, and the table
+// rehashes at a 3/4 load factor. Deletion unlinks the entry and moves the
+// last entry into its place (repairing that entry's chain link), so the
+// entry arrays never keep holes.
+//
+// The size operation is named `size`, not the spec's `len`, because a
+// module-level `len` would shadow the builtin inside this module and
+// break every array length the implementation itself needs. No generics
+// yet, so each key/value combination is its own concrete type.
+
+// --- Str-key index shared by MapStrInt and MapStrStr ---
+
+dfn mapHashStr(s: Str) -> Int:
+    var h = 2166136261
+    var i = 0
+    while i < len(s):
+        // Keep the word positive so the modulo is a plain bucket number.
+        h = ((h ^ s[i]) * 16777619) & 2147483647
+        i = i + 1
+    return h
+
+dfn mapHeadNew() -> [Int]:
+    return make_array(16, 0 - 1)
+
+dfn mapFindStr(ks: [Str], head: [Int], next: [Int], key: Str) -> Int:
+    if len(head) == 0:
+        return 0 - 1
+    var b = mapHashStr(key) % len(head)
+    var i = head[b]
+    while i >= 0:
+        if ks[i] == key:
+            return i
+        i = next[i]
+    return 0 - 1
+
+// mapGrowStr rebuilds the bucket table at twice the size and relinks every
+// entry (next is rewritten in place). The caller stores the returned head.
+dfn mapGrowStr(ks: [Str], next: [Int], head: [Int]) -> [Int]:
+    var cap = 32
+    if len(head) > 0:
+        cap = len(head) * 2
+    var nh = make_array(cap, 0 - 1)
+    var i = 0
+    while i < len(ks):
+        var b = mapHashStr(ks[i]) % cap
+        next[i] = nh[b]
+        nh[b] = i
+        i = i + 1
+    return nh
+
+// mapDelKeyStr removes key from ks and its bucket chain, then compacts the
+// entry arrays. It returns the removed index (the caller moves its value
+// array the same way), or -1 when the key is absent.
+dfn mapDelKeyStr(ks: [Str], head: [Int], next: [Int], key: Str) -> Int:
+    if len(head) == 0:
+        return 0 - 1
+    var b = mapHashStr(key) % len(head)
+    var i = head[b]
+    var prev = 0 - 1
+    while i >= 0 and ks[i] != key:
+        prev = i
+        i = next[i]
+    if i < 0:
+        return 0 - 1
+    if prev < 0:
+        head[b] = next[i]
+    else:
+        next[prev] = next[i]
+    var last = len(ks) - 1
+    if i != last:
+        // The last entry moves into the hole; its chain predecessor (or the
+        // bucket head) must point at the new index instead.
+        var lb = mapHashStr(ks[last]) % len(head)
+        var j = head[lb]
+        var lp = 0 - 1
+        while j != last:
+            lp = j
+            j = next[j]
+        if lp < 0:
+            head[lb] = i
+        else:
+            next[lp] = i
+        ks[i] = ks[last]
+        next[i] = next[last]
+    pop(ks)
+    pop(next)
+    return i
+
+// --- Int-key index shared by MapIntInt ---
+
+dfn mapHashInt(v: Int) -> Int:
+    var h = (v * 2654435761) & 2147483647
+    return h ^ (h >> 16)
+
+dfn mapFindInt(ks: [Int], head: [Int], next: [Int], key: Int) -> Int:
+    if len(head) == 0:
+        return 0 - 1
+    var b = mapHashInt(key) % len(head)
+    var i = head[b]
+    while i >= 0:
+        if ks[i] == key:
+            return i
+        i = next[i]
+    return 0 - 1
+
+dfn mapGrowInt(ks: [Int], next: [Int], head: [Int]) -> [Int]:
+    var cap = 32
+    if len(head) > 0:
+        cap = len(head) * 2
+    var nh = make_array(cap, 0 - 1)
+    var i = 0
+    while i < len(ks):
+        var b = mapHashInt(ks[i]) % cap
+        next[i] = nh[b]
+        nh[b] = i
+        i = i + 1
+    return nh
+
+dfn mapDelKeyInt(ks: [Int], head: [Int], next: [Int], key: Int) -> Int:
+    if len(head) == 0:
+        return 0 - 1
+    var b = mapHashInt(key) % len(head)
+    var i = head[b]
+    var prev = 0 - 1
+    while i >= 0 and ks[i] != key:
+        prev = i
+        i = next[i]
+    if i < 0:
+        return 0 - 1
+    if prev < 0:
+        head[b] = next[i]
+    else:
+        next[prev] = next[i]
+    var last = len(ks) - 1
+    if i != last:
+        var lb = mapHashInt(ks[last]) % len(head)
+        var j = head[lb]
+        var lp = 0 - 1
+        while j != last:
+            lp = j
+            j = next[j]
+        if lp < 0:
+            head[lb] = i
+        else:
+            next[lp] = i
+        ks[i] = ks[last]
+        next[i] = next[last]
+    pop(ks)
+    pop(next)
+    return i
+
+// --- Str -> Int ---
+
+struct MapStrInt:
+    ks: [Str]
+    vs: [Int]
+    head: [Int]
+    next: [Int]
+
+dfn new() -> MapStrInt:
+    return MapStrInt(make_array(0, ""), make_array(0, 0), mapHeadNew(), make_array(0, 0))
+
+dfn get(m: MapStrInt, key: Str, def: Int) -> Int:
+    var at = mapFindStr(m.ks, m.head, m.next, key)
+    if at < 0:
+        return def
+    return m.vs[at]
+
+dfn put(m: MapStrInt, key: Str, value: Int) -> Unit:
+    var at = mapFindStr(m.ks, m.head, m.next, key)
+    if at >= 0:
+        m.vs[at] = value
+        return
+    var b = mapHashStr(key) % len(m.head)
+    push(m.ks, key)
+    push(m.vs, value)
+    push(m.next, m.head[b])
+    m.head[b] = len(m.ks) - 1
+    if len(m.ks) * 4 > len(m.head) * 3:
+        m.head = mapGrowStr(m.ks, m.next, m.head)
+
+dfn has(m: MapStrInt, key: Str) -> Bool:
+    return mapFindStr(m.ks, m.head, m.next, key) >= 0
+
+dfn del(m: MapStrInt, key: Str) -> Unit:
+    var at = mapDelKeyStr(m.ks, m.head, m.next, key)
+    if at < 0:
+        return
+    var last = len(m.vs) - 1
+    if at != last:
+        m.vs[at] = m.vs[last]
+    pop(m.vs)
+
+dfn size(m: MapStrInt) -> Int:
+    return len(m.ks)
+
+dfn keys(m: MapStrInt) -> [Str]:
+    var out = make_array(0, "")
+    var i = 0
+    while i < len(m.ks):
+        push(out, m.ks[i])
+        i = i + 1
+    return out
+
+// --- Str -> Str ---
+
+struct MapStrStr:
+    ks: [Str]
+    vs: [Str]
+    head: [Int]
+    next: [Int]
+
+dfn new_str() -> MapStrStr:
+    return MapStrStr(make_array(0, ""), make_array(0, ""), mapHeadNew(), make_array(0, 0))
+
+dfn get_str(m: MapStrStr, key: Str, def: Str) -> Str:
+    var at = mapFindStr(m.ks, m.head, m.next, key)
+    if at < 0:
+        return def
+    return m.vs[at]
+
+dfn put_str(m: MapStrStr, key: Str, value: Str) -> Unit:
+    var at = mapFindStr(m.ks, m.head, m.next, key)
+    if at >= 0:
+        m.vs[at] = value
+        return
+    var b = mapHashStr(key) % len(m.head)
+    push(m.ks, key)
+    push(m.vs, value)
+    push(m.next, m.head[b])
+    m.head[b] = len(m.ks) - 1
+    if len(m.ks) * 4 > len(m.head) * 3:
+        m.head = mapGrowStr(m.ks, m.next, m.head)
+
+dfn has_str(m: MapStrStr, key: Str) -> Bool:
+    return mapFindStr(m.ks, m.head, m.next, key) >= 0
+
+dfn del_str(m: MapStrStr, key: Str) -> Unit:
+    var at = mapDelKeyStr(m.ks, m.head, m.next, key)
+    if at < 0:
+        return
+    var last = len(m.vs) - 1
+    if at != last:
+        m.vs[at] = m.vs[last]
+    pop(m.vs)
+
+dfn size_str(m: MapStrStr) -> Int:
+    return len(m.ks)
+
+dfn keys_str(m: MapStrStr) -> [Str]:
+    var out = make_array(0, "")
+    var i = 0
+    while i < len(m.ks):
+        push(out, m.ks[i])
+        i = i + 1
+    return out
+
+// --- Int -> Int ---
+
+struct MapIntInt:
+    ks: [Int]
+    vs: [Int]
+    head: [Int]
+    next: [Int]
+
+dfn new_int() -> MapIntInt:
+    return MapIntInt(make_array(0, 0), make_array(0, 0), mapHeadNew(), make_array(0, 0))
+
+dfn get_int(m: MapIntInt, key: Int, def: Int) -> Int:
+    var at = mapFindInt(m.ks, m.head, m.next, key)
+    if at < 0:
+        return def
+    return m.vs[at]
+
+dfn put_int(m: MapIntInt, key: Int, value: Int) -> Unit:
+    var at = mapFindInt(m.ks, m.head, m.next, key)
+    if at >= 0:
+        m.vs[at] = value
+        return
+    var b = mapHashInt(key) % len(m.head)
+    push(m.ks, key)
+    push(m.vs, value)
+    push(m.next, m.head[b])
+    m.head[b] = len(m.ks) - 1
+    if len(m.ks) * 4 > len(m.head) * 3:
+        m.head = mapGrowInt(m.ks, m.next, m.head)
+
+dfn has_int(m: MapIntInt, key: Int) -> Bool:
+    return mapFindInt(m.ks, m.head, m.next, key) >= 0
+
+dfn del_int(m: MapIntInt, key: Int) -> Unit:
+    var at = mapDelKeyInt(m.ks, m.head, m.next, key)
+    if at < 0:
+        return
+    var last = len(m.vs) - 1
+    if at != last:
+        m.vs[at] = m.vs[last]
+    pop(m.vs)
+
+dfn size_int(m: MapIntInt) -> Int:
+    return len(m.ks)
+
+dfn keys_int(m: MapIntInt) -> [Int]:
+    var out = make_array(0, 0)
+    var i = 0
+    while i < len(m.ks):
+        push(out, m.ks[i])
+        i = i + 1
+    return out

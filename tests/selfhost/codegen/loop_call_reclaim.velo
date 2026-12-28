@@ -1,0 +1,13 @@
+dfn piece(x: Int) -> Str:
+    var t = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" + str(x)
+    return t
+
+dfn drive(n: Int) -> Int:
+    var s = 0
+    var i = 0
+    while i < n:
+        s = s + len(piece(i))
+        i = i + 1
+    return s
+
+println(drive(8000000))

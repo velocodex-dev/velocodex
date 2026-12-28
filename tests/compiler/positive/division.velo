@@ -1,0 +1,15 @@
+// Division keeps the truncating rule in both compilers, including the -1
+// divisor shortcut that skips idiv, and INT64_MIN handled modulo -1.
+println(7 / 2)
+println(7 % 2)
+println(0 - 7 / 2)
+println(0 - 7 % 2)
+println(7 / (0 - 2))
+println(7 % (0 - 2))
+var d = 0 - 1
+println(7 / d)
+println(7 % d)
+var k = 0 - 9223372036854775807
+var m = k - 1
+println(m / (0 - 2))
+println(m % d)

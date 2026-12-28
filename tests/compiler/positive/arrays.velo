@@ -1,0 +1,9 @@
+let a = [10, 20, 30, 40]
+println(len(a))
+println(a[2])
+a[2] = a[0] + a[1]
+println(a[2])
+var sum = 0
+for x in a:
+    sum = sum + x
+println(sum)

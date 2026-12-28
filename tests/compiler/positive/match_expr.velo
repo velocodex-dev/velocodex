@@ -1,0 +1,15 @@
+let label = match 2:
+    case 1:
+        "one"
+    case 2:
+        "two"
+    case other:
+        "other"
+
+println(label)
+let b = match (2 > 1):
+    case true:
+        "yes"
+    case false:
+        "no"
+println(b)

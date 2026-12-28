@@ -1,0 +1,9 @@
+enum Color:
+    Red
+
+let n = 1
+match n:
+    case Color.Red:
+        println("red")
+    case _:
+        println("other")

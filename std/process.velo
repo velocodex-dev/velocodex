@@ -1,0 +1,112 @@
+// Velocodex standard library: process helpers (std:process).
+// subset: run a command line (run_wait / run_wait_max), terminate the
+// current process (exit), and drive a child with custom stdio through the
+// @pipe/@spawn/@wait primitives (a pipe pair, a process handle, and its
+// exit code). The capture helpers read the child's stdout to EOF.
+//
+// Descriptor numbering follows the platform: on windows_x64 @pipe returns
+// descriptors registered in the runtime's fd table (>= 3) and @spawn takes
+// those same descriptors (0/1/2 mean the process's own stdin/stdout/stderr);
+// on the ELF targets they are raw OS descriptors. close_fd releases one.
+
+// Command lines are tokenized directly (double quotes honored); there is
+// no shell, so pipes, redirection, and variable expansion do not work.
+// A slash-free program name is searched along PATH and the child inherits
+// this process's environment on every target.
+//
+// run executes a command line and returns its exit code: 127 when the
+// program is not found, -1 when the child cannot be started at all.
+dfn run(cmd: Str) -> Int:
+    return run_wait(cmd)
+
+// run_max is run with a timeout in milliseconds; a timed-out child yields
+// the platform's timeout result.
+dfn run_max(cmd: Str, ms: Int) -> Int:
+    return run_wait_max(cmd, ms)
+
+// exit_now terminates the process with the given status.
+dfn exit_now(code: Int) -> Unit:
+    exit(code)
+    return
+
+// pipe_pair creates an OS pipe and returns [readFd, writeFd]: bytes written
+// to the second descriptor are read back from the first.
+dfn pipe_pair() -> [Int]:
+    return @pipe()
+
+// spawn starts cmd with its stdin/stdout/stderr wired to the given
+// descriptors and returns a process handle, or -1 when the child cannot be
+// started. Pass 0/1/2 to inherit the caller's own standard streams.
+dfn spawn(cmd: Str, in_fd: Int, out_fd: Int) -> Int:
+    return @spawn(cmd, in_fd, out_fd)
+
+// wait_proc waits for a handle from spawn and returns the child exit code.
+dfn wait_proc(handle: Int) -> Int:
+    return @wait(handle)
+
+// close_fd closes one descriptor, returning 0 on success and -1 otherwise.
+dfn close_fd(fd: Int) -> Int:
+    return @close(fd)
+
+// _read_all drains fd to end of file and returns the bytes as text.
+dfn _read_all(fd: Int) -> Str:
+    var raw = @alloc(4096)
+    var bytes = make_array(0, 0)
+    var n = 1
+    while n > 0:
+        [unlock-memory-partial]:
+            n = @read(fd, raw, 4096)
+            var i = 0
+            while i < n:
+                push(bytes, @load_u8(@pfrombits(@pbits(raw) + i)))
+                i = i + 1
+    @free(raw)
+    return str_from_bytes(bytes)
+
+// _write_all writes every byte of s to fd and returns the byte count.
+dfn _write_all(fd: Int, s: Str) -> Int:
+    var w = 0
+    [unlock-memory-partial]:
+        w = @write(fd, @str_ptr(s), len(s))
+    return w
+
+// capture runs cmd and returns everything it wrote to stdout. The child
+// keeps the caller's stdin. A child that cannot be started, is not found
+// (127), or exits nonzero panics with the exit code instead of returning
+// empty output that looks like success; use run/spawn when the exit code
+// itself is the value of interest.
+dfn capture(cmd: Str) -> Str:
+    var p = @pipe()
+    var h = @spawn(cmd, 0, p[1])
+    if h <= 0:
+        panic("capture: cannot start: " + cmd)
+    @close(p[1])
+    var out = _read_all(p[0])
+    @close(p[0])
+    var code = @wait(h)
+    if code != 0:
+        panic("capture: exited " + str(code) + ": " + cmd)
+    return out
+
+// feed runs cmd with input on its stdin and returns its captured stdout.
+// Like capture, a failed start or nonzero exit panics with the exit code.
+// Both pipes are drained in this order (write, close, read), so a child
+// whose input alone fills the pipe while it also writes output can
+// deadlock; these helpers are meant for request/response children
+// that read their input before answering.
+dfn feed(cmd: Str, input: Str) -> Str:
+    var pin = @pipe()
+    var pout = @pipe()
+    var h = @spawn(cmd, pin[0], pout[1])
+    if h <= 0:
+        panic("feed: cannot start: " + cmd)
+    @close(pin[0])
+    @close(pout[1])
+    _write_all(pin[1], input)
+    @close(pin[1])
+    var out = _read_all(pout[0])
+    @close(pout[0])
+    var code = @wait(h)
+    if code != 0:
+        panic("feed: exited " + str(code) + ": " + cmd)
+    return out

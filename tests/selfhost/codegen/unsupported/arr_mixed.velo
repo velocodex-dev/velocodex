@@ -1,0 +1,5 @@
+// Elements must share one type; a mixed literal is rejected instead of
+// silently choosing the first element's type.
+
+let a = [1, "two"]
+println(len(a))

@@ -1,0 +1,9 @@
+﻿{
+    "budget":  1,
+    "allowed":  [
+                    {
+                        "key":  "linux_arm64/exe_path.velo",
+                        "reason":  "recorded by -Update; implement or remove when the backend catches up"
+                    }
+                ]
+}

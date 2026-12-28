@@ -1,0 +1,26 @@
+struct Rec:
+    name: Str
+    vals: [Int]
+
+dfn sum(a: [Int]) -> Int:
+    var s = 0
+    for x in a:
+        s = s + x
+    return s
+
+let xs = [["a", "b"], ["c"]]
+println(xs[0][1])
+println(len(xs[1]))
+let r = Rec("hi", [2, 3, 4])
+println(r.name + "=" + str(sum(r.vals)))
+let p = pop(r.vals)
+println(p)
+println(len(r.vals))
+r.vals[0] = 9
+println(r.vals[0])
+let t = (r.name, len(r.vals))
+println(t.0 + ":" + str(t.1))
+let (n, k) = t
+println(n + str(k))
+let q = (10, 20, 30)
+println(q.0 + q.1 + q.2)

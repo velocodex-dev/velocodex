@@ -1,0 +1,11 @@
+// continue must restore the loop watermark before jumping to the top: the
+// iteration after continue has to reuse the same address.
+var i = 0
+while i < 2:
+    let p = [i]
+    [unlock-memory-partial]:
+        println("addr " + str(@pbits(@addr(p))))
+    if i == 0:
+        i = i + 1
+        continue
+    i = i + 1

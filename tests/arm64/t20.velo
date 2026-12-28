@@ -1,0 +1,23 @@
+struct Big:
+    a: Str
+    b: Int
+    c: Int
+    d: [Int]
+    e: [Str]
+    f: Int
+    g: Int
+    h: Int
+    i: Int
+    j: Int
+    k: Int
+
+dfn bump(x: Big) -> Unit:
+    x.c = x.c + 1
+    push(x.d, 7)
+
+var v = Big("", 0, 0, make_array(0, 0), make_array(0, ""), 0, 0, 0, 0, 0, 0)
+bump(v)
+bump(v)
+println(v.c)
+println(len(v.d))
+println(v.d[1])

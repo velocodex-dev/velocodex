@@ -1,0 +1,2 @@
+fn retired() -> Int:
+    return 1

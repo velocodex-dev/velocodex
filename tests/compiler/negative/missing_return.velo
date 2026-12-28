@@ -1,0 +1,2 @@
+dfn f(x: Int) -> Int:
+    let y = x + 1

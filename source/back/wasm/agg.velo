@@ -1,0 +1,5112 @@
+// Velocodex self-host: wasm32 aggregate codegen (arrays, structs, tuples,
+// enums, match) on the uniform i64 value model.
+import "state.velo"
+import "bytes.velo"
+import "isa.velo"
+import "rt.velo"
+import "../../front/ast/tags.velo"
+import "../../front/tokens.velo"
+
+dfn wgLoad64(g: WG, off: Int) -> Unit:
+    push(g.code, 41)
+    uleb(3, g.code)
+    uleb(off, g.code)
+
+dfn wgStore64(g: WG, off: Int) -> Unit:
+    push(g.code, 55)
+    uleb(3, g.code)
+    uleb(off, g.code)
+
+// ---- declarations metadata -----------------------------------------------
+
+dfn wgFieldCount(g: WG, si: Int) -> Int:
+    var n = 0
+    var f = g.stHead[si]
+    while f != 0:
+        n = n + 1
+        f = g.ast.nn[f - 1]
+    return n
+
+dfn wgFieldIndex(g: WG, si: Int, name: Str) -> Int:
+    var i = 0
+    var f = g.stHead[si]
+    while f != 0:
+        if g.ast.nx[f - 1] == name:
+            return i
+        i = i + 1
+        f = g.ast.nn[f - 1]
+    return 0 - 1
+
+dfn wgFieldTypeAt(g: WG, si: Int, idx: Int) -> Str:
+    var i = 0
+    var f = g.stHead[si]
+    while f != 0:
+        if i == idx:
+            return g.ast.nt[f - 1]
+        i = i + 1
+        f = g.ast.nn[f - 1]
+    return "Int"
+
+dfn wgFieldType(g: WG, si: Int, name: Str) -> Str:
+    var idx = wgFieldIndex(g, si, name)
+    if idx < 0:
+        return "Int"
+    return wgFieldTypeAt(g, si, idx)
+
+dfn wgVariantCount(g: WG, ei: Int) -> Int:
+    var n = 0
+    var v = g.enHead[ei]
+    while v != 0:
+        n = n + 1
+        v = g.ast.nn[v - 1]
+    return n
+
+dfn wgVariantTag(g: WG, ei: Int, name: Str) -> Int:
+    var i = 0
+    var v = g.enHead[ei]
+    while v != 0:
+        if g.ast.nx[v - 1] == name:
+            return i
+        i = i + 1
+        v = g.ast.nn[v - 1]
+    return 0 - 1
+
+dfn wgVariantPayload(g: WG, ei: Int, tag: Int) -> Str:
+    var i = 0
+    var v = g.enHead[ei]
+    while v != 0:
+        if i == tag:
+            return g.ast.nt[v - 1]
+        i = i + 1
+        v = g.ast.nn[v - 1]
+    return ""
+
+// ---- type strings ---------------------------------------------------------
+
+dfn wgTyTrim(s: Str) -> Str:
+    var lo = 0
+    while lo < len(s) and (s[lo] == 32 or s[lo] == 9):
+        lo = lo + 1
+    var hi = len(s)
+    while hi > lo and (s[hi - 1] == 32 or s[hi - 1] == 9):
+        hi = hi - 1
+    return slice(s, lo, hi)
+
+dfn wgIsArrTy(ty: Str) -> Bool:
+    if len(ty) >= 2 and ty[0] == 91 and ty[len(ty) - 1] == 93:
+        return true
+    return false
+
+dfn wgArrElemTy(ty: Str) -> Str:
+    if wgIsArrTy(ty):
+        return wgTyTrim(slice(ty, 1, len(ty) - 1))
+    return "Int"
+
+dfn wgIsTupleTy(ty: Str) -> Bool:
+    if len(ty) >= 2 and ty[0] == 40 and ty[len(ty) - 1] == 41:
+        return true
+    return false
+
+dfn wgTupleCount(ty: Str) -> Int:
+    if not wgIsTupleTy(ty):
+        return 0
+    var inner = slice(ty, 1, len(ty) - 1)
+    if len(wgTyTrim(inner)) == 0:
+        return 0
+    var n = 1
+    var dep = 0
+    var i = 0
+    while i < len(inner):
+        var c = inner[i]
+        if c == 91 or c == 40:
+            dep = dep + 1
+        if c == 93 or c == 41:
+            dep = dep - 1
+        if c == 44 and dep == 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+dfn wgTupleElemTy(ty: Str, idx: Int) -> Str:
+    if not wgIsTupleTy(ty):
+        return "Int"
+    var inner = slice(ty, 1, len(ty) - 1)
+    var start = 0
+    var cur = 0
+    var dep = 0
+    var i = 0
+    while i <= len(inner):
+        var atEnd = i == len(inner)
+        var c = 44
+        if not atEnd:
+            c = inner[i]
+        if not atEnd and (c == 91 or c == 40):
+            dep = dep + 1
+        if not atEnd and (c == 93 or c == 41):
+            dep = dep - 1
+        if atEnd or (c == 44 and dep == 0):
+            if cur == idx:
+                return wgTyTrim(slice(inner, start, i))
+            cur = cur + 1
+            start = i + 1
+        i = i + 1
+    return "Int"
+
+// ---- array runtime --------------------------------------------------------
+// Layer: [offset 0: len i32][offset 4: cap i32][offset 8: data ptr i32]
+// Elements are 8-byte i64 cells in a separate data block.
+
+dfn wrArrAlloc(g: WG, capSlot: Int, outSlot: Int) -> Unit:
+    var hd = wgTmp(g)
+    var data = wgTmp(g)
+    var sz = wgTmp(g)
+    wrI64(g, 16)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, hd)
+    wrLGet(g, capSlot)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, data)
+    wrLGet(g, hd)
+    wrWrap(g)
+    wrI32(g, 0)
+    wrStore32(g, 0)
+    wrLGet(g, hd)
+    wrWrap(g)
+    wrLGet(g, capSlot)
+    wrWrap(g)
+    wrStore32(g, 4)
+    wrLGet(g, hd)
+    wrWrap(g)
+    wrLGet(g, data)
+    wrWrap(g)
+    wrStore32(g, 8)
+    wrLGet(g, hd)
+    wrLSet(g, outSlot)
+
+dfn wrArrLen32(g: WG, arrSlot: Int) -> Unit:
+    wrLGet(g, arrSlot)
+    wrWrap(g)
+    wrLoad32(g, 0)
+
+dfn wrArrLen64(g: WG, arrSlot: Int) -> Unit:
+    wrArrLen32(g, arrSlot)
+    wrExtend(g)
+
+dfn wrArrData(g: WG, arrSlot: Int) -> Unit:
+    wrLGet(g, arrSlot)
+    wrWrap(g)
+    wrLoad32(g, 8)
+    wrExtend(g)
+
+dfn wrArrGetIdx(g: WG, arrSlot: Int, idxSlot: Int) -> Unit:
+    wrArrData(g, arrSlot)
+    wrLGet(g, idxSlot)
+    wrI64(g, 8)
+    push(g.code, 126)
+    push(g.code, 124)
+    wrWrap(g)
+    wgLoad64(g, 0)
+
+dfn wrArrSetIdx(g: WG, arrSlot: Int, idxSlot: Int, valSlot: Int) -> Unit:
+    wrArrData(g, arrSlot)
+    wrLGet(g, idxSlot)
+    wrI64(g, 8)
+    push(g.code, 126)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, valSlot)
+    wgStore64(g, 0)
+
+dfn wrArrayLiteral(g: WG, id: Int) -> Unit:
+    var cnt = g.ast.nb[id - 1]
+    var cap = wgTmp(g)
+    var arr = wgTmp(g)
+    var val = wgTmp(g)
+    var idx = wgTmp(g)
+    wrI64(g, cnt)
+    wrLSet(g, cap)
+    wrArrAlloc(g, cap, arr)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, cap)
+    wrWrap(g)
+    wrStore32(g, 0)
+    var elt = g.ast.na[id - 1]
+    var i = 0
+    while elt != 0:
+        wgExpr(g, g.ast.na[elt - 1])
+        wrAccClearTransfer(g, g.ast.na[elt - 1], wgTypeOf(g, g.ast.na[elt - 1]))
+        wrLSet(g, val)
+        wrI64(g, i)
+        wrLSet(g, idx)
+        wrArrSetIdx(g, arr, idx, val)
+        elt = g.ast.nb[elt - 1]
+        i = i + 1
+    wrLGet(g, arr)
+
+dfn wrArrayGet(g: WG, id: Int) -> Unit:
+    var arr = wgTmp(g)
+    var idx = wgTmp(g)
+    wgExpr(g, g.ast.na[id - 1])
+    wrLSet(g, arr)
+    wgExpr(g, g.ast.nb[id - 1])
+    wrLSet(g, idx)
+    wrArrGetIdx(g, arr, idx)
+
+dfn wrArraySet(g: WG, id: Int) -> Unit:
+    var arr = wgTmp(g)
+    var idx = wgTmp(g)
+    var val = wgTmp(g)
+    wgExpr(g, g.ast.na[g.ast.na[id - 1] - 1])
+    wrLSet(g, arr)
+    wgExpr(g, g.ast.nb[g.ast.na[id - 1] - 1])
+    wrLSet(g, idx)
+    wgExpr(g, g.ast.nb[id - 1])
+    wrAccClearTransfer(g, g.ast.nb[id - 1], wgTypeOf(g, g.ast.nb[id - 1]))
+    wrLSet(g, val)
+    wrArrSetIdx(g, arr, idx, val)
+
+dfn wrArgList(g: WG, head: Int) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var a = head
+    while a != 0:
+        push(out, a)
+        a = g.ast.nn[a - 1]
+    return out
+dfn wrMakeArray(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var cap = wgTmp(g)
+    var arr = wgTmp(g)
+    var val = wgTmp(g)
+    var idx = wgTmp(g)
+    if len(args) < 2:
+        wgErr(g, "wasm: make_array expects 2 arguments", g.ast.nl[callId - 1])
+        append(g.code, i64const(0))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, cap)
+    wgExpr(g, args[1])
+    wrAccClearTransfer(g, args[1], wgTypeOf(g, args[1]))
+    wrLSet(g, val)
+    wrArrAlloc(g, cap, arr)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, cap)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI64(g, 0)
+    wrLSet(g, idx)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, idx)
+    wrLGet(g, cap)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrArrSetIdx(g, arr, idx, val)
+    wrLGet(g, idx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, idx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, arr)
+
+dfn wrArrayPush(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var arr = wgTmp(g)
+    var val = wgTmp(g)
+    var curLen = wgTmp(g)
+    var cap = wgTmp(g)
+    var ncap = wgTmp(g)
+    var size = wgTmp(g)
+    var ndata = wgTmp(g)
+    var odata = wgTmp(g)
+    var blen = wgTmp(g)
+    if len(args) < 2:
+        wgErr(g, "wasm: push expects 2 arguments", g.ast.nl[callId - 1])
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, arr)
+    wgExpr(g, args[1])
+    wrAccClearTransfer(g, args[1], wgTypeOf(g, args[1]))
+    wrLSet(g, val)
+    wrArrLen64(g, arr)
+    wrLSet(g, curLen)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLoad32(g, 4)
+    wrExtend(g)
+    wrLSet(g, cap)
+    // if len >= cap: grow
+    wrLGet(g, curLen)
+    wrLGet(g, cap)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cap)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, ncap)
+    // Large arrays quadruple like x64 (see emitArrPush).
+    wrLGet(g, cap)
+    wrI64(g, 4096)
+    push(g.code, 90)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ncap)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrI64(g, 4)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 4)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, size)
+    wrAlloc(g, size, ndata)
+    wrArrData(g, arr)
+    wrLSet(g, odata)
+    wrLGet(g, curLen)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, blen)
+    wrCopy(g, ndata, 0, odata, 0, blen)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, ncap)
+    wrWrap(g)
+    wrStore32(g, 4)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, ndata)
+    wrWrap(g)
+    wrStore32(g, 8)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // data[len] = val, len++
+    wrArrData(g, arr)
+    wrLGet(g, curLen)
+    wrI64(g, 8)
+    push(g.code, 126)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, val)
+    wgStore64(g, 0)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, curLen)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, val)
+
+
+// wrArrayExtend appends count copies of value in one grow+fill,
+// mirroring wrArrayPush growth (double, quadruple above 4096, never
+// below the needed length). A negative count panics like the native
+// bounds trap instead of shrinking the array.
+dfn wrArrayExtend(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var arr = wgTmp(g)
+    var cnt = wgTmp(g)
+    var val = wgTmp(g)
+    var curLen = wgTmp(g)
+    var cap = wgTmp(g)
+    var need = wgTmp(g)
+    var ncap = wgTmp(g)
+    var size = wgTmp(g)
+    var ndata = wgTmp(g)
+    var odata = wgTmp(g)
+    var blen = wgTmp(g)
+    var idx = wgTmp(g)
+    if len(args) < 3:
+        wgErr(g, "wasm: arr_extend expects 3 arguments", g.ast.nl[callId - 1])
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, arr)
+    wgExpr(g, args[1])
+    wrLSet(g, cnt)
+    wgExpr(g, args[2])
+    wrAccClearTransfer(g, args[2], wgTypeOf(g, args[2]))
+    wrLSet(g, val)
+    wrLGet(g, cnt)
+    wrI64(g, 0)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: index out of bounds\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrArrLen64(g, arr)
+    wrLSet(g, curLen)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLoad32(g, 4)
+    wrExtend(g)
+    wrLSet(g, cap)
+    wrLGet(g, curLen)
+    wrLGet(g, cnt)
+    push(g.code, 124)
+    wrLSet(g, need)
+    // if need > cap: grow
+    wrLGet(g, need)
+    wrLGet(g, cap)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cap)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, ncap)
+    wrLGet(g, cap)
+    wrI64(g, 4096)
+    push(g.code, 90)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ncap)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrLGet(g, need)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, need)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrI64(g, 4)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 4)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, size)
+    wrAlloc(g, size, ndata)
+    wrArrData(g, arr)
+    wrLSet(g, odata)
+    wrLGet(g, curLen)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, blen)
+    wrCopy(g, ndata, 0, odata, 0, blen)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, ncap)
+    wrWrap(g)
+    wrStore32(g, 4)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, ndata)
+    wrWrap(g)
+    wrStore32(g, 8)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // fill [len, need) with value, then len = need
+    wrLGet(g, curLen)
+    wrLSet(g, idx)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, idx)
+    wrLGet(g, need)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrArrSetIdx(g, arr, idx, val)
+    wrLGet(g, idx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, idx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, need)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, arr)
+
+dfn wrArrayPop(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var arr = wgTmp(g)
+    var curLen = wgTmp(g)
+    var nl = wgTmp(g)
+    if len(args) < 1:
+        wgErr(g, "wasm: pop expects 1 argument", g.ast.nl[callId - 1])
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, arr)
+    wrArrLen64(g, arr)
+    wrLSet(g, curLen)
+    wrLGet(g, curLen)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 126)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    push(g.code, 5)
+    wrLGet(g, curLen)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrLSet(g, nl)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, nl)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrArrGetIdx(g, arr, nl)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrArraySlice(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var arr = wgTmp(g)
+    var st = wgTmp(g)
+    var en = wgTmp(g)
+    var cnt = wgTmp(g)
+    var narr = wgTmp(g)
+    var sdata = wgTmp(g)
+    var ddata = wgTmp(g)
+    var blen = wgTmp(g)
+    if len(args) < 3:
+        wgErr(g, "wasm: slice expects 3 arguments", g.ast.nl[callId - 1])
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, arr)
+    wgExpr(g, args[1])
+    wrLSet(g, st)
+    wgExpr(g, args[2])
+    wrLSet(g, en)
+    wrLGet(g, en)
+    wrLGet(g, st)
+    push(g.code, 125)
+    wrLSet(g, cnt)
+    wrLGet(g, cnt)
+    wrI64(g, 0)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLSet(g, cnt)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrArrAlloc(g, cnt, narr)
+    wrLGet(g, narr)
+    wrWrap(g)
+    wrLGet(g, cnt)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrArrData(g, arr)
+    wrLGet(g, st)
+    wrI64(g, 8)
+    push(g.code, 126)
+    push(g.code, 124)
+    wrLSet(g, sdata)
+    wrArrData(g, narr)
+    wrLSet(g, ddata)
+    wrLGet(g, cnt)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, blen)
+    wrCopy(g, ddata, 0, sdata, 0, blen)
+    wrLGet(g, narr)
+
+dfn wgParseDigits(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c >= 48 and c <= 57:
+            v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+
+dfn wrStructNew(g: WG, si: Int, callId: Int) -> Unit:
+    var cnt = wgFieldCount(g, si)
+    var p = wgTmp(g)
+    var sz = wgTmp(g)
+    var val = wgTmp(g)
+    wrI64(g, cnt * 8)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, p)
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var i = 0
+    while i < cnt:
+        if i < len(args):
+            wgExpr(g, args[i])
+            wrAccClearTransfer(g, args[i], wgTypeOf(g, args[i]))
+        else:
+            wrI64(g, 0)
+        wrLSet(g, val)
+        wrLGet(g, p)
+        wrI64(g, i * 8)
+        push(g.code, 124)
+        wrWrap(g)
+        wrLGet(g, val)
+        wgStore64(g, 0)
+        i = i + 1
+    wrLGet(g, p)
+
+dfn wrTupleLit(g: WG, id: Int) -> Unit:
+    var cnt = g.ast.nb[id - 1]
+    if cnt == 0:
+        wrI64(g, 0)
+        return
+    var p = wgTmp(g)
+    var sz = wgTmp(g)
+    var val = wgTmp(g)
+    wrI64(g, cnt * 8)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, p)
+    var elt = g.ast.na[id - 1]
+    var i = 0
+    while elt != 0:
+        wgExpr(g, g.ast.na[elt - 1])
+        wrAccClearTransfer(g, g.ast.na[elt - 1], wgTypeOf(g, g.ast.na[elt - 1]))
+        wrLSet(g, val)
+        wrLGet(g, p)
+        wrI64(g, i * 8)
+        push(g.code, 124)
+        wrWrap(g)
+        wrLGet(g, val)
+        wgStore64(g, 0)
+        elt = g.ast.nb[elt - 1]
+        i = i + 1
+    wrLGet(g, p)
+
+dfn wgSplitNames(s: Str) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i <= len(s):
+        if i == len(s) or s[i] == 44:
+            push(out, slice(s, start, i))
+            start = i + 1
+        i = i + 1
+    return out
+
+dfn wrTupleSplit(g: WG, id: Int) -> Unit:
+    var p = wgTmp(g)
+    var val = wgTmp(g)
+    var init = g.ast.nb[id - 1]
+    var ty = wgTypeOf(g, init)
+    wgExpr(g, init)
+    wrLSet(g, p)
+    var names = wgSplitNames(g.ast.nx[id - 1])
+    var i = 0
+    while i < len(names):
+        var ety = wgTupleElemTy(ty, i)
+        var l = wgDeclareTy(g, names[i], ety)
+        wrLGet(g, p)
+        wrI64(g, i * 8)
+        push(g.code, 124)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, val)
+        wrLGet(g, val)
+        wrLSet(g, l)
+        i = i + 1
+
+dfn wrFieldRead(g: WG, id: Int) -> Unit:
+    var base = g.ast.na[id - 1]
+    var bt = wgTypeOf(g, base)
+    var off = 0
+    if wgIsTupleTy(bt):
+        off = wgParseDigits(g.ast.nx[id - 1]) * 8
+    else:
+        var si = wgStFind(g, bt)
+        if si < 0:
+            wgErr(g, "wasm: unknown struct type " + bt, g.ast.nl[id - 1])
+        else:
+            var fi = wgFieldIndex(g, si, g.ast.nx[id - 1])
+            if fi < 0:
+                wgErr(g, "wasm: unknown field " + g.ast.nx[id - 1], g.ast.nl[id - 1])
+            else:
+                off = fi * 8
+    var p = wgTmp(g)
+    wgExpr(g, base)
+    wrLSet(g, p)
+    wrLGet(g, p)
+    wrI64(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wgLoad64(g, 0)
+
+dfn wrFieldWrite(g: WG, id: Int) -> Unit:
+    var tgt = g.ast.na[id - 1]
+    var base = g.ast.na[tgt - 1]
+    var bt = wgTypeOf(g, base)
+    var off = 0
+    if wgIsTupleTy(bt):
+        off = wgParseDigits(g.ast.nx[tgt - 1]) * 8
+    else:
+        var si = wgStFind(g, bt)
+        if si < 0:
+            wgErr(g, "wasm: unknown struct type " + bt, g.ast.nl[id - 1])
+        else:
+            var fi = wgFieldIndex(g, si, g.ast.nx[tgt - 1])
+            if fi < 0:
+                wgErr(g, "wasm: unknown field " + g.ast.nx[tgt - 1], g.ast.nl[id - 1])
+            else:
+                off = fi * 8
+    var p = wgTmp(g)
+    var val = wgTmp(g)
+    wgExpr(g, base)
+    wrLSet(g, p)
+    wgExpr(g, g.ast.nb[id - 1])
+    wrAccClearTransfer(g, g.ast.nb[id - 1], wgTypeOf(g, g.ast.nb[id - 1]))
+    wrLSet(g, val)
+    wrLGet(g, p)
+    wrI64(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, val)
+    wgStore64(g, 0)
+
+dfn wrEnumMake(g: WG, ei: Int, tag: Int, payExpr: Int) -> Unit:
+    var p = wgTmp(g)
+    var sz = wgTmp(g)
+    var val = wgTmp(g)
+    wrI64(g, 16)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, p)
+    wrLGet(g, p)
+    wrWrap(g)
+    wrI64(g, tag)
+    wgStore64(g, 0)
+    if payExpr != 0:
+        wgExpr(g, payExpr)
+        wrAccClearTransfer(g, payExpr, wgTypeOf(g, payExpr))
+    else:
+        wrI64(g, 0)
+    wrLSet(g, val)
+    wrLGet(g, p)
+    wrWrap(g)
+    wrLGet(g, val)
+    wgStore64(g, 8)
+    wrLGet(g, p)
+
+dfn wrEnumAccess(g: WG, id: Int) -> Unit:
+    var base = g.ast.na[id - 1]
+    var en = g.ast.nx[base - 1]
+    var ei = wgEnFind(g, en)
+    var tag = wgVariantTag(g, ei, g.ast.nx[id - 1])
+    if tag < 0:
+        wgErr(g, "wasm: unknown enum variant " + g.ast.nx[id - 1], g.ast.nl[id - 1])
+        wrI64(g, 0)
+        return
+    wrEnumMake(g, ei, tag, 0)
+
+dfn wrEnumCtor(g: WG, ei: Int, tag: Int, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    if len(args) > 0:
+        wrEnumMake(g, ei, tag, args[0])
+    else:
+        wrEnumMake(g, ei, tag, 0)
+
+dfn wrEnumCompare(g: WG, e1: Int, e2: Int, neq: Int) -> Unit:
+    var p1 = wgTmp(g)
+    var p2 = wgTmp(g)
+    wgExpr(g, e1)
+    wrLSet(g, p1)
+    wgExpr(g, e2)
+    wrLSet(g, p2)
+    wrLGet(g, p1)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLGet(g, p2)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    push(g.code, 81)
+    wrLGet(g, p1)
+    wrWrap(g)
+    wgLoad64(g, 8)
+    wrLGet(g, p2)
+    wrWrap(g)
+    wgLoad64(g, 8)
+    push(g.code, 81)
+    push(g.code, 113)   // both tag and payload equal
+    if neq != 0:
+        push(g.code, 69)
+    push(g.code, 173)
+
+// ---- equal/same ------------------------------------------------------------
+// Deep equality mirroring back/common/valir.velo (valEqSlots) on the wasm
+// value model: every value is one i64 word, aggregates are heap blocks of
+// i64 words, enums are always the fat {tag, payload} pair wrEnumMake
+// builds, arrays are {len, cap, data} headers. wrEqSlots stores the 0/1
+// verdict in res; structured blocks short-circuit on the first mismatch,
+// exactly like the native slot lowering. same is plain word identity
+// (pointer identity for managed values), as on x64/ARM64.
+
+dfn wrEqLoadWord(g: WG, base: Int, off: Int, dst: Int) -> Unit:
+    wrLGet(g, base)
+    wrI64(g, off)
+    push(g.code, 124)   // i64.add
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLSet(g, dst)
+
+dfn wrEqBrIfFalse(g: WG, res: Int, base: Int) -> Unit:
+    wrLGet(g, res)
+    push(g.code, 80)    // i64.eqz
+    push(g.code, 13)    // br_if
+    uleb(g.ctl - base - 1, g.code)
+
+dfn wrEqFields(g: WG, types: [Str], sa: Int, sb: Int, res: Int) -> Unit:
+    var ta = wgTmp(g)
+    var tb = wgTmp(g)
+    wrI64(g, 1)
+    wrLSet(g, res)
+    var b = g.ctl
+    push(g.code, 2)     // block
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    var i = 0
+    while i < len(types):
+        wrEqLoadWord(g, sa, i * 8, ta)
+        wrEqLoadWord(g, sb, i * 8, tb)
+        wrEqSlots(g, types[i], ta, tb, res)
+        wrEqBrIfFalse(g, res, b)
+        i = i + 1
+    push(g.code, 11)    // end
+    g.ctl = g.ctl - 1
+
+dfn wrEqArr(g: WG, ty: Str, sa: Int, sb: Int, res: Int) -> Unit:
+    var et = wgArrElemTy(ty)
+    if len(et) == 0:
+        // "[]" from an empty literal: the loop only runs when both
+        // lengths are equal and nonzero, which an empty literal cannot
+        // produce, so the element type is never actually compared.
+        et = "Int"
+    var la = wgTmp(g)
+    var lb = wgTmp(g)
+    var idx = wgTmp(g)
+    var ea = wgTmp(g)
+    var eb = wgTmp(g)
+    wrArrLen64(g, sa)
+    wrLSet(g, la)
+    wrArrLen64(g, sb)
+    wrLSet(g, lb)
+    wrLGet(g, la)
+    wrLGet(g, lb)
+    push(g.code, 81)    // i64.eq
+    push(g.code, 173)   // i64.extend_i32_u
+    wrLSet(g, res)
+    var b = g.ctl
+    push(g.code, 2)     // block (outer)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrEqBrIfFalse(g, res, b)
+    wrI64(g, 0)
+    wrLSet(g, idx)
+    var lb2 = g.ctl
+    push(g.code, 2)     // block (loop exit)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)     // loop
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, idx)
+    wrLGet(g, la)
+    push(g.code, 89)    // i64.ge_s
+    push(g.code, 13)    // br_if loop exit
+    uleb(g.ctl - lb2 - 1, g.code)
+    wrArrGetIdx(g, sa, idx)
+    wrLSet(g, ea)
+    wrArrGetIdx(g, sb, idx)
+    wrLSet(g, eb)
+    wrEqSlots(g, et, ea, eb, res)
+    wrEqBrIfFalse(g, res, b)
+    wrLGet(g, idx)
+    wrI64(g, 1)
+    push(g.code, 124)   // i64.add
+    wrLSet(g, idx)
+    push(g.code, 12)    // br loop
+    uleb(0, g.code)
+    push(g.code, 11)    // end loop
+    g.ctl = g.ctl - 1
+    push(g.code, 11)    // end loop-exit block
+    g.ctl = g.ctl - 1
+    push(g.code, 11)    // end outer block
+    g.ctl = g.ctl - 1
+
+dfn wrEqEnum(g: WG, ei: Int, sa: Int, sb: Int, res: Int) -> Unit:
+    var tagA = wgTmp(g)
+    var tagB = wgTmp(g)
+    var payA = wgTmp(g)
+    var payB = wgTmp(g)
+    wrEqLoadWord(g, sa, 0, tagA)
+    wrEqLoadWord(g, sb, 0, tagB)
+    wrLGet(g, tagA)
+    wrLGet(g, tagB)
+    push(g.code, 81)    // i64.eq
+    push(g.code, 173)   // i64.extend_i32_u
+    wrLSet(g, res)
+    var b = g.ctl
+    push(g.code, 2)     // block
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrEqBrIfFalse(g, res, b)
+    // An out-of-range tag matches no variant and stays false, like
+    // valEqEnum falling through to its false label.
+    wrI64(g, 0)
+    wrLSet(g, res)
+    var cnt = wgVariantCount(g, ei)
+    var vi = 0
+    while vi < cnt:
+        wrLGet(g, tagA)
+        wrI64(g, vi)
+        push(g.code, 81)    // i64.eq
+        push(g.code, 4)     // if
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        var pty = wgVariantPayload(g, ei, vi)
+        if len(pty) > 0:
+            wrEqLoadWord(g, sa, 8, payA)
+            wrEqLoadWord(g, sb, 8, payB)
+            wrEqSlots(g, pty, payA, payB, res)
+        else:
+            wrI64(g, 1)
+            wrLSet(g, res)
+        push(g.code, 12)    // br outer block
+        uleb(g.ctl - b - 1, g.code)
+        push(g.code, 11)    // end if
+        g.ctl = g.ctl - 1
+        vi = vi + 1
+    push(g.code, 11)    // end block
+    g.ctl = g.ctl - 1
+
+dfn wrEqSlots(g: WG, tyIn: Str, sa: Int, sb: Int, res: Int) -> Unit:
+    var ty = wgTyTrim(tyIn)
+    if ty == "Int" or ty == "Bool" or ty == "Unit" or ty == "Ptr":
+        wrLGet(g, sa)
+        wrLGet(g, sb)
+        push(g.code, 81)    // i64.eq
+        push(g.code, 173)   // i64.extend_i32_u
+        wrLSet(g, res)
+        return
+    if ty == "Float":
+        // Ordered f64 equality: NaN is unequal to itself, -0.0 == 0.0,
+        // matching the native ucomisd/fcmp lowering.
+        wrLGet(g, sa)
+        push(g.code, 191)   // f64.reinterpret_i64
+        wrLGet(g, sb)
+        push(g.code, 191)
+        push(g.code, 97)    // f64.eq
+        push(g.code, 173)   // i64.extend_i32_u
+        wrLSet(g, res)
+        return
+    if ty == "Str":
+        wrStrEqSlots(g, sa, sb)
+        wrLSet(g, res)
+        return
+    var ei = wgEnFind(g, ty)
+    if ei >= 0:
+        wrEqEnum(g, ei, sa, sb, res)
+        return
+    if wgIsArrTy(ty):
+        wrEqArr(g, ty, sa, sb, res)
+        return
+    var fields: [Str] = make_array(0, "")
+    var ok = true
+    if wgIsTupleTy(ty):
+        var ti = 0
+        while ti < wgTupleCount(ty):
+            push(fields, wgTupleElemTy(ty, ti))
+            ti = ti + 1
+    else:
+        var si = wgStFind(g, ty)
+        if si >= 0:
+            var fi = 0
+            while fi < wgFieldCount(g, si):
+                push(fields, wgFieldTypeAt(g, si, fi))
+                fi = fi + 1
+        else:
+            ok = false
+    if ok:
+        wrEqFields(g, fields, sa, sb, res)
+        return
+    wgErr(g, "wasm: equal does not support " + ty + " yet", 1)
+    wrI64(g, 0)
+    wrLSet(g, res)
+
+dfn wrEqualCall(g: WG, callId: Int, same: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    if len(args) != 2:
+        wgErr(g, "wasm: equal and same expect two arguments", g.ast.nl[callId - 1])
+        wrI64(g, 0)
+        return
+    var lt = wgTypeOf(g, args[0])
+    var rt = wgTypeOf(g, args[1])
+    var ty = lt
+    // The checker has already required matching operand types; wgTypeOf
+    // is only a syntactic view, so an untyped empty array or its Int
+    // default must not mask the other operand's real type.
+    if ty == "[]" and rt != "[]":
+        ty = rt
+    if ty == "Int" and rt != "Int":
+        ty = rt
+    var sa = wgTmp(g)
+    var sb = wgTmp(g)
+    var res = wgTmp(g)
+    wgExpr(g, args[0])
+    wrLSet(g, sa)
+    wgExpr(g, args[1])
+    wrLSet(g, sb)
+    if same != 0:
+        wrLGet(g, sa)
+        wrLGet(g, sb)
+        push(g.code, 81)    // i64.eq
+        push(g.code, 173)   // i64.extend_i32_u
+        wrLSet(g, res)
+    else:
+        wrEqSlots(g, ty, sa, sb, res)
+    wrLGet(g, res)
+dfn wgForArray(g: WG, id: Int) -> Unit:
+    var iter = g.ast.nb[id - 1]
+    var ty = wgTypeOf(g, iter)
+    var ety = wgArrElemTy(ty)
+    var arr = wgTmp(g)
+    var curLen = wgTmp(g)
+    var idx = wgTmp(g)
+    var val = wgTmp(g)
+    wgExpr(g, iter)
+    wrLSet(g, arr)
+    wrArrLen64(g, arr)
+    wrLSet(g, curLen)
+    wrI64(g, 0)
+    wrLSet(g, idx)
+    var fsvLoc = len(g.locName)
+    var fsvSh = len(g.shName)
+    var fv = wgDeclareTy(g, g.ast.nx[id - 1], ety)
+    var b = g.ctl
+    var fcp = 0 - 1
+    if not wgEscNode(g, g.ast.nc[id - 1]):
+        fcp = wrCursorSave(g)
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, idx)
+    wrLGet(g, curLen)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrArrGetIdx(g, arr, idx)
+    wrLSet(g, val)
+    wrLGet(g, val)
+    wrLSet(g, fv)
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.loopBr, b)
+    push(g.loopCont, b + 3)
+    push(g.loopCp, fcp)
+    push(g.loopReg, len(g.regCp))
+    wgBlock(g, g.ast.nc[id - 1])
+    pop(g.loopBr)
+    pop(g.loopCont)
+    pop(g.loopCp)
+    pop(g.loopReg)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    if fcp >= 0:
+        wrCursorRestore(g, fcp)
+    wrLGet(g, idx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, idx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wgScopeRestore(g, fsvLoc, fsvSh)
+
+dfn wgEmitMatch(g: WG, id: Int) -> Unit:
+    var subj = wgTmp(g)
+    var sid = g.ast.na[id - 1]
+    var styp = wgTypeOf(g, sid)
+    var eni = wgEnFind(g, styp)
+    wgExpr(g, sid)
+    wrLSet(g, subj)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    var c = g.ast.nb[id - 1]
+    while c != 0:
+        var msvLoc = len(g.locName)
+        var msvSh = len(g.shName)
+        var pat = g.ast.na[c - 1]
+        var pt = g.ast.ntag[pat - 1]
+        var pen = 0 - 1
+        var ptag = 0
+        if pt == PAT_NAME:
+            wrI32(g, 1)
+            if g.ast.nx[pat - 1] != "_":
+                var bnm = g.ast.nx[pat - 1]
+                var bslot = wgDeclareTy(g, bnm, styp)
+                wrLGet(g, subj)
+                if styp == "Str":
+                    wrAccClearStack(g)
+                wrLSet(g, bslot)
+        elif pt == PAT_LIT:
+            if g.ast.nd[pat - 1] == 1:
+                var lptr = wgTmp(g)
+                wrI64(g, wrStrLit(g, g.ast.nx[pat - 1]))
+                wrLSet(g, lptr)
+                wrStrEqSlots(g, subj, lptr)
+                wrWrap(g)
+            else:
+                wrLGet(g, subj)
+                wrI64(g, g.ast.nb[pat - 1])
+                push(g.code, 81)
+        elif pt == PAT_RANGE:
+            wrLGet(g, subj)
+            wrI64(g, g.ast.nb[pat - 1])
+            push(g.code, 89)
+            wrLGet(g, subj)
+            wrI64(g, g.ast.na[pat - 1])
+            push(g.code, 87)
+            push(g.code, 113)
+        elif pt == PAT_QUAL:
+            pen = wgEnFind(g, g.ast.nx[pat - 1])
+            if pen < 0:
+                wgErr(g, "wasm: unknown enum in match " + g.ast.nx[pat - 1], g.ast.nl[pat - 1])
+                wrI32(g, 0)
+            else:
+                ptag = wgVariantTag(g, pen, g.ast.nt[pat - 1])
+                if ptag < 0:
+                    wgErr(g, "wasm: unknown enum variant " + g.ast.nt[pat - 1], g.ast.nl[pat - 1])
+                    wrI32(g, 0)
+                else:
+                    wrLGet(g, subj)
+                    wrWrap(g)
+                    wgLoad64(g, 0)
+                    wrI64(g, ptag)
+                    push(g.code, 81)
+        else:
+            wrI32(g, 0)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        if pt == PAT_QUAL and pen >= 0 and ptag >= 0:
+            var bn = g.ast.nd[c - 1]
+            if bn != 0:
+                var pty = wgVariantPayload(g, pen, ptag)
+                var bl = wgDeclareTy(g, g.ast.nx[bn - 1], pty)
+                var pay = wgTmp(g)
+                wrLGet(g, subj)
+                wrWrap(g)
+                wgLoad64(g, 8)
+                wrLSet(g, pay)
+                wrLGet(g, pay)
+                wrLSet(g, bl)
+        wgBlock(g, g.ast.nb[c - 1])
+        push(g.code, 12)
+        uleb(g.ctl - b - 1, g.code)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wgScopeRestore(g, msvLoc, msvSh)
+        c = g.ast.nn[c - 1]
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+dfn wgIsFnTy(ty: Str) -> Bool:
+    if ty == "Fn":
+        return true
+    if len(ty) >= 4 and slice(ty, 0, 4) == "dfn(":
+        return true
+    return false
+
+dfn wgFnRetTy(ty: Str) -> Str:
+    var i = 0
+    while i + 1 < len(ty):
+        if ty[i] == 45 and ty[i + 1] == 62:
+            return wgTyTrim(slice(ty, i + 2, len(ty)))
+        i = i + 1
+    return "Int"
+
+dfn wgLamFi(g: WG, nodeId: Int) -> Int:
+    var i = 0
+    while i < len(g.fnLam):
+        if g.fnLam[i] == nodeId:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn wrClosureMake(g: WG, lamNode: Int) -> Unit:
+    var fi = wgLamFi(g, lamNode)
+    var env = wgTmp(g)
+    var rec = wgTmp(g)
+    var sz = wgTmp(g)
+    var val = wgTmp(g)
+    if fi < 0:
+        wgErr(g, "wasm: lambda function not collected", g.ast.nl[lamNode - 1])
+        wrI64(g, 0)
+        return
+    var ncap = g.ast.ncol[lamNode - 1] >> 35
+    if ncap > 0:
+        wrI64(g, ncap * 8)
+        wrLSet(g, sz)
+        wrAlloc(g, sz, env)
+    else:
+        wrI64(g, 0)
+        wrLSet(g, env)
+    var capE = g.ast.nd[lamNode - 1]
+    var ci = 0
+    while capE != 0:
+        var capIdx = capE - 1
+        var cl = wgFind(g, g.ast.capName[capIdx])
+        if cl >= 0:
+            wrLGet(g, cl)
+        elif wgGlobFind(g, g.ast.capName[capIdx]) >= 0:
+            wrGlobGet(g, wgGlobFind(g, g.ast.capName[capIdx]))
+        else:
+            wrI64(g, 0)
+        if g.ast.capTy[capIdx] == "Str":
+            wrAccClearStack(g)
+        wrLSet(g, val)
+        wrLGet(g, env)
+        wrI64(g, ci * 8)
+        push(g.code, 124)
+        wrWrap(g)
+        wrLGet(g, val)
+        wgStore64(g, 0)
+        capE = g.ast.capNext[capIdx]
+        ci = ci + 1
+    wrI64(g, 16)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, rec)
+    wrLGet(g, rec)
+    wrWrap(g)
+    wgFnVal(g, fi, 1)
+    wgStore64(g, 0)
+    wrLGet(g, rec)
+    wrWrap(g)
+    wrLGet(g, env)
+    wgStore64(g, 8)
+    wrLGet(g, rec)
+
+dfn wrClosureMakeFn(g: WG, fi: Int) -> Unit:
+    var rec = wgTmp(g)
+    var sz = wgTmp(g)
+    wrI64(g, 16)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, rec)
+    wrLGet(g, rec)
+    wrWrap(g)
+    wgFnVal(g, fi, 0)
+    wgStore64(g, 0)
+    wrLGet(g, rec)
+    wrWrap(g)
+    wrI64(g, 0)
+    wgStore64(g, 8)
+    wrLGet(g, rec)
+
+dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
+    var rec = wgTmp(g)
+    var rfi = wgTmp(g)
+    var env = wgTmp(g)
+    var argSlots: [Int] = make_array(0, 0)
+    wgExpr(g, callee)
+    wrLSet(g, rec)
+    wrLGet(g, rec)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLSet(g, rfi)
+    // first word is (fi << 1) | lambdaFlag; decode both
+    var fidx = wgTmp(g)
+    var lflag = wgTmp(g)
+    wrLGet(g, rfi)
+    wrI64(g, 1)
+    push(g.code, 131)
+    wrLSet(g, lflag)
+    wrLGet(g, rfi)
+    wrI64(g, 1)
+    push(g.code, 135)
+    wrLSet(g, fidx)
+    wrLGet(g, rec)
+    wrWrap(g)
+    wgLoad64(g, 8)
+    wrLSet(g, env)
+    var a = headArgs
+    var ai = 0
+    while a != 0 and ai < ac:
+        var sl = wgTmp(g)
+        wgExpr(g, a)
+        wrAccClearTransfer(g, a, wgTypeOf(g, a))
+        wrLSet(g, sl)
+        push(argSlots, sl)
+        a = g.ast.nn[a - 1]
+        ai = ai + 1
+    // call_indirect through the module table (slot = rank among the
+    // emitted defined functions; wgFnVal records the fixup). Plain
+    // functions take ac params; a lambda takes the hidden env first
+    // (ac+1 params). Signatures are uniform i64, so the type index is
+    // resolved from the arity alone at assembly (wgCallInd fixup);
+    // plainTy/lamTy here only record whether each class exists at all.
+    var plainTy = 0 - 1
+    var lamTy = 0 - 1
+    var fi = 0
+    while fi < len(g.fnName):
+        var dec = g.fnNpar[fi]
+        if g.fnLam[fi] > 0:
+            dec = dec - 1
+        if dec == ac:
+            if g.fnLam[fi] > 0:
+                lamTy = fi
+            else:
+                plainTy = fi
+        fi = fi + 1
+    wrLGet(g, lflag)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 126)
+    g.ctl = g.ctl + 1
+    if plainTy >= 0:
+        var pi2 = 0
+        while pi2 < len(argSlots):
+            wrLGet(g, argSlots[pi2])
+            pi2 = pi2 + 1
+        wrLGet(g, fidx)
+        push(g.code, 167)
+        wgCallInd(g, ac)
+    else:
+        wrI64(g, 0)
+    push(g.code, 5)
+    if lamTy >= 0:
+        wrLGet(g, env)
+        var li2 = 0
+        while li2 < len(argSlots):
+            wrLGet(g, argSlots[li2])
+            li2 = li2 + 1
+        wrLGet(g, fidx)
+        push(g.code, 167)
+        wgCallInd(g, ac + 1)
+    else:
+        wrI64(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+dfn wrManualAllocSlot(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
+    var block = wgTmp(g)
+    var total = wgTmp(g)
+    wrLGet(g, sizeSlot)
+    wrI64(g, 16)
+    push(g.code, 124)
+    wrLSet(g, total)
+    wrAlloc(g, total, block)
+    wrLGet(g, block)
+    wrWrap(g)
+    wrLGet(g, sizeSlot)
+    wgStore64(g, 0)
+    wrLGet(g, block)
+    wrI64(g, 16)
+    push(g.code, 124)
+    wrLSet(g, outSlot)
+
+// wrEvalDropArgs evaluates intrinsic arguments for their side effects and
+// discards the values, mirroring native evaluation order up to the call.
+dfn wrEvalDropArgs(g: WG, args: [Int]) -> Unit:
+    var i = 0
+    while i < len(args):
+        wgExpr(g, args[i])
+        push(g.code, 26)
+        i = i + 1
+
+// wrUnsupportedIntrinsic is the fail-closed path for intrinsics WASI cannot
+// honour (tasks, threads, channels, networking, pipes, SIMD lane order).
+// It is a runtime panic, not a compile diagnostic, on purpose: this backend
+// compiles every function in the graph (no DFE), and the compiler's own
+// graph contains task/thread/process/net code through the std facade, so a
+// compile-time rejection would make compiler.wasm unbuildable. A panic at
+// the call site keeps dead code harmless and live code honest: tasks.velo
+// used to print 0 with exit 0 because @task_spawn fell through to the
+// constant-0 stub at the end of wrIntrinsic.
+dfn wrUnsupportedIntrinsic(g: WG, nm: Str, args: [Int]) -> Unit:
+    wrEvalDropArgs(g, args)
+    wrPanicRaw(g, "panic: intrinsic @" + nm + " is not supported on wasm32 (WASI)\n")
+    wrI64(g, 0)
+
+// The @open descriptor table lives at linear-memory 768: 64 i32 entries
+// holding WASI fds, 0 = empty, user fd = index + 3, exactly the native
+// table shape and cap. 768..1024 is above every scratch cell the backend
+// uses (iovecs/clock/poll end near 712) and below the literal pool at
+// 1024; it is zero-initialised memory, outside the bump heap, so arena
+// checkpoint restores never rewind over it. A table (rather than returning
+// the raw WASI fd) keeps @close(3) from closing the preopen directory.
+dfn wrFdTableLoad(g: WG, idxSlot: Int, outSlot: Int) -> Unit:
+    wrI32(g, 768)
+    wrLGet(g, idxSlot)
+    wrWrap(g)
+    wrI32(g, 4)
+    push(g.code, 108)   // i32.mul
+    push(g.code, 106)   // i32.add
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, outSlot)
+
+dfn wrFdTableStore(g: WG, idxSlot: Int, valSlot: Int) -> Unit:
+    wrI32(g, 768)
+    wrLGet(g, idxSlot)
+    wrWrap(g)
+    wrI32(g, 4)
+    push(g.code, 108)   // i32.mul
+    push(g.code, 106)   // i32.add
+    wrLGet(g, valSlot)
+    wrWrap(g)
+    wrStore32(g, 0)
+
+// wrFdIO implements @read/@write over fd_read/fd_write with the native
+// result contract: bytes transferred, or -1 on any failure (bad fd, wrong
+// direction on a standard fd, WASI errno). This is also what gives
+// std:io its stdin and std:fs its descriptor read/write on wasm.
+dfn wrFdIO(g: WG, args: [Int], isWrite: Int) -> Unit:
+    var fd = wgTmp(g)
+    var buf = wgTmp(g)
+    var n = wgTmp(g)
+    var res = wgTmp(g)
+    var wfd = wgTmp(g)
+    var idx = wgTmp(g)
+    var entry = wgTmp(g)
+    var ai = 0
+    while ai < 3:
+        if ai < len(args):
+            wgExpr(g, args[ai])
+        else:
+            wrI64(g, 0)
+        if ai == 0:
+            wrLSet(g, fd)
+        elif ai == 1:
+            wrLSet(g, buf)
+        else:
+            wrLSet(g, n)
+        ai = ai + 1
+    wrI64(g, 0 - 1)
+    wrLSet(g, res)
+    wrI64(g, 0 - 1)
+    wrLSet(g, wfd)
+    // standard fds map to themselves
+    wrLGet(g, fd)
+    wrI64(g, 0)
+    push(g.code, 89)    // i64.ge_s
+    wrLGet(g, fd)
+    wrI64(g, 3)
+    push(g.code, 83)    // i64.lt_s
+    push(g.code, 113)   // i32.and
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, fd)
+    wrLSet(g, wfd)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // table fds from @open
+    wrLGet(g, fd)
+    wrI64(g, 3)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, fd)
+    wrI64(g, 3)
+    push(g.code, 125)
+    wrLSet(g, idx)
+    wrLGet(g, idx)
+    wrI64(g, 64)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrFdTableLoad(g, idx, entry)
+    wrLGet(g, entry)
+    wrI64(g, 0)
+    push(g.code, 82)    // i64.ne
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, entry)
+    wrLSet(g, wfd)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // direction guard, mirroring the native standard-fd mapping
+    if isWrite != 0:
+        wrLGet(g, fd)
+        wrI64(g, 0)
+        push(g.code, 81)    // i64.eq
+    else:
+        wrLGet(g, fd)
+        wrI64(g, 1)
+        push(g.code, 81)
+        wrLGet(g, fd)
+        wrI64(g, 2)
+        push(g.code, 81)
+        push(g.code, 114)   // i32.or
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0 - 1)
+    wrLSet(g, wfd)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // the transfer itself
+    wrLGet(g, wfd)
+    wrI64(g, 0)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI32(g, 512)
+    wrLGet(g, buf)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI32(g, 516)
+    wrLGet(g, n)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, wfd)
+    wrWrap(g)
+    wrI32(g, 512)
+    wrI32(g, 1)
+    wrI32(g, 684)
+    if isWrite != 0:
+        wrWasiCall(g, 0)
+    else:
+        wrWasiCall(g, 2)
+    push(g.code, 69)    // i32.eqz: errno == 0
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI32(g, 684)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, res)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, res)
+
+// wrFdOpen implements @open(ptr, flags) over path_open with the native
+// contract: flags 0 read, 1 write (create/truncate), 2 read+write; the
+// result is a table fd >= 3 or -1. The path pointer is a C string, as on
+// native (CreateFileA/open); std:fs appends the NUL explicitly because a
+// wasm Str payload is not NUL-terminated.
+dfn wrFdOpen(g: WG, args: [Int]) -> Unit:
+    var ptr = wgTmp(g)
+    var flags = wgTmp(g)
+    var res = wgTmp(g)
+    var plen = wgTmp(g)
+    var rights = wgTmp(g)
+    var oflags = wgTmp(g)
+    var wfd = wgTmp(g)
+    var idx = wgTmp(g)
+    var entry = wgTmp(g)
+    var found = wgTmp(g)
+    if len(args) > 0:
+        wgExpr(g, args[0])
+    else:
+        wrI64(g, 0)
+    wrLSet(g, ptr)
+    if len(args) > 1:
+        wgExpr(g, args[1])
+    else:
+        wrI64(g, 0)
+    wrLSet(g, flags)
+    wrI64(g, 0 - 1)
+    wrLSet(g, res)
+    wrI64(g, 0 - 1)
+    wrLSet(g, rights)
+    wrI64(g, 0)
+    wrLSet(g, oflags)
+    wrLGet(g, flags)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 2)         // fd_read
+    wrLSet(g, rights)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, flags)
+    wrI64(g, 1)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 64)        // fd_write
+    wrLSet(g, rights)
+    wrI64(g, 9)         // creat|trunc
+    wrLSet(g, oflags)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, flags)
+    wrI64(g, 2)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 66)        // fd_read|fd_write
+    wrLSet(g, rights)
+    wrI64(g, 1)         // creat
+    wrLSet(g, oflags)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, rights)
+    wrI64(g, 0)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLSet(g, plen)
+    var bm = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ptr)
+    wrLGet(g, plen)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - bm - 1, g.code)
+    wrLGet(g, plen)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, plen)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrI32(g, 3)
+    wrI32(g, 0)
+    wrLGet(g, ptr)
+    wrWrap(g)
+    wrLGet(g, plen)
+    wrWrap(g)
+    wrLGet(g, oflags)
+    wrWrap(g)
+    wrLGet(g, rights)
+    wrI64(g, 0)
+    wrI32(g, 0)
+    wrI32(g, 676)
+    wrWasiCall(g, 4)
+    push(g.code, 69)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI32(g, 676)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, wfd)
+    wrI64(g, 0)
+    wrLSet(g, idx)
+    wrI64(g, 0)
+    wrLSet(g, found)
+    var bs = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, idx)
+    wrI64(g, 64)
+    push(g.code, 89)
+    wrLGet(g, found)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 114)
+    push(g.code, 13)
+    uleb(g.ctl - bs - 1, g.code)
+    wrFdTableLoad(g, idx, entry)
+    wrLGet(g, entry)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrFdTableStore(g, idx, wfd)
+    wrLGet(g, idx)
+    wrI64(g, 3)
+    push(g.code, 124)
+    wrLSet(g, res)
+    wrI64(g, 1)
+    wrLSet(g, found)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, idx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, idx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, found)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, wfd)
+    wrWrap(g)
+    wrWasiCall(g, 3)
+    push(g.code, 26)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, res)
+
+// wrFdClose implements @close over fd_close with the native contract:
+// 0 when a table fd was released, -1 for anything else (standard fds
+// included: native refuses fd < 3, so the preopen can never be closed
+// through this path either).
+dfn wrFdClose(g: WG, args: [Int]) -> Unit:
+    var fd = wgTmp(g)
+    var res = wgTmp(g)
+    var idx = wgTmp(g)
+    var entry = wgTmp(g)
+    var zero = wgTmp(g)
+    if len(args) > 0:
+        wgExpr(g, args[0])
+    else:
+        wrI64(g, 0)
+    wrLSet(g, fd)
+    wrI64(g, 0 - 1)
+    wrLSet(g, res)
+    wrI64(g, 0)
+    wrLSet(g, zero)
+    wrLGet(g, fd)
+    wrI64(g, 3)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, fd)
+    wrI64(g, 3)
+    push(g.code, 125)
+    wrLSet(g, idx)
+    wrLGet(g, idx)
+    wrI64(g, 64)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrFdTableLoad(g, idx, entry)
+    wrLGet(g, entry)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrFdTableStore(g, idx, zero)
+    wrLGet(g, entry)
+    wrWrap(g)
+    wrWasiCall(g, 3)
+    push(g.code, 26)
+    wrI64(g, 0)
+    wrLSet(g, res)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, res)
+
+dfn wrIntrinsic(g: WG, id: Int) -> Unit:
+    var nm = g.ast.nx[id - 1]
+    var args = wrArgList(g, g.ast.na[id - 1])
+    if nm == "platform":
+        wrI64(g, wrStrLit(g, "wasm"))
+        return
+    if nm == "time_ns" or nm == "time_ms" or nm == "wall_ns":
+        var clk = 1
+        if nm == "wall_ns":
+            clk = 0
+        wrI32(g, clk)
+        wrI64(g, 0)
+        wrI32(g, 600)
+        wrWasiCall(g, 12)
+        push(g.code, 26)
+        wrI32(g, 600)
+        wgLoad64(g, 0)
+        if nm == "time_ms":
+            wrI64(g, 1000000)
+            push(g.code, 127)
+        return
+    if nm == "sleep_ms":
+        var ms = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, ms)
+        wrI32(g, 600)
+        wrI64(g, 0)
+        wgStore64(g, 0)
+        wrI32(g, 608)
+        wrI32(g, 0)
+        wrStore32(g, 0)
+        wrI32(g, 616)
+        wrI32(g, 1)
+        wrStore32(g, 0)
+        wrI32(g, 624)
+        wrLGet(g, ms)
+        wrI64(g, 1000000)
+        push(g.code, 126)
+        wgStore64(g, 0)
+        wrI32(g, 632)
+        wrI64(g, 0)
+        wgStore64(g, 0)
+        wrI32(g, 640)
+        wrI32(g, 0)
+        wrStore32(g, 0)
+        wrI32(g, 600)
+        wrI32(g, 664)
+        wrI32(g, 1)
+        wrI32(g, 700)
+        wrWasiCall(g, 13)
+        push(g.code, 26)
+        wrI64(g, 0)
+        return
+    if nm == "pbits" or nm == "pfrombits" or nm == "fbits" or nm == "ffrombits":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        return
+    if nm == "exe_path":
+        wrI64(g, wrStrLit(g, ""))
+        return
+    if nm == "rdtsc":
+        wrI32(g, 1)
+        wrI64(g, 0)
+        wrI32(g, 600)
+        wrWasiCall(g, 12)
+        push(g.code, 26)
+        wrI32(g, 600)
+        wgLoad64(g, 0)
+        return
+    if nm == "load_u16" or nm == "load_i16":
+        var p16 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p16)
+        wrLGet(g, p16)
+        wrWrap(g)
+        wrLoad16(g, 0)
+        wrExtend(g)
+        if nm == "load_i16":
+            push(g.code, 195)
+        return
+    if nm == "load_ptr":
+        var pp8 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, pp8)
+        wrLGet(g, pp8)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        return
+    if nm == "store_ptr":
+        var sp8 = wgTmp(g)
+        var sv8 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, sp8)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, sv8)
+        wrLGet(g, sp8)
+        wrWrap(g)
+        wrLGet(g, sv8)
+        wgStore64(g, 0)
+        wrI64(g, 0)
+        return
+    if nm == "alloc":
+        var sz = wgTmp(g)
+        var ptr = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, sz)
+        wrManualAllocSlot(g, sz, ptr)
+        wrLGet(g, ptr)
+        return
+    if nm == "free":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+            push(g.code, 26)
+        wrI64(g, 0)
+        return
+    if nm == "realloc":
+        var op = wgTmp(g)
+        var nsz = wgTmp(g)
+        var np = wgTmp(g)
+        var osz = wgTmp(g)
+        var cp = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, op)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, nsz)
+        wrLGet(g, op)
+        wrI64(g, 0)
+        push(g.code, 81)
+        push(g.code, 4)
+        push(g.code, 126)
+        g.ctl = g.ctl + 1
+        wrManualAllocSlot(g, nsz, np)
+        wrLGet(g, np)
+        push(g.code, 5)
+        wrLGet(g, op)
+        wrI64(g, 16)
+        push(g.code, 125)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, osz)
+        wrManualAllocSlot(g, nsz, np)
+        wrLGet(g, osz)
+        wrLGet(g, nsz)
+        push(g.code, 87)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, osz)
+        wrLSet(g, cp)
+        push(g.code, 5)
+        wrLGet(g, nsz)
+        wrLSet(g, cp)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wrCopy(g, np, 0, op, 0, cp)
+        wrLGet(g, np)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        return
+    if nm == "load_u8" or nm == "load_i8":
+        var p = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p)
+        wrLGet(g, p)
+        wrWrap(g)
+        wrLoad8(g, 0)
+        wrExtend(g)
+        if nm == "load_i8":
+            push(g.code, 194)
+        return
+    if nm == "load_u32" or nm == "load_i32":
+        var p2 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p2)
+        wrLGet(g, p2)
+        wrWrap(g)
+        wrLoad32(g, 0)
+        wrExtend(g)
+        if nm == "load_i32":
+            push(g.code, 196)
+        return
+    if nm == "load_u64" or nm == "load_f64":
+        var p3 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p3)
+        wrLGet(g, p3)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        return
+    if nm == "udiv" or nm == "umod":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        if nm == "udiv":
+            push(g.code, 128)
+        else:
+            push(g.code, 130)
+        return
+    if nm == "sqrt":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        push(g.code, 191)
+        push(g.code, 159)   // f64.sqrt
+        push(g.code, 189)
+        return
+    if nm == "floor" or nm == "ceil" or nm == "trunc" or nm == "fabs":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        push(g.code, 191)
+        if nm == "floor":
+            push(g.code, 156)   // f64.floor
+        elif nm == "ceil":
+            push(g.code, 155)   // f64.ceil
+        elif nm == "trunc":
+            push(g.code, 157)   // f64.trunc
+        else:
+            push(g.code, 153)   // f64.abs
+        push(g.code, 189)
+        return
+    if nm == "fround":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        push(g.code, 191)   // f64.reinterpret_i64
+        push(g.code, 182)   // f32.demote_f64
+        push(g.code, 187)   // f64.promote_f32
+        push(g.code, 189)   // i64.reinterpret_f64
+        return
+    if nm == "load_f32":
+        var pf = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, pf)
+        wrLGet(g, pf)
+        wrWrap(g)
+        wrLoad32(g, 0)
+        push(g.code, 190)   // f32.reinterpret_i32
+        push(g.code, 187)   // f64.promote_f32
+        push(g.code, 189)   // i64.reinterpret_f64
+        return
+    if nm == "store_u8" or nm == "store_i8":
+        var p4 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p4)
+        var v4 = wgTmp(g)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, v4)
+        wrLGet(g, p4)
+        wrWrap(g)
+        wrLGet(g, v4)
+        wrWrap(g)
+        wrStore8(g, 0)
+        wrI64(g, 0)
+        return
+    if nm == "store_u16" or nm == "store_i16":
+        var p16s = wgTmp(g)
+        var v16s = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p16s)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, v16s)
+        wrLGet(g, p16s)
+        wrWrap(g)
+        wrLGet(g, v16s)
+        wrWrap(g)
+        wrStore16(g, 0)
+        wrI64(g, 0)
+        return
+    if nm == "store_u32" or nm == "store_i32":
+        var p5 = wgTmp(g)
+        var v5 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p5)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, v5)
+        wrLGet(g, p5)
+        wrWrap(g)
+        wrLGet(g, v5)
+        wrWrap(g)
+        wrStore32(g, 0)
+        wrI64(g, 0)
+        return
+    if nm == "store_u64" or nm == "store_f64":
+        var p6 = wgTmp(g)
+        var v6 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, p6)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, v6)
+        wrLGet(g, p6)
+        wrWrap(g)
+        wrLGet(g, v6)
+        wgStore64(g, 0)
+        wrI64(g, 0)
+        return
+    if nm == "store_f32":
+        var pf2 = wgTmp(g)
+        var vf2 = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, pf2)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, vf2)
+        wrLGet(g, pf2)
+        wrWrap(g)
+        wrLGet(g, vf2)
+        push(g.code, 191)   // f64.reinterpret_i64
+        push(g.code, 182)   // f32.demote_f64
+        push(g.code, 188)   // i32.reinterpret_f32
+        wrStore32(g, 0)
+        wrI64(g, 0)
+        return
+    if nm == "memset":
+        var mp = wgTmp(g)
+        var mv = wgTmp(g)
+        var ml = wgTmp(g)
+        var mi = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, mp)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, mv)
+        if len(args) > 2:
+            wgExpr(g, args[2])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, ml)
+        wrI64(g, 0)
+        wrLSet(g, mi)
+        var b = g.ctl
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.code, 3)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, mi)
+        wrLGet(g, ml)
+        push(g.code, 89)
+        push(g.code, 13)
+        uleb(g.ctl - b - 1, g.code)
+        wrLGet(g, mp)
+        wrLGet(g, mi)
+        push(g.code, 124)
+        wrWrap(g)
+        wrLGet(g, mv)
+        wrWrap(g)
+        wrStore8(g, 0)
+        wrLGet(g, mi)
+        wrI64(g, 1)
+        push(g.code, 124)
+        wrLSet(g, mi)
+        push(g.code, 12)
+        uleb(0, g.code)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wrI64(g, 0)
+        return
+    if nm == "memcpy":
+        var dp = wgTmp(g)
+        var sp = wgTmp(g)
+        var clen = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, dp)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, sp)
+        if len(args) > 2:
+            wgExpr(g, args[2])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, clen)
+        wrCopy(g, dp, 0, sp, 0, clen)
+        wrI64(g, 0)
+        return
+    if nm == "str_ptr":
+        if len(args) > 0:
+            var st = wgTmp(g)
+            wgExpr(g, args[0])
+            wrLSet(g, st)
+            wrLGet(g, st)
+            wrI64(g, 4)
+            push(g.code, 124)
+        else:
+            wrI64(g, 0)
+        return
+    if nm == "str_len":
+        if len(args) > 0:
+            var st2 = wgTmp(g)
+            wgExpr(g, args[0])
+            wrLSet(g, st2)
+            wrLoadLen64(g, st2)
+        else:
+            wrI64(g, 0)
+        return
+    if nm == "addr":
+        if len(args) > 0:
+            var ae = args[0]
+            if g.ast.ntag[ae - 1] == N_ID:
+                var anm = g.ast.nx[ae - 1]
+                if wgFind(g, anm) < 0 and wgGlobFind(g, anm) < 0:
+                    var afi = wgFnFind(g, anm)
+                    if afi >= 0:
+                        wrClosureMakeFn(g, afi)
+                        return
+                var acs = wrShadowEnsure(g, anm)
+                wrLGet(g, acs)
+                return
+            var acell = wgTmp(g)
+            var av = wgTmp(g)
+            var asz = wgTmp(g)
+            wgExpr(g, ae)
+            wrLSet(g, av)
+            wrI64(g, 8)
+            wrLSet(g, asz)
+            wrAlloc(g, asz, acell)
+            wrLGet(g, acell)
+            wrWrap(g)
+            wrLGet(g, av)
+            wgStore64(g, 0)
+            wrLGet(g, acell)
+        else:
+            wrI64(g, 0)
+        return
+    if nm == "call_ptr":
+        if len(args) == 0:
+            wrI64(g, 0)
+            return
+        var head = g.ast.na[id - 1]
+        var nxt = g.ast.nn[head - 1]
+        var acp = len(args) - 1
+        wrCallIndirect(g, head, nxt, acp)
+        return
+    if nm == "copysign":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        push(g.code, 191)   // f64.reinterpret_i64
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        push(g.code, 191)
+        push(g.code, 166)   // f64.copysign
+        push(g.code, 189)   // i64.reinterpret_f64
+        return
+    if nm == "exit":
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrWrap(g)
+        wrWasiCall(g, 1)    // proc_exit
+        push(g.code, 0)     // unreachable
+        wrI64(g, 0)
+        return
+    if nm == "panic":
+        if len(args) > 0 and wgTypeOf(g, args[0]) == "Str":
+            wgPanicStr(g, args[0], g.ast.nl[id - 1])
+        else:
+            wrEvalDropArgs(g, args)
+            wrPanicRaw(g, "panic: panic" + wgPanicSuffix(g, g.ast.nl[id - 1]))
+        wrI64(g, 0)
+        return
+    if nm == "args":
+        wrArgsBuiltin(g)
+        return
+    if nm == "fence":
+        // Single-threaded wasm with unshared memory: a fence is a no-op,
+        // exactly the Unit result native returns after mfence.
+        wrI64(g, 0)
+        return
+    if nm == "atomic_add":
+        // Unshared memory, one thread: plain load/add/store is the exact
+        // semantics, including the old value native lock xadd returns.
+        var ap = wgTmp(g)
+        var ad = wgTmp(g)
+        var aold = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, ap)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, ad)
+        wrLGet(g, ap)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, aold)
+        wrLGet(g, ap)
+        wrWrap(g)
+        wrLGet(g, aold)
+        wrLGet(g, ad)
+        push(g.code, 124)
+        wgStore64(g, 0)
+        wrLGet(g, aold)
+        return
+    if nm == "cas":
+        var cp2 = wgTmp(g)
+        var cexp = wgTmp(g)
+        var cnew = wgTmp(g)
+        var ccur = wgTmp(g)
+        var cres = wgTmp(g)
+        if len(args) > 0:
+            wgExpr(g, args[0])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, cp2)
+        if len(args) > 1:
+            wgExpr(g, args[1])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, cexp)
+        if len(args) > 2:
+            wgExpr(g, args[2])
+        else:
+            wrI64(g, 0)
+        wrLSet(g, cnew)
+        wrLGet(g, cp2)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, ccur)
+        wrI64(g, 0)
+        wrLSet(g, cres)
+        wrLGet(g, ccur)
+        wrLGet(g, cexp)
+        push(g.code, 81)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, cp2)
+        wrWrap(g)
+        wrLGet(g, cnew)
+        wgStore64(g, 0)
+        wrI64(g, 1)
+        wrLSet(g, cres)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wrLGet(g, cres)
+        return
+    if nm == "read":
+        wrFdIO(g, args, 0)
+        return
+    if nm == "write":
+        wrFdIO(g, args, 1)
+        return
+    if nm == "open":
+        wrFdOpen(g, args)
+        return
+    if nm == "close":
+        wrFdClose(g, args)
+        return
+    if nm == "dlopen" or nm == "dlsym":
+        // Null is the native failure result (LoadLibraryA/dlopen and
+        // GetProcAddress/dlsym return NULL), and every caller in the tree
+        // checks for it, so 0 here is an honest sentinel, not a stub
+        // success. Arguments still evaluate for their side effects.
+        wrEvalDropArgs(g, args)
+        wrI64(g, 0)
+        return
+    if nm == "spawn":
+        // -1 is the documented native failure result (std:process spawn,
+        // rt .spawn), and callers such as capture check h <= 0. WASI
+        // cannot start a child, so failure is the honest answer.
+        wrEvalDropArgs(g, args)
+        wrI64(g, 0 - 1)
+        return
+    if nm == "syscall":
+        // Only the mkdir numbers are translated, to WASI
+        // path_create_directory: x86-64 83 (path, mode) and aarch64 34
+        // (AT_FDCWD, path, mode), the two shapes front/host.velo and
+        // front/project/tar.velo emit. The path argument is a
+        // NUL-terminated payload pointer into linear memory. The result
+        // mirrors the raw syscall: 0 on success, -errno on failure.
+        // Every other number returns -38 (ENOSYS), exactly what a kernel
+        // returns for an unimplemented syscall: hostMachine/tarIsArm64
+        // already treat any non-zero result as "unavailable" and fall
+        // back, while the old stub value 0 masqueraded as success.
+        var nr = wgTmp(g)
+        var a1 = wgTmp(g)
+        var a2 = wgTmp(g)
+        var path = wgTmp(g)
+        var plen2 = wgTmp(g)
+        var ai = 0
+        while ai < len(args):
+            wgExpr(g, args[ai])
+            if ai == 0:
+                wrLSet(g, nr)
+            elif ai == 1:
+                wrLSet(g, a1)
+            elif ai == 2:
+                wrLSet(g, a2)
+            else:
+                push(g.code, 26)
+            ai = ai + 1
+        wrI64(g, 0 - 1)
+        wrLSet(g, path)
+        wrLGet(g, nr)
+        wrI64(g, 83)
+        push(g.code, 81)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, a1)
+        wrLSet(g, path)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wrLGet(g, nr)
+        wrI64(g, 34)
+        push(g.code, 81)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, a2)
+        wrLSet(g, path)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wrLGet(g, path)
+        wrI64(g, 0)
+        push(g.code, 89)
+        push(g.code, 4)
+        push(g.code, 126)
+        g.ctl = g.ctl + 1
+        wrI64(g, 0)
+        wrLSet(g, plen2)
+        var bm = g.ctl
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.code, 3)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, path)
+        wrLGet(g, plen2)
+        push(g.code, 124)
+        wrWrap(g)
+        wrLoad8(g, 0)
+        push(g.code, 69)
+        push(g.code, 13)
+        uleb(g.ctl - bm - 1, g.code)
+        wrLGet(g, plen2)
+        wrI64(g, 1)
+        push(g.code, 124)
+        wrLSet(g, plen2)
+        push(g.code, 12)
+        uleb(0, g.code)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wrI32(g, 3)
+        wrLGet(g, path)
+        wrWrap(g)
+        wrLGet(g, plen2)
+        wrWrap(g)
+        wrWasiCall(g, 17)
+        wrExtend(g)
+        wrI64(g, 0 - 1)
+        push(g.code, 126)
+        push(g.code, 5)
+        wrI64(g, 0 - 38)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        return
+    // Everything the checker knows (core/intr.velo) that reaches here is
+    // unimplemented on wasm32: @task_*/@thread_*/@chan_*/@net_*/@io_wait,
+    // @pipe/@wait, and the @simd_*/@sse_* family (whose lane accumulation
+    // order a scalar loop would not reproduce). Fail closed with a named
+    // runtime panic instead of the old constant-0 stub.
+    wrUnsupportedIntrinsic(g, nm, args)
+dfn wgEscList(g: WG, head: Int) -> Bool:
+    var x = head
+    while x != 0:
+        if wgEscNode(g, x):
+            return true
+        x = g.ast.nn[x - 1]
+    return false
+
+dfn wgEscNode(g: WG, id: Int) -> Bool:
+    if id == 0:
+        return false
+    if wgBinSpineDeep(g, id):
+        var spine: [Int] = make_array(0, 0)
+        var cur = id
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            push(spine, cur)
+            cur = g.ast.nb[cur - 1]
+        var lt = wgTypeOf(g, cur)
+        if wgEscNode(g, cur):
+            return true
+        var i = len(spine) - 1
+        while i >= 0:
+            var node = spine[i]
+            var bo = g.ast.nd[node - 1]
+            var rt = wgTypeOf(g, g.ast.nc[node - 1])
+            var nt = "Int"
+            if bo == T_EQ or bo == T_NE or bo == T_LT or bo == T_GT or bo == T_LE or bo == T_GE or bo == T_AND or bo == T_OR:
+                nt = "Bool"
+            else if bo == T_PLUS and (lt == "Str" or rt == "Str"):
+                nt = "Str"
+            else if lt == "Float" or rt == "Float":
+                nt = "Float"
+            if bo == T_PLUS and nt == "Str":
+                return true
+            if wgEscNode(g, g.ast.nc[node - 1]):
+                return true
+            lt = nt
+            i = i - 1
+        return false
+    if wgPostSpineDeep(g, id):
+        var spine2: [Int] = make_array(0, 0)
+        var cur2 = id
+        while cur2 != 0 and (g.ast.ntag[cur2 - 1] == N_FIELD or g.ast.ntag[cur2 - 1] == N_INDEX):
+            push(spine2, cur2)
+            cur2 = g.ast.na[cur2 - 1]
+        if wgEscNode(g, cur2):
+            return true
+        var i2 = len(spine2) - 1
+        while i2 >= 0:
+            if g.ast.ntag[spine2[i2] - 1] == N_INDEX:
+                if wgEscNode(g, g.ast.nb[spine2[i2] - 1]):
+                    return true
+            i2 = i2 - 1
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        if tgt != 0:
+            var tt = g.ast.ntag[tgt - 1]
+            if tt == N_INDEX or tt == N_FIELD:
+                return true
+            // Storing into a module global escapes any checkpoint: the
+            // global outlives the frame/loop/region, so a cursor restore
+            // must never rewind over the block it now points at. This
+            // mirrors the native reclaim proof ("fresh assign to a
+            // global" / "store into global root" reject checkpoints).
+            // A name that a later local declaration will shadow still
+            // resolves to the global here, matching checker semantics
+            // for assignment before that declaration; the reverse case
+            // (local already declared) is not a global store.
+            if tt == N_ID and wgFind(g, g.ast.nx[tgt - 1]) < 0 and wgGlobFind(g, g.ast.nx[tgt - 1]) >= 0:
+                return true
+            if wgEscNode(g, tgt):
+                return true
+        return wgEscNode(g, g.ast.nb[id - 1])
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var nm = g.ast.nx[callee - 1]
+            if nm == "push" or nm == "pop" or nm == "slice" or nm == "arr_extend":
+                return true
+            if nm != "print" and nm != "println" and nm != "eprint" and nm != "eprintln" and nm != "len" and nm != "exit" and nm != "assert" and nm != "panic":
+                return true
+        if g.ast.ntag[callee - 1] == N_FIELD:
+            return true
+        return wgEscList(g, g.ast.nc[id - 1])
+    if t == N_INTRINSIC:
+        var inm = g.ast.nx[id - 1]
+        if inm == "store_u8" or inm == "store_i8" or inm == "store_u16" or inm == "store_i16" or inm == "store_u32" or inm == "store_i32" or inm == "store_u64" or inm == "store_f64" or inm == "memcpy" or inm == "memset" or inm == "realloc" or inm == "free":
+            return true
+        if inm == "call_ptr":
+            return true
+        return wgEscList(g, g.ast.na[id - 1])
+    if t == N_FN:
+        return true
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        return wgEscList(g, g.ast.na[id - 1])
+    if t == N_IF:
+        if wgEscNode(g, g.ast.na[id - 1]):
+            return true
+        if wgEscNode(g, g.ast.nb[id - 1]):
+            return true
+        return wgEscNode(g, g.ast.nc[id - 1])
+    if t == N_WHILE:
+        if wgEscNode(g, g.ast.na[id - 1]):
+            return true
+        return wgEscNode(g, g.ast.nb[id - 1])
+    if t == N_FOR:
+        if wgEscNode(g, g.ast.nb[id - 1]):
+            return true
+        return wgEscNode(g, g.ast.nc[id - 1])
+    if t == N_LET or t == N_VAR:
+        return wgEscNode(g, g.ast.nb[id - 1])
+    if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP or t == N_RETURN:
+        return wgEscNode(g, g.ast.na[id - 1])
+    if t == N_MATCH:
+        if wgEscNode(g, g.ast.na[id - 1]):
+            return true
+        var mc = g.ast.nb[id - 1]
+        while mc != 0:
+            if wgEscNode(g, g.ast.nb[mc - 1]):
+                return true
+            mc = g.ast.nn[mc - 1]
+        return false
+    if t == N_BIN:
+        if g.ast.nd[id - 1] == T_PLUS:
+            var bty = wgTypeOf(g, id)
+            if bty == "Str":
+                return true
+        if wgEscNode(g, g.ast.nb[id - 1]):
+            return true
+        return wgEscNode(g, g.ast.nc[id - 1])
+    if t == N_UNARY:
+        return wgEscNode(g, g.ast.na[id - 1])
+    if t == N_INDEX:
+        if wgEscNode(g, g.ast.na[id - 1]):
+            return true
+        return wgEscNode(g, g.ast.nb[id - 1])
+    if t == N_FIELD:
+        if wgEscNode(g, g.ast.na[id - 1]):
+            return true
+        return false
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            if wgEscNode(g, g.ast.na[el - 1]):
+                return true
+            el = g.ast.nb[el - 1]
+        return false
+    return false
+dfn wgIsManagedTy(g: WG, ty: Str) -> Bool:
+    if ty == "Str":
+        return true
+    if wgIsArrTy(ty):
+        return true
+    if wgIsTupleTy(ty) and ty != "Unit" and ty != "()":
+        return true
+    if wgStFind(g, ty) >= 0:
+        return true
+    if wgEnFind(g, ty) >= 0:
+        return true
+    return false
+
+dfn wgCompactSafeTy(g: WG, ty: Str) -> Bool:
+    if ty == "Str":
+        return true
+    if wgIsArrTy(ty):
+        return not wgIsManagedTy(g, wgArrElemTy(ty))
+    if wgIsTupleTy(ty) and ty != "Unit" and ty != "()":
+        var n = wgTupleCount(ty)
+        var i = 0
+        while i < n:
+            if not wgCompactSafeTy(g, wgTupleElemTy(ty, i)):
+                return false
+            i = i + 1
+        return true
+    var si = wgStFind(g, ty)
+    if si >= 0:
+        var fc = wgFieldCount(g, si)
+        var fi = 0
+        while fi < fc:
+            if not wgCompactSafeTy(g, wgFieldTypeAt(g, si, fi)):
+                return false
+            fi = fi + 1
+        return true
+    var ei = wgEnFind(g, ty)
+    if ei >= 0:
+        var vc = wgVariantCount(g, ei)
+        var vi = 0
+        while vi < vc:
+            var pt = wgVariantPayload(g, ei, vi)
+            if len(pt) > 0 and not wgCompactSafeTy(g, pt):
+                return false
+            vi = vi + 1
+        return true
+    return false
+
+dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
+    if not wgIsManagedTy(g, ty):
+        wrLGet(g, srcSlot)
+        wrLSet(g, outSlot)
+        return
+    if ty == "Str":
+        var sl = wgTmp(g)
+        var sz = wgTmp(g)
+        var dst = wgTmp(g)
+        wrLoadLen64(g, srcSlot)
+        wrI64(g, 4)
+        push(g.code, 124)
+        wrLSet(g, sz)
+        wrAlloc(g, sz, dst)
+        wrCopy(g, dst, 0, srcSlot, 0, sz)
+        wrLGet(g, dst)
+        wrLSet(g, outSlot)
+        return
+    if wgIsArrTy(ty):
+        var len = wgTmp(g)
+        var odata = wgTmp(g)
+        var nhd = wgTmp(g)
+        var ndata = wgTmp(g)
+        var hsz = wgTmp(g)
+        var bsz = wgTmp(g)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wrLoad32(g, 0)
+        wrExtend(g)
+        wrLSet(g, len)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wrLoad32(g, 8)
+        wrExtend(g)
+        wrLSet(g, odata)
+        wrI64(g, 16)
+        wrLSet(g, hsz)
+        wrAlloc(g, hsz, nhd)
+        wrLGet(g, len)
+        wrI64(g, 8)
+        push(g.code, 126)
+        wrLSet(g, bsz)
+        wrAlloc(g, bsz, ndata)
+        wrCopy(g, ndata, 0, odata, 0, bsz)
+        wrLGet(g, nhd)
+        wrWrap(g)
+        wrLGet(g, len)
+        wrWrap(g)
+        wrStore32(g, 0)
+        wrLGet(g, nhd)
+        wrWrap(g)
+        wrLGet(g, len)
+        wrWrap(g)
+        wrStore32(g, 4)
+        wrLGet(g, nhd)
+        wrWrap(g)
+        wrLGet(g, ndata)
+        wrWrap(g)
+        wrStore32(g, 8)
+        wrLGet(g, nhd)
+        wrLSet(g, outSlot)
+        return
+    var si = wgStFind(g, ty)
+    if si >= 0:
+        var fc = wgFieldCount(g, si)
+        var olds: [Int] = make_array(0, 0)
+        var news: [Int] = make_array(0, 0)
+        var fi = 0
+        while fi < fc:
+            var os = wgTmp(g)
+            wrLGet(g, srcSlot)
+            wrI64(g, fi * 8)
+            push(g.code, 124)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, os)
+            push(olds, os)
+            fi = fi + 1
+        fi = 0
+        while fi < fc:
+            var ft = wgFieldTypeAt(g, si, fi)
+            var ns = wgTmp(g)
+            if wgIsManagedTy(g, ft):
+                wrCompactVal(g, ft, olds[fi], ns)
+            else:
+                wrLGet(g, olds[fi])
+                wrLSet(g, ns)
+            push(news, ns)
+            fi = fi + 1
+        var dst = wgTmp(g)
+        var sz = wgTmp(g)
+        wrI64(g, fc * 8)
+        wrLSet(g, sz)
+        wrAlloc(g, sz, dst)
+        fi = 0
+        while fi < fc:
+            wrLGet(g, dst)
+            wrI64(g, fi * 8)
+            push(g.code, 124)
+            wrWrap(g)
+            wrLGet(g, news[fi])
+            wgStore64(g, 0)
+            fi = fi + 1
+        wrLGet(g, dst)
+        wrLSet(g, outSlot)
+        return
+    if wgIsTupleTy(ty):
+        var tc = wgTupleCount(ty)
+        var tolds: [Int] = make_array(0, 0)
+        var tnews: [Int] = make_array(0, 0)
+        var ti = 0
+        while ti < tc:
+            var to = wgTmp(g)
+            wrLGet(g, srcSlot)
+            wrI64(g, ti * 8)
+            push(g.code, 124)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, to)
+            push(tolds, to)
+            ti = ti + 1
+        ti = 0
+        while ti < tc:
+            var tt = wgTupleElemTy(ty, ti)
+            var tn = wgTmp(g)
+            if wgIsManagedTy(g, tt):
+                wrCompactVal(g, tt, tolds[ti], tn)
+            else:
+                wrLGet(g, tolds[ti])
+                wrLSet(g, tn)
+            push(tnews, tn)
+            ti = ti + 1
+        var tdst = wgTmp(g)
+        var tsz = wgTmp(g)
+        wrI64(g, tc * 8)
+        wrLSet(g, tsz)
+        wrAlloc(g, tsz, tdst)
+        ti = 0
+        while ti < tc:
+            wrLGet(g, tdst)
+            wrI64(g, ti * 8)
+            push(g.code, 124)
+            wrWrap(g)
+            wrLGet(g, tnews[ti])
+            wgStore64(g, 0)
+            ti = ti + 1
+        wrLGet(g, tdst)
+        wrLSet(g, outSlot)
+        return
+    var ei = wgEnFind(g, ty)
+    if ei >= 0:
+        var tag = wgTmp(g)
+        var oldPay = wgTmp(g)
+        var newPay = wgTmp(g)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, tag)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wgLoad64(g, 8)
+        wrLSet(g, oldPay)
+        wrLGet(g, oldPay)
+        wrLSet(g, newPay)
+        var vc = wgVariantCount(g, ei)
+        var vi = 0
+        while vi < vc:
+            var pt = wgVariantPayload(g, ei, vi)
+            if len(pt) > 0 and wgIsManagedTy(g, pt):
+                wrLGet(g, tag)
+                wrI64(g, vi)
+                push(g.code, 81)
+                push(g.code, 4)
+                push(g.code, 64)
+                g.ctl = g.ctl + 1
+                var cpv = wgTmp(g)
+                wrCompactVal(g, pt, oldPay, cpv)
+                wrLGet(g, cpv)
+                wrLSet(g, newPay)
+                push(g.code, 11)
+                g.ctl = g.ctl - 1
+            vi = vi + 1
+        var edst = wgTmp(g)
+        var esz = wgTmp(g)
+        wrI64(g, 16)
+        wrLSet(g, esz)
+        wrAlloc(g, esz, edst)
+        wrLGet(g, edst)
+        wrWrap(g)
+        wrLGet(g, tag)
+        wgStore64(g, 0)
+        wrLGet(g, edst)
+        wrWrap(g)
+        wrLGet(g, newPay)
+        wgStore64(g, 8)
+        wrLGet(g, edst)
+        wrLSet(g, outSlot)
+        return
+    wrLGet(g, srcSlot)
+    wrLSet(g, outSlot)
+dfn wrWasiCall(g: WG, idx: Int) -> Unit:
+    wgCallImp(g, idx)
+
+dfn wrStrPayloadI32(g: WG, ptrSlot: Int) -> Unit:
+    wrLGet(g, ptrSlot)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrWrap(g)
+
+dfn wrStrLenI32(g: WG, ptrSlot: Int) -> Unit:
+    wrLGet(g, ptrSlot)
+    wrWrap(g)
+    wrLoad32(g, 0)
+
+// wrErrPanic consumes a WASI errno (i32) on the stack and panics with the
+// native message when it is non-zero. Native read_file/write_file exit 70
+// on any failure; the wasm backend used to drop the errno, so a failed
+// write looked exactly like a successful one.
+dfn wrErrPanic(g: WG, msg: Str) -> Unit:
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, msg)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrWriteAll writes lenSlot bytes from baseSlot to fdSlot, looping over
+// partial fd_write results; any errno (or a zero-progress write) panics
+// like the native helper.
+dfn wrWriteAll(g: WG, fdSlot: Int, baseSlot: Int, lenSlot: Int) -> Unit:
+    var off = wgTmp(g)
+    var rem = wgTmp(g)
+    var nw = wgTmp(g)
+    wrI64(g, 0)
+    wrLSet(g, off)
+    wrLGet(g, lenSlot)
+    wrLSet(g, rem)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, rem)
+    wrI64(g, 0)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrI32(g, 512)
+    wrLGet(g, baseSlot)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI32(g, 516)
+    wrLGet(g, rem)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, fdSlot)
+    wrWrap(g)
+    wrI32(g, 512)
+    wrI32(g, 1)
+    wrI32(g, 684)
+    wrWasiCall(g, 0)
+    wrErrPanic(g, "panic: write_file failed\n")
+    wrI32(g, 684)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, nw)
+    wrLGet(g, nw)
+    wrI64(g, 0)
+    push(g.code, 87)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: write_file failed\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, off)
+    wrLGet(g, nw)
+    push(g.code, 124)
+    wrLSet(g, off)
+    wrLGet(g, rem)
+    wrLGet(g, nw)
+    push(g.code, 125)
+    wrLSet(g, rem)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+
+// wrReadFile mirrors the native helper: any failure (missing file, open or
+// read errno) panics exit 70 instead of returning "". Rights requested are
+// the minimum (fd_read); asking for every right made Node reject path_open
+// outright, which is also what broke write_file/list_dir.
+dfn wrReadFile(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var pp = wgTmp(g)
+    var fd = wgTmp(g)
+    var sz = wgTmp(g)
+    var sp = wgTmp(g)
+    var off = wgTmp(g)
+    var rem = wgTmp(g)
+    var nr = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, wrStrLit(g, ""))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, pp)
+    // path_filestat_get(3,0,path,len,statbuf=600)
+    wrI32(g, 3)
+    wrI32(g, 0)
+    wrStrPayloadI32(g, pp)
+    wrStrLenI32(g, pp)
+    wrI32(g, 600)
+    wrWasiCall(g, 5)
+    wrErrPanic(g, "panic: read_file failed\n")
+    wrI32(g, 600 + 32)
+    wgLoad64(g, 0)
+    wrLSet(g, sz)
+    // path_open(3,0,path,len,0,fd_read,0,0,676)
+    wrI32(g, 3)
+    wrI32(g, 0)
+    wrStrPayloadI32(g, pp)
+    wrStrLenI32(g, pp)
+    wrI32(g, 0)
+    wrI64(g, 2)
+    wrI64(g, 0)
+    wrI32(g, 0)
+    wrI32(g, 676)
+    wrWasiCall(g, 4)
+    wrErrPanic(g, "panic: read_file failed\n")
+    wrI32(g, 676)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, fd)
+    // allocate Str record 4+sz
+    wrLGet(g, sz)
+    wrI64(g, 4)
+    push(g.code, 124)
+    var tsz = wgTmp(g)
+    wrLSet(g, tsz)
+    wrAlloc(g, tsz, sp)
+    wrI64(g, 0)
+    wrLSet(g, off)
+    wrLGet(g, sz)
+    wrLSet(g, rem)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, rem)
+    wrI64(g, 0)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrI32(g, 512)
+    wrLGet(g, sp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI32(g, 516)
+    wrLGet(g, rem)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, fd)
+    wrWrap(g)
+    wrI32(g, 512)
+    wrI32(g, 1)
+    wrI32(g, 684)
+    wrWasiCall(g, 2)
+    wrErrPanic(g, "panic: read_file failed\n")
+    wrI32(g, 684)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, nr)
+    wrLGet(g, nr)
+    wrI64(g, 0)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, off)
+    wrLGet(g, nr)
+    push(g.code, 124)
+    wrLSet(g, off)
+    wrLGet(g, rem)
+    wrLGet(g, nr)
+    push(g.code, 125)
+    wrLSet(g, rem)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, fd)
+    wrWrap(g)
+    wrWasiCall(g, 3)
+    push(g.code, 26)
+    // header = bytes actually read (file may have shrunk after filestat)
+    wrLGet(g, sp)
+    wrWrap(g)
+    wrLGet(g, off)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, sp)
+
+
+// wrWriteFile creates/truncates and writes all bytes; failure panics exit
+// 70 like native. The old code requested rights 0x1fffffff (every right,
+// including sock_accept), which exceeds the preopen rights Node grants, so
+// path_open always failed and the dropped errno hid it. fd_write alone is
+// the minimum that creates, truncates (oflags 9 = creat|trunc) and writes.
+dfn wrWriteFile(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var pp = wgTmp(g)
+    var cp = wgTmp(g)
+    var fd = wgTmp(g)
+    var base = wgTmp(g)
+    var ln = wgTmp(g)
+    if len(args) < 2:
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, pp)
+    wgExpr(g, args[1])
+    wrLSet(g, cp)
+    // path_open(3,0,path,len,9,fd_write,0,0,676)
+    wrI32(g, 3)
+    wrI32(g, 0)
+    wrStrPayloadI32(g, pp)
+    wrStrLenI32(g, pp)
+    wrI32(g, 9)
+    wrI64(g, 64)
+    wrI64(g, 0)
+    wrI32(g, 0)
+    wrI32(g, 676)
+    wrWasiCall(g, 4)
+    wrErrPanic(g, "panic: write_file failed\n")
+    wrI32(g, 676)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, fd)
+    wrLGet(g, cp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, base)
+    wrLGet(g, cp)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, ln)
+    wrWriteAll(g, fd, base, ln)
+    wrLGet(g, fd)
+    wrWrap(g)
+    wrWasiCall(g, 3)
+    push(g.code, 26)
+    wrI64(g, 0)
+
+dfn wrFileExists(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var pp = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, pp)
+    wrI32(g, 3)
+    wrI32(g, 0)
+    wrStrPayloadI32(g, pp)
+    wrStrLenI32(g, pp)
+    wrI32(g, 600)
+    wrWasiCall(g, 5)
+    push(g.code, 69)
+    wrExtend(g)
+
+dfn wrRemoveFile(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var pp = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, pp)
+    wrI32(g, 3)
+    wrStrPayloadI32(g, pp)
+    wrStrLenI32(g, pp)
+    wrWasiCall(g, 6)
+    push(g.code, 69)
+    wrExtend(g)
+
+dfn wrRenameFile(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var p1 = wgTmp(g)
+    var p2 = wgTmp(g)
+    if len(args) < 2:
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, p1)
+    wgExpr(g, args[1])
+    wrLSet(g, p2)
+    wrI32(g, 3)
+    wrStrPayloadI32(g, p1)
+    wrStrLenI32(g, p1)
+    wrI32(g, 3)
+    wrStrPayloadI32(g, p2)
+    wrStrLenI32(g, p2)
+    wrWasiCall(g, 7)
+    push(g.code, 69)
+    wrExtend(g)
+
+dfn wrCwd(g: WG) -> Unit:
+    var sp = wgTmp(g)
+    var sz = wgTmp(g)
+    wrI32(g, 3)
+    wrI32(g, 600)
+    wrWasiCall(g, 14)
+    push(g.code, 26)
+    wrI32(g, 604)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, sz)
+    wrLGet(g, sz)
+    wrI64(g, 4)
+    push(g.code, 124)
+    var tsz = wgTmp(g)
+    wrLSet(g, tsz)
+    wrAlloc(g, tsz, sp)
+    wrLGet(g, sp)
+    wrWrap(g)
+    wrLGet(g, sz)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI32(g, 3)
+    wrLGet(g, sp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, sz)
+    wrWrap(g)
+    wrWasiCall(g, 15)
+    push(g.code, 26)
+    wrLGet(g, sp)
+
+dfn wrStrFromBytes(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var arr = wgTmp(g)
+    var ln = wgTmp(g)
+    var sp = wgTmp(g)
+    var tsz = wgTmp(g)
+    var ix = wgTmp(g)
+    var val = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, wrStrLit(g, ""))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, arr)
+    wrArrLen64(g, arr)
+    wrLSet(g, ln)
+    wrLGet(g, ln)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, tsz)
+    wrAlloc(g, tsz, sp)
+    wrLGet(g, sp)
+    wrWrap(g)
+    wrLGet(g, ln)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrArrGetIdx(g, arr, ix)
+    wrLSet(g, val)
+    wrLGet(g, sp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, val)
+    wrWrap(g)
+    wrStore8(g, 0)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, sp)
+
+dfn wrWriteBytes(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var pp = wgTmp(g)
+    var arr = wgTmp(g)
+    var ln = wgTmp(g)
+    var buf = wgTmp(g)
+    var ix = wgTmp(g)
+    var val = wgTmp(g)
+    var fd = wgTmp(g)
+    if len(args) < 2:
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, pp)
+    wgExpr(g, args[1])
+    wrLSet(g, arr)
+    wrArrLen64(g, arr)
+    wrLSet(g, ln)
+    wrLGet(g, ln)
+    wrLSet(g, buf + 0)
+    var ssz = wgTmp(g)
+    wrLGet(g, ln)
+    wrLSet(g, ssz)
+    wrAlloc(g, ssz, buf)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrArrGetIdx(g, arr, ix)
+    wrLSet(g, val)
+    wrLGet(g, buf)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, val)
+    wrWrap(g)
+    wrStore8(g, 0)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // path_open(3,0,path,len,9,fd_write,0,0,676); see wrWriteFile for why
+    // the rights mask is minimal and the errno is no longer dropped.
+    wrI32(g, 3)
+    wrI32(g, 0)
+    wrStrPayloadI32(g, pp)
+    wrStrLenI32(g, pp)
+    wrI32(g, 9)
+    wrI64(g, 64)
+    wrI64(g, 0)
+    wrI32(g, 0)
+    wrI32(g, 676)
+    wrWasiCall(g, 4)
+    wrErrPanic(g, "panic: write_file failed\n")
+    wrI32(g, 676)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, fd)
+    wrWriteAll(g, fd, buf, ln)
+    wrLGet(g, fd)
+    wrWrap(g)
+    wrWasiCall(g, 3)
+    push(g.code, 26)
+    wrI64(g, 0)
+dfn wrArgsBuiltin(g: WG) -> Unit:
+    var argc = wgTmp(g)
+    var bsz = wgTmp(g)
+    var argvp = wgTmp(g)
+    var bufp = wgTmp(g)
+    var cap = wgTmp(g)
+    var sz = wgTmp(g)
+    var arr = wgTmp(g)
+    var ix = wgTmp(g)
+    var oidx = wgTmp(g)
+    var cptr = wgTmp(g)
+    var ln = wgTmp(g)
+    var sp = wgTmp(g)
+    var val = wgTmp(g)
+    wrI32(g, 600)
+    wrI32(g, 604)
+    wrWasiCall(g, 8)
+    push(g.code, 26)
+    wrI32(g, 600)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, argc)
+    wrI32(g, 604)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, bsz)
+    wrLGet(g, argc)
+    wrI64(g, 4)
+    push(g.code, 126)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, argvp)
+    wrLGet(g, bsz)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, bufp)
+    wrLGet(g, argvp)
+    wrWrap(g)
+    wrLGet(g, bufp)
+    wrWrap(g)
+    wrWasiCall(g, 9)
+    push(g.code, 26)
+    wrLGet(g, argc)
+    wrLSet(g, cap)
+    wrArrAlloc(g, cap, arr)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrI32(g, 0)
+    wrStore32(g, 0)
+    wrI64(g, 1)
+    wrLSet(g, ix)
+    wrI64(g, 0)
+    wrLSet(g, oidx)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, argc)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    // cptr = *(i32*)(argvp + ix*4)
+    wrLGet(g, argvp)
+    wrLGet(g, ix)
+    wrI64(g, 4)
+    push(g.code, 126)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cptr)
+    // len until NUL
+    wrI64(g, 0)
+    wrLSet(g, ln)
+    var b2 = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cptr)
+    wrLGet(g, ln)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - b2 - 1, g.code)
+    wrLGet(g, ln)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ln)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // sp = alloc 4+ln
+    wrLGet(g, ln)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, sp)
+    wrLGet(g, sp)
+    wrWrap(g)
+    wrLGet(g, ln)
+    wrWrap(g)
+    wrStore32(g, 0)
+    var dstp = wgTmp(g)
+    wrLGet(g, sp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, dstp)
+    wrCopy(g, dstp, 0, cptr, 0, ln)
+    wrArrSetIdx(g, arr, oidx, sp)
+    wrLGet(g, oidx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, oidx)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, oidx)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, arr)
+// wrEnvGet implements env(name) over environ_sizes_get/environ_get (imports
+// 10/11, always emitted). Native semantics: missing key and empty value
+// both yield "". The old body called a deleted velo_host import (index 17,
+// which did not exist) and was unreachable because dispatch returned "".
+dfn wrEnvGet(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var pp = wgTmp(g)
+    var klen = wgTmp(g)
+    var cnt = wgTmp(g)
+    var bsz = wgTmp(g)
+    var ptrs = wgTmp(g)
+    var buf = wgTmp(g)
+    var sz = wgTmp(g)
+    var ix = wgTmp(g)
+    var cptr = wgTmp(g)
+    var ln = wgTmp(g)
+    var eq = wgTmp(g)
+    var jx = wgTmp(g)
+    var same = wgTmp(g)
+    var sp = wgTmp(g)
+    var dst = wgTmp(g)
+    var src = wgTmp(g)
+    var vlen = wgTmp(g)
+    var result = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, wrStrLit(g, ""))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, pp)
+    wrI64(g, wrStrLit(g, ""))
+    wrLSet(g, result)
+    wrLGet(g, pp)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, klen)
+    // environ_sizes_get(600, 604)
+    wrI32(g, 600)
+    wrI32(g, 604)
+    wrWasiCall(g, 10)
+    push(g.code, 26)
+    wrI32(g, 600)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cnt)
+    wrI32(g, 604)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, bsz)
+    wrLGet(g, cnt)
+    wrI64(g, 4)
+    push(g.code, 126)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, ptrs)
+    wrLGet(g, bsz)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, buf)
+    wrLGet(g, ptrs)
+    wrWrap(g)
+    wrLGet(g, buf)
+    wrWrap(g)
+    wrWasiCall(g, 11)
+    push(g.code, 26)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, cnt)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    // cptr = *(i32*)(ptrs + ix*4)
+    wrLGet(g, ptrs)
+    wrLGet(g, ix)
+    wrI64(g, 4)
+    push(g.code, 126)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cptr)
+    // eq = index of '=' (or -1), ln = total length
+    wrI64(g, 0 - 1)
+    wrLSet(g, eq)
+    wrI64(g, 0)
+    wrLSet(g, ln)
+    var b2 = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cptr)
+    wrLGet(g, ln)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - b2 - 1, g.code)
+    wrLGet(g, cptr)
+    wrLGet(g, ln)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrI32(g, 61)
+    push(g.code, 70)
+    wrLGet(g, eq)
+    wrI64(g, 0)
+    push(g.code, 83)
+    push(g.code, 113)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ln)
+    wrLSet(g, eq)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ln)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ln)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // same = eq == klen and key bytes equal
+    wrI64(g, 0)
+    wrLSet(g, same)
+    wrLGet(g, eq)
+    wrLGet(g, klen)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 1)
+    wrLSet(g, same)
+    wrI64(g, 0)
+    wrLSet(g, jx)
+    var b3 = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, jx)
+    wrLGet(g, klen)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b3 - 1, g.code)
+    wrLGet(g, cptr)
+    wrLGet(g, jx)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrLGet(g, pp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, jx)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    push(g.code, 71)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLSet(g, same)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, jx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, jx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // if same: build the value Str, stash it, and br out of the scan block
+    // (this code is inlined into the caller, so a wasm return would exit
+    // the caller, not just env)
+    wrLGet(g, same)
+    wrI64(g, 0)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ln)
+    wrLGet(g, eq)
+    push(g.code, 125)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrLSet(g, vlen)
+    wrLGet(g, vlen)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, sp)
+    wrLGet(g, sp)
+    wrWrap(g)
+    wrLGet(g, vlen)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, sp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, dst)
+    wrLGet(g, cptr)
+    wrLGet(g, eq)
+    push(g.code, 124)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, src)
+    wrCopy(g, dst, 0, src, 0, vlen)
+    wrLGet(g, sp)
+    wrLSet(g, result)
+    push(g.code, 12)
+    uleb(g.ctl - b - 1, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, result)
+
+// wrListDir mirrors the native pattern semantics: the argument is a search
+// pattern ("dir/*", "dir\*", or a plain directory), "." and ".." are
+// excluded, and a missing directory yields an empty array. The old code
+// requested every right (0x1fffffff) so Node rejected path_open and the
+// result was always empty; it also capped at 256 entries / one 8 KiB
+// fd_readdir call with no cookie loop. Now: fd_readdir right only, 64 KiB
+// buffer, cookie loop until a short read, result array doubles as needed.
+dfn wrListDir(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var pp = wgTmp(g)
+    var plen = wgTmp(g)
+    var star = wgTmp(g)
+    var jx = wgTmp(g)
+    var fd = wgTmp(g)
+    var buf = wgTmp(g)
+    var sz = wgTmp(g)
+    var used = wgTmp(g)
+    var off = wgTmp(g)
+    var cnt = wgTmp(g)
+    var cap = wgTmp(g)
+    var arr = wgTmp(g)
+    var nl = wgTmp(g)
+    var sp = wgTmp(g)
+    var dst = wgTmp(g)
+    var src = wgTmp(g)
+    var cookie = wgTmp(g)
+    var lastNext = wgTmp(g)
+    var skip = wgTmp(g)
+    var newArr = wgTmp(g)
+    var newCap = wgTmp(g)
+    var oldData = wgTmp(g)
+    var newData = wgTmp(g)
+    var copyLen = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, wrStrLit(g, ""))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, pp)
+    // plen = pattern length up to the last '*', trailing slash trimmed
+    wrLGet(g, pp)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, plen)
+    wrI64(g, 0 - 1)
+    wrLSet(g, star)
+    wrI64(g, 0)
+    wrLSet(g, jx)
+    var bs = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, jx)
+    wrLGet(g, plen)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - bs - 1, g.code)
+    wrLGet(g, pp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, jx)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrI32(g, 42)
+    push(g.code, 70)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, jx)
+    wrLSet(g, star)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, jx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, jx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, star)
+    wrI64(g, 0)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, star)
+    wrLSet(g, plen)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    var bt = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, plen)
+    wrI64(g, 1)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - bt - 1, g.code)
+    wrLGet(g, pp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, plen)
+    push(g.code, 124)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, jx)
+    wrLGet(g, jx)
+    wrI64(g, 47)
+    push(g.code, 81)
+    wrLGet(g, jx)
+    wrI64(g, 92)
+    push(g.code, 81)
+    push(g.code, 114)
+    push(g.code, 69)
+    push(g.code, 13)
+    uleb(g.ctl - bt - 1, g.code)
+    wrLGet(g, plen)
+    wrI64(g, 1)
+    push(g.code, 125)
+    wrLSet(g, plen)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // result array, cap 256 to start
+    wrI64(g, 256)
+    wrLSet(g, cap)
+    wrArrAlloc(g, cap, arr)
+    wrI64(g, 0)
+    wrLSet(g, cnt)
+    wrI64(g, 65536)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, buf)
+    // path_open(3,0,path,plen,oflags=2 directory,fd_readdir,0,0,676)
+    wrI32(g, 3)
+    wrI32(g, 0)
+    wrStrPayloadI32(g, pp)
+    wrLGet(g, plen)
+    wrWrap(g)
+    wrI32(g, 2)
+    wrI64(g, 16384)
+    wrI64(g, 0)
+    wrI32(g, 0)
+    wrI32(g, 676)
+    wrWasiCall(g, 4)
+    push(g.code, 69)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI32(g, 676)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, fd)
+    wrI64(g, 0)
+    wrLSet(g, cookie)
+    var bo = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    // fd_readdir(fd,buf,65536,cookie,690)
+    wrLGet(g, fd)
+    wrWrap(g)
+    wrLGet(g, buf)
+    wrWrap(g)
+    wrI32(g, 65536)
+    wrLGet(g, cookie)
+    wrI32(g, 690)
+    wrWasiCall(g, 16)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 12)
+    uleb(g.ctl - bo - 1, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrI32(g, 690)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, used)
+    wrLGet(g, used)
+    wrI64(g, 0)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - bo - 1, g.code)
+    wrI64(g, 0)
+    wrLSet(g, off)
+    var bi = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, off)
+    wrI64(g, 24)
+    push(g.code, 124)
+    wrLGet(g, used)
+    push(g.code, 85)
+    push(g.code, 13)
+    uleb(g.ctl - bi - 1, g.code)
+    wrLGet(g, buf)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrI64(g, 16)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, nl)
+    wrLGet(g, off)
+    wrI64(g, 24)
+    push(g.code, 124)
+    wrLGet(g, nl)
+    push(g.code, 124)
+    wrLGet(g, used)
+    push(g.code, 85)
+    push(g.code, 13)
+    uleb(g.ctl - bi - 1, g.code)
+    wrLGet(g, buf)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLSet(g, lastNext)
+    // skip "." and ".."
+    wrI64(g, 0)
+    wrLSet(g, skip)
+    wrLGet(g, nl)
+    wrI64(g, 1)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, buf)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrI64(g, 24)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrI32(g, 46)
+    push(g.code, 70)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 1)
+    wrLSet(g, skip)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, nl)
+    wrI64(g, 2)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, buf)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrI64(g, 24)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrI32(g, 46)
+    push(g.code, 70)
+    wrLGet(g, buf)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrI64(g, 25)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrI32(g, 46)
+    push(g.code, 70)
+    push(g.code, 113)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 1)
+    wrLSet(g, skip)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, skip)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    // grow result array when full
+    wrLGet(g, cnt)
+    wrLGet(g, cap)
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cap)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, newCap)
+    wrArrAlloc(g, newCap, newArr)
+    wrArrData(g, arr)
+    wrLSet(g, oldData)
+    wrArrData(g, newArr)
+    wrLSet(g, newData)
+    wrLGet(g, cnt)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, copyLen)
+    wrCopy(g, newData, 0, oldData, 0, copyLen)
+    wrLGet(g, newArr)
+    wrLSet(g, arr)
+    wrLGet(g, newCap)
+    wrLSet(g, cap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, nl)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, sp)
+    wrLGet(g, sp)
+    wrWrap(g)
+    wrLGet(g, nl)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, sp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, dst)
+    wrLGet(g, buf)
+    wrLGet(g, off)
+    push(g.code, 124)
+    wrI64(g, 24)
+    push(g.code, 124)
+    wrLSet(g, src)
+    wrCopy(g, dst, 0, src, 0, nl)
+    wrArrSetIdx(g, arr, cnt, sp)
+    wrLGet(g, cnt)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, cnt)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, off)
+    wrI64(g, 24)
+    push(g.code, 124)
+    wrLGet(g, nl)
+    push(g.code, 124)
+    wrLSet(g, off)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, used)
+    wrI64(g, 65536)
+    push(g.code, 83)
+    push(g.code, 13)
+    uleb(g.ctl - bo - 1, g.code)
+    wrLGet(g, lastNext)
+    wrLSet(g, cookie)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, fd)
+    wrWrap(g)
+    wrWasiCall(g, 3)
+    push(g.code, 26)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, cnt)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, arr)
+
+dfn wrStrIndex(g: WG, id: Int) -> Unit:
+    var p = wgTmp(g)
+    var ix = wgTmp(g)
+    wgExpr(g, g.ast.na[id - 1])
+    wrLSet(g, p)
+    wgExpr(g, g.ast.nb[id - 1])
+    wrLSet(g, ix)
+    wrLGet(g, p)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+
+dfn wgForStr(g: WG, id: Int) -> Unit:
+    var s = wgTmp(g)
+    var ln = wgTmp(g)
+    var ix = wgTmp(g)
+    var val = wgTmp(g)
+    wgExpr(g, g.ast.nb[id - 1])
+    wrLSet(g, s)
+    wrLoadLen64(g, s)
+    wrLSet(g, ln)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var fsvLoc = len(g.locName)
+    var fsvSh = len(g.shName)
+    var fv = wgDeclareTy(g, g.ast.nx[id - 1], "Int")
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, s)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, val)
+    wrLGet(g, val)
+    wrLSet(g, fv)
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.loopBr, b)
+    push(g.loopCont, b + 3)
+    push(g.loopCp, 0 - 1)
+    push(g.loopReg, len(g.regCp))
+    wgBlock(g, g.ast.nc[id - 1])
+    pop(g.loopBr)
+    pop(g.loopCont)
+    pop(g.loopCp)
+    pop(g.loopReg)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wgScopeRestore(g, fsvLoc, fsvSh)
+dfn wrStrSlice(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var sp = wgTmp(g)
+    var st = wgTmp(g)
+    var en = wgTmp(g)
+    if len(args) < 3:
+        wrI64(g, wrStrLit(g, ""))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, sp)
+    wgExpr(g, args[1])
+    wrLSet(g, st)
+    wgExpr(g, args[2])
+    wrLSet(g, en)
+    var fi = wgFnFind(g, "#rt_slice")
+    if fi >= 0:
+        wrLGet(g, sp)
+        wrLGet(g, st)
+        wrLGet(g, en)
+        wgCallDef(g, fi)
+    else:
+        wrStrSliceSlots(g, sp, st, en)
+
+dfn wrStrSliceSlots(g: WG, sp: Int, st: Int, en: Int) -> Unit:
+    var ln = wgTmp(g)
+    var tsz = wgTmp(g)
+    var out = wgTmp(g)
+    var dst = wgTmp(g)
+    var src = wgTmp(g)
+    wrLGet(g, en)
+    wrLGet(g, st)
+    push(g.code, 125)
+    wrLSet(g, ln)
+    wrLGet(g, ln)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, tsz)
+    wrAlloc(g, tsz, out)
+    wrLGet(g, out)
+    wrWrap(g)
+    wrLGet(g, ln)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, out)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, dst)
+    wrLGet(g, sp)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, st)
+    push(g.code, 124)
+    wrLSet(g, src)
+    wrCopy(g, dst, 0, src, 0, ln)
+    wrLGet(g, out)
+// wrStrJoin implements str_join(parts, sep): one exact-size allocation,
+// then wrCopy per part (bulk semantics matching the native helpers;
+// wasm has no rep movsb, but the copy is still one pass with no
+// intermediate strings).
+dfn wrStrJoin(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var parts = wgTmp(g)
+    var sep = wgTmp(g)
+    var n = wgTmp(g)
+    var seplen = wgTmp(g)
+    var total = wgTmp(g)
+    var ix = wgTmp(g)
+    var part = wgTmp(g)
+    var plen = wgTmp(g)
+    var out = wgTmp(g)
+    var cur = wgTmp(g)
+    var sz = wgTmp(g)
+    if len(args) < 2:
+        wrI64(g, wrStrLit(g, ""))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, parts)
+    wgExpr(g, args[1])
+    wrLSet(g, sep)
+    wrArrLen64(g, parts)
+    wrLSet(g, n)
+    wrLoadLen64(g, sep)
+    wrLSet(g, seplen)
+    wrI64(g, 0)
+    wrLSet(g, total)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, n)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrArrGetIdx(g, parts, ix)
+    wrLSet(g, part)
+    wrLoadLen64(g, part)
+    wrLGet(g, total)
+    push(g.code, 124)
+    wrLSet(g, total)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // total += seplen * (n - 1) when n > 1
+    wrLGet(g, n)
+    wrI64(g, 1)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, seplen)
+    wrLGet(g, n)
+    wrI64(g, 1)
+    push(g.code, 125)
+    push(g.code, 126)
+    wrLGet(g, total)
+    push(g.code, 124)
+    wrLSet(g, total)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, total)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, out)
+    wrLGet(g, out)
+    wrWrap(g)
+    wrLGet(g, total)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, out)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, cur)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var b2 = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, n)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b2 - 1, g.code)
+    wrLGet(g, ix)
+    wrI64(g, 0)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrCopy(g, cur, 0, sep, 4, seplen)
+    wrLGet(g, cur)
+    wrLGet(g, seplen)
+    push(g.code, 124)
+    wrLSet(g, cur)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrArrGetIdx(g, parts, ix)
+    wrLSet(g, part)
+    wrLoadLen64(g, part)
+    wrLSet(g, plen)
+    wrCopy(g, cur, 0, part, 4, plen)
+    wrLGet(g, cur)
+    wrLGet(g, plen)
+    push(g.code, 124)
+    wrLSet(g, cur)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, out)
+    return
+
+// wrStrBuf implements the packed byte buffer behind str_buf_append
+// (mode 0), str_buf_append_byte (mode 1) and str_buf_str (mode 2):
+// element 0 is the byte length n, following i64 cells hold the
+// payload little-endian, array length is 1 + ceil(n/8). Growth
+// mirrors wrArrayPush; an empty buffer reads as n = 0.
+dfn wrStrBuf(g: WG, callId: Int, mode: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var buf = wgTmp(g)
+    var arg = wgTmp(g)
+    var ln = wgTmp(g)
+    var n = wgTmp(g)
+    var add = wgTmp(g)
+    var newn = wgTmp(g)
+    var need = wgTmp(g)
+    var cap = wgTmp(g)
+    var ncap = wgTmp(g)
+    var data = wgTmp(g)
+    var ndata = wgTmp(g)
+    var sz = wgTmp(g)
+    var dst = wgTmp(g)
+    var out = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, buf)
+    if mode != 2 and len(args) >= 2:
+        wgExpr(g, args[1])
+        wrLSet(g, arg)
+    wrArrLen64(g, buf)
+    wrLSet(g, ln)
+    wrI64(g, 0)
+    wrLSet(g, n)
+    wrLGet(g, ln)
+    wrI64(g, 0)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrArrData(g, buf)
+    wrLSet(g, data)
+    wrLGet(g, data)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLSet(g, n)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    if mode == 2:
+        wrLGet(g, n)
+        wrI64(g, 4)
+        push(g.code, 124)
+        wrLSet(g, sz)
+        wrAlloc(g, sz, out)
+        wrLGet(g, out)
+        wrWrap(g)
+        wrLGet(g, n)
+        wrWrap(g)
+        wrStore32(g, 0)
+        wrLGet(g, ln)
+        wrI64(g, 0)
+        push(g.code, 85)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrArrData(g, buf)
+        wrLSet(g, data)
+        wrCopy(g, out, 4, data, 8, n)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        wrLGet(g, out)
+        return
+    if mode == 1:
+        wrI64(g, 1)
+        wrLSet(g, add)
+    else:
+        wrLoadLen64(g, arg)
+        wrLSet(g, add)
+    wrLGet(g, n)
+    wrLGet(g, add)
+    push(g.code, 124)
+    wrLSet(g, newn)
+    wrLGet(g, newn)
+    wrI64(g, 7)
+    push(g.code, 124)
+    wrI64(g, 3)
+    push(g.code, 136)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, need)
+    wrLGet(g, buf)
+    wrWrap(g)
+    wrLoad32(g, 4)
+    wrExtend(g)
+    wrLSet(g, cap)
+    wrLGet(g, need)
+    wrLGet(g, cap)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cap)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, ncap)
+    wrLGet(g, cap)
+    wrI64(g, 4096)
+    push(g.code, 90)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ncap)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrLGet(g, need)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, need)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrI64(g, 16)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 16)
+    wrLSet(g, ncap)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ncap)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, ndata)
+    wrArrData(g, buf)
+    wrLSet(g, data)
+    wrLGet(g, ln)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, sz)
+    wrCopy(g, ndata, 0, data, 0, sz)
+    wrLGet(g, buf)
+    wrWrap(g)
+    wrLGet(g, ncap)
+    wrWrap(g)
+    wrStore32(g, 4)
+    wrLGet(g, buf)
+    wrWrap(g)
+    wrLGet(g, ndata)
+    wrWrap(g)
+    wrStore32(g, 8)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, buf)
+    wrWrap(g)
+    wrLGet(g, need)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrArrData(g, buf)
+    wrLSet(g, data)
+    wrLGet(g, data)
+    wrI64(g, 8)
+    push(g.code, 124)
+    wrLGet(g, n)
+    push(g.code, 124)
+    wrLSet(g, dst)
+    if mode == 1:
+        wrLGet(g, dst)
+        wrWrap(g)
+        wrLGet(g, arg)
+        wrWrap(g)
+        wrStore8(g, 0)
+    else:
+        wrCopy(g, dst, 0, arg, 4, add)
+    wrLGet(g, data)
+    wrWrap(g)
+    wrLGet(g, newn)
+    wgStore64(g, 0)
+    wrLGet(g, buf)
+    return
+
+// wrStrCase implements str_upper/str_lower: one allocation, byte loop
+// with the ASCII range test (bytes >= 0x80 never match, so UTF-8
+// payloads pass through unchanged).
+dfn wrStrCase(g: WG, callId: Int, upper: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var subj = wgTmp(g)
+    var ln = wgTmp(g)
+    var out = wgTmp(g)
+    var sz = wgTmp(g)
+    var ix = wgTmp(g)
+    var val = wgTmp(g)
+    if len(args) < 1:
+        wrI64(g, wrStrLit(g, ""))
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, subj)
+    wrLoadLen64(g, subj)
+    wrLSet(g, ln)
+    wrLGet(g, ln)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, out)
+    wrLGet(g, out)
+    wrWrap(g)
+    wrLGet(g, ln)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    var lo = 97
+    var hi = 122
+    if upper == 0:
+        lo = 65
+        hi = 90
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, ln)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, subj)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, val)
+    wrLGet(g, val)
+    wrI64(g, lo)
+    push(g.code, 89)
+    wrLGet(g, val)
+    wrI64(g, hi)
+    push(g.code, 87)
+    push(g.code, 113)   // i32.and: comparisons yield i32
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, val)
+    wrI64(g, 32)
+    push(g.code, 133)
+    wrLSet(g, val)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, out)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, val)
+    wrWrap(g)
+    wrStore8(g, 0)
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, out)
+    return
+
+// Byte at strSlot payload + iSlot + jSlot (jSlot < 0 means no j), as i64.
+dfn wrSplitByte(g: WG, strSlot: Int, iSlot: Int, jSlot: Int) -> Unit:
+    wrLGet(g, strSlot)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, iSlot)
+    push(g.code, 124)
+    if jSlot >= 0:
+        wrLGet(g, jSlot)
+        push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+
+// Emit matchSlot = (separator at subj+i) for wrStrSplit.
+dfn wrSplitMatch(g: WG, subj: Int, sep: Int, seplen: Int, i: Int, j: Int, mflag: Int) -> Unit:
+    wrI64(g, 1)
+    wrLSet(g, mflag)
+    wrI64(g, 0)
+    wrLSet(g, j)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, j)
+    wrLGet(g, seplen)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrSplitByte(g, subj, i, j)
+    wrSplitByte(g, sep, j, 0 - 1)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLSet(g, mflag)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, j)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, j)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// Emit one wrStrSplit segment [start, pos) into arr[k]; start advances
+// past the separator.
+dfn wrSplitSeg(g: WG, subj: Int, arr: Int, k: Int, start: Int, pos: Int, seplen: Int, seg: Int) -> Unit:
+    wrStrSliceSlots(g, subj, start, pos)
+    wrLSet(g, seg)
+    wrArrSetIdx(g, arr, k, seg)
+    wrLGet(g, k)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, k)
+    wrLGet(g, pos)
+    wrLGet(g, seplen)
+    push(g.code, 124)
+    wrLSet(g, start)
+
+// wrStrSplit implements str_split(subject, separator) with std split
+// semantics: empty separator gives [subject], empty segments kept,
+// non-overlapping matches. Naive search both passes; segments are
+// ordinary slices (the native helpers carve one block instead).
+dfn wrStrSplit(g: WG, callId: Int) -> Unit:
+    var args = wrArgList(g, g.ast.nc[callId - 1])
+    var subj = wgTmp(g)
+    var sep = wgTmp(g)
+    var n = wgTmp(g)
+    var seplen = wgTmp(g)
+    var cnt = wgTmp(g)
+    var arr = wgTmp(g)
+    var k = wgTmp(g)
+    var start = wgTmp(g)
+    var i = wgTmp(g)
+    var j = wgTmp(g)
+    var mflag = wgTmp(g)
+    var seg = wgTmp(g)
+    var one = wgTmp(g)
+    if len(args) < 2:
+        wrI64(g, 0)
+        return
+    wgExpr(g, args[0])
+    wrLSet(g, subj)
+    wgExpr(g, args[1])
+    wrLSet(g, sep)
+    wrLoadLen64(g, subj)
+    wrLSet(g, n)
+    wrLoadLen64(g, sep)
+    wrLSet(g, seplen)
+    wrLGet(g, seplen)
+    push(g.code, 80)
+    push(g.code, 4)
+    push(g.code, 126)
+    g.ctl = g.ctl + 1
+    wrI64(g, 1)
+    wrLSet(g, one)
+    wrArrAlloc(g, one, arr)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrI64(g, 1)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI64(g, 0)
+    wrLSet(g, k)
+    wrArrSetIdx(g, arr, k, subj)
+    wrLGet(g, arr)
+    push(g.code, 5)
+    // Count pass.
+    wrI64(g, 1)
+    wrLSet(g, cnt)
+    wrI64(g, 0)
+    wrLSet(g, i)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, i)
+    wrLGet(g, n)
+    wrLGet(g, seplen)
+    push(g.code, 125)
+    push(g.code, 85)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrSplitMatch(g, subj, sep, seplen, i, j, mflag)
+    wrLGet(g, mflag)
+    wrWrap(g)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cnt)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, cnt)
+    wrLGet(g, i)
+    wrLGet(g, seplen)
+    push(g.code, 124)
+    wrLSet(g, i)
+    push(g.code, 5)
+    wrLGet(g, i)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, i)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrArrAlloc(g, cnt, arr)
+    wrLGet(g, arr)
+    wrWrap(g)
+    wrLGet(g, cnt)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI64(g, 0)
+    wrLSet(g, k)
+    wrI64(g, 0)
+    wrLSet(g, start)
+    wrI64(g, 0)
+    wrLSet(g, i)
+    var b2 = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, i)
+    wrLGet(g, n)
+    wrLGet(g, seplen)
+    push(g.code, 125)
+    push(g.code, 85)
+    push(g.code, 13)
+    uleb(g.ctl - b2 - 1, g.code)
+    wrSplitMatch(g, subj, sep, seplen, i, j, mflag)
+    wrLGet(g, mflag)
+    wrWrap(g)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrSplitSeg(g, subj, arr, k, start, i, seplen, seg)
+    wrLGet(g, i)
+    wrLGet(g, seplen)
+    push(g.code, 124)
+    wrLSet(g, i)
+    push(g.code, 5)
+    wrLGet(g, i)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, i)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrSplitSeg(g, subj, arr, k, start, n, seplen, seg)
+    wrLGet(g, arr)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    return

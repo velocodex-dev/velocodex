@@ -1,0 +1,12 @@
+let short = "i"
+let long = "if"
+if short == long:
+    println("same")
+else:
+    println("different")
+let small = "str"
+let big = "struct"
+if small == big:
+    println("same")
+else:
+    println("different")

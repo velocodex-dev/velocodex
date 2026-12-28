@@ -1,0 +1,5 @@
+// unlock-memory
+// A null pointer is rejected before the load.
+[unlock-memory-partial]:
+    var p = @pfrombits(0)
+    println(str(@load_u64(p)))

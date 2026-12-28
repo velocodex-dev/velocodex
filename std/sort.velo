@@ -1,0 +1,288 @@
+// Velocodex standard library: sorting (spec section 10.3, std:sort).
+// Bottom-up merge sort over copies: stable, O(n log n) time, O(n) extra
+// space. Runs of 16 are insertion-sorted first (stable), then merged
+// ping-pong between two buffers so no copy-back pass is paid per width.
+// Already-sorted input returns after one scan. The insertion-sort
+// version was O(n^2) and became the bottleneck in every caller that
+// sorted more than a few hundred elements.
+// `by` takes a top-level comparator passed by address (@addr) and called
+// through @call_ptr (negative = a first).
+
+// _mergeInts merges a[lo, mid) and a[mid, hi) into b[lo, hi). The left run
+// wins ties, which is what makes the sort stable. Run heads are cached
+// in locals so each step loads only the side it consumed.
+dfn _mergeInts(a: [Int], b: [Int], lo: Int, mid: Int, hi: Int) -> Unit:
+    var i = lo
+    var j = mid
+    var k = lo
+    if i < mid and j < hi:
+        var ai = a[i]
+        var aj = a[j]
+        while true:
+            if aj < ai:
+                b[k] = aj
+                j = j + 1
+                k = k + 1
+                if j >= hi:
+                    break
+                aj = a[j]
+            else:
+                b[k] = ai
+                i = i + 1
+                k = k + 1
+                if i >= mid:
+                    break
+                ai = a[i]
+    while i < mid:
+        b[k] = a[i]
+        i = i + 1
+        k = k + 1
+    while j < hi:
+        b[k] = a[j]
+        j = j + 1
+        k = k + 1
+
+// _mergeStrs is _mergeInts ordered by _strGt; equal strings keep the left
+// element first, so the sort stays stable.
+dfn _mergeStrs(a: [Str], b: [Str], lo: Int, mid: Int, hi: Int) -> Unit:
+    var i = lo
+    var j = mid
+    var k = lo
+    if i < mid and j < hi:
+        var ai = a[i]
+        var aj = a[j]
+        while true:
+            if _strGt(ai, aj):
+                b[k] = aj
+                j = j + 1
+                k = k + 1
+                if j >= hi:
+                    break
+                aj = a[j]
+            else:
+                b[k] = ai
+                i = i + 1
+                k = k + 1
+                if i >= mid:
+                    break
+                ai = a[i]
+    while i < mid:
+        b[k] = a[i]
+        i = i + 1
+        k = k + 1
+    while j < hi:
+        b[k] = a[j]
+        j = j + 1
+        k = k + 1
+
+// _radixInts is a stable LSD radix sort (16-bit digits) over the copy
+// `a`, ping-ponging with a scratch buffer. Only the digits that differ
+// between min and max are processed (range-adaptive): values under 2^31
+// take two passes, full-range i64 takes four. The sign bit is flipped
+// in the top digit so signed order falls out of unsigned digit order.
+// LSD counting sort is stable, so equal elements keep input order,
+// matching the merge path exactly.
+dfn _radixInts(a: [Int], n: Int, mn: Int, mx: Int) -> [Int]:
+    var diff = mn ^ mx
+    var bits = 64
+    if diff >= 0:
+        bits = 0
+        var d = diff
+        while d != 0:
+            bits = bits + 1
+            d = d >> 1
+    var b = make_array(n, 0)
+    var cnt = make_array(65536, 0)
+    var shift = 0
+    while shift < bits:
+        var i = 0
+        while i < 65536:
+            cnt[i] = 0
+            i = i + 1
+        i = 0
+        while i < n:
+            var k = (a[i] >> shift) & 65535
+            if shift == 48:
+                k = k ^ 32768
+            cnt[k] = cnt[k] + 1
+            i = i + 1
+        var sum = 0
+        i = 0
+        while i < 65536:
+            var c = cnt[i]
+            cnt[i] = sum
+            sum = sum + c
+            i = i + 1
+        i = 0
+        while i < n:
+            var v = a[i]
+            var k = (v >> shift) & 65535
+            if shift == 48:
+                k = k ^ 32768
+            b[cnt[k]] = v
+            cnt[k] = cnt[k] + 1
+            i = i + 1
+        var tmp = a
+        a = b
+        b = tmp
+        shift = shift + 16
+    return a
+
+dfn ints(xs: [Int]) -> [Int]:
+    var n = len(xs)
+    var a = slice(xs, 0, n)
+    if n < 2:
+        return a
+    var sorted = 1
+    var rev = 1
+    var mn = a[0]
+    var mx = a[0]
+    var i = 1
+    while i < n:
+        var v = a[i]
+        if v < mn:
+            mn = v
+        if v > mx:
+            mx = v
+        if sorted == 1 and v < a[i - 1]:
+            sorted = 0
+        if rev == 1 and v >= a[i - 1]:
+            rev = 0
+        i = i + 1
+    if sorted == 1:
+        return a
+    if rev == 1:
+        // Strictly decreasing: reversing is stable (no equal pair).
+        i = 0
+        while i < n / 2:
+            var t = a[i]
+            a[i] = a[n - 1 - i]
+            a[n - 1 - i] = t
+            i = i + 1
+        return a
+    if n >= 8192:
+        return _radixInts(a, n, mn, mx)
+    var lo = 0
+    while lo < n:
+        var hi = lo + 16
+        if hi > n:
+            hi = n
+        i = lo + 1
+        while i < hi:
+            var key = a[i]
+            var j = i - 1
+            while j >= lo and a[j] > key:
+                a[j + 1] = a[j]
+                j = j - 1
+            a[j + 1] = key
+            i = i + 1
+        lo = lo + 16
+    var b = make_array(n, 0)
+    var width = 16
+    while width < n:
+        lo = 0
+        while lo < n:
+            var mid = lo + width
+            if mid > n:
+                mid = n
+            var hi = lo + 2 * width
+            if hi > n:
+                hi = n
+            _mergeInts(a, b, lo, mid, hi)
+            lo = lo + 2 * width
+        var tmp = a
+        a = b
+        b = tmp
+        width = width * 2
+    return a
+
+// _strGt is byte-wise greater-than implemented directly over len/index so
+// the comparison semantics (unsigned bytes, prefix shorter first) are
+// explicit and independent of codegen fast paths.
+dfn _strGt(a: Str, b: Str) -> Bool:
+    var i = 0
+    while i < len(a) and i < len(b):
+        if a[i] != b[i]:
+            return a[i] > b[i]
+        i = i + 1
+    return len(a) > len(b)
+
+dfn strs(xs: [Str]) -> [Str]:
+    var n = len(xs)
+    var a = slice(xs, 0, n)
+    if n < 2:
+        return a
+    var sorted = 1
+    var rev = 1
+    var i = 1
+    while i < n:
+        if _strGt(a[i - 1], a[i]):
+            sorted = 0
+        elif _strGt(a[i], a[i - 1]):
+            rev = 0
+        else:
+            rev = 0
+        if sorted == 0 and rev == 0:
+            break
+        i = i + 1
+    if sorted == 1:
+        return a
+    if rev == 1:
+        i = 0
+        while i < n / 2:
+            var t = a[i]
+            a[i] = a[n - 1 - i]
+            a[n - 1 - i] = t
+            i = i + 1
+        return a
+    var lo = 0
+    while lo < n:
+        var hi = lo + 16
+        if hi > n:
+            hi = n
+        i = lo + 1
+        while i < hi:
+            var key = a[i]
+            var j = i - 1
+            while j >= lo and _strGt(a[j], key):
+                a[j + 1] = a[j]
+                j = j - 1
+            a[j + 1] = key
+            i = i + 1
+        lo = lo + 16
+    var b = make_array(n, "")
+    var width = 16
+    while width < n:
+        lo = 0
+        while lo < n:
+            var mid = lo + width
+            if mid > n:
+                mid = n
+            var hi = lo + 2 * width
+            if hi > n:
+                hi = n
+            _mergeStrs(a, b, lo, mid, hi)
+            lo = lo + 2 * width
+        var tmp = a
+        a = b
+        b = tmp
+        width = width * 2
+    return a
+
+dfn by(xs: [Int], cmp: Ptr) -> [Int]:
+    var out = make_array(0, 0)
+    var i = 0
+    while i < len(xs):
+        push(out, xs[i])
+        i = i + 1
+    [unlock-memory-partial]:
+        var a = 1
+        while a < len(out):
+            var key = out[a]
+            var j = a - 1
+            while j >= 0 and @call_ptr(cmp, out[j], key) > 0:
+                out[j + 1] = out[j]
+                j = j - 1
+            out[j + 1] = key
+            a = a + 1
+    return out

@@ -1,0 +1,432 @@
+// Velocodex self-host: target-neutral channel runtime protocol.
+//
+// Both backends emit the same channel state machine (send/recv/rendezvous,
+// buffered rings, waiter queues, close, try, select). The machine details live
+// behind SlotOps; a backend supplies closures for frame slots, branches,
+// field loads/stores, task cells and runtime calls, then calls these shared
+// builders. Labels are opaque backend ids; slots are backend frame slots.
+
+import "runtime.velo"
+
+const RTC_JC_EQ = 0
+const RTC_JC_NE = 1
+const RTC_JC_LT = 2
+const RTC_JC_LE = 3
+const RTC_JC_GT = 4
+const RTC_JC_GE = 5
+
+const RTC_TF_STATE = 0
+const RTC_TF_SELWAKE = 1
+const RTC_TF_CANCEL = 2
+const RTC_TF_JOINER = 3
+
+const RTC_ST_RUN = 0
+
+struct SlotOps:
+    inArg: dfn(Int, Int) -> Unit
+    enter: dfn(Int) -> Unit
+    leave: dfn() -> Unit
+    retSlot: dfn(Int) -> Unit
+    retImm: dfn(Int) -> Unit
+    newLab: dfn() -> Int
+    setLab: dfn(Int) -> Unit
+    jump: dfn(Int) -> Unit
+    jz: dfn(Int, Int) -> Unit
+    jnz: dfn(Int, Int) -> Unit
+    jcc: dfn(Int, Int, Int, Int) -> Unit
+    jccImm: dfn(Int, Int, Int, Int) -> Unit
+    setImm: dfn(Int, Int) -> Unit
+    movSlot: dfn(Int, Int) -> Unit
+    addImm: dfn(Int, Int, Int) -> Unit
+    subImm: dfn(Int, Int, Int) -> Unit
+    addSlot: dfn(Int, Int, Int) -> Unit
+    shlImm: dfn(Int, Int, Int) -> Unit
+    ldField: dfn(Int, Int, Int) -> Unit
+    stField: dfn(Int, Int, Int) -> Unit
+    stImm: dfn(Int, Int, Int) -> Unit
+    loadCur: dfn(Int) -> Unit
+    nwaitAdd: dfn(Int) -> Unit
+    taskLoad: dfn(Int, Int, Int) -> Unit
+    taskStore: dfn(Int, Int, Int) -> Unit
+    taskStoreImm: dfn(Int, Int, Int) -> Unit
+    callCurInit: dfn() -> Unit
+    callSched: dfn() -> Unit
+    callYield: dfn() -> Unit
+    callEnq: dfn(Int) -> Unit
+    panicClosed: dfn() -> Unit
+
+// rtChWake pops waiters from queue q (0 sendQ, 1 recvQ) until one live waiter
+// is woken or a cancelled waiter is converted. wakeAll keeps draining.
+dfn rtChWake(o: SlotOps, q: Int, wakeAll: Int, chSlot: Int, nodeSlot: Int, taskSlot: Int) -> Unit:
+    var headOff = RT_CH_SENDQ + q * RT_CH_QSTRIDE
+    var tailOff = RT_CH_SENDQ + 8 + q * RT_CH_QSTRIDE
+    var wl = o.newLab()
+    var wdone = o.newLab()
+    var wnotail = o.newLab()
+    var wlive = o.newLab()
+    var wcjoin = o.newLab()
+    o.setLab(wl)
+    o.ldField(6, chSlot, headOff)
+    o.jz(6, wdone)
+    o.movSlot(nodeSlot, 6)
+    o.ldField(7, 6, 8)
+    o.stField(7, chSlot, headOff)
+    o.jnz(7, wnotail)
+    o.stImm(chSlot, tailOff, 0)
+    o.setLab(wnotail)
+    o.ldField(taskSlot, nodeSlot, 0)
+    o.taskLoad(8, taskSlot, RTC_TF_STATE)
+    o.jccImm(8, RTC_JC_NE, RT_ST_WAIT, wl)
+    o.taskLoad(8, taskSlot, RTC_TF_SELWAKE)
+    o.jnz(8, wl)
+    o.taskLoad(8, taskSlot, RTC_TF_CANCEL)
+    o.jz(8, wlive)
+    // Cancelled while blocked: convert like finish and wake its joiner.
+    o.taskStoreImm(taskSlot, RTC_TF_STATE, RT_ST_CANC)
+    o.taskLoad(8, taskSlot, RTC_TF_JOINER)
+    o.jz(8, wcjoin)
+    o.taskStoreImm(taskSlot, RTC_TF_JOINER, 0)
+    o.taskStoreImm(8, RTC_TF_STATE, RTC_ST_RUN)
+    o.callEnq(8)
+    o.nwaitAdd(0 - 1)
+    o.setLab(wcjoin)
+    o.jump(wl)
+    o.setLab(wlive)
+    o.taskStore(chSlot, taskSlot, RTC_TF_SELWAKE)
+    o.taskStoreImm(taskSlot, RTC_TF_STATE, RTC_ST_RUN)
+    o.callEnq(taskSlot)
+    o.nwaitAdd(0 - 1)
+    if wakeAll == 0:
+        o.jump(wdone)
+    o.jump(wl)
+    o.setLab(wdone)
+
+// rtChAppend puts CUR into wait queue q via a pool node; exhaustion jumps to
+// failLab. It loads CUR into taskSlot for the caller's block bookkeeping.
+dfn rtChAppend(o: SlotOps, q: Int, chSlot: Int, nodeSlot: Int, taskSlot: Int, failLab: Int) -> Unit:
+    var headOff = RT_CH_SENDQ + q * RT_CH_QSTRIDE
+    var tailOff = RT_CH_SENDQ + 8 + q * RT_CH_QSTRIDE
+    var htail = o.newLab()
+    var hdone = o.newLab()
+    o.ldField(6, chSlot, RT_CH_NBUMP)
+    o.jccImm(6, RTC_JC_GE, RT_CH_POOL_BYTES, failLab)
+    o.addImm(6, 6, RT_CH_POOL)
+    o.addSlot(7, chSlot, 6)
+    o.movSlot(nodeSlot, 7)
+    o.ldField(6, chSlot, RT_CH_NBUMP)
+    o.addImm(6, 6, RT_CH_NODE)
+    o.stField(6, chSlot, RT_CH_NBUMP)
+    o.loadCur(taskSlot)
+    o.stField(taskSlot, nodeSlot, 0)
+    o.stImm(nodeSlot, 8, 0)
+    o.ldField(6, chSlot, tailOff)
+    o.jnz(6, htail)
+    o.stField(nodeSlot, chSlot, headOff)
+    o.jump(hdone)
+    o.setLab(htail)
+    o.stField(nodeSlot, 6, 8)
+    o.setLab(hdone)
+    o.stField(nodeSlot, chSlot, tailOff)
+
+// rtChBlock appends CUR, marks it waiting, increments NWAIT and schedules;
+// pool exhaustion yields and retries at retryLab.
+dfn rtChBlock(o: SlotOps, q: Int, chSlot: Int, nodeSlot: Int, taskSlot: Int, retryLab: Int) -> Unit:
+    var yretry = o.newLab()
+    var after = o.newLab()
+    rtChAppend(o, q, chSlot, nodeSlot, taskSlot, yretry)
+    o.taskStoreImm(taskSlot, RTC_TF_STATE, RT_ST_WAIT)
+    o.taskStoreImm(taskSlot, RTC_TF_SELWAKE, 0)
+    o.nwaitAdd(1)
+    o.callSched()
+    o.jump(after)
+    o.setLab(yretry)
+    o.callYield()
+    o.jump(retryLab)
+    o.setLab(after)
+
+// Ring index next = (idx + 1) % cap, stored back into slot idx.
+dfn rtChRingNext(o: SlotOps, chSlot: Int, idxSlot: Int, keepLab: Int) -> Unit:
+    o.addImm(idxSlot, idxSlot, 1)
+    o.ldField(7, chSlot, RT_CH_CAP)
+    o.jcc(idxSlot, RTC_JC_LT, 7, keepLab)
+    o.setImm(idxSlot, 0)
+    o.setLab(keepLab)
+// rtChSendBody: rtChSend(chan, val) — blocks while full or rendezvous.
+dfn rtChSendBody(o: SlotOps) -> Unit:
+    o.enter(16)
+    o.inArg(1, 0)
+    o.inArg(2, 1)
+    o.callCurInit()
+    var loop = o.newLab()
+    var notclosed = o.newLab()
+    var cappos = o.newLab()
+    var bufstore = o.newLab()
+    var block = o.newLab()
+    var done = o.newLab()
+    var keepT = o.newLab()
+    o.setLab(loop)
+    o.ldField(6, 1, RT_CH_CLOSED)
+    o.jz(6, notclosed)
+    o.panicClosed()
+    o.setLab(notclosed)
+    o.ldField(6, 1, RT_CH_CAP)
+    o.jnz(6, cappos)
+    o.ldField(6, 1, RT_CH_SLOTF)
+    o.jnz(6, block)
+    o.stField(2, 1, RT_CH_SLOTV)
+    o.stImm(1, RT_CH_SLOTF, 1)
+    rtChWake(o, 1, 0, 1, 3, 4)
+    o.jump(block)
+    o.setLab(cappos)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.ldField(7, 1, RT_CH_CAP)
+    o.jcc(6, RTC_JC_LT, 7, bufstore)
+    o.jump(block)
+    o.setLab(bufstore)
+    o.ldField(5, 1, RT_CH_TAIL)
+    o.ldField(8, 1, RT_CH_BUF)
+    o.movSlot(7, 5)
+    o.shlImm(7, 7, 3)
+    o.addSlot(8, 8, 7)
+    o.stField(2, 8, 0)
+    rtChRingNext(o, 1, 5, keepT)
+    o.stField(5, 1, RT_CH_TAIL)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.addImm(6, 6, 1)
+    o.stField(6, 1, RT_CH_COUNT)
+    rtChWake(o, 1, 0, 1, 3, 4)
+    o.jump(done)
+    o.setLab(block)
+    rtChBlock(o, 0, 1, 3, 4, loop)
+    o.ldField(6, 1, RT_CH_CAP)
+    o.jnz(6, loop)
+    o.ldField(6, 1, RT_CH_SLOTF)
+    o.jz(6, done)
+    o.jump(loop)
+    o.setLab(done)
+    o.leave()
+
+// rtChRecvBody: rtChRecv(chan) -> value, 0 once closed and drained.
+dfn rtChRecvBody(o: SlotOps) -> Unit:
+    o.enter(16)
+    o.inArg(1, 0)
+    o.callCurInit()
+    var loop = o.newLab()
+    var cappos = o.newLab()
+    var takeslot = o.newLab()
+    var block = o.newLab()
+    var blockwait = o.newLab()
+    var keepH = o.newLab()
+    o.setLab(loop)
+    o.ldField(6, 1, RT_CH_CAP)
+    o.jnz(6, cappos)
+    o.ldField(6, 1, RT_CH_SLOTF)
+    o.jnz(6, takeslot)
+    o.jump(block)
+    o.setLab(cappos)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.jz(6, block)
+    o.ldField(5, 1, RT_CH_HEAD)
+    o.ldField(8, 1, RT_CH_BUF)
+    o.movSlot(7, 5)
+    o.shlImm(7, 7, 3)
+    o.addSlot(8, 8, 7)
+    o.ldField(2, 8, 0)
+    rtChRingNext(o, 1, 5, keepH)
+    o.stField(5, 1, RT_CH_HEAD)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.subImm(6, 6, 1)
+    o.stField(6, 1, RT_CH_COUNT)
+    rtChWake(o, 0, 0, 1, 3, 4)
+    o.retSlot(2)
+    o.setLab(takeslot)
+    o.ldField(2, 1, RT_CH_SLOTV)
+    o.stImm(1, RT_CH_SLOTF, 0)
+    rtChWake(o, 0, 0, 1, 3, 4)
+    o.retSlot(2)
+    o.setLab(block)
+    o.ldField(6, 1, RT_CH_CLOSED)
+    o.jz(6, blockwait)
+    o.retImm(0)
+    o.setLab(blockwait)
+    rtChBlock(o, 1, 1, 3, 4, loop)
+    o.jump(loop)
+
+// rtChTrySendBody: rtChTrySend(chan, val) -> Bool.
+dfn rtChTrySendBody(o: SlotOps) -> Unit:
+    o.enter(16)
+    o.inArg(1, 0)
+    o.inArg(2, 1)
+    o.callCurInit()
+    var cappos = o.newLab()
+    var yes = o.newLab()
+    var no = o.newLab()
+    var keepT = o.newLab()
+    o.ldField(6, 1, RT_CH_CLOSED)
+    o.jnz(6, no)
+    o.ldField(6, 1, RT_CH_CAP)
+    o.jnz(6, cappos)
+    o.ldField(6, 1, RT_CH_SLOTF)
+    o.jnz(6, no)
+    o.ldField(6, 1, RT_CH_SENDQ + RT_CH_QSTRIDE)
+    o.jz(6, no)
+    o.stField(2, 1, RT_CH_SLOTV)
+    o.stImm(1, RT_CH_SLOTF, 1)
+    rtChWake(o, 1, 0, 1, 3, 4)
+    o.jump(yes)
+    o.setLab(cappos)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.ldField(7, 1, RT_CH_CAP)
+    o.jcc(6, RTC_JC_GE, 7, no)
+    o.ldField(5, 1, RT_CH_TAIL)
+    o.ldField(8, 1, RT_CH_BUF)
+    o.movSlot(7, 5)
+    o.shlImm(7, 7, 3)
+    o.addSlot(8, 8, 7)
+    o.stField(2, 8, 0)
+    rtChRingNext(o, 1, 5, keepT)
+    o.stField(5, 1, RT_CH_TAIL)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.addImm(6, 6, 1)
+    o.stField(6, 1, RT_CH_COUNT)
+    rtChWake(o, 1, 0, 1, 3, 4)
+    o.jump(yes)
+    o.setLab(yes)
+    o.retImm(1)
+    o.setLab(no)
+    o.retImm(0)
+
+// rtChTryRecvBody: rtChTryRecv(chan, outPtr) -> Bool.
+dfn rtChTryRecvBody(o: SlotOps) -> Unit:
+    o.enter(16)
+    o.inArg(1, 0)
+    o.inArg(2, 1)
+    o.callCurInit()
+    var cappos = o.newLab()
+    var yes = o.newLab()
+    var no = o.newLab()
+    var keepH = o.newLab()
+    o.ldField(6, 1, RT_CH_CAP)
+    o.jnz(6, cappos)
+    o.ldField(6, 1, RT_CH_SLOTF)
+    o.jz(6, no)
+    o.ldField(6, 1, RT_CH_SLOTV)
+    o.stField(6, 2, 0)
+    o.stImm(1, RT_CH_SLOTF, 0)
+    rtChWake(o, 0, 0, 1, 3, 4)
+    o.jump(yes)
+    o.setLab(cappos)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.jz(6, no)
+    o.ldField(5, 1, RT_CH_HEAD)
+    o.ldField(8, 1, RT_CH_BUF)
+    o.movSlot(7, 5)
+    o.shlImm(7, 7, 3)
+    o.addSlot(8, 8, 7)
+    o.ldField(6, 8, 0)
+    o.stField(6, 2, 0)
+    rtChRingNext(o, 1, 5, keepH)
+    o.stField(5, 1, RT_CH_HEAD)
+    o.ldField(6, 1, RT_CH_COUNT)
+    o.subImm(6, 6, 1)
+    o.stField(6, 1, RT_CH_COUNT)
+    rtChWake(o, 0, 0, 1, 3, 4)
+    o.jump(yes)
+    o.setLab(yes)
+    o.retImm(1)
+    o.setLab(no)
+    o.retImm(0)
+
+// rtChCloseBody: rtChClose(chan) — closed flag + wake-all both queues.
+dfn rtChCloseBody(o: SlotOps) -> Unit:
+    o.enter(16)
+    o.inArg(1, 0)
+    o.callCurInit()
+    o.stImm(1, RT_CH_CLOSED, 1)
+    rtChWake(o, 1, 1, 1, 3, 4)
+    rtChWake(o, 0, 1, 1, 3, 4)
+    o.leave()
+
+// rtChIsClosedBody: rtChIsClosed(chan) -> Bool.
+dfn rtChIsClosedBody(o: SlotOps) -> Unit:
+    o.enter(16)
+    o.inArg(1, 0)
+    o.ldField(6, 1, RT_CH_CLOSED)
+    o.retSlot(6)
+
+// rtChSelectBody: rtChSelect2/3 — chans 1..nch, out cell in slot 4.
+dfn rtChSelectBody(o: SlotOps, nch: Int) -> Unit:
+    o.enter(16)
+    o.inArg(1, 0)
+    o.inArg(2, 1)
+    if nch == 3:
+        o.inArg(3, 2)
+        o.inArg(4, 3)
+    else:
+        o.inArg(4, 2)
+    o.callCurInit()
+    var loop = o.newLab()
+    var notall = o.newLab()
+    var fail = o.newLab()
+    o.setLab(loop)
+    o.loadCur(13)
+    o.taskStoreImm(13, RTC_TF_SELWAKE, 0)
+    var ci = 0
+    while ci < nch:
+        var nexti = o.newLab()
+        var cap0 = o.newLab()
+        var keepH = o.newLab()
+        o.movSlot(5, 1 + ci)
+        o.ldField(6, 5, RT_CH_CAP)
+        o.jz(6, cap0)
+        o.ldField(6, 5, RT_CH_COUNT)
+        o.jz(6, nexti)
+        o.ldField(6, 5, RT_CH_HEAD)
+        o.ldField(8, 5, RT_CH_BUF)
+        o.movSlot(9, 6)
+        o.shlImm(9, 9, 3)
+        o.addSlot(8, 8, 9)
+        o.ldField(9, 8, 0)
+        o.stField(9, 4, 0)
+        rtChRingNext(o, 5, 6, keepH)
+        o.stField(6, 5, RT_CH_HEAD)
+        o.ldField(6, 5, RT_CH_COUNT)
+        o.subImm(6, 6, 1)
+        o.stField(6, 5, RT_CH_COUNT)
+        rtChWake(o, 0, 0, 5, 12, 13)
+        o.retImm(ci)
+        o.setLab(cap0)
+        o.ldField(6, 5, RT_CH_SLOTF)
+        o.jz(6, nexti)
+        o.ldField(6, 5, RT_CH_SLOTV)
+        o.stField(6, 4, 0)
+        o.stImm(5, RT_CH_SLOTF, 0)
+        rtChWake(o, 0, 0, 5, 12, 13)
+        o.retImm(ci)
+        o.setLab(nexti)
+        ci = ci + 1
+    ci = 0
+    while ci < nch:
+        o.ldField(5, 1 + ci, RT_CH_CLOSED)
+        o.jz(5, notall)
+        ci = ci + 1
+    o.retImm(0 - 1)
+    o.setLab(notall)
+    o.loadCur(13)
+    o.taskStoreImm(13, RTC_TF_STATE, RT_ST_WAIT)
+    o.taskStoreImm(13, RTC_TF_SELWAKE, 0)
+    o.nwaitAdd(1)
+    ci = 0
+    while ci < nch:
+        o.movSlot(5, 1 + ci)
+        rtChAppend(o, 1, 5, 12, 13, fail)
+        ci = ci + 1
+    o.callSched()
+    o.jump(loop)
+    o.setLab(fail)
+    o.loadCur(13)
+    o.taskStoreImm(13, RTC_TF_STATE, RTC_ST_RUN)
+    o.taskStoreImm(13, RTC_TF_SELWAKE, 0)
+    o.nwaitAdd(0 - 1)
+    o.callYield()
+    o.jump(loop)

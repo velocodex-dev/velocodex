@@ -1,0 +1,196 @@
+// Velocodex self-host: M-mod-0 module graph metadata.
+//
+// The parser already discovers every module in dependency order (diag.paths)
+// and records import edges (mod.impf -> mod.impp). This module surfaces that
+// data with stable content hashes so later stages can cache or link modules
+// independently without re-reading sources on every build.
+
+import "../parse/cursor.velo"
+
+struct ModuleGraph:
+    paths: [Str]
+    hashes: [Str]
+    edgeFrom: [Int]
+    edgeTo: [Int]
+    symMod: [Int]
+    symName: [Str]
+    symKind: [Str]
+    symPub: [Int]
+
+// graphFnv1a is a 32-bit FNV-1a hash used only for module identity/caching.
+dfn graphFnv1a(s: Str) -> Int:
+    var h = 2166136261
+    var i = 0
+    while i < len(s):
+        h = h ^ s[i]
+        h = (h * 16777619) & 4294967295
+        i = i + 1
+    return h
+
+dfn graphFold(h0: Int, s: Str) -> Int:
+    var h = h0
+    var i = 0
+    while i < len(s):
+        h = h ^ s[i]
+        h = (h * 16777619) & 4294967295
+        i = i + 1
+    // separator byte keeps adjacent fields from colliding
+    h = h ^ 124
+    h = (h * 16777619) & 4294967295
+    return h
+
+dfn graphHex8(v: Int) -> Str:
+    var d = "0123456789abcdef"
+    var s = ""
+    var i = 0
+    while i < 8:
+        let sh = (7 - i) * 4
+        let nib = (v >> sh) & 15
+        s = s + slice(d, nib, nib + 1)
+        i = i + 1
+    return s
+
+dfn graphIndex(paths: [Str], target: Str) -> Int:
+    var i = 0
+    while i < len(paths):
+        if paths[i] == target:
+            return i
+        i = i + 1
+    return 0 - 1
+
+// graphFromParse snapshots the parsed module set (paths + content hashes)
+// and its directed import edges. Embedded std modules with no on-disk copy
+// simply hash to the empty-source digest. The export census (wantSyms)
+// walks every top-level item; the build/manifest path only needs paths
+// and hashes, so it skips the census (211 ms of graph time at 1,000
+// modules, almost all of it the unused symbol lists).
+dfn graphFromParse(p: Parse, wantSyms: Int) -> ModuleGraph:
+    var paths = make_array(0, "")
+    var hashes = make_array(0, "")
+    var from = make_array(0, 0)
+    var to = make_array(0, 0)
+    var i = 0
+    while i < len(p.diag.paths):
+        let path = p.diag.paths[i]
+        push(paths, path)
+        // Hashes are recorded in load order, which is diag.paths order,
+        // so the aligned entry is the common case; the linear lookup
+        // and the re-read fallback stay for any path recorded out of
+        // step (or not recorded, e.g. hashing was off during load).
+        var hs = ""
+        if i < len(p.mod.hPaths) and p.mod.hPaths[i] == path:
+            hs = p.mod.hVals[i]
+        if len(hs) == 0:
+            hs = modHashGet(p.mod, path)
+        if len(hs) == 0:
+            var src = ""
+            if file_exists(path):
+                src = read_file(path)
+            hs = graphHex8(graphFnv1a(src))
+        push(hashes, hs)
+        i = i + 1
+    // Edge targets resolve through a bucket index: graphIndex per edge
+    // made this O(modules x edges) string compares on every edit build.
+    var idxHead = make_array(8192, 0 - 1)
+    var idxNext = make_array(len(paths), 0 - 1)
+    i = 0
+    while i < len(paths):
+        let b = modPathHash(paths[i])
+        idxNext[i] = idxHead[b]
+        idxHead[b] = i
+        i = i + 1
+    var e = 0
+    while e < p.mod.nimp:
+        push(from, p.mod.impf[e])
+        var ti = 0 - 1
+        var k = idxHead[modPathHash(p.mod.impp[e])]
+        while k >= 0:
+            if paths[k] == p.mod.impp[e] and (ti < 0 or k < ti):
+                ti = k
+            k = idxNext[k]
+        push(to, ti)
+        e = e + 1
+    // M-mod-1: top-level exports per module. A name is exported when it has
+    // the `pub` modifier or does not start with `_` (the checker's
+    // privateVisible rule); `pub` wins over the underscore convention.
+    var symMod = make_array(0, 0)
+    var symName = make_array(0, "")
+    var symKind = make_array(0, "")
+    var symPub = make_array(0, 0)
+    var it = p.ast.ihead
+    if wantSyms == 0:
+        it = 0
+    while it != 0:
+        let tag = p.ast.ntag[it - 1]
+        var kind = ""
+        if tag == N_FN:
+            kind = "dfn"
+        elif tag == N_STRUCT:
+            kind = "struct"
+        elif tag == N_ENUM:
+            kind = "enum"
+        elif tag == N_CONST:
+            kind = "const"
+        elif tag == N_LET:
+            kind = "let"
+        elif tag == N_VAR:
+            kind = "var"
+        if len(kind) > 0:
+            let nm = p.ast.nx[it - 1]
+            if len(nm) > 0:
+                push(symMod, diagFileIdx(p.diag, p.ast.nl[it - 1]))
+                push(symName, nm)
+                push(symKind, kind)
+                var vis = 0
+                if (p.ast.ncol[it - 1] & 4294967296) != 0 or nm[0] != 95:
+                    vis = 1
+                push(symPub, vis)
+        it = p.ast.nn[it - 1]
+    return ModuleGraph(paths, hashes, from, to, symMod, symName, symKind, symPub)
+
+// graphFingerprint folds module paths, their content hashes and the import
+// edges into one 32-bit digest for experimental incremental builds.
+dfn graphFingerprint(g: ModuleGraph) -> Str:
+    var h = 2166136261
+    var i = 0
+    while i < len(g.paths):
+        h = graphFold(h, g.paths[i])
+        h = graphFold(h, g.hashes[i])
+        i = i + 1
+    var e = 0
+    while e < len(g.edgeFrom):
+        h = graphFold(h, str(g.edgeFrom[e]))
+        h = graphFold(h, str(g.edgeTo[e]))
+        e = e + 1
+    return graphHex8(h)
+
+// graphManifest serializes the module set as an INC2 cache manifest.
+dfn graphJoinParts(parts: [Str]) -> Str:
+    var total = 0
+    var i = 0
+    while i < len(parts):
+        total = total + len(parts[i])
+        i = i + 1
+    var bytes = make_array(total, 0)
+    var at = 0
+    i = 0
+    while i < len(parts):
+        var j = 0
+        while j < len(parts[i]):
+            bytes[at] = parts[i][j]
+            at = at + 1
+            j = j + 1
+        i = i + 1
+    return str_from_bytes(bytes)
+
+dfn graphManifest(g: ModuleGraph, tag: Str) -> Str:
+    // Joining allocates once; repeated concatenation copied the whole
+    // manifest per module (quadratic bytes at 1,000 modules). Manual
+    // join, not str_join: the bootstrap seed predates that builtin.
+    var parts = make_array(0, "")
+    push(parts, "INC2\n" + tag + "\n")
+    var i = 0
+    while i < len(g.paths):
+        push(parts, g.hashes[i] + "\t" + g.paths[i] + "\n")
+        i = i + 1
+    return graphJoinParts(parts)
