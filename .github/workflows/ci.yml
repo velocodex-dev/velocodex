@@ -23,6 +23,7 @@ jobs:
           ./assets/velocodex-linux-x64 build source/main.velo -o /tmp/velocodex-gen1
           chmod +x /tmp/velocodex-gen1
           /tmp/velocodex-gen1 build source/main.velo -o /tmp/velocodex-gen2
+          chmod +x /tmp/velocodex-gen2
           expected=$(cut -d' ' -f1 source/FIXPOINT-linux-x64.txt | tr 'A-F' 'a-f')
           actual=$(sha256sum /tmp/velocodex-gen2 | cut -d' ' -f1)
           echo "expected $expected"
@@ -32,6 +33,7 @@ jobs:
         env:
           VELOCODEX_NO_CACHE: "1"
         run: |
+          chmod +x /tmp/velocodex-gen2
           test "$(/tmp/velocodex-gen2 run examples/hello.velo)" = "hello, velocity"
 
   windows-x64:
@@ -60,3 +62,30 @@ jobs:
         run: |
           $hello = & "$env:RUNNER_TEMP\velocodex-gen2.exe" run examples/hello.velo
           if ($hello -ne 'hello, velocity') { exit 1 }
+
+  linux-arm64:
+    name: Linux ARM64 bootstrap fixpoint
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap from committed binary and check fixpoint
+        env:
+          VELOCODEX_NO_CACHE: "1"
+        run: |
+          chmod +x assets/velocodex-linux-arm64
+          ./assets/velocodex-linux-arm64 --version
+          ./assets/velocodex-linux-arm64 build source/main.velo -o /tmp/velocodex-gen1
+          chmod +x /tmp/velocodex-gen1
+          /tmp/velocodex-gen1 build source/main.velo -o /tmp/velocodex-gen2
+          chmod +x /tmp/velocodex-gen2
+          expected=$(cut -d' ' -f1 source/FIXPOINT-linux-arm64.txt | tr 'A-F' 'a-f')
+          actual=$(sha256sum /tmp/velocodex-gen2 | cut -d' ' -f1)
+          echo "expected $expected"
+          echo "actual   $actual"
+          test "$expected" = "$actual"
+      - name: Run examples
+        env:
+          VELOCODEX_NO_CACHE: "1"
+        run: |
+          chmod +x /tmp/velocodex-gen2
+          test "$(/tmp/velocodex-gen2 run examples/hello.velo)" = "hello, velocity"
