@@ -8,3 +8,11 @@
 assets/velocodex-windows-x64.exe binary
 assets/velocodex-linux-x64 binary
 assets/velocodex-linux-arm64 binary
+
+# GitHub language statistics (Linguist): Velocodex (.velo) is not yet registered
+# in github-linguist, so GitHub cannot show it in the Languages bar yet. Keep the
+# auxiliary Rust bridge fixture crates and the install/test scripts out of the
+# statistics so the repository is not mislabeled as Rust, PowerShell or Shell.
+*.rs  linguist-detectable=false
+*.ps1 linguist-detectable=false
+*.sh  linguist-detectable=false
