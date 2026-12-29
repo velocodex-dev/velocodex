@@ -217,10 +217,10 @@ Click a category to see its packages. Add one with `velocodex add <name>`, add f
 | `velocodex bridge` | Native library manifests, generated wrappers, and export checks |
 | `velocodex add` / `install` / `lock` / `remove` | Package management |
 
-A bundled **VS Code extension** adds syntax highlighting, smart indentation, snippets, diagnostics, hover, completion, semantic tokens, references, rename, and formatting. Install the bundled `.vsix` from the [assets folder](assets/velocodex-vscode-0.3.0.vsix) or from the Extensions panel:
+A bundled **VS Code extension** adds syntax highlighting, smart indentation, snippets, diagnostics, hover, completion, semantic tokens, references, rename, and formatting. Install the bundled `.vsix` from the [assets folder](assets/velocodex-vscode-0.3.1.vsix) or from the Extensions panel:
 
 ```sh
-code --install-extension assets/velocodex-vscode-0.3.0.vsix
+code --install-extension assets/velocodex-vscode-0.3.1.vsix
 ```
 
 <img src="assets/divider.svg" width="100%" alt="">
