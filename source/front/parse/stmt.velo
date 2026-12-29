@@ -38,21 +38,18 @@ dfn pblockBody(p: Parse) -> Int:
  pDepthLeave(p)
  return n
 
-dfn pblockBodyInner(p: Parse) -> Int:
- var line = p.lex.tl[p.lex.pos]
- var col = p.lex.tc[p.lex.pos]
- var n = nnode(p.ast, N_BLOCK, line, col)
- pskip(p)
- if p.cur != T_INDENT:
-  pfail(p, "VLE2002", "expected an indented block")
- padv(p)
- pskip(p)
- if p.cur == T_DEDENT:
-  pfail(p, "VLE2002", "empty indented block")
+// pCollectBlock parses statements until the matching DEDENT (consumed)
+// and returns [head, tail, count, unlockStart, sawPlatform]. A matching
+// platform block splices its statements into this list -- same scope,
+// as if written without the header -- and a non-matching one contributes
+// nothing, so a body holding only another platform's statements is an
+// empty block, not an error: partial features unlock per platform.
+dfn pCollectBlock(p: Parse) -> [Int]:
  var h = 0
  var t = 0
  var cnt = 0
  var unlockStart = 0
+ var sawPlatform = 0
  while p.cur != T_DEDENT and p.cur != T_EOF:
   // [unlock-memory-partial] marks the rest of this block for manual memory
   // access. The node range is recorded at block exit and stamped onto nflag
@@ -68,6 +65,24 @@ dfn pblockBodyInner(p: Parse) -> Int:
    pexpect(p, T_NL, "expected newline after [unlock-memory-partial]")
    pskip(p)
    continue
+  if p.cur == T_PLATFORM:
+   sawPlatform = 1
+   var target = pPlatformHeader(p)
+   if target == p.mod.target:
+    var inner = pCollectBlock(p)
+    if inner[2] > 0:
+     if h == 0:
+      h = inner[0]
+     else:
+      p.ast.nn[t - 1] = inner[0]
+     t = inner[1]
+     cnt = cnt + inner[2]
+    if unlockStart == 0:
+     unlockStart = inner[3]
+   else:
+    pPlatformSkip(p, target, 0, 0)
+   pskip(p)
+   continue
   var s = pstmt(p)
   if h == 0:
    h = s
@@ -77,14 +92,28 @@ dfn pblockBodyInner(p: Parse) -> Int:
   cnt = cnt + 1
   pEndStmt(p, s)
   pskip(p)
- if unlockStart != 0:
-  push(p.mod.pranges, unlockStart)
-  push(p.mod.pranges, p.ast.nnode)
  if p.cur == T_DEDENT:
   padv(p)
- p.ast.na[n - 1] = h
- p.ast.nb[n - 1] = t
- p.ast.nc[n - 1] = cnt
+ return [h, t, cnt, unlockStart, sawPlatform]
+
+dfn pblockBodyInner(p: Parse) -> Int:
+ var line = p.lex.tl[p.lex.pos]
+ var col = p.lex.tc[p.lex.pos]
+ var n = nnode(p.ast, N_BLOCK, line, col)
+ pskip(p)
+ if p.cur != T_INDENT:
+  pfail(p, "VLE2002", "expected an indented block")
+ padv(p)
+ pskip(p)
+ if p.cur == T_DEDENT:
+  pfail(p, "VLE2002", "empty indented block")
+ var got = pCollectBlock(p)
+ if got[3] != 0:
+  push(p.mod.pranges, got[3])
+  push(p.mod.pranges, p.ast.nnode)
+ p.ast.na[n - 1] = got[0]
+ p.ast.nb[n - 1] = got[1]
+ p.ast.nc[n - 1] = got[2]
  return n
 
 // match is a statement: the subject is evaluated once and every case compares

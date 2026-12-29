@@ -176,6 +176,28 @@ dfn declVisible(k: Chk, declLine: Int, useLine: Int, name: Str) -> Bool:
         return false
     return true
 
+// platErr reports VLE3303 when `name` was discarded with a non-matching
+// platform block: the definition exists, just not for this target. The
+// message names every platform that defines it and where, so the fix
+// (add an implementation for this target, or build for that one) is
+// explicit instead of a bare unknown name.
+dfn platErr(k: Chk, name: Str, line: Int) -> Bool:
+    var where = ""
+    var targets = ""
+    var i = 0
+    while i < len(k.mod.platNames):
+        if k.mod.platNames[i] == name:
+            if len(where) > 0:
+                where = where + ", "
+                targets = targets + "/"
+            where = where + "[" + k.mod.platTargets[i] + "] block at " + k.mod.platFiles[i] + ":" + str(k.mod.platLines[i])
+            targets = targets + k.mod.platTargets[i]
+        i = i + 1
+    if len(where) == 0:
+        return false
+    cerr(k, "VLE3303", name + " is not defined for " + k.mod.target + " (defined only in " + where + "; add a [" + k.mod.target + "] implementation or build for " + targets + ")", line)
+    return true
+
 dfn cerr(k: Chk, code: Str, msg: Str, line: Int) -> Unit:
     if k.diag.failed == 0:
         k.diag.failed = 1

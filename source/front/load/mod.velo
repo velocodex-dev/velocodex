@@ -45,9 +45,27 @@ struct Mod:
     tmHash: Int
     tmStamp: Int
     tmLink: Int
+    // Compilation target name (windows_x64, linux_x64, linux_arm64,
+    // wasm32) selecting platform header blocks. Empty means host default;
+    // parse() fills it before any module loads.
+    target: Str
+    // Top-level definitions discarded with a non-matching platform
+    // block, recorded so the checker can report VLE3303 (defined only
+    // for another target) instead of a bare unknown name.
+    platNames: [Str]
+    platTargets: [Str]
+    platFiles: [Str]
+    platLines: [Int]
+    // Imports discarded with a non-matching platform block (spec, the
+    // importing module's directory, block target). After parsing, their
+    // definition names are scanned -- never loaded or checked -- so a
+    // backend name from another platform also reports VLE3303.
+    platImpSpecs: [Str]
+    platImpDirs: [Str]
+    platImpTargets: [Str]
 
 dfn newMod() -> Mod:
-    return Mod(0, make_array(0, ""), make_array(0, ""), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(8192, 0 - 1), make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), 0, 0, 0, 0, 0, 0)
+    return Mod(0, make_array(0, ""), make_array(0, ""), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(8192, 0 - 1), make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), 0, 0, 0, 0, 0, 0, "", make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""))
 
 dfn modSep(c: Int) -> Bool:
     if c == 47:
@@ -105,7 +123,7 @@ dfn modNorm(p: Str) -> Str:
     var out = root
     var j = 0
     while j < len(seg):
-        if j > 0 or len(root) > 0:
+        if j > 0 or (len(root) > 0 and root != "/"):
             out = out + "/"
         out = out + seg[j]
         j = j + 1

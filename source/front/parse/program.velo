@@ -15,6 +15,7 @@ import "cursor.velo"
 import "expr.velo"
 import "stmt.velo"
 import "../tokens.velo"
+import "../target.velo"
 
 // pconstLookup resolves a constant name used inside another constant's
 // initializer. Only constants declared earlier in the walk are visible.
@@ -416,7 +417,9 @@ dfn modResolve(p: Parse, spec: Str, line: Int) -> Str:
   if slice(spec, 0, 4) == "pkg:":
    var pp = pkgResolveImport(spec, p.dir)
    if len(pp) == 0:
-    var perr = pkgImportError(p.dir)
+    var perr = pkgInactiveImportError(spec, p.dir)
+    if len(perr) == 0:
+     perr = pkgImportError(p.dir)
     if len(perr) > 0:
      pfailLine(p, "VLE6002", perr, line)
     pfailLine(p, "VLE6001", "import " + spec + ": dependency not declared in velo.toml", line)
@@ -612,6 +615,41 @@ dfn pimport(p: Parse) -> Unit:
  modNoteImport(p, rpath, alias, line)
  modLoad(p, rpath, line)
 
+// pPlatformFile parses a matching top-level platform block: imports and
+// items splice into the file in place, in order, under the same
+// imports-before-declarations rule as the file itself. Returns the
+// updated `seen` flag.
+dfn pPlatformFile(p: Parse, seen: Bool) -> Bool:
+ while p.cur != T_DEDENT and p.cur != T_EOF:
+  if p.cur == T_PLATFORM:
+   var target = pPlatformHeader(p)
+   if target == p.mod.target:
+    seen = pPlatformFile(p, seen)
+   else:
+    var outerSeen = 0
+    if seen:
+     outerSeen = 1
+    if pPlatformSkip(p, target, 1, outerSeen) != 0:
+     if not seen:
+      astcBeginItems(p)
+     seen = true
+  else:
+   if p.cur == T_IMPORT:
+    if seen:
+     pfailLine(p, "VLE2007", "imports must precede declarations and statements", p.cline)
+    pimport(p)
+   else:
+    if not seen:
+     astcBeginItems(p)
+    seen = true
+    var it = ptop(p)
+    pitem(p, it)
+    pEndStmt(p, it)
+  pskip(p)
+ if p.cur == T_DEDENT:
+  padv(p)
+ return seen
+
 dfn pfile(p: Parse) -> Unit:
  p.lex.pos = 0
  pSync(p)
@@ -620,17 +658,30 @@ dfn pfile(p: Parse) -> Unit:
  while p.cur != T_EOF:
   if p.cur == T_INDENT:
    pfail(p, "VLE2009", "unexpected top-level indentation")
-  if p.cur == T_IMPORT:
-   if seen:
-    pfailLine(p, "VLE2007", "imports must precede declarations and statements", p.cline)
-   pimport(p)
+  if p.cur == T_PLATFORM:
+   var target = pPlatformHeader(p)
+   if target == p.mod.target:
+    seen = pPlatformFile(p, seen)
+   else:
+    var outerSeen = 0
+    if seen:
+     outerSeen = 1
+    if pPlatformSkip(p, target, 1, outerSeen) != 0:
+     if not seen:
+      astcBeginItems(p)
+     seen = true
   else:
-   if not seen:
-    astcBeginItems(p)
-   seen = true
-   var it = ptop(p)
-   pitem(p, it)
-   pEndStmt(p, it)
+   if p.cur == T_IMPORT:
+    if seen:
+     pfailLine(p, "VLE2007", "imports must precede declarations and statements", p.cline)
+    pimport(p)
+   else:
+    if not seen:
+     astcBeginItems(p)
+    seen = true
+    var it = ptop(p)
+    pitem(p, it)
+    pEndStmt(p, it)
   pskip(p)
  astcBeginItems(p)
 
@@ -711,6 +762,109 @@ dfn stampUnlockRanges(a: Ast, m: Mod) -> Unit:
             i1 = i1 + 1
         q = q - 2
 
+// Platform-excluded import scan: definitions behind an import inside a
+// non-matching platform block are recorded for VLE3303 without loading
+// or checking that code. The scan is line-based and fail-open: anything
+// it cannot resolve quietly is skipped, because the import itself was
+// discarded and must never break this target's build.
+dfn platScanRecord(p: Parse, name: Str, target: Str, file: Str, line: Int) -> Unit:
+ var i = 0
+ while i < len(p.mod.platNames):
+  if p.mod.platNames[i] == name and p.mod.platTargets[i] == target and p.mod.platFiles[i] == file and p.mod.platLines[i] == line:
+   return
+  i = i + 1
+ push(p.mod.platNames, name)
+ push(p.mod.platTargets, target)
+ push(p.mod.platFiles, file)
+ push(p.mod.platLines, line)
+
+dfn platScanWord(line: Str, at: Int) -> Str:
+ var i = at
+ while i < len(line) and (line[i] == 32 or line[i] == 9):
+  i = i + 1
+ var j = i
+ while j < len(line):
+  var c = line[j]
+  if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95:
+   j = j + 1
+  else:
+   break
+ return slice(line, i, j)
+
+dfn platScanFile(p: Parse, path: Str, target: Str, visited: [Str], depth: Int) -> Unit:
+ if depth > 32 or not file_exists(path):
+  return
+ var key = modNorm(path) + "|" + target
+ var vi = 0
+ while vi < len(visited):
+  if visited[vi] == key:
+   return
+  vi = vi + 1
+ push(visited, key)
+ var src = read_file(path)
+ var dir = modDir(path)
+ var pos = 0
+ var lineNo = 1
+ var platIndent = 0 - 1
+ while pos < len(src):
+  var eol = pos
+  while eol < len(src) and src[eol] != 10:
+   eol = eol + 1
+  var line = slice(src, pos, eol)
+  var i = 0
+  while i < len(line) and (line[i] == 32 or line[i] == 9):
+   i = i + 1
+  var rest = slice(line, i, len(line))
+  var isPlat = false
+  if len(rest) > 2 and rest[0] == 91:
+   var pw = platScanWord(rest, 1)
+   if (pw == "windows_x64" or pw == "linux_x64" or pw == "linux_arm64" or pw == "wasm32") and len(rest) >= 3 + len(pw) and slice(rest, 1 + len(pw), 3 + len(pw)) == "]:":
+    isPlat = true
+    platIndent = i
+  if not isPlat and len(rest) > 0 and platIndent >= 0 and i <= platIndent:
+   platIndent = 0 - 1
+  var topish = i == 0 or (platIndent >= 0 and i == platIndent + 4)
+  if topish and len(rest) > 7 and slice(rest, 0, 7) == "import ":
+   var q1 = 7
+   while q1 < len(rest) and rest[q1] != 34:
+    q1 = q1 + 1
+   if q1 < len(rest):
+    var q2 = q1 + 1
+    while q2 < len(rest) and rest[q2] != 34:
+     q2 = q2 + 1
+    if q2 < len(rest):
+     platScanImport(p, slice(rest, q1 + 1, q2), dir, target, visited, depth + 1)
+  else:
+   var kw = platScanWord(rest, 0)
+   var nameAt = len(kw)
+   if kw == "pub":
+    kw = platScanWord(rest, nameAt)
+    nameAt = nameAt + 1 + len(kw)
+   if topish and (kw == "dfn" or kw == "struct" or kw == "enum" or kw == "const" or kw == "let" or kw == "var"):
+    var nm = platScanWord(rest, nameAt)
+    if len(nm) > 0:
+     platScanRecord(p, nm, target, path, lineNo)
+  pos = eol + 1
+  lineNo = lineNo + 1
+
+dfn platScanImport(p: Parse, spec: Str, dir: Str, target: Str, visited: [Str], depth: Int) -> Unit:
+ var path = ""
+ if len(spec) >= 4 and slice(spec, 0, 4) == "pkg:":
+  path = pkgResolveImport(spec, dir)
+ else:
+  if len(spec) >= 4 and slice(spec, 0, 4) == "std:":
+   return
+  path = modSpecPath(dir, spec)
+ if len(path) > 0:
+  platScanFile(p, path, target, visited, depth)
+
+dfn platScanExcluded(p: Parse) -> Unit:
+ var visited = make_array(0, "")
+ var i = 0
+ while i < len(p.mod.platImpSpecs):
+  platScanImport(p, p.mod.platImpSpecs[i], p.mod.platImpDirs[i], p.mod.platImpTargets[i], visited, 0)
+  i = i + 1
+
 dfn parse(p: Parse) -> Unit:
  p.ast.nitem = 0
  p.ast.ihead = 0
@@ -722,9 +876,13 @@ dfn parse(p: Parse) -> Unit:
  // load and graphFromParse re-read and re-hashed every file instead.
  var keepHashOn = p.mod.hashOn
  var keepUnlockCli = p.mod.unlockCli
+ var keepTarget = p.mod.target
  p.mod = newMod()
  p.mod.hashOn = keepHashOn
  p.mod.unlockCli = keepUnlockCli
+ p.mod.target = keepTarget
+ if len(p.mod.target) == 0:
+  p.mod.target = targetSpec(targetHostDefault()).name
  astcReset()
  var rootLines = lineCount(p.lex.src)
  p.diag.next = rootLines + 1
@@ -770,6 +928,7 @@ dfn parse(p: Parse) -> Unit:
    p.mod.tmStamp = p.mod.tmStamp + @time_ns() - rts0
    modNoteSeen(p.mod, modNorm(p.diag.path))
    p.mod.nfile = p.mod.nfile + 1
+   platScanExcluded(p)
    var rtk0 = @time_ns()
    link(p)
    p.mod.tmLink = p.mod.tmLink + @time_ns() - rtk0
@@ -793,6 +952,7 @@ dfn parse(p: Parse) -> Unit:
  p.mod.tmStamp = p.mod.tmStamp + @time_ns() - ts0
  modNoteSeen(p.mod, modNorm(p.diag.path))
  p.mod.nfile = p.mod.nfile + 1
+ platScanExcluded(p)
  var tk0 = @time_ns()
  link(p)
  p.mod.tmLink = p.mod.tmLink + @time_ns() - tk0

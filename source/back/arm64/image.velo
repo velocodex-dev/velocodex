@@ -31,7 +31,9 @@ dfn agElfHashStr(name: Str) -> Int:
         i = i + 1
     return h & 4294967295
 
-dfn agWriteElf(g: AGCg, out: Str) -> Unit:
+// agBuildElfImage links the complete ELF at `base` (4194304 for a file
+// image, the loader reservation for in-memory AOT) and returns its bytes.
+dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
     var codeLen = bcur(g.code)
     var roLen = bcur(g.ro)
     var roPad = agAlignUp(codeLen, 8)
@@ -48,8 +50,8 @@ dfn agWriteElf(g: AGCg, out: Str) -> Unit:
         payloadBase = agAlignUp(seg1Size, 8)
         seg1Size = payloadBase + payloadLen
     var seg2Off = agAlignUp(seg1Size, 4096)
-    var globVa = 4194304 + seg2Off
-    var entry = 4194304 + hdrSize + g.labPos[g.startLab - 1]
+    var globVa = base + seg2Off
+    var entry = base + hdrSize + g.labPos[g.startLab - 1]
     var img = make_array(seg2Off, 0)
     img[0] = 127
     img[1] = 69
@@ -72,8 +74,8 @@ dfn agWriteElf(g: AGCg, out: Str) -> Unit:
     agP32(img, 64, 1)
     agP32(img, 68, 5)
     agP64(img, 72, 0)
-    agP64(img, 80, 4194304)
-    agP64(img, 88, 4194304)
+    agP64(img, 80, base)
+    agP64(img, 88, base)
     agP64(img, 96, seg1Size)
     agP64(img, 104, seg1Size)
     agP64(img, 112, 4096)
@@ -187,22 +189,22 @@ dfn agWriteElf(g: AGCg, out: Str) -> Unit:
             de = de + 16
             qi = qi + 1
         agP64(img, de, 4)
-        agP64(img, de + 8, 4194304 + hashBase)
+        agP64(img, de + 8, base + hashBase)
         de = de + 16
         agP64(img, de, 5)
-        agP64(img, de + 8, 4194304 + dstrBase)
+        agP64(img, de + 8, base + dstrBase)
         de = de + 16
         agP64(img, de, 10)
         agP64(img, de + 8, dstrLen)
         de = de + 16
         agP64(img, de, 6)
-        agP64(img, de + 8, 4194304 + symBase)
+        agP64(img, de + 8, base + symBase)
         de = de + 16
         agP64(img, de, 11)
         agP64(img, de + 8, 24)
         de = de + 16
         agP64(img, de, 7)
-        agP64(img, de + 8, 4194304 + relaBase)
+        agP64(img, de + 8, base + relaBase)
         de = de + 16
         agP64(img, de, 8)
         agP64(img, de + 8, 24 * nsymTot)
@@ -223,8 +225,8 @@ dfn agWriteElf(g: AGCg, out: Str) -> Unit:
         agP32(img, 176, 2)
         agP32(img, 180, 4)
         agP64(img, 184, dynBase2)
-        agP64(img, 192, 4194304 + dynBase2)
-        agP64(img, 200, 4194304 + dynBase2)
+        agP64(img, 192, base + dynBase2)
+        agP64(img, 200, base + dynBase2)
         agP64(img, 208, dynSize)
         agP64(img, 216, dynSize)
         agP64(img, 224, 8)
@@ -238,12 +240,12 @@ dfn agWriteElf(g: AGCg, out: Str) -> Unit:
         agP32(img, 232, 3)
         agP32(img, 236, 4)
         agP64(img, 240, interpBase)
-        agP64(img, 248, 4194304 + interpBase)
-        agP64(img, 256, 4194304 + interpBase)
+        agP64(img, 248, base + interpBase)
+        agP64(img, 256, base + interpBase)
         agP64(img, 264, len(interpStr) + 1)
         agP64(img, 272, len(interpStr) + 1)
         agP64(img, 280, 1)
-    write_bytes(out, img)
+    return img
 
 // agDFEReach (ARM64 port of x64 cgDFEReach): marks AST nodes reachable
 // from the entry chunk. Declaration nodes are traversed by their nn link
@@ -253,3 +255,4 @@ dfn agWriteElf(g: AGCg, out: Str) -> Unit:
 // body stays unmarked is dead and never emitted. Extern functions point
 // fnBody at their declaration node so a call keeps them reachable, and
 // agProgram skips emitting a body for them.
+

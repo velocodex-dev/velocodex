@@ -41,7 +41,8 @@ dfn checkType(k: Chk, t: Str, line: Int) -> Str:
     if ei >= 0:
         if declVisible(k, nodeLine(k, k.sym.eni[ei]), line, t):
             return t
-    cerr(k, "VLE3301", "unknown type " + t, line)
+    if not platErr(k, t, line):
+        cerr(k, "VLE3301", "unknown type " + t, line)
     return "<error>"
 
 // checkTypeCanon is checkType without validation: the canonical

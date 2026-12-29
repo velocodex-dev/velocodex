@@ -120,16 +120,28 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if agGlobFind(g, name) >= 0:
             return agClosureCall(g, f, callee, id, line)
     var argv = agArgv(g, g.ast.nc[id - 1])
-    if name == "print" or name == "println" or name == "eprint" or name == "eprintln":
+    if name == "print" or name == "println" or name == "eprint" or name == "eprintln" or (name == "show" and agFnFind(g, name) < 0 and stFind(g.st, name) < 0):
         if len(argv) != 1:
             agErr(g, "codegen: " + name + " expects one argument", line)
             return "<error>"
         var fd = 1
         if name == "eprint" or name == "eprintln":
             fd = 2
+        // show(x) prints like println(x) and returns x itself: park the
+        // original value in a hidden frame slot (reserved before the
+        // argument runs, so a nested show cannot clobber it) and reload
+        // it after printing. A Str argument clears its accumulator
+        // marker like str(s), because the result may alias the source.
+        var showSlot = 0 - 1
+        if name == "show":
+            showSlot = agTmpSlot(f)
         var ty = agExpr(g, f, argv[0])
         if ty == "<error>":
             return "<error>"
+        var origTy = ty
+        if showSlot >= 0:
+            agAccClearTransfer(g, f, argv[0], ty)
+            agStSlot(g, 0, showSlot)
         if ty == "Float":
             agSite(g, f, 24)
             agEmitBl(g, g.code, g.rtFloatToStr)
@@ -160,10 +172,13 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             else:
                 agErr(g, "codegen: printing " + ty + " is not implemented yet on linux_arm64", line)
                 return "<error>"
-        if name == "println" or name == "eprintln":
+        if name == "println" or name == "eprintln" or name == "show":
             aMovImm(g.code, 0, 10)
             aMovImm(g.code, 1, fd)
             agEmitBl(g, g.code, g.rtPutc)
+        if showSlot >= 0:
+            agLdSlot(g, 0, showSlot)
+            return origTy
         aMovImm(g.code, 0, 0)
         return "Unit"
     if name == "len":
@@ -1321,10 +1336,10 @@ dfn agListDir(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     agPopScope(f)
     return "[Str]"
 
-// Runtime helpers for linux_arm64 (exe_path/env/cwd dan helper lain).
-// Sidecar .velomap/.velosrc/.velobytes/.veloasm untuk ARM64 ada di
-// arm64/sidecar.velo + arm64/decode.velo dengan format yang sama seperti x64
-// (RVA relatif terhadap image base 0x400000, code segment di 0x401000).
+// Runtime helpers for linux_arm64 (exe_path/env/cwd and friends).
+// The .velomap/.velosrc/.velobytes/.veloasm sidecars for ARM64 live in
+// arm64/sidecar.velo + arm64/decode.velo, same format as x64
+// (RVAs relative to image base 0x400000, code segment at 0x401000).
 dfn agExePath(g: AGCg, f: AGFn, line: Int) -> Str:
     // readlinkat(AT_FDCWD, "/proc/self/exe", buf, 511) = syscall 78 on
     // aarch64: the kernel writes the absolute image path (no NUL), so the
@@ -1436,9 +1451,16 @@ dfn agCwd(g: AGCg, f: AGFn, line: Int) -> Str:
     agPopScope(f)
     return "Str"
 
-// agEnv compiles env(name) on linux_arm64 by reading /proc/self/environ
-// (openat/read/close) and matching "NAME=" entries byte by byte. It returns
-// the value as a Str block ([H+0]=len, bytes at H+8), or "" when unset.
+// agEnv compiles env(name) on linux_arm64 by walking envp on the initial
+// stack, reached through the recorded initial stack pointer cell
+// ([sp]=argc, argv, NULL, envp...), matching "NAME=" entries byte by
+// byte like the x64 ELF helper. It returns the value as a Str block
+// ([H+0]=len, bytes at H+8), or "" when unset. Walking envp has no
+// size cap: the previous /proc/self/environ read stopped at 4096 bytes,
+// so on CI runners (environment far larger than 4 KiB) a variable
+// placed past that offset read as unset -- VELOCODEX_NO_CACHE=1 was
+// silently ignored by the ARM64 compiler and the incremental cache
+// stayed active in the bootstrap gate.
 dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     if len(argv) != 1:
         agErr(g, "codegen: env expects one argument", line)
@@ -1451,77 +1473,35 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
         return "<error>"
     agPushScope(f)
     var sName = agDeclare(g, f, "", "Int")
-    var sFd = agDeclare(g, f, "", "Int")
-    var sN = agDeclare(g, f, "", "Int")
+    var sEnvp = agDeclare(g, f, "", "Int")
     var sPtr = agDeclare(g, f, "", "Int")
-    var sEnd = agDeclare(g, f, "", "Int")
     var sLen = agDeclare(g, f, "", "Int")
     var sDst = agDeclare(g, f, "", "Int")
     agStSlot(g, 0, sName)
-    var lPos = agLab(g)
-    var lClamp = agLab(g)
     var lWalk = agLab(g)
     var lCmp = agLab(g)
     var lMatch = agLab(g)
     var lNext = agLab(g)
-    var lAdv = agLab(g)
-    var lAdvDone = agLab(g)
     var lScan = agLab(g)
     var lScanDone = agLab(g)
     var lCp = agLab(g)
     var lCpd = agLab(g)
     var lNotFound = agLab(g)
     var lEnd = agLab(g)
-    // buffer: 4224 bytes on the stack
-    aSubImm(g.code, 31, 31, 4224)
-    // fd = openat(AT_FDCWD, "/proc/self/environ", O_RDONLY, 0) = 56
-    aMovImm(g.code, 0, 0 - 100)
-    agAddrRo(g, 1, agStrLit(g, "/proc/self/environ"))
-    // agAddrRo yields the Str block start: the text is at +8.
-    aAddImm(g.code, 1, 1, 8)
-    aMovImm(g.code, 2, 0)
-    aMovImm(g.code, 3, 0)
-    aMovImm(g.code, 8, 56)
-    aSvc(g.code)
-    agStSlot(g, 0, sFd)
-    // n = read(fd, sp, 4096) = 63
-    aAddImm(g.code, 1, 31, 0)
-    aMovImm(g.code, 2, 4096)
-    aMovImm(g.code, 8, 63)
-    aSvc(g.code)
-    agStSlot(g, 0, sN)
-    // close(fd) = 57
-    agLdSlot(g, 0, sFd)
-    aMovImm(g.code, 8, 57)
-    aSvc(g.code)
-    // clamp n to [0, 4095]
-    agLdSlot(g, 0, sN)
-    aCmpImm(g.code, 0, 0)
-    agEmitBcond(g, g.code, 12, lPos)
-    aMovImm(g.code, 0, 0)
-    agSet(g, lPos)
-    agLdSlot(g, 9, sN)
-    aCmpImm(g.code, 9, 4095)
-    agEmitBcond(g, g.code, 13, lClamp)
-    aMovImm(g.code, 0, 4095)
-    agSet(g, lClamp)
-    agStSlot(g, 0, sN)
-    // buf[n] = 0
-    aAddImm(g.code, 10, 31, 0)
-    aAddReg(g.code, 10, 10, 0)
-    aMovImm(g.code, 7, 0)
-    aStrbImm(g.code, 7, 10, 0)
-    // ptr = sp, end = sp + n
-    aAddImm(g.code, 9, 31, 0)
-    agStSlot(g, 9, sPtr)
-    aAddReg(g.code, 9, 9, 0)
-    agStSlot(g, 9, sEnd)
+    // envp = initsp + argc*8 + 16 (argc word, argv..., NULL)
+    agAddrGlob(g, 9, g.heapIdx - TK_NCELL + TKC_INITSP)
+    aLdrImm(g.code, 9, 9, 0)
+    aLdrImm(g.code, 10, 9, 0)
+    aLslImm(g.code, 10, 10, 3)
+    aAddReg(g.code, 9, 9, 10)
+    aAddImm(g.code, 9, 9, 16)
+    agStSlot(g, 9, sEnvp)
     agSet(g, lWalk)
-    agLdSlot(g, 9, sPtr)
-    agLdSlot(g, 10, sEnd)
-    aCmpReg(g.code, 9, 10)
-    agEmitBcond(g, g.code, 2, lNotFound)
-    // name handle -> x11 bytes, x10 length
+    agLdSlot(g, 9, sEnvp)
+    aLdrImm(g.code, 9, 9, 0)
+    agEmitCbz(g, g.code, 9, lNotFound)
+    agStSlot(g, 9, sPtr)
+    // name handle -> x11 bytes, x10 length; x9 = entry string
     agLdSlot(g, 11, sName)
     aLdrImm(g.code, 10, 11, 0)
     aAddImm(g.code, 11, 11, 8)
@@ -1542,7 +1522,7 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     aLdrbImm(g.code, 7, 15, 0)
     aCmpImm(g.code, 7, 61)
     agEmitBcond(g, g.code, 1, lNext)
-    // value = ptr + namelen + 1
+    // value = entry + namelen + 1
     aAddImm(g.code, 14, 10, 1)
     aAddReg(g.code, 14, 9, 14)
     agStSlot(g, 14, sPtr)
@@ -1580,21 +1560,12 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     aAddReg(g.code, 16, 13, 11)
     aMovImm(g.code, 7, 0)
     aStrbImm(g.code, 7, 16, 0)
-    aAddImm(g.code, 31, 31, 4224)
     agLdSlot(g, 0, sDst)
     agEmitB(g, g.code, lEnd)
     agSet(g, lNext)
-    // advance past this entry's NUL
-    agLdSlot(g, 9, sPtr)
-    agSet(g, lAdv)
-    aLdrbImm(g.code, 7, 9, 0)
-    aCmpImm(g.code, 7, 0)
-    agEmitBcond(g, g.code, 0, lAdvDone)
-    aAddImm(g.code, 9, 9, 1)
-    agEmitB(g, g.code, lAdv)
-    agSet(g, lAdvDone)
-    aAddImm(g.code, 9, 9, 1)
-    agStSlot(g, 9, sPtr)
+    agLdSlot(g, 9, sEnvp)
+    aAddImm(g.code, 9, 9, 8)
+    agStSlot(g, 9, sEnvp)
     agEmitB(g, g.code, lWalk)
     agSet(g, lNotFound)
     aMovImm(g.code, 0, 17)
@@ -1607,7 +1578,6 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     aAddImm(g.code, 9, 0, 8)
     aMovImm(g.code, 7, 0)
     aStrbImm(g.code, 7, 9, 0)
-    aAddImm(g.code, 31, 31, 4224)
     agLdSlot(g, 0, sDst)
     agSet(g, lEnd)
     agPopScope(f)

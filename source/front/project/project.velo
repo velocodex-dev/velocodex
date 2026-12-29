@@ -1,8 +1,11 @@
 // Velocodex project mode: velo.toml discovery and parsing (the subset the
 // generator emits), velo.lock generation/verification, and pkg: import
 // resolution. The manifest is a small TOML subset by design: [package]
-// name/entry/version and [dependencies] path entries. Anything else is
-// ignored so newer manifests keep loading here.
+// name/type/entry/version, [dependencies] path entries, [extensions]
+// command packages, and an extension package's own [extension]
+// command/execution declaration. Package type is library, app, or
+// extension; anything else is ignored so newer manifests keep loading
+// here.
 //
 // State is threaded explicitly as a PkgState value (the codebase idiom);
 // pkg: imports re-discover the manifest from the importing file, which
@@ -21,6 +24,7 @@ struct PkgState:
     depPaths: [Str]
     depSpecs: [Str]
     depShas: [Str]
+    depHashes: [Str]
     found: Bool
     errLine: Int
     errMsg: Str
@@ -28,9 +32,176 @@ struct PkgState:
     // manual-memory builds: its [unlock-memory]-header modules compile without
     // the -unlock-memory CLI flag (with an info notice).
     unlockMemory: Bool
+    compilerReq: Str
+    depOwners: [Str]
+    updateAll: Bool
+    version: Str
+    description: Str
+    license: Str
+    repository: Str
+    depDev: [Int]
+    depOptional: [Int]
+    depFeatures: [Str]
+    featNames: [Str]
+    featDeps: [Str]
+    wsMembers: [Str]
+    pkgType: Str
+    pkgTypeLine: Int
+    depExtension: [Int]
+    extCommand: Str
+    extExecution: Str
+    extCommandLine: Int
+    extExecutionLine: Int
+    // True only for the synthetic global-environment state behind
+    // `velocodex add --global`: its dependencies live in the shared
+    // per-user cache itself, never in a project's .velo/cache, and
+    // fetchGhEnsure must not write a project velo.lock for it (the
+    // caller merges the result into the global manifest instead).
+    globalEnv: Bool
 
 dfn pkgBlank() -> PkgState:
-    return PkgState("", "", "", "", "", make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), false, 0, "", false)
+    return PkgState("", "", "", "", "", make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), false, 0, "", false, "", make_array(0, ""), false, "", "", "", "", make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), "", 0, make_array(0, 0), "", "", 0, 0, false)
+
+// Package-manager modes for this process, set by CLI flags
+// (--offline/--locked on install/build/check, right after the verb on
+// run) or the VELOCODEX_OFFLINE / VELOCODEX_LOCKED environment
+// variables. Offline forbids every network fetch; locked additionally
+// requires an up-to-date velo.lock pinning SHA + content hash for every
+// github dependency and never rewrites the lock. Verify asks install
+// verbs to recompute the full content hash of cached packages instead
+// of trusting the cache marker.
+var _pkgOffline: Int = 0
+var _pkgLocked: Int = 0
+var _pkgVerify: Int = 0
+var _pkgFeatures: Str = ""
+
+dfn pkgSetFeatures(csv: Str) -> Unit:
+    if len(csv) == 0:
+        return
+    if len(_pkgFeatures) > 0:
+        _pkgFeatures = _pkgFeatures + ","
+    _pkgFeatures = _pkgFeatures + csv
+    return
+
+dfn pkgRequestedFeatures() -> Str:
+    if len(_pkgFeatures) > 0:
+        return _pkgFeatures
+    return env("VELOCODEX_FEATURES")
+
+dfn pkgSetModes(offline: Int, locked: Int) -> Unit:
+    if offline != 0:
+        _pkgOffline = 1
+    if locked != 0:
+        _pkgLocked = 1
+        _pkgOffline = 1
+    return
+
+dfn pkgSetVerify() -> Unit:
+    _pkgVerify = 1
+    return
+
+dfn pkgOfflineMode() -> Bool:
+    if _pkgOffline != 0 or _pkgLocked != 0:
+        return true
+    return len(env("VELOCODEX_OFFLINE")) > 0 or len(env("VELOCODEX_LOCKED")) > 0
+
+dfn pkgLockedMode() -> Bool:
+    if _pkgLocked != 0:
+        return true
+    return len(env("VELOCODEX_LOCKED")) > 0
+
+dfn pkgVerifyMode() -> Bool:
+    return _pkgVerify != 0
+
+// Resolved github pins for this process, recorded by fetchGhEnsure.
+// Import resolution inside a materialized package finds the project
+// velo.lock by walking upward out of .velo/cache; a package living in
+// the shared download cache (the no-velo.toml context) has no project
+// lock above it, so nested pkg: imports consult this registry (keyed
+// by exact name+spec) when the lock is out of reach.
+var _pkgResolvedNames: [Str] = make_array(0, "")
+var _pkgResolvedSpecs: [Str] = make_array(0, "")
+var _pkgResolvedShas: [Str] = make_array(0, "")
+
+dfn pkgRecordResolved(name: Str, spec: Str, sha: Str) -> Unit:
+    if len(sha) != 40:
+        return
+    var i = 0
+    while i < len(_pkgResolvedNames):
+        if _pkgResolvedNames[i] == name and _pkgResolvedSpecs[i] == spec:
+            _pkgResolvedShas[i] = sha
+            return
+        i = i + 1
+    push(_pkgResolvedNames, name)
+    push(_pkgResolvedSpecs, spec)
+    push(_pkgResolvedShas, sha)
+    return
+
+dfn pkgResolvedSha(name: Str, spec: Str) -> Str:
+    var i = 0
+    while i < len(_pkgResolvedNames):
+        if _pkgResolvedNames[i] == name and _pkgResolvedSpecs[i] == spec:
+            return _pkgResolvedShas[i]
+        i = i + 1
+    return ""
+
+// pkgGlobalBase is the per-user package home shared by every project:
+// $VELOCODEX_HOME, else ~/.velo (USERPROFILE on Windows). On wasm the
+// preopen is the only reachable root, so it stays relative there.
+dfn pkgGlobalBase() -> Str:
+    var home = env("VELOCODEX_HOME")
+    if len(home) > 0:
+        return home
+    if @platform() == "wasm":
+        return ".velo"
+    var h = env("HOME")
+    if len(h) == 0:
+        h = env("USERPROFILE")
+    if len(h) == 0:
+        return ".velo"
+    return modJoin(h, ".velo")
+
+// pkgGlobalCacheBase holds extracted github packages by commit SHA,
+// shared across projects so a slow connection downloads each package
+// once. For a project with a velo.toml it is only an immutable
+// download source: fetchGhEnsure copies (materializes) every
+// dependency into the project's own .velo/cache, and imports resolve
+// against that project copy, so changing or deleting the shared
+// cache can never break an installed project and a copied project
+// runs with no install step at all. Only a context with no velo.toml
+// at all (a loose script) resolves pkg: imports from this shared
+// cache directly. $VELOCODEX_CACHE_DIR overrides the location.
+dfn pkgGlobalCacheBase() -> Str:
+    var c = env("VELOCODEX_CACHE_DIR")
+    if len(c) > 0:
+        return c
+    return modJoin(pkgGlobalBase(), "cache")
+
+dfn pkgGlobalCacheDir(sha: Str) -> Str:
+    return modJoin(pkgGlobalCacheBase(), sha)
+
+// pkgProjectCacheBase is the project's own package environment, the
+// virtualenv of the project: every github dependency is materialized
+// under <project>/.velo/cache/<sha>/ next to the velo.lock pin, so
+// copying the project folder copies its dependencies with it.
+dfn pkgProjectCacheBase(st: PkgState) -> Str:
+    return modJoin(modJoin(pkgProjectRoot(st.dir), ".velo"), "cache")
+
+dfn pkgProjectCacheDir(st: PkgState, sha: Str) -> Str:
+    return modJoin(pkgProjectCacheBase(st), sha)
+
+// pkgCacheDirFor picks where a pinned package is read from. A project
+// with a velo.toml always reads its own materialized copy under
+// <project>/.velo/cache -- never the shared cache, not even before
+// install (fetchGhEnsure materializes from the shared download
+// source first). The exceptions are the global environment itself
+// (`add --global`) and a package that itself lives in the shared
+// cache, which only happens in the no-velo.toml context: its nested
+// dependencies are shared-cache entries too.
+dfn pkgCacheDirFor(st: PkgState, sha: Str) -> Str:
+    if st.globalEnv or pkgPathWithin(pkgGlobalCacheBase(), st.dir):
+        return pkgGlobalCacheDir(sha)
+    return pkgProjectCacheDir(st, sha)
 
 dfn pkgFnv(text: Str) -> Int:
     var h = 2166136261
@@ -148,6 +319,132 @@ dfn pkgTablePath(st: PkgState, v: Str, line: Int) -> Str:
         return "github:" + got
     return got
 
+// pkgParseStringArray reads ["a", "b"] into a comma-joined string.
+// Returns "" for an empty array; malformed input records an error.
+dfn pkgParseStringArray(st: PkgState, v: Str, line: Int) -> Str:
+    var t = pkgTrim(v)
+    if len(t) < 2 or t[0] != 91 or t[len(t) - 1] != 93:
+        st.errLine = line
+        st.errMsg = "expected an array of strings like [\"a\", \"b\"]"
+        return ""
+    var out = ""
+    var i = 1
+    while i < len(t) - 1:
+        while i < len(t) - 1 and (t[i] == 32 or t[i] == 9 or t[i] == 44):
+            i = i + 1
+        if i >= len(t) - 1:
+            break
+        if t[i] != 34:
+            st.errLine = line
+            st.errMsg = "expected an array of strings like [\"a\", \"b\"]"
+            return ""
+        var got = pkgParseString(st, slice(t, i, len(t)), line)
+        if len(st.errMsg) > 0:
+            return ""
+        i = i + len(got) + 2
+        if len(out) > 0:
+            out = out + ","
+        out = out + got
+    return out
+
+// pkgTableDep parses an inline dependency table:
+//   { path = "../lib" }  { github = "o/r@ref", optional = true }
+//   { github = "o/r", features = ["tls"] }  { workspace = true }
+// Returns [spec, optionalFlag, requestedFeaturesCsv]; spec is a path,
+// a github: spec, or the marker "workspace:" resolved by the parser.
+dfn pkgTableDep(st: PkgState, v: Str, line: Int) -> [Str]:
+    var res = make_array(0, "")
+    push(res, "")
+    push(res, "0")
+    push(res, "")
+    var inner = pkgTrim(slice(v, 1, len(v) - 1))
+    var start = 0
+    var i = 0
+    var depth = 0
+    var inStr = false
+    while i <= len(inner):
+        var atEnd = i == len(inner)
+        var c = 0
+        if not atEnd:
+            c = inner[i]
+        if inStr:
+            if c == 92:
+                i = i + 1
+            else:
+                if c == 34:
+                    inStr = false
+        else:
+            if c == 34:
+                inStr = true
+            else:
+                if c == 91:
+                    depth = depth + 1
+                else:
+                    if c == 93:
+                        depth = depth - 1
+        if atEnd or (c == 44 and depth == 0 and not inStr):
+            var seg = pkgTrim(slice(inner, start, i))
+            start = i + 1
+            if len(seg) > 0:
+                var eq = -1
+                var j = 0
+                var segInStr = false
+                while j < len(seg):
+                    if segInStr:
+                        if seg[j] == 34:
+                            segInStr = false
+                    else:
+                        if seg[j] == 34:
+                            segInStr = true
+                        else:
+                            if seg[j] == 61 and eq < 0:
+                                eq = j
+                    j = j + 1
+                if eq < 0:
+                    st.errLine = line
+                    st.errMsg = "dependency table entries look like path = \"...\", github = \"...\", optional = true, features = [\"...\"], workspace = true"
+                    return res
+                var key = pkgTrim(slice(seg, 0, eq))
+                var val = pkgTrim(slice(seg, eq + 1, len(seg)))
+                if key == "path":
+                    res[0] = pkgParseString(st, val, line)
+                else:
+                    if key == "github":
+                        var g = pkgParseString(st, val, line)
+                        if len(st.errMsg) == 0:
+                            res[0] = "github:" + g
+                    else:
+                        if key == "optional":
+                            if val == "true":
+                                res[1] = "1"
+                            else:
+                                if val != "false":
+                                    st.errLine = line
+                                    st.errMsg = "optional expects true or false"
+                                    return res
+                        else:
+                            if key == "features":
+                                res[2] = pkgParseStringArray(st, val, line)
+                            else:
+                                if key == "workspace":
+                                    if val == "true":
+                                        res[0] = "workspace:"
+                                    else:
+                                        st.errLine = line
+                                        st.errMsg = "workspace expects true"
+                                        return res
+                                else:
+                                    st.errLine = line
+                                    st.errMsg = "unknown dependency table key \"" + key + "\" (path, github, optional, features, workspace)"
+                                    return res
+                if len(st.errMsg) > 0:
+                    return res
+        i = i + 1
+    if len(res[0]) == 0:
+        st.errLine = line
+        st.errMsg = "dependency table needs a path, github, or workspace entry"
+    return res
+
 dfn pkgNameOk(name: Str) -> Bool:
     if len(name) == 0:
         return false
@@ -161,6 +458,11 @@ dfn pkgNameOk(name: Str) -> Bool:
             return false
         i = i + 1
     return true
+
+// pkgExtensionCommandReserved lists every built-in verb. Extensions add
+// new commands only; they never shadow or modify a compiler command.
+dfn pkgExtensionCommandReserved(command: Str) -> Bool:
+    return command == "lex" or command == "parse" or command == "check" or command == "dis" or command == "run" or command == "mem" or command == "run-mem" or command == "modules" or command == "units" or command == "link" or command == "clean" or command == "unitmap" or command == "unitobjs" or command == "bridge" or command == "new" or command == "lock" or command == "add" or command == "remove" or command == "install" or command == "update" or command == "search" or command == "tree" or command == "outdated" or command == "publish" or command == "workspace" or command == "fmt" or command == "lsp" or command == "doc" or command == "build" or command == "help" or command == "version"
 
 dfn pkgParseManifest(text: Str, mpath: Str) -> PkgState:
     var st = pkgBlank()
@@ -213,36 +515,481 @@ dfn pkgParseManifest(text: Str, mpath: Str) -> PkgState:
                         else:
                             if key == "entry":
                                 st.entry = pkgParseString(st, val, lineNo)
+                            else:
+                                if key == "velocodex":
+                                    st.compilerReq = pkgParseString(st, val, lineNo)
+                                else:
+                                    if key == "version":
+                                        st.version = pkgParseString(st, val, lineNo)
+                                    else:
+                                        if key == "description":
+                                            st.description = pkgParseString(st, val, lineNo)
+                                        else:
+                                            if key == "license":
+                                                st.license = pkgParseString(st, val, lineNo)
+                                            else:
+                                                if key == "repository":
+                                                    st.repository = pkgParseString(st, val, lineNo)
+                                                else:
+                                                    if key == "type":
+                                                        if len(st.pkgType) > 0:
+                                                            st.errLine = lineNo
+                                                            st.errMsg = "duplicate [package] type"
+                                                            return st
+                                                        st.pkgType = pkgParseString(st, val, lineNo)
+                                                        st.pkgTypeLine = lineNo
+                                                        if len(st.errMsg) == 0 and st.pkgType != "library" and st.pkgType != "app" and st.pkgType != "extension":
+                                                            st.errLine = lineNo
+                                                            st.errMsg = "invalid [package] type \"" + st.pkgType + "\" (expected \"library\", \"app\", or \"extension\")"
+                                                            return st
                         if len(st.errMsg) > 0:
                             return st
                     else:
-                        if section == "dependencies":
-                            if not pkgNameOk(key):
-                                st.errLine = lineNo
-                                st.errMsg = "invalid dependency name " + key
-                                return st
-                            var dp = ""
-                            if len(val) > 0 and val[0] == 123:
-                                dp = pkgTablePath(st, val, lineNo)
+                        if section == "extension":
+                            if key == "command":
+                                if len(st.extCommand) > 0:
+                                    st.errLine = lineNo
+                                    st.errMsg = "duplicate [extension] command"
+                                    return st
+                                st.extCommand = pkgParseString(st, val, lineNo)
+                                st.extCommandLine = lineNo
                             else:
-                                dp = pkgParseString(st, val, lineNo)
+                                if key == "execution":
+                                    if len(st.extExecution) > 0:
+                                        st.errLine = lineNo
+                                        st.errMsg = "duplicate [extension] execution"
+                                        return st
+                                    st.extExecution = pkgParseString(st, val, lineNo)
+                                    st.extExecutionLine = lineNo
+                                else:
+                                    st.errLine = lineNo
+                                    st.errMsg = "unknown [extension] key \"" + key + "\" (expected command or execution)"
+                                    return st
                             if len(st.errMsg) > 0:
                                 return st
-                            if len(dp) >= 7 and slice(dp, 0, 7) == "github:":
-                                if len(ghParseSpec(dp)) == 0:
+                        else:
+                            if section == "features":
+                                if not pkgNameOk(key):
                                     st.errLine = lineNo
-                                    st.errMsg = "invalid github dependency \"" + dp + "\" (expected github:<owner>/<repo>[@<ref>])"
+                                    st.errMsg = "invalid feature name " + key
                                     return st
-                                push(st.depNames, key)
-                                push(st.depPaths, "")
-                                push(st.depSpecs, dp)
+                                var fcsv = pkgParseStringArray(st, val, lineNo)
+                                if len(st.errMsg) > 0:
+                                    return st
+                                push(st.featNames, key)
+                                push(st.featDeps, fcsv)
                             else:
-                                push(st.depNames, key)
-                                push(st.depPaths, dp)
-                                push(st.depSpecs, dp)
-                            push(st.depShas, "")
+                                if section == "workspace":
+                                    if key == "members":
+                                        var mcsv = pkgParseStringArray(st, val, lineNo)
+                                        if len(st.errMsg) > 0:
+                                            return st
+                                        var mstart = 0
+                                        var mi = 0
+                                        while mi <= len(mcsv):
+                                            if mi == len(mcsv) or mcsv[mi] == 44:
+                                                if mi > mstart:
+                                                    push(st.wsMembers, slice(mcsv, mstart, mi))
+                                                mstart = mi + 1
+                                            mi = mi + 1
+                                else:
+                                    if section == "dependencies" or section == "dev-dependencies" or section == "extensions":
+                                        if not pkgNameOk(key):
+                                            st.errLine = lineNo
+                                            st.errMsg = "invalid dependency name " + key
+                                            return st
+                                        var dp = ""
+                                        var dopt = 0
+                                        var dfeat = ""
+                                        if len(val) > 0 and val[0] == 123:
+                                            var td = pkgTableDep(st, val, lineNo)
+                                            dp = td[0]
+                                            if td[1] == "1":
+                                                dopt = 1
+                                            dfeat = td[2]
+                                        else:
+                                            dp = pkgParseString(st, val, lineNo)
+                                        if len(st.errMsg) > 0:
+                                            return st
+                                        if section == "extensions" and (dopt != 0 or len(dfeat) > 0):
+                                            st.errLine = lineNo
+                                            st.errMsg = "extension " + key + " cannot be optional or request features; declare it plainly under [extensions]"
+                                            return st
+                                        if dp == "workspace:":
+                                            var wdir = pkgWorkspaceMemberDir(st.dir, key)
+                                            if len(wdir) == 0:
+                                                st.errLine = lineNo
+                                                st.errMsg = "dependency " + key + " uses workspace = true but no workspace member named " + key + " was found above " + st.dir
+                                                return st
+                                            dp = wdir
+                                        if len(dp) >= 7 and slice(dp, 0, 7) == "github:" and len(ghParseSpec(dp)) == 0:
+                                            st.errLine = lineNo
+                                            st.errMsg = "invalid github dependency \"" + dp + "\" (expected github:<owner>/<repo>[@<ref>])"
+                                            return st
+                                        var dup = 0
+                                        while dup < len(st.depNames):
+                                            if st.depNames[dup] == key:
+                                                st.errLine = lineNo
+                                                st.errMsg = "dependency conflict: " + key + " is declared more than once (\"" + pkgDepSpec(st, dup) + "\" and \"" + dp + "\"); one version per name is supported"
+                                                return st
+                                            dup = dup + 1
+                                        push(st.depNames, key)
+                                        if len(dp) >= 7 and slice(dp, 0, 7) == "github:":
+                                            push(st.depPaths, "")
+                                        else:
+                                            push(st.depPaths, dp)
+                                        push(st.depSpecs, dp)
+                                        push(st.depShas, "")
+                                        push(st.depHashes, "")
+                                        push(st.depOwners, st.name)
+                                        if section == "dev-dependencies":
+                                            push(st.depDev, 1)
+                                        else:
+                                            push(st.depDev, 0)
+                                        push(st.depOptional, dopt)
+                                        push(st.depFeatures, dfeat)
+                                        if section == "extensions":
+                                            push(st.depExtension, 1)
+                                        else:
+                                            push(st.depExtension, 0)
         i = i + 1
+    if st.extCommandLine > 0 or st.extExecutionLine > 0:
+        if st.pkgType != "extension":
+            st.errLine = st.extCommandLine
+            if st.errLine == 0:
+                st.errLine = st.extExecutionLine
+            st.errMsg = "[extension] command/execution require [package] type = \"extension\""
+            return st
+    if st.pkgType == "extension":
+        var command = st.extCommand
+        if len(command) == 0:
+            command = st.name
+        if len(command) > 0 and not pkgNameOk(command):
+            st.errLine = st.extCommandLine
+            if st.errLine == 0:
+                st.errLine = st.pkgTypeLine
+            st.errMsg = "invalid [extension] command \"" + command + "\" (expected a plain command name)"
+            return st
+        if pkgExtensionCommandReserved(command):
+            st.errLine = st.extCommandLine
+            if st.errLine == 0:
+                st.errLine = st.pkgTypeLine
+            st.errMsg = "[extension] command \"" + command + "\" is a built-in velocodex command; extensions add new commands and cannot shadow or modify built-in commands"
+            return st
+        if len(st.extExecution) > 0 and st.extExecution != "native" and st.extExecution != "inmemory-aot":
+            st.errLine = st.extExecutionLine
+            st.errMsg = "invalid [extension] execution \"" + st.extExecution + "\" (expected \"native\" or \"inmemory-aot\")"
+            return st
+    var fi = 0
+    while fi < len(st.featNames):
+        var items = pkgCsvItems(st.featDeps[fi])
+        var fj = 0
+        while fj < len(items):
+            var item = items[fj]
+            var known = false
+            var fk = 0
+            while fk < len(st.depNames):
+                if st.depNames[fk] == item:
+                    if fk < len(st.depExtension) and st.depExtension[fk] != 0:
+                        st.errLine = 1
+                        st.errMsg = "feature " + st.featNames[fi] + " enables extension \"" + item + "\"; extensions are always available as commands and cannot be feature-gated"
+                        return st
+                    known = true
+                fk = fk + 1
+            fk = 0
+            while fk < len(st.featNames):
+                if st.featNames[fk] == item:
+                    known = true
+                fk = fk + 1
+            if not known:
+                st.errLine = 1
+                st.errMsg = "feature " + st.featNames[fi] + " enables \"" + item + "\" which is neither a dependency nor a feature of this package"
+                return st
+            fj = fj + 1
+        fi = fi + 1
     return st
+
+dfn pkgCsvItems(csv: Str) -> [Str]:
+    var out = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i <= len(csv):
+        if i == len(csv) or csv[i] == 44:
+            var item = pkgTrim(slice(csv, start, i))
+            if len(item) > 0:
+                push(out, item)
+            start = i + 1
+        i = i + 1
+    return out
+
+dfn pkgCsvHas(csv: Str, item: Str) -> Bool:
+    var items = pkgCsvItems(csv)
+    var i = 0
+    while i < len(items):
+        if items[i] == item:
+            return true
+        i = i + 1
+    return false
+
+// pkgEnabledDeps expands selected features (the default feature plus
+// requestedCsv) into the set of dependency names they switch on.
+// Feature entries may name other features; expansion is transitive.
+dfn pkgEnabledDeps(st: PkgState, requestedCsv: Str) -> Str:
+    var enabled = ""
+    var queue = pkgCsvItems(requestedCsv)
+    var hasDefault = false
+    var i = 0
+    while i < len(st.featNames):
+        if st.featNames[i] == "default":
+            hasDefault = true
+        i = i + 1
+    if hasDefault and not pkgCsvHas(requestedCsv, "no-default"):
+        push(queue, "default")
+    var seen = ""
+    var qi = 0
+    while qi < len(queue):
+        var fname = queue[qi]
+        qi = qi + 1
+        if fname != "no-default" and not pkgCsvHas(seen, fname):
+            if len(seen) > 0:
+                seen = seen + ","
+            seen = seen + fname
+            i = 0
+            while i < len(st.featNames):
+                if st.featNames[i] == fname:
+                    var items = pkgCsvItems(st.featDeps[i])
+                    var j = 0
+                    while j < len(items):
+                        var isFeat = false
+                        var k = 0
+                        while k < len(st.featNames):
+                            if st.featNames[k] == items[j]:
+                                isFeat = true
+                            k = k + 1
+                        if isFeat:
+                            push(queue, items[j])
+                        else:
+                            if not pkgCsvHas(enabled, items[j]):
+                                if len(enabled) > 0:
+                                    enabled = enabled + ","
+                                enabled = enabled + items[j]
+                        j = j + 1
+                i = i + 1
+    return enabled
+
+// pkgUnknownFeature returns the first requested feature this package
+// does not define, or "" when every requested feature exists.
+dfn pkgUnknownFeature(st: PkgState, requestedCsv: Str) -> Str:
+    var items = pkgCsvItems(requestedCsv)
+    var i = 0
+    while i < len(items):
+        if items[i] != "no-default":
+            var known = false
+            var j = 0
+            while j < len(st.featNames):
+                if st.featNames[j] == items[i]:
+                    known = true
+                j = j + 1
+            if not known:
+                return items[i]
+        i = i + 1
+    return ""
+
+dfn pkgFeatureNames(st: PkgState) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(st.featNames):
+        if len(out) > 0:
+            out = out + ", "
+        out = out + st.featNames[i]
+        i = i + 1
+    if len(out) == 0:
+        return "(none defined)"
+    return out
+
+// pkgDepActive reports whether dependency i participates under the
+// requested features: non-optional dependencies always do, optional
+// ones only when a selected feature enables them.
+dfn pkgDepActive(st: PkgState, i: Int, requestedCsv: Str) -> Bool:
+    if i >= len(st.depOptional) or st.depOptional[i] == 0:
+        return true
+    return pkgCsvHas(pkgEnabledDeps(st, requestedCsv), st.depNames[i])
+
+var _pkgWsDepth: Int = 0
+
+// pkgWorkspaceMemberDir searches ancestors of fromDir for a workspace
+// manifest whose members include a package named `name`, returning
+// that member directory or "".
+dfn pkgAbsDir(dir: Str) -> Str:
+    if modAbs(dir):
+        return modNorm(dir)
+    if len(dir) == 0 or dir == ".":
+        return modNorm(cwd())
+    return modNorm(modJoin(cwd(), dir))
+
+// pkgRelPath renders target relative to fromDir (both may be
+// relative to the working directory), for lockfile-stable paths.
+dfn pkgRelPath(fromDir: Str, target: Str) -> Str:
+    var a = pkgAbsDir(fromDir)
+    var b = pkgAbsDir(target)
+    if a == b:
+        return "."
+    var i = 0
+    var last = 0 - 1
+    while i < len(a) and i < len(b) and a[i] == b[i]:
+        if a[i] == 47:
+            last = i
+        i = i + 1
+    if i == len(a) and len(b) > i and b[i] == 47:
+        return slice(b, i + 1, len(b))
+    if last < 0:
+        return b
+    var rel = ""
+    var cnt = 0
+    var start = last + 1
+    var j = start
+    while j <= len(a):
+        if j == len(a) or a[j] == 47:
+            if j > start:
+                cnt = cnt + 1
+            start = j + 1
+        j = j + 1
+    var t = 0
+    while t < cnt:
+        rel = rel + "../"
+        t = t + 1
+    rel = rel + slice(b, last + 1, len(b))
+    if len(rel) == 0:
+        return "."
+    return rel
+
+dfn pkgWorkspaceMemberDir(fromDir: Str, name: Str) -> Str:
+    if _pkgWsDepth > 4:
+        return ""
+    _pkgWsDepth = _pkgWsDepth + 1
+    var dir = fromDir
+    if len(dir) == 0:
+        dir = "."
+    var lvl = 0
+    var found = ""
+    while lvl < 8 and len(found) == 0:
+        var cand = modJoin(dir, "velo.toml")
+        if file_exists(cand):
+            var wst = pkgParseManifest(read_file(cand), cand)
+            if len(wst.errMsg) == 0 and len(wst.wsMembers) > 0:
+                var m = 0
+                while m < len(wst.wsMembers) and len(found) == 0:
+                    var mdir = modJoin(wst.dir, wst.wsMembers[m])
+                    var mmp = modJoin(mdir, "velo.toml")
+                    if file_exists(mmp):
+                        var mst = pkgParseManifest(read_file(mmp), mmp)
+                        if len(mst.errMsg) == 0 and mst.name == name:
+                            found = pkgRelPath(fromDir, mdir)
+                    m = m + 1
+        dir = modJoin(dir, "..")
+        lvl = lvl + 1
+    _pkgWsDepth = _pkgWsDepth - 1
+    return found
+
+// pkgCompilerVersion is the running compiler version as [major, minor, patch].
+dfn pkgCompilerVersion() -> [Int]:
+    var v = make_array(0, 0)
+    push(v, 0)
+    push(v, 3)
+    push(v, 1)
+    return v
+
+dfn pkgParseVersion(text: Str) -> [Int]:
+    var out = make_array(0, 0)
+    var part = 0
+    var digits = 0
+    var parts = 0
+    var i = 0
+    while i <= len(text):
+        if i == len(text) or text[i] == 46:
+            if digits == 0:
+                return make_array(0, 0)
+            push(out, part)
+            parts = parts + 1
+            part = 0
+            digits = 0
+        else:
+            var c = text[i]
+            if c < 48 or c > 57:
+                return make_array(0, 0)
+            part = part * 10 + (c - 48)
+            digits = digits + 1
+        i = i + 1
+    while len(out) < 3:
+        push(out, 0)
+    if parts > 3:
+        return make_array(0, 0)
+    return out
+
+dfn pkgVersionCmp(a: [Int], b: [Int]) -> Int:
+    var i = 0
+    while i < 3:
+        if a[i] < b[i]:
+            return 0 - 1
+        if a[i] > b[i]:
+            return 1
+        i = i + 1
+    return 0
+
+// pkgCompilerReqError validates [package] velocodex = ">=0.3.1" (comma
+// separated comparators >=, >, <=, <, ==, =; a bare version means >=).
+// Returns "" when satisfied or absent, otherwise a fatal-ready message.
+dfn pkgCompilerReqError(st: PkgState) -> Str:
+    var req = pkgTrim(st.compilerReq)
+    if len(req) == 0:
+        return ""
+    var cur = pkgCompilerVersion()
+    var start = 0
+    var i = 0
+    while i <= len(req):
+        if i == len(req) or req[i] == 44:
+            var clause = pkgTrim(slice(req, start, i))
+            start = i + 1
+            if len(clause) == 0:
+                return st.mpath + ": error[VLE6002]: invalid velocodex version requirement \"" + req + "\""
+            var op = ">="
+            var rest = clause
+            if len(clause) >= 2 and (slice(clause, 0, 2) == ">=" or slice(clause, 0, 2) == "<=" or slice(clause, 0, 2) == "=="):
+                op = slice(clause, 0, 2)
+                rest = pkgTrim(slice(clause, 2, len(clause)))
+            else:
+                if clause[0] == 62 or clause[0] == 60 or clause[0] == 61:
+                    op = slice(clause, 0, 1)
+                    rest = pkgTrim(slice(clause, 1, len(clause)))
+            var want = pkgParseVersion(rest)
+            if len(want) != 3:
+                return st.mpath + ": error[VLE6002]: invalid velocodex version requirement \"" + req + "\""
+            var cmp = pkgVersionCmp(cur, want)
+            var ok = true
+            if op == ">=":
+                ok = cmp >= 0
+            if op == ">":
+                ok = cmp > 0
+            if op == "<=":
+                ok = cmp <= 0
+            if op == "<":
+                ok = cmp < 0
+            if op == "==" or op == "=":
+                ok = cmp == 0
+            if not ok:
+                var who = st.name
+                if len(who) == 0:
+                    who = "this package"
+                return st.mpath + ": error[VLE6002]: " + who + " requires velocodex \"" + req + "\" but this compiler is 0.3.1; upgrade velocodex"
+        i = i + 1
+    return ""
+
+dfn pkgCheckCompilerReq(st: PkgState) -> Unit:
+    var err = pkgCompilerReqError(st)
+    if len(err) > 0:
+        eprintln(err)
+        exit(1)
+    return
 
 // pkgFindFrom walks upward from startDir ("" or "." means the working
 // directory) looking for velo.toml. Returns the manifest path or "".
@@ -323,6 +1070,54 @@ dfn pkgDepSha(st: PkgState, i: Int) -> Str:
 dfn pkgIsGithubSpec(spec: Str) -> Bool:
     return len(spec) >= 7 and slice(spec, 0, 7) == "github:"
 
+// A github package may vendor a path dependency inside its own
+// repository ("vendor/shared", or "../shared" from a vendored
+// subpackage, as long as the target stays inside the downloaded
+// archive). A path that leaves the archive can never be reproduced on
+// another machine -- the sibling it names was not downloaded -- so it
+// is an explicit error, never a silent read from outside the archive.
+// The extracted archive root is the ancestor directory carrying the
+// .velo-ok cache marker.
+dfn pkgPathWithin(base: Str, target: Str) -> Bool:
+    var b = modNorm(base)
+    var t = modNorm(target)
+    if t == b:
+        return true
+    if b == "/":
+        return len(t) > 0 and t[0] == 47
+    return len(t) > len(b) and slice(t, 0, len(b)) == b and t[len(b)] == 47
+
+dfn pkgArchiveRoot(dir: Str) -> Str:
+    var d = modNorm(dir)
+    var guard = 0
+    while guard < 16 and len(d) > 0 and d != ".":
+        if file_exists(modJoin(d, ".velo-ok")):
+            return d
+        var parent = modDir(d)
+        if parent == d:
+            return ""
+        d = parent
+        guard = guard + 1
+    return ""
+
+// pkgNestedPathEscape returns "" when dependency i of sst is a path
+// dependency vendored inside archiveRoot, otherwise an explicit error
+// naming the declaring package and the remedy.
+dfn pkgNestedPathEscape(sst: PkgState, i: Int, archiveRoot: Str) -> Str:
+    var owner = sst.name
+    if len(owner) == 0:
+        owner = "a downloaded package"
+    var name = sst.depNames[i]
+    var path = sst.depPaths[i]
+    var remedy = "a github package may only use path dependencies vendored inside its own repository (for example \"vendor/" + name + "\"); publish " + name + " as its own package and depend on it with github: or a registry alias instead"
+    if len(path) == 0:
+        return sst.mpath + ": " + owner + " declares path dependency " + name + " with an empty path; " + remedy
+    if modAbs(path):
+        return sst.mpath + ": " + owner + " declares path dependency " + name + " = \"" + path + "\", an absolute path that cannot exist inside the downloaded package archive on another machine; " + remedy
+    if not pkgPathWithin(archiveRoot, modJoin(sst.dir, path)):
+        return sst.mpath + ": " + owner + " declares path dependency " + name + " = \"" + path + "\", which points outside the downloaded package archive; " + remedy
+    return ""
+
 // pkgLockText renders velo.lock for the loaded manifest. Path
 // dependencies keep the historical "dep" lines; github dependencies
 // additionally pin their resolved commit as "pkg" lines.
@@ -335,9 +1130,21 @@ dfn pkgLockText(st: PkgState) -> Str:
         if pkgIsGithubSpec(spec):
             var sha = pkgDepSha(st, i)
             if len(sha) == 40:
-                out = out + "pkg " + st.depNames[i] + " = " + spec + "@" + sha + "\n"
+                out = out + "pkg " + st.depNames[i] + " = " + spec + "@" + sha
+                if i < len(st.depHashes) and len(st.depHashes[i]) == 64:
+                    out = out + " sha256:" + st.depHashes[i]
+                if i < len(st.depExtension) and st.depExtension[i] != 0:
+                    out = out + " (extension)"
+                out = out + "\n"
         else:
-            out = out + "dep " + st.depNames[i] + " = " + st.depPaths[i] + "\n"
+            out = out + "dep " + st.depNames[i] + " = " + st.depPaths[i]
+            if i < len(st.depDev) and st.depDev[i] != 0:
+                out = out + " (dev)"
+            if i < len(st.depOptional) and st.depOptional[i] != 0:
+                out = out + " (optional)"
+            if i < len(st.depExtension) and st.depExtension[i] != 0:
+                out = out + " (extension)"
+            out = out + "\n"
         i = i + 1
     return out
 
@@ -373,13 +1180,14 @@ dfn pkgOuterLock(dir: Str) -> Str:
         guard = guard + 1
     return ""
 
-// pkgFillShas reads pinned commit SHAs from velo.lock into st.depShas,
-// preferring an entry whose spec matches exactly and falling back to any
-// entry with the same package name (one pinned version per name wins for
-// nested requests).
+// pkgFillShas reads pinned commit SHAs from velo.lock into st.depShas.
+// Only an entry whose spec matches exactly is used: a same-name entry for a
+// different spec is a conflict to surface, never a silent substitution.
 dfn pkgFillShas(st: PkgState) -> Unit:
     while len(st.depShas) < len(st.depNames):
         push(st.depShas, "")
+    while len(st.depHashes) < len(st.depNames):
+        push(st.depHashes, "")
     var lockPath = modJoin(st.dir, "velo.lock")
     if not file_exists(lockPath):
         lockPath = pkgOuterLock(st.dir)
@@ -389,6 +1197,7 @@ dfn pkgFillShas(st: PkgState) -> Unit:
     var names: [Str] = make_array(0, "")
     var specs: [Str] = make_array(0, "")
     var shas: [Str] = make_array(0, "")
+    var hashes: [Str] = make_array(0, "")
     var start = 0
     var i = 0
     while i <= len(content):
@@ -407,6 +1216,15 @@ dfn pkgFillShas(st: PkgState) -> Unit:
                 if eq > 0:
                     var nm = pkgTrim(slice(body, 0, eq))
                     var val = pkgTrim(slice(body, eq + 1, len(body)))
+                    if len(val) > 12 and slice(val, len(val) - 12, len(val)) == " (extension)":
+                        val = slice(val, 0, len(val) - 12)
+                    var hash = ""
+                    var hAt = pkgFindStr(val, " sha256:")
+                    if hAt > 0:
+                        hash = slice(val, hAt + 8, len(val))
+                        val = slice(val, 0, hAt)
+                        if len(hash) != 64:
+                            hash = ""
                     var at = -1
                     j = 0
                     while j < len(val):
@@ -419,7 +1237,16 @@ dfn pkgFillShas(st: PkgState) -> Unit:
                             push(names, nm)
                             push(specs, slice(val, 0, at))
                             push(shas, sha)
+                            push(hashes, hash)
         i = i + 1
+    var a = 0
+    while a < len(names):
+        var b = a + 1
+        while b < len(names):
+            if names[a] == names[b] and (specs[a] != specs[b] or shas[a] != shas[b] or (len(hashes[a]) == 64 and len(hashes[b]) == 64 and hashes[a] != hashes[b])):
+                pkgDie2("dependency conflict in velo.lock: " + names[a] + " is pinned to both " + specs[a] + "@" + shas[a] + " and " + specs[b] + "@" + shas[b] + "; run `velocodex update` to re-resolve")
+            b = b + 1
+        a = a + 1
     var k = 0
     while k < len(st.depNames):
         if len(st.depShas[k]) != 40:
@@ -430,16 +1257,74 @@ dfn pkgFillShas(st: PkgState) -> Unit:
             while m < len(names):
                 if names[m] == want and specs[m] == wspec:
                     hit = shas[m]
+                    if len(st.depHashes[k]) != 64:
+                        st.depHashes[k] = hashes[m]
                 m = m + 1
-            if len(hit) == 0:
-                m = 0
-                while m < len(names):
-                    if names[m] == want:
-                        hit = shas[m]
-                    m = m + 1
             st.depShas[k] = hit
         k = k + 1
     return
+
+// pkgLockShaFor returns the pinned SHA for an exact name+spec in the
+// project lock, or "" when absent. Used to keep transitive pins stable
+// during a targeted `update <name>`.
+dfn pkgLockShaFor(dir: Str, name: Str, spec: Str) -> Str:
+    var lockPath = modJoin(dir, "velo.lock")
+    if not file_exists(lockPath):
+        return ""
+    var content = read_file(lockPath)
+    var start = 0
+    var i = 0
+    while i <= len(content):
+        if i == len(content) or content[i] == 10:
+            var line = pkgTrim(slice(content, start, i))
+            start = i + 1
+            var want = "pkg " + name + " = " + spec + "@"
+            if len(line) >= len(want) + 40 and slice(line, 0, len(want)) == want:
+                // The pin is the first 40 chars; a " sha256:..." hash
+                // (and an "(extension)" marker) may follow it.
+                var sha = slice(line, len(want), len(want) + 40)
+                if len(sha) == 40:
+                    var hex = true
+                    var j = 0
+                    while j < 40:
+                        if ghHexVal(sha[j]) < 0:
+                            hex = false
+                        j = j + 1
+                    if hex:
+                        return sha
+        i = i + 1
+    return ""
+
+// pkgLockHashFor returns the pinned sha256 content hash for an exact
+// name+spec in the project lock, or "" when absent.
+dfn pkgLockHashFor(dir: Str, name: Str, spec: Str) -> Str:
+    var lockPath = modJoin(dir, "velo.lock")
+    if not file_exists(lockPath):
+        return ""
+    var content = read_file(lockPath)
+    var want = "pkg " + name + " = " + spec + "@"
+    var start = 0
+    var i = 0
+    while i <= len(content):
+        if i == len(content) or content[i] == 10:
+            var line = pkgTrim(slice(content, start, i))
+            start = i + 1
+            if len(line) > len(want) and slice(line, 0, len(want)) == want:
+                var hAt = pkgFindStr(line, " sha256:")
+                if hAt > 0 and hAt + 8 + 64 <= len(line):
+                    // First 64 chars; an "(extension)" marker may follow.
+                    var hash = slice(line, hAt + 8, hAt + 8 + 64)
+                    if len(hash) == 64:
+                        var hex = true
+                        var j = 0
+                        while j < 64:
+                            if ghHexVal(hash[j]) < 0:
+                                hex = false
+                            j = j + 1
+                        if hex:
+                            return hash
+        i = i + 1
+    return ""
 
 dfn pkgFindStr(hay: Str, needle: Str) -> Int:
     var i = 0
@@ -448,6 +1333,196 @@ dfn pkgFindStr(hay: Str, needle: Str) -> Int:
             return i
         i = i + 1
     return 0 - 1
+
+// --- global environment (`velocodex add --global`) ---
+// A loose script with no velo.toml has no project to pin versions in,
+// so `add --global` installs into the shared per-user cache and
+// records the active version of each package name in a global
+// manifest, ~/.velo/velo.lock -- the same "pkg name = spec@sha
+// sha256:hash" pin lines a project velo.lock uses, one line per
+// name. The cache itself keeps every downloaded version under its
+// SHA; the manifest is what makes exactly one of them active, so
+// several cached versions are never ambiguous for a loose script:
+// the last `add --global` for a name wins, and re-adding an older
+// ref makes that version active again. A project with a velo.toml
+// never consults this manifest -- its own .velo/cache and velo.lock
+// are its environment, exactly like a virtualenv.
+dfn pkgGlobalManifestPath() -> Str:
+    return modJoin(pkgGlobalBase(), "velo.lock")
+
+// pkgGlobalLoad parses the global manifest into a PkgState whose dep
+// arrays are the active pins (empty when no manifest exists yet).
+// A duplicated name keeps its last line, matching "last add wins".
+dfn pkgGlobalLoad() -> PkgState:
+    var st = pkgBlank()
+    st.dir = pkgGlobalBase()
+    st.mpath = pkgGlobalManifestPath()
+    st.name = "the global environment"
+    st.globalEnv = true
+    if not file_exists(st.mpath):
+        return st
+    st.found = true
+    var content = read_file(st.mpath)
+    var start = 0
+    var i = 0
+    while i <= len(content):
+        if i == len(content) or content[i] == 10:
+            var line = pkgTrim(slice(content, start, i))
+            start = i + 1
+            if len(line) >= 4 and slice(line, 0, 4) == "pkg ":
+                var body = slice(line, 4, len(line))
+                var eq = -1
+                var j = 0
+                while j < len(body):
+                    if body[j] == 61:
+                        eq = j
+                        break
+                    j = j + 1
+                if eq > 0:
+                    var nm = pkgTrim(slice(body, 0, eq))
+                    var val = pkgTrim(slice(body, eq + 1, len(body)))
+                    var ext = 0
+                    if len(val) > 12 and slice(val, len(val) - 12, len(val)) == " (extension)":
+                        val = slice(val, 0, len(val) - 12)
+                        ext = 1
+                    var hash = ""
+                    var hAt = pkgFindStr(val, " sha256:")
+                    if hAt > 0:
+                        hash = slice(val, hAt + 8, len(val))
+                        val = slice(val, 0, hAt)
+                        if len(hash) != 64:
+                            hash = ""
+                    var at = -1
+                    j = 0
+                    while j < len(val):
+                        if val[j] == 64:
+                            at = j
+                        j = j + 1
+                    if at > 0 and pkgNameOk(nm):
+                        var sha = slice(val, at + 1, len(val))
+                        var spec = slice(val, 0, at)
+                        var hex = len(sha) == 40
+                        j = 0
+                        while j < len(sha):
+                            if ghHexVal(sha[j]) < 0:
+                                hex = false
+                            j = j + 1
+                        if hex and pkgIsGithubSpec(spec):
+                            var k = pkgGlobalFind(st, nm)
+                            if k >= 0:
+                                st.depSpecs[k] = spec
+                                st.depShas[k] = sha
+                                st.depHashes[k] = hash
+                                st.depExtension[k] = ext
+                            else:
+                                push(st.depNames, nm)
+                                push(st.depPaths, "")
+                                push(st.depSpecs, spec)
+                                push(st.depShas, sha)
+                                push(st.depHashes, hash)
+                                push(st.depOwners, "")
+                                push(st.depDev, 0)
+                                push(st.depOptional, 0)
+                                push(st.depFeatures, "")
+                                push(st.depExtension, ext)
+        i = i + 1
+    return st
+
+dfn pkgGlobalFind(st: PkgState, name: Str) -> Int:
+    var i = 0
+    while i < len(st.depNames):
+        if st.depNames[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+// pkgGlobalShaFor returns the active pin for an exact name+spec, or
+// "" -- nested imports inside a shared-cache package consult it when
+// the manifest is not reachable as an outer velo.lock (for example
+// when VELOCODEX_CACHE_DIR points outside ~/.velo).
+dfn pkgGlobalShaFor(name: Str, spec: Str) -> Str:
+    var st = pkgGlobalLoad()
+    var k = pkgGlobalFind(st, name)
+    if k >= 0 and st.depSpecs[k] == spec:
+        return st.depShas[k]
+    return ""
+
+dfn pkgGlobalManifestText(st: PkgState) -> Str:
+    var out = "# velo global packages - generated by velocodex add --global; do not edit by hand\n"
+    out = out + "# the active version of each package for scripts with no velo.toml\n"
+    var i = 0
+    while i < len(st.depNames):
+        if pkgIsGithubSpec(st.depSpecs[i]) and len(st.depShas[i]) == 40:
+            out = out + "pkg " + st.depNames[i] + " = " + st.depSpecs[i] + "@" + st.depShas[i]
+            if i < len(st.depHashes) and len(st.depHashes[i]) == 64:
+                out = out + " sha256:" + st.depHashes[i]
+            if i < len(st.depExtension) and st.depExtension[i] != 0:
+                out = out + " (extension)"
+            out = out + "\n"
+        i = i + 1
+    return out
+
+// pkgGlobalActivate merges a finished `add --global` worklist (the
+// package plus its nested github dependencies) into the global
+// manifest, replacing the active pin of each name it carries and
+// keeping every other active package. It runs only after the fetch
+// succeeded, so a failed add leaves the manifest exactly as it was.
+// Returns the previously active SHA of the first worklist entry.
+dfn pkgGlobalActivate(work: PkgState) -> Str:
+    var st = pkgGlobalLoad()
+    var was = ""
+    var i = 0
+    while i < len(work.depNames):
+        if pkgIsGithubSpec(work.depSpecs[i]) and len(work.depShas[i]) == 40:
+            var k = pkgGlobalFind(st, work.depNames[i])
+            if i == 0 and k >= 0:
+                was = st.depShas[k]
+            var hash = ""
+            if i < len(work.depHashes):
+                hash = work.depHashes[i]
+            if k >= 0:
+                st.depSpecs[k] = work.depSpecs[i]
+                st.depShas[k] = work.depShas[i]
+                st.depHashes[k] = hash
+                st.depExtension[k] = 0
+            else:
+                push(st.depNames, work.depNames[i])
+                push(st.depPaths, "")
+                push(st.depSpecs, work.depSpecs[i])
+                push(st.depShas, work.depShas[i])
+                push(st.depHashes, hash)
+                push(st.depOwners, "")
+                push(st.depDev, 0)
+                push(st.depOptional, 0)
+                push(st.depFeatures, "")
+                push(st.depExtension, 0)
+        i = i + 1
+    tarMkdirP(pkgGlobalBase())
+    write_file(pkgGlobalManifestPath(), pkgGlobalManifestText(st))
+    return was
+
+// pkgGlobalActiveDir returns the shared-cache directory of the
+// active version of depName, or "" when the global manifest has no
+// such package or its cached tree is missing/incomplete/not a
+// library. This is the no-velo.toml resolution path: the manifest
+// decides, never a guess among cached versions.
+dfn pkgGlobalActiveDir(depName: Str) -> Str:
+    var st = pkgGlobalLoad()
+    var k = pkgGlobalFind(st, depName)
+    if k < 0:
+        return ""
+    var dir = pkgGlobalCacheDir(st.depShas[k])
+    if not file_exists(modJoin(dir, ".velo-ok")):
+        return ""
+    var mp = modJoin(dir, "velo.toml")
+    if file_exists(mp):
+        var mst = pkgParseManifest(read_file(mp), mp)
+        if len(mst.errMsg) == 0 and pkgTypeOf(mst) == "library":
+            return dir
+        return ""
+    if file_exists(modJoin(dir, "src/" + depName + ".velo")):
+        return dir
+    return ""
 
 // pkgLockHandle checks or writes velo.lock. mode 0: verify when present,
 // write when missing. mode 1: always rewrite. Any stale or malformed lock
@@ -484,45 +1559,242 @@ dfn pkgLoadOrDie(startDir: Str, mode: Int) -> PkgState:
     if len(st.name) == 0:
         eprintln(st.mpath + ":1: error[VLE6002]: [package] name is required in velo.toml")
         exit(1)
+    pkgCheckCompilerReq(st)
     pkgLockHandle(st, mode)
     return st
+
+
+// pkgTypeOf returns the declared package type, inferring it for
+// manifests written before [package] type existed: an explicit entry
+// named main.velo is an app, any other explicit entry is a library,
+// and without an entry src/main.velo wins over src/<name>.velo.
+// Extension is never inferred: it must be declared, together with the
+// new command it adds and how that command executes.
+dfn pkgTypeOf(st: PkgState) -> Str:
+    if len(st.pkgType) > 0:
+        return st.pkgType
+    if len(st.entry) > 0:
+        if st.entry == "main.velo" or (len(st.entry) > 10 and slice(st.entry, len(st.entry) - 10, len(st.entry)) == "/main.velo"):
+            return "app"
+        return "library"
+    if file_exists(modJoin(st.dir, "src/main.velo")):
+        return "app"
+    if len(st.name) > 0 and file_exists(modJoin(st.dir, "src/" + st.name + ".velo")):
+        return "library"
+    return "app"
+
+dfn pkgTypeIsExplicit(st: PkgState) -> Bool:
+    return len(st.pkgType) > 0
+
+// pkgExtensionCommand is the new compiler command an extension package
+// adds: [extension] command, defaulting to the package name for
+// extension manifests written before the section existed.
+dfn pkgExtensionCommand(st: PkgState) -> Str:
+    if len(st.extCommand) > 0:
+        return st.extCommand
+    return st.name
+
+// pkgExtensionExecution is how the extension command runs: "native"
+// (compiled to a native executable on demand and spawned with the
+// caller's arguments) or "inmemory-aot" (compiled and entered in this
+// compiler process where a safe loader exists, fail-closed elsewhere).
+// Native is the default.
+dfn pkgExtensionExecution(st: PkgState) -> Str:
+    if len(st.extExecution) > 0:
+        return st.extExecution
+    return "native"
+
+dfn pkgDepIsExtension(st: PkgState, i: Int) -> Bool:
+    return i < len(st.depExtension) and st.depExtension[i] != 0
+
+// pkgDependencyTypeErrorFor validates one declared edge by package
+// type. A normal dependency edge accepts only libraries. An
+// [extensions] edge accepts only extension packages, which add a new
+// command and are never importable. Apps are end products and are
+// never dependencies of either kind.
+dfn pkgDependencyTypeErrorFor(owner: PkgState, depName: Str, dep: PkgState, wantExtension: Bool) -> Str:
+    var depType = pkgTypeOf(dep)
+    var ownerName = owner.name
+    if len(ownerName) == 0:
+        ownerName = "this package"
+    var targetName = dep.name
+    if len(targetName) == 0:
+        targetName = depName
+    if wantExtension:
+        if depType != "extension":
+            return dep.mpath + ": extension " + depName + " (" + targetName + ") has [package] type = \"" + depType + "\"; only extension packages can be declared under [extensions] in " + ownerName + " -- declare libraries under [dependencies] instead"
+        return ""
+    if depType == "app":
+        return dep.mpath + ": dependency " + depName + " (" + targetName + ") has [package] type = \"app\"; apps are end products and cannot be dependencies of " + ownerName + " -- extract the shared code into a library package"
+    if depType == "extension":
+        return dep.mpath + ": dependency " + depName + " (" + targetName + ") has [package] type = \"extension\" and adds the command \"" + pkgExtensionCommand(dep) + "\"; extensions are not importable dependencies -- declare it under [extensions] in " + ownerName + " instead"
+    return ""
+
+dfn pkgDependencyTypeError(owner: PkgState, depName: Str, dep: PkgState) -> Str:
+    return pkgDependencyTypeErrorFor(owner, depName, dep, false)
+
+// pkgDepManifest loads the manifest of dependency i when it is
+// present locally (path dependency, or a github dependency already in
+// the cache). found=false when there is no manifest to inspect, which
+// keeps legacy vendored src-only packages working.
+dfn pkgDepManifest(st: PkgState, i: Int) -> PkgState:
+    var dir = ""
+    if pkgIsGithubSpec(pkgDepSpec(st, i)):
+        pkgFillShas(st)
+        var sha = pkgDepSha(st, i)
+        if len(sha) != 40:
+            sha = pkgResolvedSha(st.depNames[i], pkgDepSpec(st, i))
+        if len(sha) == 40:
+            dir = pkgCacheDirFor(st, sha)
+    else:
+        if i < len(st.depPaths) and len(st.depPaths[i]) > 0:
+            dir = modJoin(st.dir, st.depPaths[i])
+    if len(dir) == 0:
+        return pkgBlank()
+    var mp = modJoin(dir, "velo.toml")
+    if not file_exists(mp):
+        return pkgBlank()
+    return pkgParseManifest(read_file(mp), mp)
 
 dfn pkgEntryPath(st: PkgState) -> Str:
     var e = st.entry
     if len(e) == 0:
-        e = "src/main.velo"
+        if pkgTypeOf(st) == "app":
+            e = "src/main.velo"
+            var libEntry = "src/" + st.name + ".velo"
+            if not pkgTypeIsExplicit(st) and not file_exists(modJoin(st.dir, e)) and file_exists(modJoin(st.dir, libEntry)):
+                e = libEntry
+        else:
+            // Libraries and extensions enter through their module.
+            e = "src/" + st.name + ".velo"
     return modJoin(st.dir, e)
 
 dfn pkgDefaultOut(st: PkgState) -> Str:
     return modJoin(st.dir, st.name + ".exe")
 
-// pkgResolveImport maps pkg:<dep>[/<sub>] to a file path: the dependency
-// directory's src tree, with the module named after the dependency unless
-// a subpath is given. Returns "" when no matching dependency is declared.
-dfn pkgResolveImport(spec: Str, importerDir: Str) -> Str:
-    var st = pkgDiscoverLoad(importerDir)
-    if not st.found or len(st.errMsg) > 0:
-        return ""
+// pkgSpecParts splits pkg:<dep>[/<sub>] into [dep, sub].
+dfn pkgSpecParts(spec: Str) -> [Str]:
     var rest = slice(spec, 4, len(spec))
-    var depName = rest
-    var sub = ""
+    var out = make_array(0, "")
     var i = 0
     while i < len(rest):
         if rest[i] == 47:
-            depName = slice(rest, 0, i)
-            sub = slice(rest, i + 1, len(rest))
-            break
+            push(out, slice(rest, 0, i))
+            push(out, slice(rest, i + 1, len(rest)))
+            return out
         i = i + 1
+    push(out, rest)
+    push(out, "")
+    return out
+
+// pkgGlobalImportMatches lists the shared-cache package directories
+// that provide depName as an importable library: a complete download
+// (marker present) whose velo.toml names the package, or a legacy
+// src-only package with src/<depName>.velo. This is the no-velo.toml
+// context only -- a project with a velo.toml never resolves imports
+// from the shared cache, it materializes into its own .velo/cache.
+dfn pkgGlobalImportMatches(depName: Str) -> [Str]:
+    var out = make_array(0, "")
+    var base = pkgGlobalCacheBase()
+    var entries = pkgDirEntries(base)
+    var i = 0
+    while i < len(entries):
+        var entry = entries[i]
+        if len(entry) == 40:
+            var hex = true
+            var j = 0
+            while j < len(entry):
+                if ghHexVal(entry[j]) < 0:
+                    hex = false
+                j = j + 1
+            var dir = modJoin(base, entry)
+            if hex and file_exists(modJoin(dir, ".velo-ok")):
+                var mp = modJoin(dir, "velo.toml")
+                if file_exists(mp):
+                    var mst = pkgParseManifest(read_file(mp), mp)
+                    if len(mst.errMsg) == 0 and mst.name == depName and pkgTypeOf(mst) == "library":
+                        push(out, dir)
+                else:
+                    if file_exists(modJoin(dir, "src/" + depName + ".velo")):
+                        push(out, dir)
+        i = i + 1
+    return out
+
+// pkgResolveImport maps pkg:<dep>[/<sub>] to a file path: the dependency
+// directory's src tree, with the module named after the dependency unless
+// a subpath is given. With a velo.toml the dependency is the project's
+// own materialized copy; with no velo.toml at all it is the active
+// version recorded in the global manifest (`add --global`), falling
+// back to the shared package cache only when exactly one cached
+// version provides it and no active version is recorded (several
+// versions with no active pick are ambiguous, never a silent pick).
+// Returns "" when no matching dependency is declared or cached.
+dfn pkgResolveImport(spec: Str, importerDir: Str) -> Str:
+    var st = pkgDiscoverLoad(importerDir)
+    var parts = pkgSpecParts(spec)
+    var depName = parts[0]
+    var sub = parts[1]
+    if not st.found:
+        var active = pkgGlobalActiveDir(depName)
+        if len(active) == 0:
+            var gst = pkgGlobalLoad()
+            if pkgGlobalFind(gst, depName) >= 0:
+                // An active version is recorded but its cached tree
+                // is missing or incomplete: fail explicitly (the
+                // error text says to re-run add --global) instead
+                // of silently substituting another cached version.
+                return ""
+            var matches = pkgGlobalImportMatches(depName)
+            if len(matches) != 1:
+                return ""
+            active = matches[0]
+        var grel0 = depName
+        if len(sub) > 0:
+            grel0 = sub
+        var gf0 = modJoin(modJoin(active, "src"), grel0)
+        if not modHasVelo(gf0):
+            gf0 = gf0 + ".velo"
+        return gf0
+    if len(st.errMsg) > 0:
+        return ""
     var k = 0
     while k < len(st.depNames):
         if st.depNames[k] == depName:
+            if pkgDepIsExtension(st, k):
+                return ""
+            if not pkgDepActive(st, k, pkgRequestedFeatures()):
+                return ""
+            var depSt = pkgDepManifest(st, k)
+            if depSt.found and len(depSt.errMsg) == 0 and pkgTypeOf(depSt) != "library":
+                return ""
             if pkgIsGithubSpec(pkgDepSpec(st, k)):
                 pkgFillShas(st)
                 var sha = pkgDepSha(st, k)
                 if len(sha) != 40:
+                    sha = pkgResolvedSha(depName, pkgDepSpec(st, k))
+                if len(sha) != 40 and pkgPathWithin(pkgGlobalCacheBase(), st.dir):
+                    // The global manifest pins the nested dependency
+                    // too (add --global records the whole worklist);
+                    // consult it when it is not reachable as an outer
+                    // velo.lock, e.g. VELOCODEX_CACHE_DIR elsewhere.
+                    sha = pkgGlobalShaFor(depName, pkgDepSpec(st, k))
+                if len(sha) != 40 and pkgPathWithin(pkgGlobalCacheBase(), st.dir):
+                    // The importing package itself lives in the shared
+                    // cache (no-velo.toml context): its nested
+                    // dependency is a shared-cache entry too, matched
+                    // by name when exactly one version provides it.
+                    var gmatches = pkgGlobalImportMatches(depName)
+                    if len(gmatches) == 1:
+                        var grel1 = depName
+                        if len(sub) > 0:
+                            grel1 = sub
+                        var gf1 = modJoin(modJoin(gmatches[0], "src"), grel1)
+                        if not modHasVelo(gf1):
+                            gf1 = gf1 + ".velo"
+                        return gf1
+                if len(sha) != 40:
                     return ""
-                // the cache is rooted at the project, not at the package
-                var gbase = modJoin(modJoin(modJoin(pkgProjectRoot(st.dir), ".velo/cache"), sha), "src")
+                var gbase = modJoin(pkgCacheDirFor(st, sha), "src")
                 var grel = depName
                 if len(sub) > 0:
                     grel = sub
@@ -531,6 +1803,9 @@ dfn pkgResolveImport(spec: Str, importerDir: Str) -> Str:
                     gf = gf + ".velo"
                 return gf
             var depDir = modJoin(st.dir, st.depPaths[k])
+            var archive = pkgArchiveRoot(st.dir)
+            if len(archive) > 0 and (modAbs(st.depPaths[k]) or not pkgPathWithin(archive, depDir)):
+                return ""
             var rel = depName
             if len(sub) > 0:
                 rel = sub
@@ -541,18 +1816,76 @@ dfn pkgResolveImport(spec: Str, importerDir: Str) -> Str:
         k = k + 1
     return ""
 
+// pkgInactiveImportError explains a pkg: import that cannot resolve:
+// no velo.toml and the shared cache cannot answer unambiguously, a
+// non-library package type, or an optional dependency no selected
+// feature enables.
+dfn pkgInactiveImportError(spec: Str, importerDir: Str) -> Str:
+    var st = pkgDiscoverLoad(importerDir)
+    var depName = pkgSpecParts(spec)[0]
+    if not st.found:
+        var gst = pkgGlobalLoad()
+        var gk = pkgGlobalFind(gst, depName)
+        if gk >= 0:
+            return "import " + spec + ": no velo.toml found and the active global version of " + depName + " (" + gst.depSpecs[gk] + "@" + slice(gst.depShas[gk], 0, 8) + ", recorded in " + pkgGlobalManifestPath() + ") is missing or incomplete in the shared package cache (" + pkgGlobalCacheDir(gst.depShas[gk]) + "); re-run `velocodex add --global " + depName + "` to restore it"
+        var matches = pkgGlobalImportMatches(depName)
+        if len(matches) > 1:
+            return "import " + spec + ": no velo.toml found and the shared package cache (" + pkgGlobalCacheBase() + ") holds " + str(len(matches)) + " versions of " + depName + " with no active version recorded; refusing to pick one silently -- run `velocodex add --global " + depName + "[@<ref>]` to choose the active version for loose scripts, or create a project (velo.toml) and `velocodex add " + depName + "` to pin a version in the project's own .velo/cache"
+        return "import " + spec + ": no velo.toml found and " + depName + " is not installed globally; run `velocodex add --global " + depName + "` for a loose script, or create a project (velo.toml) and `velocodex add " + depName + "` to pin it in the project's own .velo/cache"
+    if len(st.errMsg) > 0:
+        return ""
+    var k = 0
+    while k < len(st.depNames):
+        if st.depNames[k] == depName:
+            var depSt = pkgDepManifest(st, k)
+            if depSt.found and len(depSt.errMsg) > 0:
+                return pkgErrText(depSt)
+            if depSt.found:
+                var relErr = pkgDependencyTypeError(st, depName, depSt)
+                if len(relErr) > 0:
+                    return relErr
+                if pkgTypeOf(depSt) != "library":
+                    return "import " + spec + ": " + depName + " has [package] type = \"" + pkgTypeOf(depSt) + "\" and cannot be imported with pkg:; only library packages are importable (extensions add a command, apps are end products)"
+        if st.depNames[k] == depName and not pkgDepActive(st, k, pkgRequestedFeatures()):
+            var enablers = ""
+            var f = 0
+            while f < len(st.featNames):
+                if pkgCsvHas(st.featDeps[f], depName):
+                    if len(enablers) > 0:
+                        enablers = enablers + ", "
+                    enablers = enablers + st.featNames[f]
+                f = f + 1
+            if len(enablers) == 0:
+                enablers = "(no feature enables it)"
+            return "import " + spec + ": " + depName + " is an optional dependency and no selected feature enables it (enabling features: " + enablers + "; pass --features=<name>)"
+        k = k + 1
+    return ""
+
 // pkgImportError returns the formatted manifest error visible from
 // importerDir, or "" when discovery is clean (including no manifest).
 dfn pkgImportError(importerDir: Str) -> Str:
     var st = pkgDiscoverLoad(importerDir)
     if st.found and len(st.errMsg) > 0:
         return pkgErrText(st)
+    if st.found:
+        var unk = pkgUnknownFeature(st, pkgRequestedFeatures())
+        if len(unk) > 0:
+            return st.mpath + ": unknown feature \"" + unk + "\" (defined features: " + pkgFeatureNames(st) + ")"
+        var archive = pkgArchiveRoot(st.dir)
+        if len(archive) > 0:
+            var i = 0
+            while i < len(st.depNames):
+                if not pkgIsGithubSpec(pkgDepSpec(st, i)):
+                    var err = pkgNestedPathEscape(st, i, archive)
+                    if len(err) > 0:
+                        return err
+                i = i + 1
     return ""
 
 dfn pkgHasGithubDeps(st: PkgState) -> Bool:
     var i = 0
     while i < len(st.depNames):
-        if pkgIsGithubSpec(pkgDepSpec(st, i)):
+        if pkgIsGithubSpec(pkgDepSpec(st, i)) and pkgDepActive(st, i, pkgRequestedFeatures()):
             return true
         i = i + 1
     return false
@@ -561,8 +1894,28 @@ dfn pkgHasGithubDeps(st: PkgState) -> Bool:
 // (resolving refs to SHAs and populating .velo/cache). Fatal on
 // failure; no-op for path-only projects.
 dfn pkgEnsureEnv(st: PkgState) -> Unit:
+    var unk = pkgUnknownFeature(st, pkgRequestedFeatures())
+    if len(unk) > 0:
+        pkgDie2("unknown feature \"" + unk + "\" for " + st.name + " (defined features: " + pkgFeatureNames(st) + ")")
+    var li = 0
+    while li < len(st.depNames):
+        if not pkgIsGithubSpec(pkgDepSpec(st, li)) and pkgDepActive(st, li, pkgRequestedFeatures()):
+            var depSt = pkgDepManifest(st, li)
+            if depSt.found and len(depSt.errMsg) > 0:
+                pkgDieManifest(depSt)
+            if depSt.found:
+                var relErr = pkgDependencyTypeErrorFor(st, st.depNames[li], depSt, pkgDepIsExtension(st, li))
+                if len(relErr) > 0:
+                    eprintln(relErr)
+                    exit(1)
+        li = li + 1
     if not pkgHasGithubDeps(st):
         return
+    if pkgLockedMode():
+        var lockPath = modJoin(st.dir, "velo.lock")
+        if not file_exists(lockPath):
+            pkgDie2("--locked requires velo.lock (run `velocodex install` once to create it)")
+        pkgLockHandle(st, 0)
     pkgFillShas(st)
     var err = fetchGhEnsure(st)
     if len(err) > 0:
@@ -578,6 +1931,7 @@ dfn pkgEnsureForFile(path: Str) -> Unit:
     var st = pkgDiscoverLoad(modDir(path))
     if not st.found or len(st.errMsg) > 0:
         return
+    pkgCheckCompilerReq(st)
     pkgEnsureEnv(st)
     return
 
@@ -585,10 +1939,13 @@ dfn pkgEnsureForFile(path: Str) -> Unit:
 dfn pkgRegistryResolve(alias: Str) -> Str:
     return registryResolve(alias)
 
-// pkgAddDepLine inserts `name = "spec"` under the [dependencies]
+dfn pkgRegistrySearch(query: Str) -> [Str]:
+    return registrySearch(query)
+
+// pkgAddDepLine inserts `name = "spec"` under the given section header
 // header (creating the section at EOF when absent). Returns the new
 // manifest text.
-dfn pkgAddDepLine(text: Str, name: Str, spec: Str) -> Str:
+dfn pkgAddDepLine(text: Str, name: Str, spec: Str, section: Str) -> Str:
     var ins = name + " = \"" + spec + "\"\n"
     var insertAt = -1
     var start = 0
@@ -596,7 +1953,7 @@ dfn pkgAddDepLine(text: Str, name: Str, spec: Str) -> Str:
     while i <= len(text):
         if i == len(text) or text[i] == 10:
             var raw = pkgTrim(pkgStripComment(slice(text, start, i)))
-            if raw == "[dependencies]":
+            if raw == "[" + section + "]":
                 insertAt = i + 1
                 break
             start = i + 1
@@ -611,10 +1968,11 @@ dfn pkgAddDepLine(text: Str, name: Str, spec: Str) -> Str:
     var head = text
     if len(head) > 0 and head[len(head) - 1] != 10:
         head = head + "\n"
-    return head + "\n[dependencies]\n" + ins
+    return head + "\n[" + section + "]\n" + ins
 
 // pkgRemoveDepLine drops the dependency line for name from the
-// [dependencies] section. Returns [newText, found ? "1" : "0"].
+// [dependencies], [dev-dependencies], or [extensions] section.
+// Returns [newText, found ? "1" : "0"].
 dfn pkgRemoveDepLine(text: Str, name: Str) -> [Str]:
     var out = ""
     var found = false
@@ -631,7 +1989,7 @@ dfn pkgRemoveDepLine(text: Str, name: Str) -> [Str]:
                 if len(raw) >= 1 and raw[len(raw) - 1] != 93:
                     section = pkgTrim(slice(raw, 1, len(raw)))
             else:
-                if section == "dependencies" and len(raw) > 0:
+                if (section == "dependencies" or section == "dev-dependencies" or section == "extensions") and len(raw) > 0:
                     var eq = -1
                     var k = 0
                     while k < len(raw):

@@ -3,11 +3,26 @@
 // A github: dependency is declared as "github:<owner>/<repo>[@<ref>]"
 // in velo.toml. Installing resolves the ref to a full commit SHA via
 // the GitHub API, downloads https://codeload.github.com/<owner>/<repo>
-// /tar.gz/<sha>, and extracts it into <project>/.velo/cache/<sha>/.
-// The lockfile pins the SHA so installs are reproducible; the cache
-// directory is the environment (delete .velo/ to reset, like removing
-// a venv). Specs are validated here once and reused by the manifest
-// parser in project.velo.
+// /tar.gz/<sha>, and extracts it into the shared per-user download
+// cache (~/.velo/cache/<sha>/, see pkgGlobalCacheBase) so every
+// project on the machine reuses one download. The dependency itself
+// is then materialized -- copied -- into the project's own
+// <project>/.velo/cache/<sha>/, and imports resolve against that
+// project copy: the shared cache is only an immutable download
+// source, so changing or deleting it cannot break an installed
+// project, and copying the project folder copies its dependencies
+// with it (no install step, works offline). Only a context with no
+// velo.toml at all resolves pkg: imports from the shared cache
+// directly, through the active version `velocodex add --global`
+// recorded in ~/.velo/velo.lock (see pkgGlobalActiveDir). The
+// lockfile pins the SHA and the SHA-256 content hash of the
+// extracted tree, so installs
+// are reproducible and cache corruption is detected. A downloaded
+// package may vendor path dependencies inside its own repository;
+// those are walked recursively and covered by the tree hash, while a
+// path leaving the archive is an explicit error. Specs are
+// validated here once and reused by the manifest parser in
+// project.velo.
 
 import "tar.velo"
 
@@ -142,6 +157,278 @@ dfn ghShaFromJson(text: Str) -> Str:
     return sha
 
 // ---------------------------------------------------------------------------
+// content integrity: SHA-256 (FIPS 180-4) of the extracted package tree.
+// The lock pins this hash next to the commit SHA; the cache marker
+// (.velo-ok) records it too. Install verbs recompute the full tree hash
+// (pkgVerifyMode); plain builds trust a marker that matches the lock.
+
+dfn pkgShaRotr(x: Int, n: Int) -> Int:
+    return ((x >> n) | (x << (32 - n))) & 4294967295
+
+dfn pkgSha256Hex(s: Str) -> Str:
+    var mask = 4294967295
+    var n = len(s)
+    var padded = ((n + 9 + 63) / 64) * 64
+    var msg = make_array(padded, 0)
+    var i = 0
+    while i < n:
+        msg[i] = s[i] & 255
+        i = i + 1
+    msg[n] = 128
+    var bitlen = n * 8
+    var j = 0
+    while j < 8:
+        msg[padded - 8 + j] = (bitlen >> (56 - j * 8)) & 255
+        j = j + 1
+    var hh = make_array(8, 0)
+    hh[0] = 0x6a09e667
+    hh[1] = 0xbb67ae85
+    hh[2] = 0x3c6ef372
+    hh[3] = 0xa54ff53a
+    hh[4] = 0x510e527f
+    hh[5] = 0x9b05688c
+    hh[6] = 0x1f83d9ab
+    hh[7] = 0x5be0cd19
+    var kk = make_array(64, 0)
+    kk[0] = 0x428a2f98
+    kk[1] = 0x71374491
+    kk[2] = 0xb5c0fbcf
+    kk[3] = 0xe9b5dba5
+    kk[4] = 0x3956c25b
+    kk[5] = 0x59f111f1
+    kk[6] = 0x923f82a4
+    kk[7] = 0xab1c5ed5
+    kk[8] = 0xd807aa98
+    kk[9] = 0x12835b01
+    kk[10] = 0x243185be
+    kk[11] = 0x550c7dc3
+    kk[12] = 0x72be5d74
+    kk[13] = 0x80deb1fe
+    kk[14] = 0x9bdc06a7
+    kk[15] = 0xc19bf174
+    kk[16] = 0xe49b69c1
+    kk[17] = 0xefbe4786
+    kk[18] = 0x0fc19dc6
+    kk[19] = 0x240ca1cc
+    kk[20] = 0x2de92c6f
+    kk[21] = 0x4a7484aa
+    kk[22] = 0x5cb0a9dc
+    kk[23] = 0x76f988da
+    kk[24] = 0x983e5152
+    kk[25] = 0xa831c66d
+    kk[26] = 0xb00327c8
+    kk[27] = 0xbf597fc7
+    kk[28] = 0xc6e00bf3
+    kk[29] = 0xd5a79147
+    kk[30] = 0x06ca6351
+    kk[31] = 0x14292967
+    kk[32] = 0x27b70a85
+    kk[33] = 0x2e1b2138
+    kk[34] = 0x4d2c6dfc
+    kk[35] = 0x53380d13
+    kk[36] = 0x650a7354
+    kk[37] = 0x766a0abb
+    kk[38] = 0x81c2c92e
+    kk[39] = 0x92722c85
+    kk[40] = 0xa2bfe8a1
+    kk[41] = 0xa81a664b
+    kk[42] = 0xc24b8b70
+    kk[43] = 0xc76c51a3
+    kk[44] = 0xd192e819
+    kk[45] = 0xd6990624
+    kk[46] = 0xf40e3585
+    kk[47] = 0x106aa070
+    kk[48] = 0x19a4c116
+    kk[49] = 0x1e376c08
+    kk[50] = 0x2748774c
+    kk[51] = 0x34b0bcb5
+    kk[52] = 0x391c0cb3
+    kk[53] = 0x4ed8aa4a
+    kk[54] = 0x5b9cca4f
+    kk[55] = 0x682e6ff3
+    kk[56] = 0x748f82ee
+    kk[57] = 0x78a5636f
+    kk[58] = 0x84c87814
+    kk[59] = 0x8cc70208
+    kk[60] = 0x90befffa
+    kk[61] = 0xa4506ceb
+    kk[62] = 0xbef9a3f7
+    kk[63] = 0xc67178f2
+    var w = make_array(64, 0)
+    var base = 0
+    while base < padded:
+        var t = 0
+        while t < 16:
+            w[t] = (msg[base + t * 4] << 24) | (msg[base + t * 4 + 1] << 16) | (msg[base + t * 4 + 2] << 8) | msg[base + t * 4 + 3]
+            t = t + 1
+        while t < 64:
+            var x = w[t - 15]
+            var s0 = (pkgShaRotr(x, 7) ^ pkgShaRotr(x, 18) ^ (x >> 3)) & mask
+            var y = w[t - 2]
+            var s1 = (pkgShaRotr(y, 17) ^ pkgShaRotr(y, 19) ^ (y >> 10)) & mask
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & mask
+            t = t + 1
+        var a = hh[0]
+        var b = hh[1]
+        var c = hh[2]
+        var d = hh[3]
+        var e = hh[4]
+        var f = hh[5]
+        var g = hh[6]
+        var h = hh[7]
+        t = 0
+        while t < 64:
+            var big1 = (pkgShaRotr(e, 6) ^ pkgShaRotr(e, 11) ^ pkgShaRotr(e, 25)) & mask
+            var ch = (e & f) ^ ((mask ^ e) & g)
+            var t1 = (h + big1 + ch + kk[t] + w[t]) & mask
+            var big0 = (pkgShaRotr(a, 2) ^ pkgShaRotr(a, 13) ^ pkgShaRotr(a, 22)) & mask
+            var maj = (a & b) ^ (a & c) ^ (b & c)
+            var t2 = (big0 + maj) & mask
+            h = g
+            g = f
+            f = e
+            e = (d + t1) & mask
+            d = c
+            c = b
+            b = a
+            a = (t1 + t2) & mask
+            t = t + 1
+        hh[0] = (hh[0] + a) & mask
+        hh[1] = (hh[1] + b) & mask
+        hh[2] = (hh[2] + c) & mask
+        hh[3] = (hh[3] + d) & mask
+        hh[4] = (hh[4] + e) & mask
+        hh[5] = (hh[5] + f) & mask
+        hh[6] = (hh[6] + g) & mask
+        hh[7] = (hh[7] + h) & mask
+        base = base + 64
+    var hd = "0123456789abcdef"
+    var out = ""
+    var q = 0
+    while q < 8:
+        var sh = 28
+        while sh >= 0:
+            var d = (hh[q] >> sh) & 15
+            out = out + slice(hd, d, d + 1)
+            sh = sh - 4
+        q = q + 1
+    return out
+
+dfn pkgStrLt(a: Str, b: Str) -> Bool:
+    var i = 0
+    while i < len(a) and i < len(b):
+        if a[i] != b[i]:
+            return a[i] < b[i]
+        i = i + 1
+    return len(a) < len(b)
+
+dfn pkgDirEntries(dir: Str) -> [Str]:
+    if @platform() == "windows":
+        return list_dir(dir + "\\*")
+    return list_dir(dir + "/*")
+
+// pkgTreeFiles lists every file under dir as a path relative to dir,
+// sorted, excluding the cache marker. A subdirectory is an entry whose
+// own listing is non-empty (an empty directory contributes its name
+// only, through the file branch reading nothing).
+dfn pkgTreeFiles(dir: Str, rel: Str) -> [Str]:
+    var names = pkgDirEntries(dir)
+    var i = 1
+    while i < len(names):
+        var v = names[i]
+        var j = i - 1
+        while j >= 0 and pkgStrLt(v, names[j]):
+            names[j + 1] = names[j]
+            j = j - 1
+        names[j + 1] = v
+        i = i + 1
+    var out = make_array(0, "")
+    i = 0
+    while i < len(names):
+        var name = names[i]
+        if name != "." and name != ".." and name != ".velo-ok":
+            var childRel = name
+            if len(rel) > 0:
+                childRel = rel + "/" + name
+            var childDir = modJoin(dir, name)
+            var sub = pkgTreeFiles(childDir, childRel)
+            if len(sub) > 0:
+                var k = 0
+                while k < len(sub):
+                    push(out, sub[k])
+                    k = k + 1
+            else:
+                push(out, childRel)
+        i = i + 1
+    return out
+
+// pkgTreeHash is the SHA-256 over "relpath\0content\0" for every file
+// in the tree, in sorted order: stable across machines and extraction
+// runs, sensitive to any content or layout change.
+dfn pkgTreeHash(dir: Str) -> Str:
+    var files = pkgTreeFiles(dir, "")
+    var parts = make_array(0, "")
+    var i = 0
+    while i < len(files):
+        push(parts, files[i])
+        push(parts, "\x00")
+        var full = modJoin(dir, files[i])
+        if file_exists(full):
+            push(parts, read_file(full))
+        push(parts, "\x00")
+        i = i + 1
+    return pkgSha256Hex(str_join(parts, ""))
+
+// pkgCopyTree copies a package tree byte for byte, excluding the
+// .velo-ok marker at every level (the same exclusion pkgTreeHash
+// applies, so a copied tree hashes exactly like its source). The
+// caller writes the destination marker last, after verifying the
+// copied tree hash, so an interrupted copy has no marker and the
+// next install simply copies over it again. An entry with no
+// children that file_exists cannot see is an empty directory on
+// Windows (CreateFileA without FILE_FLAG_BACKUP_SEMANTICS); recreate
+// it as a directory instead of reading it as a file.
+dfn pkgCopyTree(src: Str, dst: Str) -> Unit:
+    tarMkdirP(dst)
+    var names = pkgDirEntries(src)
+    var i = 0
+    while i < len(names):
+        var name = names[i]
+        if name != "." and name != ".." and name != ".velo-ok":
+            var s = modJoin(src, name)
+            var d = modJoin(dst, name)
+            if len(pkgDirEntries(s)) > 0:
+                pkgCopyTree(s, d)
+            else:
+                if file_exists(s):
+                    write_file(d, read_file(s))
+                else:
+                    tarMkdirP(d)
+        i = i + 1
+    return
+
+// ---------------------------------------------------------------------------
+// GitHub authentication: a token from the environment unlocks private
+// repositories and the authenticated API rate limit. The token is only
+// ever sent as an Authorization header to GitHub hosts, never logged
+// and never written to disk. Tokens with characters outside the
+// GitHub token alphabet are ignored rather than interpolated into a
+// shell command line.
+
+dfn ghToken() -> Str:
+    var tok = env("VELOCODEX_GITHUB_TOKEN")
+    if len(tok) == 0:
+        tok = env("GITHUB_TOKEN")
+    var i = 0
+    while i < len(tok):
+        var c = tok[i]
+        var ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46
+        if not ok:
+            return ""
+        i = i + 1
+    return tok
+
+// ---------------------------------------------------------------------------
 // native HTTPS on Windows via WinHTTP (@dlopen/@dlsym/@call_ptr; the
 // MS-x64 convention @call_ptr uses on PE matches the Win32 ABI).
 
@@ -194,6 +481,13 @@ dfn ghHttpWin(host: Str, path: Str) -> [Int]:
     var hostW = ghWide(host)
     var pathW = ghWide(path)
     var verbW = ghWide("GET")
+    var tok = ghToken()
+    var hdrW = ghWide("")
+    var hdrLen = 0
+    if len(tok) > 0:
+        var hdr = "Authorization: Bearer " + tok + "\r\nAccept: application/vnd.github+json\r\n"
+        hdrW = ghWide(hdr)
+        hdrLen = len(hdr)
     var session = 0
     var connect = 0
     var request = 0
@@ -210,7 +504,11 @@ dfn ghHttpWin(host: Str, path: Str) -> [Int]:
             @call_ptr(fClose, ghFromBits(connect))
             @call_ptr(fClose, ghFromBits(session))
             return out
-        var okSend = @call_ptr(fSend, ghFromBits(request), ghNullPtr(), 0, ghNullPtr(), 0, 0, 0)
+        var okSend = 0
+        if hdrLen > 0:
+            okSend = @call_ptr(fSend, ghFromBits(request), @str_ptr(hdrW), hdrLen, ghNullPtr(), 0, 0, 0)
+        else:
+            okSend = @call_ptr(fSend, ghFromBits(request), ghNullPtr(), 0, ghNullPtr(), 0, 0, 0)
         var okRecv = 0
         if okSend != 0:
             okRecv = @call_ptr(fRecv, ghFromBits(request), ghNullPtr())
@@ -275,19 +573,25 @@ dfn ghHttpWin(host: Str, path: Str) -> [Int]:
 // (and wget on ELF). Returns false when all routes fail.
 dfn fetchToFile(host: Str, path: Str, dest: Str) -> Bool:
     var url = "https://" + host + path
+    var tok = ghToken()
+    var curlHdr = ""
+    var wgetHdr = ""
+    if len(tok) > 0:
+        curlHdr = " -H \"Authorization: Bearer " + tok + "\" -H \"Accept: application/vnd.github+json\""
+        wgetHdr = " --header=\"Authorization: Bearer " + tok + "\" --header=\"Accept: application/vnd.github+json\""
     if @platform() == "windows":
         var bytes = ghHttpWin(host, path)
         if len(bytes) > 0:
             write_file(dest, str_from_bytes(bytes))
             return true
-        var code = run_wait_max("cmd.exe /c curl -fsSL --retry 2 -o \"" + dest + "\" \"" + url + "\"", 300000)
+        var code = run_wait_max("cmd.exe /c curl -fsSL --retry 2" + curlHdr + " -o \"" + dest + "\" \"" + url + "\"", 300000)
         if code == 0 and file_exists(dest):
             return true
         return false
-    var code = run_wait_max("curl -fsSL --retry 2 -o " + dest + " " + url, 300000)
+    var code = run_wait_max("curl -fsSL --retry 2" + curlHdr + " -o " + dest + " " + url, 300000)
     if code == 0 and file_exists(dest):
         return true
-    code = run_wait_max("wget -q -O " + dest + " " + url, 300000)
+    code = run_wait_max("wget -q" + wgetHdr + " -O " + dest + " " + url, 300000)
     if code == 0 and file_exists(dest):
         return true
     return false
@@ -305,82 +609,285 @@ dfn ghResolveSha(owner: Str, repo: Str, ref: Str, tmpFile: Str) -> Str:
     remove_file(tmpFile)
     return ghShaFromJson(js)
 
-// fetchGhEnsure makes every github: dependency of the project present:
-// missing SHAs are resolved (and the lockfile rewritten), missing cache
-// entries are downloaded and extracted. Returns "" on success.
-// st.depShas is mutated in place (the array is shared with the caller).
+// pkgEnsureNestedDeps walks the dependencies declared by a downloaded
+// package (sst, rooted inside archiveRoot). Nested github: dependencies
+// join the project worklist in st, so the lock pins them too. Nested
+// path dependencies are supported when they are vendored inside the
+// archive -- their content is already covered by the archive's sha256
+// tree hash, so they need no lock entry of their own -- and their own
+// dependencies are walked recursively (a vendored package may itself
+// vendor a sibling with "../other", or depend on a github: package).
+// A path that leaves the archive, is absolute, or names nothing inside
+// the archive is an explicit error. visited holds normalized vendored
+// directories already walked, so vendored cycles terminate.
+dfn pkgEnsureNestedDeps(st: PkgState, sst: PkgState, archiveRoot: Str, owner: Str, visited: [Str], requestedCsv: Str) -> Str:
+    var j = 0
+    while j < len(sst.depNames):
+        // Dev-dependencies and extensions of a consumed package never
+        // propagate: only the project that declares an extension gets
+        // its command, never a consumer further up the graph. Optional
+        // dependencies stay off unless a selected feature of that
+        // package (default, or requested by the parent table entry)
+        // enables them.
+        var skip = false
+        if j < len(sst.depDev) and sst.depDev[j] != 0:
+            skip = true
+        if pkgDepIsExtension(sst, j):
+            skip = true
+        if not pkgDepActive(sst, j, requestedCsv):
+            skip = true
+        if not skip:
+            if pkgIsGithubSpec(sst.depSpecs[j]):
+                var have = false
+                var k = 0
+                while k < len(st.depNames):
+                    if st.depNames[k] == sst.depNames[j]:
+                        have = true
+                        if st.depSpecs[k] != sst.depSpecs[j]:
+                            var firstOwner = st.name
+                            if k < len(st.depOwners) and len(st.depOwners[k]) > 0:
+                                firstOwner = st.depOwners[k]
+                            return "dependency conflict: " + sst.depNames[j] + " is required as \"" + st.depSpecs[k] + "\" by " + firstOwner + " and as \"" + sst.depSpecs[j] + "\" by " + owner + "; one version per name is supported (align the specs or rename one dependency)"
+                    k = k + 1
+                if not have:
+                    push(st.depNames, sst.depNames[j])
+                    push(st.depPaths, "")
+                    push(st.depSpecs, sst.depSpecs[j])
+                    var pinned = ""
+                    if not st.updateAll:
+                        pinned = pkgLockShaFor(st.dir, sst.depNames[j], sst.depSpecs[j])
+                    push(st.depShas, pinned)
+                    var pinnedHash = ""
+                    if not st.updateAll:
+                        pinnedHash = pkgLockHashFor(st.dir, sst.depNames[j], sst.depSpecs[j])
+                    push(st.depHashes, pinnedHash)
+                    push(st.depOwners, owner)
+                    push(st.depDev, 0)
+                    push(st.depOptional, 0)
+                    push(st.depFeatures, sst.depFeatures[j])
+                    push(st.depExtension, 0)
+            else:
+                var esc = pkgNestedPathEscape(sst, j, archiveRoot)
+                if len(esc) > 0:
+                    return esc
+                var target = modJoin(sst.dir, sst.depPaths[j])
+                var subMp = modJoin(target, "velo.toml")
+                var srcMain = modJoin(target, "src/" + sst.depNames[j] + ".velo")
+                if not file_exists(subMp) and not file_exists(srcMain):
+                    var entries = pkgDirEntries(modJoin(target, "src"))
+                    var real = 0
+                    var e = 0
+                    while e < len(entries):
+                        if entries[e] != "." and entries[e] != "..":
+                            real = real + 1
+                        e = e + 1
+                    if real == 0:
+                        return sst.mpath + ": " + owner + " declares path dependency " + sst.depNames[j] + " = \"" + sst.depPaths[j] + "\", but no package was found at " + target + " inside the downloaded archive (expected velo.toml or src/" + sst.depNames[j] + ".velo); vendor the dependency inside the repository or publish it as its own package and depend on it with github: or a registry alias instead"
+                var seen = false
+                var v = 0
+                while v < len(visited):
+                    if visited[v] == target:
+                        seen = true
+                    v = v + 1
+                if not seen:
+                    push(visited, target)
+                    if file_exists(subMp):
+                        var nst = pkgParseManifest(read_file(subMp), subMp)
+                        if len(nst.errMsg) > 0:
+                            return pkgErrText(nst)
+                        var reqErr = pkgCompilerReqError(nst)
+                        if len(reqErr) > 0:
+                            return reqErr
+                        var typeErr = pkgDependencyTypeError(sst, sst.depNames[j], nst)
+                        if len(typeErr) > 0:
+                            return typeErr
+                        var nowner = nst.name
+                        if len(nowner) == 0:
+                            nowner = sst.depNames[j]
+                        var nerr = pkgEnsureNestedDeps(st, nst, archiveRoot, nowner, visited, sst.depFeatures[j])
+                        if len(nerr) > 0:
+                            return nerr
+        j = j + 1
+    return ""
+
+// fetchGhEnsure makes every github: dependency of the project present
+// in the project's own .velo/cache: missing SHAs are resolved (and the
+// lockfile rewritten), a package already in the shared download cache
+// is materialized into the project by copying it (migration for
+// projects installed before per-project materialization; no network,
+// so --offline allows it), and a package in neither place is
+// downloaded into the shared cache first, then materialized the same
+// way. Returns "" on success. st.depShas is mutated in place (the
+// array is shared with the caller).
 dfn fetchGhEnsure(st: PkgState) -> Str:
     var changed = false
-    var cacheBase = modJoin(modJoin(st.dir, ".velo"), "cache")
+    var cacheBase = pkgGlobalCacheBase()
+    while len(st.depHashes) < len(st.depNames):
+        push(st.depHashes, "")
     var i = 0
-    // Worklist: a fetched package appends its own github dependencies, so
-    // nested packages are installed too (the project lock pins them all).
+    // Worklist: a fetched package appends its own github dependencies
+    // (directly, or through vendored path dependencies), so nested
+    // packages are installed too (the project lock pins them all).
     while i < len(st.depNames):
         var spec = st.depSpecs[i]
-        if len(spec) >= 7 and slice(spec, 0, 7) == "github:":
+        if len(spec) >= 7 and slice(spec, 0, 7) == "github:" and pkgDepActive(st, i, pkgRequestedFeatures()):
             var parts = ghParseSpec(spec)
             if len(parts) == 0:
                 return "invalid github dependency \"" + spec + "\" in velo.toml (expected github:<owner>/<repo>[@<ref>])"
             var sha = st.depShas[i]
             if len(sha) != 40:
+                if pkgLockedMode():
+                    return "--locked: " + st.depNames[i] + " (" + spec + ") is not pinned in velo.lock; run `velocodex install` to pin it"
+                if pkgOfflineMode():
+                    return "--offline: " + st.depNames[i] + " (" + spec + ") is not pinned in velo.lock, so it cannot be resolved without the network; run `velocodex install` online once"
                 eprintln("  resolving " + spec + " ...")
                 tarMkdirP(cacheBase)
                 var tmp = modJoin(cacheBase, ".api.json")
                 sha = ghResolveSha(parts[0], parts[1], parts[2], tmp)
                 if len(sha) == 0:
-                    return "cannot resolve " + spec + " to a commit SHA (network access to github.com is required on first install)"
+                    return "cannot resolve " + spec + " to a commit SHA (network access to github.com is required on first install; private repositories need VELOCODEX_GITHUB_TOKEN or GITHUB_TOKEN set)"
                 st.depShas[i] = sha
+                st.depHashes[i] = ""
                 changed = true
-            var dir = modJoin(cacheBase, sha)
+            if pkgLockedMode() and len(st.depHashes[i]) != 64:
+                return "--locked: " + st.depNames[i] + " (" + spec + "@" + sha + ") has no sha256 content hash in velo.lock; run `velocodex install` to record it"
+            pkgRecordResolved(st.depNames[i], spec, sha)
+            // A project materializes into its own .velo/cache; the
+            // global environment (add --global) installs into the
+            // shared cache itself, so dir == globalDir there and the
+            // copy steps below are no-ops.
+            var dir = pkgCacheDirFor(st, sha)
+            var globalDir = pkgGlobalCacheDir(sha)
             if not file_exists(modJoin(dir, ".velo-ok")):
-                eprintln("  downloading " + parts[0] + "/" + parts[1] + " @" + slice(sha, 0, 8) + " ...")
-                tarMkdirP(cacheBase)
-                var tgz = modJoin(cacheBase, sha + ".tar.gz")
-                var path = "/" + parts[0] + "/" + parts[1] + "/tar.gz/" + sha
-                if not fetchToFile("codeload.github.com", path, tgz):
-                    return "cannot download " + spec + "@" + sha + " from codeload.github.com (network access is required on first install)"
-                eprintln("  extracting " + parts[1] + " @" + slice(sha, 0, 8) + " ...")
-                var data = make_array(0, 0)
-                var raw = read_file(tgz)
-                var di = 0
-                while di < len(raw):
-                    push(data, raw[di])
-                    di = di + 1
-                var err = tarExtractGz(data, dir)
-                remove_file(tgz)
-                if len(err) > 0:
-                    return "installing " + spec + ": " + err
-                write_file(modJoin(dir, ".velo-ok"), "ok\n")
-                eprintln("  installed " + parts[1] + " @" + slice(sha, 0, 8))
+                if file_exists(modJoin(globalDir, ".velo-ok")):
+                    // Materialize from the shared download cache. The
+                    // source tree is verified against the lock before
+                    // copying -- a changed shared cache is never
+                    // copied into a project -- and the project copy is
+                    // verified after, with the marker written last.
+                    // No network is involved, so --offline and
+                    // --locked both allow this migration.
+                    var srcHash = pkgTreeHash(globalDir)
+                    if len(st.depHashes[i]) == 64 and st.depHashes[i] != srcHash:
+                        return "integrity check failed for " + st.depNames[i] + " (" + spec + "@" + sha + "): velo.lock pins sha256:" + st.depHashes[i] + " but the shared download cache at " + globalDir + " hashes to sha256:" + srcHash + "; refusing to materialize it into the project (remove that directory and run `velocodex install` online)"
+                    if modNorm(globalDir) != modNorm(dir):
+                        pkgCopyTree(globalDir, dir)
+                    var matHash = pkgTreeHash(dir)
+                    if matHash != srcHash:
+                        return "integrity check failed for " + st.depNames[i] + " (" + spec + "@" + sha + "): the materialized project copy at " + dir + " hashes to sha256:" + matHash + ", expected sha256:" + srcHash + "; remove that project cache directory and run `velocodex install`"
+                    if len(st.depHashes[i]) != 64:
+                        st.depHashes[i] = matHash
+                        changed = true
+                    write_file(modJoin(dir, ".velo-ok"), matHash + "\n")
+                    eprintln("  installed " + parts[1] + " @" + slice(sha, 0, 8) + " in " + dir)
+                else:
+                    if pkgOfflineMode():
+                        if st.globalEnv:
+                            return "--offline: " + st.depNames[i] + " (" + spec + "@" + slice(sha, 0, 8) + ") is not in the global package cache (" + globalDir + "); run `velocodex add --global " + st.depNames[i] + "` online once"
+                        return "--offline: " + st.depNames[i] + " (" + spec + "@" + slice(sha, 0, 8) + ") is not materialized in the project cache (" + dir + ") and not in the shared download cache (" + globalDir + "); run `velocodex install` online once"
+                    eprintln("  downloading " + parts[0] + "/" + parts[1] + " @" + slice(sha, 0, 8) + " ...")
+                    tarMkdirP(cacheBase)
+                    var tgz = modJoin(cacheBase, sha + ".tar.gz")
+                    var path = "/" + parts[0] + "/" + parts[1] + "/tar.gz/" + sha
+                    if not fetchToFile("codeload.github.com", path, tgz):
+                        return "cannot download " + spec + "@" + sha + " from codeload.github.com (network access is required on first install; private repositories need VELOCODEX_GITHUB_TOKEN or GITHUB_TOKEN set)"
+                    eprintln("  extracting " + parts[1] + " @" + slice(sha, 0, 8) + " ...")
+                    var data = make_array(0, 0)
+                    var raw = read_file(tgz)
+                    var di = 0
+                    while di < len(raw):
+                        push(data, raw[di])
+                        di = di + 1
+                    var err = tarExtractGz(data, globalDir)
+                    remove_file(tgz)
+                    if len(err) > 0:
+                        return "installing " + spec + ": " + err
+                    var treeHash = pkgTreeHash(globalDir)
+                    if len(st.depHashes[i]) == 64 and st.depHashes[i] != treeHash:
+                        return "integrity check failed for " + st.depNames[i] + " (" + spec + "@" + sha + "): velo.lock pins sha256:" + st.depHashes[i] + " but the downloaded tree hashes to sha256:" + treeHash + "; refusing to install"
+                    write_file(modJoin(globalDir, ".velo-ok"), treeHash + "\n")
+                    if modNorm(globalDir) != modNorm(dir):
+                        pkgCopyTree(globalDir, dir)
+                    var copyHash = pkgTreeHash(dir)
+                    if copyHash != treeHash:
+                        return "integrity check failed for " + st.depNames[i] + " (" + spec + "@" + sha + "): the materialized project copy at " + dir + " hashes to sha256:" + copyHash + ", expected sha256:" + treeHash + "; remove that project cache directory and run `velocodex install`"
+                    st.depHashes[i] = treeHash
+                    write_file(modJoin(dir, ".velo-ok"), treeHash + "\n")
+                    changed = true
+                    eprintln("  installed " + parts[1] + " @" + slice(sha, 0, 8) + " in " + dir)
+            else:
+                // Project cache hit: the materialized copy is the
+                // dependency, whatever the shared download cache now
+                // holds. The marker records the tree hash; install
+                // verbs (pkgVerifyMode) recompute it in full, plain
+                // builds trust a marker that matches the lock.
+                if pkgVerifyMode():
+                    eprintln("  cached " + parts[1] + " @" + slice(sha, 0, 8) + " in " + dir)
+                var marker = pkgTrim(read_file(modJoin(dir, ".velo-ok")))
+                if pkgVerifyMode() or len(marker) != 64:
+                    var actual = pkgTreeHash(dir)
+                    if len(st.depHashes[i]) == 64 and st.depHashes[i] != actual:
+                        return "integrity check failed for " + st.depNames[i] + " (" + spec + "@" + sha + "): velo.lock pins sha256:" + st.depHashes[i] + " but the cached tree at " + dir + " hashes to sha256:" + actual + "; remove that cache directory and run `velocodex install`"
+                    if len(st.depHashes[i]) != 64:
+                        if pkgLockedMode():
+                            return "--locked: " + st.depNames[i] + " has no sha256 content hash in velo.lock; run `velocodex install` to record it"
+                        st.depHashes[i] = actual
+                        changed = true
+                    if marker != actual:
+                        write_file(modJoin(dir, ".velo-ok"), actual + "\n")
+                else:
+                    if len(st.depHashes[i]) == 64 and st.depHashes[i] != marker:
+                        return "integrity check failed for " + st.depNames[i] + " (" + spec + "@" + sha + "): velo.lock pins sha256:" + st.depHashes[i] + " but the cache marker at " + dir + " records sha256:" + marker + "; remove that cache directory and run `velocodex install`"
+                    if len(st.depHashes[i]) != 64:
+                        if pkgLockedMode():
+                            return "--locked: " + st.depNames[i] + " has no sha256 content hash in velo.lock; run `velocodex install` to record it"
+                        st.depHashes[i] = marker
+                        changed = true
             // dependencies declared by the package itself
             var subMp = modJoin(dir, "velo.toml")
             if file_exists(subMp):
                 var sst = pkgParseManifest(read_file(subMp), subMp)
-                var j = 0
-                while j < len(sst.depNames):
-                    if pkgIsGithubSpec(sst.depSpecs[j]):
-                        var have = false
-                        var k = 0
-                        while k < len(st.depNames):
-                            if st.depNames[k] == sst.depNames[j]:
-                                have = true
-                            k = k + 1
-                        if not have:
-                            push(st.depNames, sst.depNames[j])
-                            push(st.depPaths, "")
-                            push(st.depSpecs, sst.depSpecs[j])
-                            push(st.depShas, "")
-                            changed = true
-                    j = j + 1
+                if len(sst.errMsg) > 0:
+                    return pkgErrText(sst)
+                var reqErr = pkgCompilerReqError(sst)
+                if len(reqErr) > 0:
+                    return reqErr
+                var typeErr = pkgDependencyTypeErrorFor(st, st.depNames[i], sst, pkgDepIsExtension(st, i))
+                if len(typeErr) > 0:
+                    return typeErr
+                var owner = sst.name
+                if len(owner) == 0:
+                    owner = spec
+                var beforeDeps = len(st.depNames)
+                var visited = make_array(0, "")
+                push(visited, modNorm(dir))
+                var reqFeat = ""
+                if i < len(st.depFeatures):
+                    reqFeat = st.depFeatures[i]
+                var unkFeat = pkgUnknownFeature(sst, reqFeat)
+                if len(unkFeat) > 0:
+                    return sst.mpath + ": unknown feature \"" + unkFeat + "\" requested for " + st.depNames[i] + " (defined features: " + pkgFeatureNames(sst) + ")"
+                var nerr = pkgEnsureNestedDeps(st, sst, modNorm(dir), owner, visited, reqFeat)
+                if len(nerr) > 0:
+                    return nerr
+                if len(st.depNames) > beforeDeps:
+                    changed = true
         i = i + 1
-    if changed:
+    // The global environment has no project velo.lock to rewrite:
+    // cmdAdd merges the finished worklist into the global manifest
+    // (pkgGlobalActivate), preserving other active packages.
+    if changed and not pkgLockedMode() and not st.globalEnv:
         write_file(modJoin(st.dir, "velo.lock"), pkgLockText(st))
     return ""
 
 // --- official package registry ---
 // registry.toml in velocodex-dev/velo-registry maps an alias to a GitHub
-// repository, so `velocodex add ui` works without the full spec. The repo
-// tarball is cached under .velo/registry/<sha>.
+// repository, so `velocodex add ui` works without the full spec. The
+// registry is cached per user under ~/.velo/registry with a TTL
+// (default 24h, VELOCODEX_REGISTRY_TTL_SEC overrides; 0 always
+// refreshes): a fresh cache answers with no network at all, a stale
+// cache is refreshed and kept as the fallback when the refresh fails,
+// and --offline answers from the cache however old it is.
 
 dfn regTrim(s: Str) -> Str:
     var a = 0
@@ -391,41 +898,109 @@ dfn regTrim(s: Str) -> Str:
         z = z - 1
     return slice(s, a, z)
 
-dfn regLookup(text: Str, alias: Str) -> Str:
+dfn regLower(s: Str) -> Str:
+    var out = ""
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        if c >= 65 and c <= 90:
+            c = c + 32
+        var b = make_array(1, c)
+        out = out + str_from_bytes(b)
+        i = i + 1
+    return out
+
+// regEntries parses registry.toml into parallel [alias, spec] pairs,
+// skipping comments, section headers, and malformed lines.
+dfn regEntries(text: Str) -> [Str]:
+    var out = make_array(0, "")
     var i = 0
     var start = 0
     while i <= len(text):
         if i == len(text) or text[i] == 10:
-            var line = slice(text, start, i)
-            var eq = 0 - 1
-            var j = 0
-            while j < len(line):
-                if line[j] == 61:
-                    eq = j
-                j = j + 1
-            if eq > 0:
-                var key = regTrim(slice(line, 0, eq))
-                var val = regTrim(slice(line, eq + 1, len(line)))
-                if len(val) >= 2 and val[0] == 34:
-                    val = slice(val, 1, len(val) - 1)
-                if key == alias:
-                    return "github:" + val
+            var line = regTrim(slice(text, start, i))
             start = i + 1
+            if len(line) > 0 and line[0] != 35 and line[0] != 91:
+                var eq = 0 - 1
+                var j = 0
+                while j < len(line):
+                    if line[j] == 61:
+                        eq = j
+                        break
+                    j = j + 1
+                if eq > 0:
+                    var key = regTrim(slice(line, 0, eq))
+                    var val = regTrim(slice(line, eq + 1, len(line)))
+                    if len(val) >= 2 and val[0] == 34 and val[len(val) - 1] == 34:
+                        val = slice(val, 1, len(val) - 1)
+                    if len(key) > 0 and len(val) > 0:
+                        push(out, key)
+                        push(out, "github:" + val)
         i = i + 1
+    return out
+
+dfn regLookup(text: Str, alias: Str) -> Str:
+    var entries = regEntries(text)
+    var i = 0
+    while i + 1 < len(entries):
+        if entries[i] == alias:
+            return entries[i + 1]
+        i = i + 2
     return ""
 
-dfn registryResolve(alias: Str) -> Str:
-    eprintln("  resolving \"" + alias + "\" in registry ...")
-    tarMkdirP(".velo/registry")
-    var tmp = ".velo/registry/.api.json"
+dfn regBase() -> Str:
+    return modJoin(pkgGlobalBase(), "registry")
+
+dfn regTtlSec() -> Int:
+    var v = env("VELOCODEX_REGISTRY_TTL_SEC")
+    if len(v) == 0:
+        return 86400
+    var n = 0
+    var i = 0
+    while i < len(v):
+        var c = v[i]
+        if c < 48 or c > 57:
+            return 86400
+        n = n * 10 + (c - 48)
+        i = i + 1
+    return n
+
+// regCachedText returns the cached registry.toml, or "" when absent.
+dfn regCachedText() -> Str:
+    var f = modJoin(regBase(), "registry.toml")
+    if file_exists(f):
+        return read_file(f)
+    return ""
+
+dfn regCacheFresh() -> Bool:
+    var f = modJoin(regBase(), ".fetched")
+    if not file_exists(f) or not file_exists(modJoin(regBase(), "registry.toml")):
+        return false
+    var stamp = regTrim(read_file(f))
+    var fetched = 0
+    var i = 0
+    while i < len(stamp) and stamp[i] >= 48 and stamp[i] <= 57:
+        fetched = fetched * 10 + (stamp[i] - 48)
+        i = i + 1
+    if fetched <= 0:
+        return false
+    var now = @wall_ns() / 1000000000
+    return now - fetched < regTtlSec()
+
+// regRefresh downloads the registry head into the per-user cache.
+// Returns the fresh text, or "" on failure (the old cache is kept).
+dfn regRefresh() -> Str:
+    var base = regBase()
+    tarMkdirP(base)
+    var tmp = modJoin(base, ".api.json")
     var sha = ghResolveSha("velocodex-dev", "velo-registry", "master", tmp)
     if len(sha) != 40:
         return ""
-    var dir = modJoin(".velo/registry", sha)
+    var dir = modJoin(base, sha)
     var regFile = modJoin(dir, "registry.toml")
     if not file_exists(regFile):
         tarMkdirP(dir)
-        var tgz = modJoin(".velo/registry", sha + ".tar.gz")
+        var tgz = modJoin(base, sha + ".tar.gz")
         if not fetchToFile("codeload.github.com", "/velocodex-dev/velo-registry/tar.gz/" + sha, tgz):
             return ""
         var raw = read_file(tgz)
@@ -440,4 +1015,49 @@ dfn registryResolve(alias: Str) -> Str:
             return ""
     if not file_exists(regFile):
         return ""
-    return regLookup(read_file(regFile), alias)
+    var text = read_file(regFile)
+    write_file(modJoin(base, "registry.toml"), text)
+    write_file(modJoin(base, ".fetched"), str(@wall_ns() / 1000000000) + "\n")
+    return text
+
+// registryText is the registry content under the TTL/offline rules:
+// fresh cache without network, refresh when stale, stale cache as the
+// fallback when a refresh fails, cache-only under --offline.
+dfn registryText() -> Str:
+    var cached = regCachedText()
+    if pkgOfflineMode():
+        return cached
+    if len(cached) > 0 and regCacheFresh():
+        return cached
+    var fresh = regRefresh()
+    if len(fresh) > 0:
+        return fresh
+    if len(cached) > 0:
+        eprintln("  registry refresh failed; using the cached registry")
+    return cached
+
+dfn registryResolve(alias: Str) -> Str:
+    var text = registryText()
+    if len(text) == 0:
+        if pkgOfflineMode():
+            eprintln("  registry is not cached yet, so \"" + alias + "\" cannot be resolved offline")
+        return ""
+    return regLookup(text, alias)
+
+// registrySearch returns "alias  spec" lines whose alias or spec
+// contains the query (case-insensitive; empty query lists everything).
+dfn registrySearch(query: Str) -> [Str]:
+    var out = make_array(0, "")
+    var text = registryText()
+    if len(text) == 0:
+        return out
+    var entries = regEntries(text)
+    var q = regLower(query)
+    var i = 0
+    while i + 1 < len(entries):
+        var alias = entries[i]
+        var spec = entries[i + 1]
+        if len(q) == 0 or pkgFindSub(regLower(alias), q) >= 0 or pkgFindSub(regLower(spec), q) >= 0:
+            push(out, alias + "  " + spec)
+        i = i + 2
+    return out

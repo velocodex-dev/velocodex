@@ -26,7 +26,7 @@
 
 > **Velocity Coding Experience** - the goal is not just light syntax, but velocity across the whole write-compile-run-edit-compile-run loop: fast to write, fast to compile, fast to run.
 
-Currently in **Alpha** (`0.3.0`) - the compiler source is now public in this repository.
+Currently in **Alpha** (`0.3.1`) - the compiler source is now public in this repository.
 
 ## Why Velocodex
 
@@ -258,7 +258,7 @@ a different (still working) binary that will not match the fixpoint record.
 Repository layout: `source/` is the compiler source, `std/` the standard
 library, `tests/` the test suite, `tools/` bootstrap and maintenance scripts,
 and `assets/` the single copy of the bootstrap binaries. See
-[CHANGELOG.md](CHANGELOG.md) for what changed in 0.3.0.
+[CHANGELOG.md](CHANGELOG.md) for what changed in 0.3.1.
 
 ## License
 

@@ -16,9 +16,13 @@ import "report.velo"
 import "sidecar.velo"
 
 dfn agBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t4: Int) -> Unit:
-    var ag = agProgram(p, bo.exe, bo.checkMem, bo.interp)
+    var ag = agProgram(p, bo.exe, bo.checkMem, bo.interp, bo.runMemBase)
     if ag.fail != 0:
         die(ag.diag)
+    if bo.runMem != 0:
+        bo.runMemImage = ag.memImage
+        bo.report = agBuildReport(ag, bo.needExplain)
+        return
     var t5 = @time_ns()
     var asize = textFileSize(bcur(ag.code))
     var sc = agSidecars(ag, asize, sidecarWanted(bo.map), sidecarWanted(bo.src), sidecarWanted(bo.bytes), sidecarWanted(bo.asm))

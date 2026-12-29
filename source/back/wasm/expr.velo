@@ -274,6 +274,11 @@ dfn wgTypeOf(g: WG, id: Int) -> Str:
                 return "Bool"
             if nm == "run_wait" or nm == "run_wait_max":
                 return "Int"
+            if nm == "show" and wgFind(g, nm) < 0 and wgGlobFind(g, nm) < 0 and wgFnFind(g, nm) < 0:
+                var sh0 = g.ast.nc[id - 1]
+                if sh0 != 0:
+                    return wgTypeOf(g, sh0)
+                return "Int"
             if nm == "print" or nm == "println" or nm == "eprint" or nm == "eprintln" or nm == "exit" or nm == "panic" or nm == "assert":
                 return "Unit"
             var fi = wgFnFind(g, nm)
@@ -808,6 +813,20 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                 push(g.code, 26)
                 rwa = g.ast.nn[rwa - 1]
             append(g.code, i64const(0 - 1))
+            return 1
+        if nm == "show" and wgFind(g, nm) < 0 and wgGlobFind(g, nm) < 0 and wgFnFind(g, nm) < 0 and g.ast.nd[callee - 1] == 0:
+            var sha = g.ast.nc[id - 1]
+            if sha == 0 or g.ast.nn[sha - 1] != 0:
+                wgErr(g, "wasm: show needs one argument", g.ast.nl[id - 1])
+                append(g.code, i64const(0))
+                return 1
+            var shty = wgTypeOf(g, sha)
+            var shSlot = wgTmp(g)
+            wgExpr(g, sha)
+            wrAccClearTransfer(g, sha, shty)
+            wrLSet(g, shSlot)
+            wgPrintValue(g, shty, shSlot, 1)
+            wrLGet(g, shSlot)
             return 1
         if nm == "str":
             var sa = g.ast.nc[id - 1]

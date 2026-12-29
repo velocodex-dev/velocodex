@@ -3,6 +3,25 @@
 All notable changes to Velocodex are documented here. Velocodex is in alpha:
 APIs, diagnostics, and file formats may change between releases.
 
+## 0.3.1 Alpha — 2026-12-29
+
+What's new since 0.3.0:
+
+- Write once, build for Windows, Linux, ARM64, or the browser. Libraries
+  now pick the right backend for your target automatically, so your code
+  stays simple.
+- A feature can be ready on one platform and still being worked on
+  another, without breaking your build.
+- `show(x)` prints a value and returns it, so one line can display and
+  pass a result along.
+- Your project's packages now live inside the project. Copy the folder
+  anywhere and it still builds, even offline.
+- Single scripts can use packages too, with one clear active version.
+- Installing, updating, and publishing packages is safer and clearer,
+  with offline mode and locked versions.
+- Packages can be libraries, apps, or extensions that add new compiler
+  commands.
+
 ## 0.3.0 Alpha — 2026-12-28
 
 The first public source release. Since 0.2.0 Alpha Preview the focus has been
@@ -125,7 +144,7 @@ on large projects — plus backend parity and correctness hardening.
   differential, watchdog, extern, thread, task, project, fmt, lsp, doc,
   stats, memory, embed-std, wasm, fuzz, and unlock suites.
 - Dual-licensed MIT / Apache-2.0, with `CONTRIBUTING.md` and `SECURITY.md`.
-  The public tree ships `source/`, `std/`, `examples/`, `tools/`,
+  The public tree ships `selfhost/`, `std/`, `examples/`, `tools/`,
   `tests/`, and CI.
 
 ## 0.2.0 Alpha Preview

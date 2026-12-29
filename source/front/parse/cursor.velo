@@ -166,6 +166,100 @@ dfn pskip(p: Parse) -> Unit:
 dfn pheaderColon(p: Parse) -> Unit:
  pexpect(p, T_COLON, "expected : before an indented block")
 
+// Platform header blocks: `[windows_x64]:` (exact target name, no
+// aliases) selects its indented body for that compilation target only.
+// A matching block is spliced in place -- same scope, same order, as if
+// written without the header. A non-matching block is discarded before
+// its imports resolve and before checker/codegen, so code for another
+// platform never needs to be valid here and never enters the binary.
+// Discarded top-level definitions are recorded on Mod so the checker
+// can report VLE3303 instead of a bare unknown name.
+dfn pPlatformValid(name: Str) -> Bool:
+    return name == "windows_x64" or name == "linux_x64" or name == "linux_arm64" or name == "wasm32"
+
+// pPlatformHeader consumes `[target]:`, its newline and the INDENT, and
+// leaves the cursor on the first body token. An unknown target name is
+// an explicit error: a typo must never silently discard code.
+dfn pPlatformHeader(p: Parse) -> Str:
+    var name = p.lex.tv[p.lex.pos]
+    var line = p.cline
+    if not pPlatformValid(name):
+        pfailLine(p, "VLE2003", "unknown platform [" + name + "]: (supported: windows_x64, linux_x64, linux_arm64, wasm32)", line)
+    padv(p)
+    pexpect(p, T_COLON, "expected : after [" + name + "]")
+    pexpect(p, T_NL, "expected newline after [" + name + "]:")
+    pskip(p)
+    if p.cur != T_INDENT:
+        pfail(p, "VLE2002", "expected an indented block after [" + name + "]:")
+    padv(p)
+    pskip(p)
+    if p.cur == T_DEDENT:
+        pfail(p, "VLE2002", "empty indented block")
+    return name
+
+dfn pPlatformRecord(p: Parse, name: Str, target: Str, line: Int) -> Unit:
+    var local = line
+    if p.curf >= 0 and p.curf < len(p.diag.starts):
+        local = line - p.diag.starts[p.curf] + 1
+    push(p.mod.platNames, name)
+    push(p.mod.platTargets, target)
+    push(p.mod.platFiles, p.diag.path)
+    push(p.mod.platLines, local)
+
+// pPlatformSkip discards a non-matching platform block whose header and
+// INDENT pPlatformHeader already consumed, through its matching DEDENT.
+// At top level it records discarded definitions for VLE3303 and keeps
+// the imports-before-declarations rule honest across targets: an import
+// that would be late on its own platform is late here too. Returns 1
+// when the block held a declaration or statement (top-level `seen`).
+dfn pPlatformSkip(p: Parse, target: Str, topLevel: Int, outerSeen: Int) -> Int:
+    var depth = 1
+    var seen = 0
+    var lineStart = 1
+    while p.cur != T_EOF:
+        if p.cur == T_INDENT:
+            depth = depth + 1
+        else:
+            if p.cur == T_DEDENT:
+                depth = depth - 1
+                padv(p)
+                if depth == 0:
+                    return seen
+                continue
+            if depth == 1 and p.cur == T_PLATFORM and lineStart != 0:
+                var nested = pPlatformHeader(p)
+                if pPlatformSkip(p, nested, topLevel, outerSeen + seen) != 0:
+                    seen = 1
+                lineStart = 1
+                continue
+            if depth == 1 and topLevel != 0 and lineStart != 0:
+                if p.cur == T_IMPORT:
+                    if outerSeen != 0 or seen != 0:
+                        pfailLine(p, "VLE2007", "imports must precede declarations and statements", p.cline)
+                    if ppeek(p) == T_STR:
+                        push(p.mod.platImpSpecs, p.lex.tv[p.lex.pos + 1])
+                        push(p.mod.platImpDirs, p.dir)
+                        push(p.mod.platImpTargets, target)
+                else:
+                    if p.cur != T_NL:
+                        seen = 1
+                    if p.cur == T_FN or p.cur == T_STRUCT or p.cur == T_ENUM or p.cur == T_CONST or p.cur == T_LET or p.cur == T_VAR:
+                        if ppeek(p) == T_ID:
+                            var at = p.lex.pos + 1
+                            pPlatformRecord(p, p.lex.tv[at], target, p.lex.tl[at])
+                    if p.cur == T_PUB:
+                        var pk = ppeek(p)
+                        if pk == T_FN or pk == T_STRUCT or pk == T_ENUM or pk == T_CONST or pk == T_LET or pk == T_VAR:
+                            var at2 = p.lex.pos + 2
+                            if at2 < p.lex.ntok and p.lex.tk[at2] == T_ID:
+                                pPlatformRecord(p, p.lex.tv[at2], target, p.lex.tl[at2])
+        if p.cur == T_NL or p.cur == T_INDENT or p.cur == T_DEDENT:
+            lineStart = 1
+        else:
+            lineStart = 0
+        padv(p)
+    return seen
+
 dfn ptype(p: Parse) -> Str:
     if not pDepthEnter(p, pline(p)):
         return "Int"

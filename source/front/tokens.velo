@@ -139,3 +139,5 @@ const T_EXTERN = 81
 const T_PUB = 91
 
 const T_UNLOCKPART = 92
+
+const T_PLATFORM = 93

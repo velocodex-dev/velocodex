@@ -594,6 +594,21 @@ dfn lexInner(src: Str, base: Int) -> Lex:
                 lineHas = true
                 col = col + 1
                 continue
+            // Platform header block: `[windows_x64]:` as the first token
+            // on a line is one token carrying the target name. The colon
+            // stays a separate token, mirroring [unlock-memory-partial]:.
+            // First-token-only keeps a return type like `-> [Int]:` an
+            // ordinary array type, never a platform header.
+            if ch == 91 and not lineHas and isAlpha(chAt(l.src, i + 1)):
+                var pj = i + 1
+                while pj < n and isAlnum(chAt(l.src, pj)):
+                    pj = pj + 1
+                if chAt(l.src, pj) == 93 and chAt(l.src, pj + 1) == 58:
+                    emit(l, T_PLATFORM, slice(l.src, i + 1, pj), line)
+                    col = col + (pj - i + 1)
+                    i = pj + 1
+                    lineHas = true
+                    continue
             // Block-level manual memory directive: [unlock-memory-partial]
             // marks the rest of its block. It is one token, not an array
             // literal, so the parser can recognize it at statement position.

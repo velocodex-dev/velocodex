@@ -91,7 +91,8 @@ dfn taskSpawnSafeCheck(k: Chk, argv: [Int], line: Int) -> Unit:
                     cerr(k, "VLE4001", "spawn function must have type dfn(Ptr) -> Unit", line)
                 checkExpr(k, fnNode)
             else:
-                cerr(k, "VLE3301", "unknown function " + fnm, line)
+                if not platErr(k, fnm, line):
+                    cerr(k, "VLE3301", "unknown function " + fnm, line)
         else:
             var ft0 = checkExpr(k, fnNode)
             if not isFnTy(ft0) or len(fnTyParams(ft0)) != 1 or fnTyParams(ft0)[0] != "Ptr" or fnTyRet(ft0) != "Unit":
@@ -650,6 +651,20 @@ dfn checkCall(k: Chk, id: Int) -> Str:
         if n != 0:
             cerr(k, "VLE4001", "ticks takes no arguments", line)
         return "Int"
+    if name == "show" and fnFindVisible(k, name, line, k.ast.nd[callee - 1]) < 0 and syFind(k, name) < 0:
+        // show(x) prints x exactly like println(x), then returns x itself
+        // with its original type, so `return show(f"hello, {name}")` both
+        // displays and returns the greeting. The supported types are the
+        // printable ones; aggregates have no single obvious display form,
+        // so they are rejected instead of guessed (anti-ambiguous).
+        if n != 1:
+            cerr(k, "VLE4001", "show expects exactly one argument", line)
+            checkCallArgs(k, argv)
+            return "<error>"
+        var s0 = checkExpr(k, argv[0])
+        if s0 != "Str" and s0 != "Int" and s0 != "Float" and s0 != "Bool" and s0 != "<error>" and enFind(k, s0) < 0:
+            cerr(k, "VLE4001", "show requires Str, Int, Float, Bool, or enum, got " + s0, line)
+        return s0
     if name == "print" or name == "println" or name == "eprint" or name == "eprintln":
         if n != 1:
             cerr(k, "VLE4001", name + " expects exactly one argument", line)
@@ -701,7 +716,8 @@ dfn checkCall(k: Chk, id: Int) -> Str:
             if not declVisible(k, nodeLine(k, k.sym.fnid[fi]), line, name):
                 fi = 0 - 1
     if fi < 0:
-        cerr(k, "VLE3301", "unknown function " + name, nodeLine(k, callee))
+        if not platErr(k, name, nodeLine(k, callee)):
+            cerr(k, "VLE3301", "unknown function " + name, nodeLine(k, callee))
         return "<error>"
     if n != k.sym.fnc[fi]:
         cerr(k, "VLE4001", name + " expects " + str(k.sym.fnc[fi]) + " argument(s), got " + str(n), line)
@@ -1107,7 +1123,15 @@ dfn checkExpr(k: Chk, id: Int) -> Str:
             k.ast.nd[id - 1] = 0
             k.ast.ncol[id - 1] = k.ast.ncol[id - 1] & 34359738367
             return fnTyBuild(fpts, frt)
+        if platErr(k, name, line):
+            return "<error>"
         var why = "unknown name " + name
+        // The common cause is a missing declaration (`dev = sim_new()`
+        // then using dev): global initializers are checked during
+        // registration, before that assignment statement, so this use
+        // site is where the error lands. Name the fix here too.
+        if fnFind(k, name) < 0 and syFind(k, name) < 0 and cnFind(k, name) < 0:
+            why = why + " (declare it first: var " + name + " = ...; assignment alone does not declare)"
         if k.infn != 0 and nameIn(k.topNames, name):
             why = why + " (a top-level let/var is an entry-script local and is not visible inside functions; pass it as a parameter or declare it const)"
         cerr(k, "VLE3301", why, line)

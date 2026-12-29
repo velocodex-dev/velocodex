@@ -190,6 +190,17 @@ dfn fmtScan(src: Str) -> FmtScan:
         // lexer directives, not array expressions. Keep them as one atomic
         // token so formatting never rewrites them to `[unlock - memory]`,
         // which would silently drop the manual-memory opt-in.
+        // Platform header blocks `[windows_x64]:` at line head are one
+        // atomic directive token, like [unlock-memory-partial]:; the
+        // colon stays separate so the block structure is unchanged.
+        if c == 91 and fmtAtLineHead(src, i) and i + 1 < n and fmtIsAlpha(src[i + 1]):
+            var jp = i + 1
+            while jp < n and fmtIsAlnum(src[jp]):
+                jp = jp + 1
+            if jp + 1 < n and src[jp] == 93 and src[jp + 1] == 58:
+                fmtPushTok(sc, slice(src, i, jp + 1), FK_DIRECTIVE, ln)
+                i = jp + 1
+                continue
         if c == 91 and i + 23 <= n and slice(src, i, i + 23) == "[unlock-memory-partial]":
             fmtPushTok(sc, "[unlock-memory-partial]", FK_DIRECTIVE, ln)
             i = i + 23

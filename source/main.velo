@@ -1,6 +1,7 @@
 // Velocodex self-host: command entry point.
 
 import "back/build.velo"
+import "back/elf/loader.velo"
 import "back/common/build.velo"
 import "back/pe/link.velo"
 import "back/common/report.velo"
@@ -124,6 +125,11 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
         manHit = incManifestHit(bo.incManifest, bo.incTag)
         tmManifest = @time_ns() - tmh0
     if manHit:
+        // A previous exe-cache hit may have left the image without +x
+        // (write_file honours umask); a hit must still hand back a
+        // runnable ELF, exactly like a backend build does.
+        if targetSpec(bo.tgt).elf != 0:
+            makeExec(bo.exe)
         if bo.statsTime != 0:
             println("inc-detail: manifest=" + msText(tmManifest) + " graph=0.0 cachewrite=0.0 hit=1 (ms)")
         return
@@ -145,14 +151,15 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
         die(d)
     var t2 = @time_ns()
     let p = newParse(lx, d, path)
+    p.mod.target = targetSpec(bo.tgt).name
     p.mod.unlockCli = bo.unlockSafety
     if bo.incMode != 0:
         p.mod.hashOn = 1
     if bo.incMode != 0 and len(bo.unitCacheDir) > 0:
-        astcConfigure(bo.unitCacheDir)
+        astcConfigure(bo.unitCacheDir, targetSpec(bo.tgt).name)
         ensureOutDir(bo.unitCacheDir + "/u.velounit")
     else:
-        astcConfigure("")
+        astcConfigure("", targetSpec(bo.tgt).name)
     parse(p)
     // Incremental cache only pays off above this total module line count;
     // keep small programs on the plain one-shot path (no cache files).
@@ -177,6 +184,12 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
         // still reused from their units.
         if len(bo.map) == 0 and len(bo.src) == 0 and file_exists(incExeCache):
             write_file(bo.exe, read_file(incExeCache))
+            // write_file honours umask, so under a plain 022 umask the
+            // restored ELF lands 0644 and cannot be executed -- the
+            // bootstrap gate then fails starting gen3 with no diagnostic
+            // (CI ARM64, 2026-12-28). Backend builds makeExec; hits must too.
+            if targetSpec(bo.tgt).elf != 0:
+                makeExec(bo.exe)
             // Refresh the manifest too: without this, reverting a file
             // to a previously cached state left the manifest pointing
             // at the intermediate state, so every later build re-parsed
@@ -257,7 +270,7 @@ dfn parseCheckManual(s: Str) -> Int:
         return 3
     return 0 - 1
 
-dfn checkFileMode(path: Str, json: Int, manualMode: Int) -> Chk:
+dfn checkFileMode(path: Str, json: Int, manualMode: Int, targetName: Str) -> Chk:
     pkgEnsureForFile(path)
     let d = newDiag()
     d.path = path
@@ -266,6 +279,7 @@ dfn checkFileMode(path: Str, json: Int, manualMode: Int) -> Chk:
     if d.failed != 0:
         die(d)
     let p = newParse(lx, d, path)
+    p.mod.target = targetName
     parse(p)
     scalarRun(p.ast)
     let k = newChk(p)
@@ -318,22 +332,50 @@ dfn cmdCheck(av: [Str]) -> Unit:
         path = av[1]
     var json = 0
     var manualMode = 1
+    var checkTarget = targetSpec(targetHostDefault()).name
     var i = starti
     while i < len(av):
         if av[i] == "--json":
             json = 1
         else:
-            if len(av[i]) >= 15 and slice(av[i], 0, 15) == "--check-manual=":
-                var mv = parseCheckManual(slice(av[i], 15, len(av[i])))
-                if mv < 0:
-                    eprintln("velocodex: check: --check-manual expects off|warn|error|strict")
-                    exit(1)
-                manualMode = mv
+            if av[i] == "--offline":
+                pkgSetModes(1, 0)
             else:
-                eprintln("velocodex: unexpected check argument " + av[i])
-                exit(1)
+                if av[i] == "--locked":
+                    pkgSetModes(0, 1)
+                else:
+                    if len(av[i]) > 11 and slice(av[i], 0, 11) == "--features=":
+                        pkgSetFeatures(slice(av[i], 11, len(av[i])))
+                    else:
+                        if av[i] == "--features" and i + 1 < len(av):
+                            i = i + 1
+                            pkgSetFeatures(av[i])
+                        else:
+                            if av[i] == "-t" or av[i] == "--target":
+                                if i + 1 >= len(av):
+                                    eprintln("velocodex: check: -t expects a target (windows_x64, linux_x64, linux_arm64, wasm32)")
+                                    exit(1)
+                                i = i + 1
+                                var ct = targetParse(av[i])
+                                if ct < 0:
+                                    eprintln("velocodex: check: unknown target " + av[i] + " (supported: windows_x64, linux_x64, linux_arm64, wasm32)")
+                                    exit(1)
+                                checkTarget = targetSpec(ct).name
+                            else:
+                                if av[i] == "--elf":
+                                    checkTarget = "linux_x64"
+                                else:
+                                    if len(av[i]) >= 15 and slice(av[i], 0, 15) == "--check-manual=":
+                                        var mv = parseCheckManual(slice(av[i], 15, len(av[i])))
+                                        if mv < 0:
+                                            eprintln("velocodex: check: --check-manual expects off|warn|error|strict")
+                                            exit(1)
+                                        manualMode = mv
+                                    else:
+                                        eprintln("velocodex: unexpected check argument " + av[i])
+                                        exit(1)
         i = i + 1
-    checkFileMode(path, json, manualMode)
+    checkFileMode(path, json, manualMode, checkTarget)
 
 // runQuote wraps one argv element for CreateProcessA. Embedded quotes are
 // escaped; ordinary paths and flags need nothing more.
@@ -404,10 +446,28 @@ dfn runCrashText(u: Int) -> Str:
 // a fresh velo.lock. The name is restricted to a plain identifier so it is
 // safe to interpolate into the mkdir command line.
 dfn cmdNew(av: [Str]) -> Unit:
-    if len(av) < 2:
-        eprintln("usage: velocodex new <name>")
+    var pkgType = "app"
+    var name = ""
+    var ai = 1
+    while ai < len(av):
+        if av[ai] == "--type" and ai + 1 < len(av):
+            ai = ai + 1
+            pkgType = av[ai]
+        else:
+            if len(av[ai]) > 7 and slice(av[ai], 0, 7) == "--type=":
+                pkgType = slice(av[ai], 7, len(av[ai]))
+            else:
+                if len(name) > 0:
+                    eprintln("usage: velocodex new <name> [--type library|app|extension]")
+                    exit(1)
+                name = av[ai]
+        ai = ai + 1
+    if len(name) == 0:
+        eprintln("usage: velocodex new <name> [--type library|app|extension]")
         exit(1)
-    var name = av[1]
+    if pkgType != "library" and pkgType != "app" and pkgType != "extension":
+        eprintln("velocodex: new: invalid --type \"" + pkgType + "\" (expected library, app, or extension)")
+        exit(1)
     if not pkgNameOk(name):
         eprintln("velocodex: new: invalid project name " + name)
         exit(1)
@@ -423,8 +483,21 @@ dfn cmdNew(av: [Str]) -> Unit:
     if code != 0:
         eprintln("velocodex: new: cannot create directory " + name)
         exit(1)
-    write_file(name + "/velo.toml", "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n\n[dependencies]\n")
-    write_file(name + "/src/main.velo", "println(\"hello from " + name + "\")\n")
+    var entry = "src/main.velo"
+    if pkgType != "app":
+        entry = "src/" + name + ".velo"
+    var manifest = "[package]\nname = \"" + name + "\"\ntype = \"" + pkgType + "\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"MIT OR Apache-2.0\"\nentry = \"" + entry + "\"\nvelocodex = \">=0.3.1\"\n"
+    if pkgType == "extension":
+        manifest = manifest + "\n[extension]\ncommand = \"" + name + "\"\nexecution = \"native\"\n"
+    manifest = manifest + "\n[dependencies]\n\n[dev-dependencies]\n\n[features]\ndefault = []\n"
+    write_file(name + "/velo.toml", manifest)
+    if pkgType == "app":
+        write_file(name + "/src/main.velo", "println(\"hello from " + name + "\")\n")
+    else:
+        if pkgType == "extension":
+            write_file(name + "/src/" + name + ".velo", "// " + name + " extension command: arguments after `velocodex " + name + "` arrive in args().\nprintln(\"hello from the " + name + " extension\")\n")
+        else:
+            write_file(name + "/src/" + name + ".velo", "// " + name + " (" + pkgType + ")\n")
     if not file_exists(name + "/.gitignore"):
         write_file(name + "/.gitignore", ".velo/\n")
     pkgLoadOrDie(name, 0)
@@ -446,6 +519,7 @@ dfn cmdProjectForVerb() -> PkgState:
     if len(st.name) == 0:
         eprintln(st.mpath + ":1: error[VLE6002]: [package] name is required in velo.toml")
         exit(1)
+    pkgCheckCompilerReq(st)
     return st
 
 // cmdLocalRel computes a manifest-relative path from fromDir to toPath.
@@ -486,15 +560,58 @@ dfn cmdLocalRel(fromDir: Str, toPath: Str) -> Str:
     return rel
 
 // cmdAdd adds a dependency to the project manifest, resolves its ref to a
-// commit SHA, fetches it (and its own dependencies) into .velo/cache, and
-// pins the SHAs in velo.lock:
+// commit SHA, fetches it (and its own dependencies) through the shared
+// per-user download cache (~/.velo/cache/<sha>) into the project's own
+// .velo/cache/<sha>, and pins the SHAs in velo.lock:
 //   velocodex add <alias>[@<ref>] [name]
 //   velocodex add github:<owner>/<repo>[@<ref>] [name]
 //   velocodex add local:<path> [name]
 //   velocodex add <path> [name]
+// With --global there is no project at all: the package installs into
+// the shared cache and becomes the active version for loose scripts
+// with no velo.toml, recorded in ~/.velo/velo.lock (see
+// pkgGlobalActivate). No velo.toml is created or touched, even inside
+// a project -- a project keeps its own .velo environment:
+//   velocodex add --global <alias>[@<ref>] [name]
+//   velocodex add --global github:<owner>/<repo>[@<ref>] [name]
 dfn cmdAdd(av: [Str]) -> Unit:
+    pkgSetVerify()
+    var addSection = "dependencies"
+    var globalAdd = false
+    var cleaned = make_array(0, "")
+    var ci = 0
+    while ci < len(av):
+        if av[ci] == "--global":
+            if addSection != "dependencies":
+                eprintln("velocodex: add: --global cannot be combined with --dev or --extension (those declare project dependencies; --global installs for loose scripts with no velo.toml)")
+                exit(1)
+            globalAdd = true
+        else:
+            if av[ci] == "--dev":
+                if globalAdd:
+                    eprintln("velocodex: add: --global cannot be combined with --dev or --extension (those declare project dependencies; --global installs for loose scripts with no velo.toml)")
+                    exit(1)
+                if addSection == "extensions":
+                    eprintln("velocodex: add: --dev and --extension cannot be combined")
+                    exit(1)
+                addSection = "dev-dependencies"
+            else:
+                if av[ci] == "--extension":
+                    if globalAdd:
+                        eprintln("velocodex: add: --global cannot be combined with --dev or --extension (those declare project dependencies; --global installs for loose scripts with no velo.toml)")
+                        exit(1)
+                    if addSection == "dev-dependencies":
+                        eprintln("velocodex: add: --dev and --extension cannot be combined")
+                        exit(1)
+                    addSection = "extensions"
+                else:
+                    push(cleaned, av[ci])
+        ci = ci + 1
+    av = cleaned
+    if globalAdd and pkgLockedMode():
+        pkgDie2("add --global cannot be combined with --locked/VELOCODEX_LOCKED (--locked pins a project velo.lock; the global manifest is updated by add --global itself)")
     if len(av) < 2:
-        eprintln("usage: velocodex add github:<owner>/<repo>[@<ref>] [name] | velocodex add local:<path> [name]")
+        eprintln("usage: velocodex add [--dev|--extension] github:<owner>/<repo>[@<ref>] [name] | velocodex add [--dev|--extension] local:<path> [name] | velocodex add --global <alias>[@<ref>] [name]")
         exit(1)
     var spec = av[1]
     var localPath = ""
@@ -507,6 +624,8 @@ dfn cmdAdd(av: [Str]) -> Unit:
         if file_exists(modJoin(modJoin(cwd(), spec), "velo.toml")):
             localPath = spec
     if len(localPath) > 0:
+        if globalAdd:
+            pkgDie2("add --global installs registry/github packages into the shared cache; a local path package has no commit to pin there -- declare it in a project instead (`velocodex add local:" + localPath + "`)")
         var st0 = cmdProjectForVerb()
         var target = modJoin(cwd(), localPath)
         if not file_exists(modJoin(target, "velo.toml")):
@@ -519,6 +638,11 @@ dfn cmdAdd(av: [Str]) -> Unit:
             lname = av[2]
         if not pkgNameOk(lname):
             pkgDie2("invalid package name \"" + lname + "\" (pass an explicit name: velocodex add local:" + localPath + " <name>)")
+        pkgCheckCompilerReq(mst)
+        var typeErr = pkgDependencyTypeErrorFor(st0, lname, mst, addSection == "extensions")
+        if len(typeErr) > 0:
+            eprintln(typeErr)
+            exit(1)
         var rel = cmdLocalRel(modJoin(cwd(), st0.dir), target)
         var k0 = 0
         while k0 < len(st0.depNames):
@@ -528,11 +652,11 @@ dfn cmdAdd(av: [Str]) -> Unit:
                     return
                 pkgDie2("dependency " + lname + " already declared as \"" + pkgDepSpec(st0, k0) + "\" (remove it first with `velocodex remove " + lname + "`)")
             k0 = k0 + 1
-        var text2l = pkgAddDepLine(st0.text, lname, rel)
-        write_file(st0.mpath, text2l)
+        var text2l = pkgAddDepLine(st0.text, lname, rel, addSection)
         var stl = pkgParseManifest(text2l, st0.mpath)
         if len(stl.errMsg) > 0:
             pkgDieManifest(stl)
+        write_file(st0.mpath, text2l)
         pkgLockHandle(stl, 1)
         println("added " + lname + " (local " + rel + ")")
         return
@@ -577,6 +701,66 @@ dfn cmdAdd(av: [Str]) -> Unit:
         name = av[2]
     if not pkgNameOk(name):
         pkgDie2("invalid dependency name \"" + name + "\" (pass an explicit name: velocodex add " + spec + " <name>)")
+    if globalAdd:
+        // Global install: no project is read or written. The ref is
+        // re-resolved so `add --global <alias>` moves the active
+        // version to the current head and `add --global <alias>@<ref>`
+        // can move it back to an older ref; offline, an exact
+        // name+spec already pinned in the global manifest is simply
+        // re-activated from the cache. The manifest is merged only
+        // after the fetch succeeds, so a failed add changes nothing.
+        var gst = pkgGlobalLoad()
+        var gk = pkgGlobalFind(gst, name)
+        var gsha = ""
+        var ghash = ""
+        if pkgOfflineMode() and gk >= 0 and gst.depSpecs[gk] == spec:
+            gsha = gst.depShas[gk]
+            ghash = gst.depHashes[gk]
+        // A full-SHA ref already in the cache needs no resolution at
+        // all, online or offline: `add --global <alias>@<sha>` is how
+        // an older downloaded version becomes active again.
+        if len(gsha) != 40 and len(parts[2]) == 40:
+            var hexRef = true
+            var hi = 0
+            while hi < 40:
+                if ghHexVal(parts[2][hi]) < 0:
+                    hexRef = false
+                hi = hi + 1
+            if hexRef and file_exists(modJoin(pkgGlobalCacheDir(parts[2]), ".velo-ok")):
+                gsha = parts[2]
+        if pkgOfflineMode() and len(gsha) != 40:
+            pkgDie2("--offline: " + name + " (" + spec + ") has no pin in the global manifest (" + pkgGlobalManifestPath() + "), so it cannot be resolved without the network; run `velocodex add --global " + name + "` online once")
+        var gst2 = pkgBlank()
+        gst2.dir = pkgGlobalBase()
+        gst2.mpath = pkgGlobalManifestPath()
+        gst2.name = "the global environment"
+        gst2.found = true
+        gst2.globalEnv = true
+        push(gst2.depNames, name)
+        push(gst2.depPaths, "")
+        push(gst2.depSpecs, spec)
+        push(gst2.depShas, gsha)
+        push(gst2.depHashes, ghash)
+        push(gst2.depOwners, "")
+        push(gst2.depDev, 0)
+        push(gst2.depOptional, 0)
+        push(gst2.depFeatures, "")
+        push(gst2.depExtension, 0)
+        var gerr = fetchGhEnsure(gst2)
+        if len(gerr) > 0:
+            eprintln("velocodex: " + gerr)
+            exit(1)
+        var gnew = gst2.depShas[0]
+        var gwas = pkgGlobalActivate(gst2)
+        var gspec = spec + "@" + gnew
+        if len(spec) > 41 and slice(spec, len(spec) - 41, len(spec)) == "@" + gnew:
+            gspec = spec
+        println("added " + name + " (" + gspec + ") to the global package cache")
+        if len(gwas) == 40 and gwas != gnew:
+            println("active " + name + " @" + slice(gnew, 0, 8) + " for scripts with no velo.toml (was @" + slice(gwas, 0, 8) + "; recorded in " + pkgGlobalManifestPath() + ")")
+        else:
+            println("active " + name + " @" + slice(gnew, 0, 8) + " for scripts with no velo.toml (recorded in " + pkgGlobalManifestPath() + ")")
+        return
     var st0 = cmdProjectForVerb()
     var k = 0
     while k < len(st0.depNames):
@@ -586,12 +770,15 @@ dfn cmdAdd(av: [Str]) -> Unit:
                 return
             pkgDie2("dependency " + name + " already declared as \"" + pkgDepSpec(st0, k) + "\" (remove it first with `velocodex remove " + name + "`)")
         k = k + 1
-    var text2 = pkgAddDepLine(st0.text, name, spec)
-    write_file(st0.mpath, text2)
+    var text2 = pkgAddDepLine(st0.text, name, spec, addSection)
     var st = pkgParseManifest(text2, st0.mpath)
     if len(st.errMsg) > 0:
         pkgDieManifest(st)
+    // Atomic add: fetch and resolve first; velo.toml and velo.lock are
+    // written only after the dependency is present, so a failed fetch
+    // leaves the project exactly as it was.
     pkgEnsureEnv(st)
+    write_file(st0.mpath, text2)
     var sha = ""
     k = 0
     while k < len(st.depNames):
@@ -606,7 +793,8 @@ dfn cmdAdd(av: [Str]) -> Unit:
     return
 
 // cmdRemove drops a dependency from velo.toml and rewrites velo.lock
-// (the cached copy under .velo/cache is left in place).
+// (the materialized copy in .velo/cache and the shared download
+// cache entry are left in place).
 dfn cmdRemove(av: [Str]) -> Unit:
     if len(av) < 2:
         eprintln("usage: velocodex remove <name>")
@@ -628,17 +816,437 @@ dfn cmdRemove(av: [Str]) -> Unit:
 // cmdInstall resolves and fetches every github: dependency and
 // normalizes velo.lock.
 dfn cmdInstall(av: [Str]) -> Unit:
-    var st = cmdProjectForVerb()
+    pkgSetVerify()
+    var fi = 1
+    while fi < len(av):
+        if av[fi] == "--offline":
+            pkgSetModes(1, 0)
+        else:
+            if av[fi] == "--locked":
+                pkgSetModes(0, 1)
+            else:
+                if len(av[fi]) > 11 and slice(av[fi], 0, 11) == "--features=":
+                    pkgSetFeatures(slice(av[fi], 11, len(av[fi])))
+                else:
+                    if av[fi] == "--features" and fi + 1 < len(av):
+                        fi = fi + 1
+                        pkgSetFeatures(av[fi])
+                    else:
+                        eprintln("usage: velocodex install [--offline] [--locked] [--features <a,b>]")
+                        exit(1)
+        fi = fi + 1
+    var st = cmdProjectOrWorkspace()
+    if len(st.wsMembers) > 0 and len(st.name) == 0:
+        var wm = 0
+        while wm < len(st.wsMembers):
+            var wdir = modJoin(st.dir, st.wsMembers[wm])
+            var wst = pkgParseManifest(read_file(modJoin(wdir, "velo.toml")), modJoin(wdir, "velo.toml"))
+            if len(wst.errMsg) > 0:
+                pkgDieManifest(wst)
+            pkgCheckCompilerReq(wst)
+            pkgEnsureEnv(wst)
+            pkgLockHandle(wst, 1)
+            println("installed " + wst.name + " (" + str(len(wst.depNames)) + " dependencies)")
+            wm = wm + 1
+        return
     var li = 0
     while li < len(st.depNames):
-        if not pkgIsGithubSpec(pkgDepSpec(st, li)):
+        if not pkgIsGithubSpec(pkgDepSpec(st, li)) and pkgDepActive(st, li, pkgRequestedFeatures()):
             var ldir = modJoin(st.dir, st.depPaths[li])
             if not file_exists(modJoin(ldir, "velo.toml")):
                 pkgDie2("local dependency " + st.depNames[li] + " not found at " + st.depPaths[li] + " (missing velo.toml)")
+            var lst = pkgParseManifest(read_file(modJoin(ldir, "velo.toml")), modJoin(ldir, "velo.toml"))
+            if len(lst.errMsg) > 0:
+                pkgDieManifest(lst)
+            pkgCheckCompilerReq(lst)
+            var typeErr = pkgDependencyTypeErrorFor(st, st.depNames[li], lst, pkgDepIsExtension(st, li))
+            if len(typeErr) > 0:
+                eprintln(typeErr)
+                exit(1)
         li = li + 1
     pkgEnsureEnv(st)
     pkgLockHandle(st, 1)
     println("installed " + str(len(st.depNames)) + " dependencies")
+    return
+
+
+// cmdUpdate re-resolves github: dependencies to the current head of
+// their declared ref and rewrites velo.lock. With no argument every
+// github dependency (and its transitive set) moves; with a name only
+// that dependency moves and transitive pins stay where the lock had them.
+dfn cmdUpdate(av: [Str]) -> Unit:
+    pkgSetVerify()
+    if pkgOfflineMode():
+        pkgDie2("update needs the network to re-resolve refs; drop --offline/--locked (and VELOCODEX_OFFLINE/VELOCODEX_LOCKED)")
+    var st = cmdProjectForVerb()
+    var only = ""
+    if len(av) > 1:
+        only = av[1]
+    pkgFillShas(st)
+    var before = make_array(0, "")
+    var bi = 0
+    while bi < len(st.depNames):
+        push(before, pkgDepSha(st, bi))
+        bi = bi + 1
+    var found = len(only) == 0
+    var moved = 0
+    var i = 0
+    while i < len(st.depNames):
+        if pkgIsGithubSpec(pkgDepSpec(st, i)) and pkgDepActive(st, i, pkgRequestedFeatures()) and (len(only) == 0 or st.depNames[i] == only):
+            found = true
+            st.depShas[i] = ""
+            moved = moved + 1
+        else:
+            if st.depNames[i] == only:
+                found = true
+                println(only + " is a local path dependency; nothing to update")
+                return
+        i = i + 1
+    if not found:
+        pkgDie2("no dependency named " + only + " in velo.toml")
+    if moved == 0:
+        println("no github dependencies to update")
+        return
+    st.updateAll = len(only) == 0
+    // Bypass pkgEnsureEnv: it would refill the cleared pins from the lock.
+    var err = fetchGhEnsure(st)
+    if len(err) > 0:
+        eprintln("velocodex: " + err)
+        exit(1)
+    write_file(modJoin(st.dir, "velo.lock"), pkgLockText(st))
+    i = 0
+    while i < len(st.depNames):
+        if pkgIsGithubSpec(pkgDepSpec(st, i)) and len(pkgDepSha(st, i)) == 40:
+            if i < len(before) and len(before[i]) == 40 and before[i] != st.depShas[i]:
+                println("updated " + st.depNames[i] + " " + slice(before[i], 0, 8) + " -> " + slice(st.depShas[i], 0, 8))
+            else:
+                if len(only) == 0 or st.depNames[i] == only:
+                    println("up to date " + st.depNames[i] + " @" + slice(st.depShas[i], 0, 8))
+        i = i + 1
+    return
+
+// cmdSearch lists official-registry packages matching a query
+// (no query lists everything). The registry is cached per user with a
+// TTL, so repeat searches need no network; --offline forces the cache.
+dfn cmdSearch(av: [Str]) -> Unit:
+    var query = ""
+    var i = 1
+    while i < len(av):
+        if av[i] == "--offline":
+            pkgSetModes(1, 0)
+        else:
+            if len(query) > 0:
+                eprintln("usage: velocodex search [<query>] [--offline]")
+                exit(1)
+            query = av[i]
+        i = i + 1
+    var lines = registrySearch(query)
+    if len(lines) == 0:
+        if pkgOfflineMode():
+            pkgDie2("no registry packages match \"" + query + "\" (offline: the cached registry was used; it may be empty or stale)")
+        pkgDie2("no registry packages match \"" + query + "\"")
+    i = 0
+    while i < len(lines):
+        println(lines[i])
+        i = i + 1
+    return
+
+// cmdProjectOrWorkspace loads the manifest for verbs that also make
+// sense at a virtual workspace root (no [package] of its own).
+dfn cmdProjectOrWorkspace() -> PkgState:
+    var st = pkgDiscoverLoad(".")
+    if not st.found:
+        pkgDie2("no velo.toml found (run `velocodex new <name>` first)")
+    if len(st.errMsg) > 0:
+        pkgDieManifest(st)
+    if len(st.name) == 0 and len(st.wsMembers) == 0:
+        eprintln(st.mpath + ":1: error[VLE6002]: [package] name is required in velo.toml")
+        exit(1)
+    pkgCheckCompilerReq(st)
+    return st
+
+// cmdTree prints the dependency graph: direct dependencies with their
+// pins, recursing into local and materialized github package manifests.
+// Dev-dependencies and inactive optional dependencies are marked, and
+// a package already shown is not expanded again.
+dfn cmdTreeWalk(st: PkgState, prefix: Str, seen: [Str], depth: Int) -> Unit:
+    var i = 0
+    while i < len(st.depNames):
+        var spec = pkgDepSpec(st, i)
+        var line = prefix + st.depNames[i]
+        if pkgIsGithubSpec(spec):
+            line = line + " " + spec
+            var sha = pkgDepSha(st, i)
+            if len(sha) == 40:
+                line = line + "@" + slice(sha, 0, 8)
+        else:
+            line = line + " (path " + st.depPaths[i] + ")"
+        if i < len(st.depDev) and st.depDev[i] != 0:
+            line = line + " [dev]"
+        if pkgDepIsExtension(st, i):
+            line = line + " [extension]"
+        if not pkgDepActive(st, i, pkgRequestedFeatures()):
+            line = line + " [optional, inactive]"
+        var depSt = pkgDepManifest(st, i)
+        if depSt.found and len(depSt.errMsg) == 0:
+            line = line + " [" + pkgTypeOf(depSt) + "]"
+        println(line)
+        var key = st.depNames[i] + "|" + spec
+        var dup = false
+        var k = 0
+        while k < len(seen):
+            if seen[k] == key:
+                dup = true
+            k = k + 1
+        if not dup and depth < 12:
+            push(seen, key)
+            var subDir = ""
+            if pkgIsGithubSpec(spec):
+                var sha2 = pkgDepSha(st, i)
+                if len(sha2) == 40:
+                    subDir = pkgCacheDirFor(st, sha2)
+            else:
+                subDir = modJoin(st.dir, st.depPaths[i])
+            if len(subDir) > 0 and file_exists(modJoin(subDir, "velo.toml")):
+                var sst = pkgParseManifest(read_file(modJoin(subDir, "velo.toml")), modJoin(subDir, "velo.toml"))
+                if len(sst.errMsg) == 0:
+                    pkgFillShas(sst)
+                    // A consumed package's dev-dependencies and
+                    // extensions are not part of this graph; hide
+                    // them below the root.
+                    var j = 0
+                    var kept = 0
+                    while j < len(sst.depNames):
+                        if (j < len(sst.depDev) and sst.depDev[j] != 0) or pkgDepIsExtension(sst, j):
+                            sst.depNames[j] = ""
+                        j = j + 1
+                    cmdTreeWalkFiltered(sst, prefix + "  ", seen, depth + 1)
+        i = i + 1
+    return
+
+dfn cmdTreeWalkFiltered(st: PkgState, prefix: Str, seen: [Str], depth: Int) -> Unit:
+    var i = 0
+    while i < len(st.depNames):
+        if len(st.depNames[i]) > 0:
+            var one = pkgBlank()
+            one.dir = st.dir
+            one.name = st.name
+            push(one.depNames, st.depNames[i])
+            push(one.depPaths, st.depPaths[i])
+            push(one.depSpecs, st.depSpecs[i])
+            push(one.depShas, st.depShas[i])
+            push(one.depHashes, st.depHashes[i])
+            push(one.depOwners, st.name)
+            push(one.depDev, 0)
+            push(one.depOptional, st.depOptional[i])
+            push(one.depFeatures, st.depFeatures[i])
+            push(one.depExtension, 0)
+            cmdTreeWalk(one, prefix, seen, depth)
+        i = i + 1
+    return
+
+dfn cmdTree(av: [Str]) -> Unit:
+    var i = 1
+    while i < len(av):
+        if av[i] == "--offline":
+            pkgSetModes(1, 0)
+        else:
+            if len(av[i]) > 11 and slice(av[i], 0, 11) == "--features=":
+                pkgSetFeatures(slice(av[i], 11, len(av[i])))
+            else:
+                if av[i] == "--features" and i + 1 < len(av):
+                    i = i + 1
+                    pkgSetFeatures(av[i])
+                else:
+                    eprintln("usage: velocodex tree [--features <a,b>] [--offline]")
+                    exit(1)
+        i = i + 1
+    var st = cmdProjectOrWorkspace()
+    if len(st.wsMembers) > 0 and len(st.name) == 0:
+        println("workspace (" + str(len(st.wsMembers)) + " members)")
+        var m = 0
+        while m < len(st.wsMembers):
+            var mdir = modJoin(st.dir, st.wsMembers[m])
+            var mst = pkgParseManifest(read_file(modJoin(mdir, "velo.toml")), modJoin(mdir, "velo.toml"))
+            if len(mst.errMsg) > 0:
+                pkgDieManifest(mst)
+            pkgFillShas(mst)
+            println(mst.name + " " + mst.version + " [" + pkgTypeOf(mst) + "] (" + st.wsMembers[m] + ")")
+            cmdTreeWalk(mst, "  ", make_array(0, ""), 0)
+            m = m + 1
+        return
+    pkgFillShas(st)
+    var head = st.name
+    if len(st.version) > 0:
+        head = head + " " + st.version
+    head = head + " [" + pkgTypeOf(st) + "]"
+    println(head)
+    cmdTreeWalk(st, "  ", make_array(0, ""), 0)
+    return
+
+// cmdOutdated compares each github pin with the current head of its
+// declared ref. --offline reports pins only and says so.
+dfn cmdOutdated(av: [Str]) -> Unit:
+    var i = 1
+    while i < len(av):
+        if av[i] == "--offline":
+            pkgSetModes(1, 0)
+        else:
+            eprintln("usage: velocodex outdated [--offline]")
+            exit(1)
+        i = i + 1
+    var st = cmdProjectForVerb()
+    pkgFillShas(st)
+    var anyGh = false
+    var stale = 0
+    i = 0
+    while i < len(st.depNames):
+        var spec = pkgDepSpec(st, i)
+        if pkgIsGithubSpec(spec):
+            anyGh = true
+            var pin = pkgDepSha(st, i)
+            if pkgOfflineMode():
+                if len(pin) == 40:
+                    println(st.depNames[i] + " pinned @" + slice(pin, 0, 8) + " (offline: latest unknown)")
+                else:
+                    println(st.depNames[i] + " not pinned (offline: latest unknown)")
+            else:
+                var parts = ghParseSpec(spec)
+                tarMkdirP(pkgGlobalCacheBase())
+                var latest = ghResolveSha(parts[0], parts[1], parts[2], modJoin(pkgGlobalCacheBase(), ".api.json"))
+                if len(latest) == 0:
+                    println(st.depNames[i] + " pinned @" + slice(pin, 0, 8) + " (latest: resolve failed)")
+                else:
+                    if latest == pin:
+                        println(st.depNames[i] + " up to date @" + slice(pin, 0, 8))
+                    else:
+                        stale = stale + 1
+                        println(st.depNames[i] + " outdated: pinned @" + slice(pin, 0, 8) + ", latest @" + slice(latest, 0, 8) + " (run `velocodex update " + st.depNames[i] + "`)")
+        else:
+            println(st.depNames[i] + " local path " + st.depPaths[i])
+        i = i + 1
+    if not anyGh:
+        println("no github dependencies")
+    return
+
+// cmdWorkspace lists workspace members and their versions.
+dfn cmdWorkspace(av: [Str]) -> Unit:
+    var st = pkgDiscoverLoad(".")
+    if not st.found or len(st.wsMembers) == 0:
+        pkgDie2("no [workspace] members found in velo.toml (looked upward from .)")
+    if len(st.errMsg) > 0:
+        pkgDieManifest(st)
+    var m = 0
+    while m < len(st.wsMembers):
+        var mdir = modJoin(st.dir, st.wsMembers[m])
+        var mmp = modJoin(mdir, "velo.toml")
+        if not file_exists(mmp):
+            pkgDie2("workspace member " + st.wsMembers[m] + " has no velo.toml")
+        var mst = pkgParseManifest(read_file(mmp), mmp)
+        if len(mst.errMsg) > 0:
+            pkgDieManifest(mst)
+        println(mst.name + " " + mst.version + " [" + pkgTypeOf(mst) + "]  " + st.wsMembers[m])
+        m = m + 1
+    return
+
+// cmdPublish validates the package and writes a reproducible local
+// artifact dist/<name>-<version>.tar.gz plus its sha256. With
+// --registry <dir> the artifact and a registry entry are also copied
+// into that local directory (refusing to overwrite a different
+// artifact of the same version). Publishing never touches the
+// network: releasing stays a deliberate manual step.
+dfn cmdPublish(av: [Str]) -> Unit:
+    var dryRun = 0
+    var registryDir = ""
+    var i = 1
+    while i < len(av):
+        if av[i] == "--dry-run":
+            dryRun = 1
+        else:
+            if av[i] == "--registry" and i + 1 < len(av):
+                i = i + 1
+                registryDir = av[i]
+            else:
+                eprintln("usage: velocodex publish [--dry-run] [--registry <dir>]")
+                exit(1)
+        i = i + 1
+    var st = cmdProjectForVerb()
+    if len(st.version) == 0 or len(pkgParseVersion(st.version)) != 3:
+        pkgDie2("publish: [package] version must be a semantic version like \"0.1.0\"")
+    var entry = pkgEntryPath(st)
+    if not file_exists(entry):
+        pkgDie2("publish: entry file not found for " + pkgTypeOf(st) + " package " + st.name + ": " + entry + " (set [package] entry or create the default entry for its type)")
+    i = 0
+    while i < len(st.depNames):
+        var isDev = i < len(st.depDev) and st.depDev[i] != 0
+        if not isDev and not pkgIsGithubSpec(pkgDepSpec(st, i)):
+            pkgDie2("publish: dependency " + st.depNames[i] + " is a path/workspace dependency (" + st.depPaths[i] + "); consumers cannot resolve it -- publish it and depend on it with github: or a registry alias")
+        i = i + 1
+    if len(st.description) == 0:
+        eprintln("velocodex: publish: warning: [package] description is empty")
+    if len(st.license) == 0:
+        eprintln("velocodex: publish: warning: [package] license is empty")
+    if not file_exists(modJoin(st.dir, "README.md")):
+        eprintln("velocodex: publish: warning: no README.md")
+    var rootDir = st.dir
+    if len(rootDir) == 0:
+        rootDir = "."
+    var all = pkgTreeFiles(rootDir, "")
+    var files = make_array(0, "")
+    var contents = make_array(0, "")
+    var prefix = st.name + "-" + st.version + "/"
+    i = 0
+    while i < len(all):
+        var rel = all[i]
+        var keep = rel == "velo.toml" or rel == "README.md" or rel == "CHANGELOG.md"
+        if len(rel) >= 7 and slice(rel, 0, 7) == "LICENSE":
+            keep = true
+        if len(rel) >= 4 and slice(rel, 0, 4) == "src/":
+            keep = true
+        if keep and file_exists(modJoin(rootDir, rel)):
+            push(files, prefix + rel)
+            push(contents, read_file(modJoin(rootDir, rel)))
+            println("  " + rel)
+        i = i + 1
+    var artifact = tarWriteGz(files, contents)
+    var hash = pkgSha256Hex(artifact)
+    var artName = st.name + "-" + st.version + ".tar.gz"
+    println(st.name + " " + st.version + " [" + pkgTypeOf(st) + "]: " + str(len(files)) + " files, " + str(len(artifact)) + " bytes")
+    println("sha256:" + hash)
+    if dryRun != 0:
+        println("dry run: nothing written")
+        return
+    var dist = modJoin(rootDir, "dist")
+    tarMkdirP(dist)
+    write_file(modJoin(dist, artName), artifact)
+    write_file(modJoin(dist, artName + ".sha256"), hash + "  " + artName + "\n")
+    println("wrote " + modJoin(dist, artName))
+    if len(registryDir) > 0:
+        tarMkdirP(registryDir)
+        var dest = modJoin(registryDir, artName)
+        if file_exists(dest):
+            var existing = pkgSha256Hex(read_file(dest))
+            if existing != hash:
+                pkgDie2("publish: " + dest + " already exists with different contents (sha256:" + existing + "); versions are immutable, bump [package] version")
+            println("registry already has " + artName + " (identical)")
+        else:
+            write_file(dest, artifact)
+            var entryText = "# " + st.name + " " + st.version + "\n"
+            entryText = entryText + "name = \"" + st.name + "\"\n"
+            entryText = entryText + "version = \"" + st.version + "\"\n"
+            entryText = entryText + "type = \"" + pkgTypeOf(st) + "\"\n"
+            if pkgTypeOf(st) == "extension":
+                entryText = entryText + "command = \"" + pkgExtensionCommand(st) + "\"\n"
+                entryText = entryText + "execution = \"" + pkgExtensionExecution(st) + "\"\n"
+            entryText = entryText + "artifact = \"" + artName + "\"\n"
+            entryText = entryText + "sha256 = \"" + hash + "\"\n"
+            if len(st.repository) > 0:
+                entryText = entryText + "repository = \"" + st.repository + "\"\n"
+            if len(st.description) > 0:
+                entryText = entryText + "description = \"" + st.description + "\"\n"
+            write_file(modJoin(registryDir, st.name + "-" + st.version + ".toml"), entryText)
+            println("wrote registry entry " + modJoin(registryDir, st.name + "-" + st.version + ".toml"))
+    println("local artifact only: no network publish was performed")
     return
 
 // cmdFmt formats one source file: to stdout by default, in place with
@@ -838,8 +1446,19 @@ dfn cmdRun(avIn: [Str]) -> Unit:
     var ai0 = 0
     while ai0 < len(avIn):
         // --experimental is kept as an accepted compatibility alias.
-        if avIn[ai0] != "--experimental":
-            push(av, avIn[ai0])
+        // --offline/--locked are only consumed right after the verb, so
+        // a program argument with the same spelling still passes through.
+        if ai0 >= 1 and ai0 <= 3 and avIn[ai0] == "--offline":
+            pkgSetModes(1, 0)
+        else:
+            if ai0 >= 1 and ai0 <= 3 and avIn[ai0] == "--locked":
+                pkgSetModes(0, 1)
+            else:
+                if ai0 >= 1 and ai0 <= 2 and len(avIn[ai0]) > 11 and slice(avIn[ai0], 0, 11) == "--features=":
+                    pkgSetFeatures(slice(avIn[ai0], 11, len(avIn[ai0])))
+                else:
+                    if avIn[ai0] != "--experimental":
+                        push(av, avIn[ai0])
         ai0 = ai0 + 1
     if len(env("VELOCODEX_NO_CACHE")) > 0:
         exp = 0
@@ -857,6 +1476,10 @@ dfn cmdRun(avIn: [Str]) -> Unit:
         if len(av) > 1:
             pdir = av[1]
         var pst = pkgLoadOrDie(pdir, 0)
+        if pkgTypeOf(pst) == "extension":
+            pkgDie2("run: " + pst.name + " is an extension package; invoke its command directly: `velocodex " + pkgExtensionCommand(pst) + " [args...]`")
+        if pkgTypeOf(pst) != "app":
+            pkgDie2("run: " + pst.name + " is a " + pkgTypeOf(pst) + " package and cannot be run; only app packages have a runnable entry (use `velocodex check` or `velocodex publish`)")
         path = pkgEntryPath(pst)
     else:
         path = av[1]
@@ -1022,9 +1645,10 @@ dfn cmdUnitObjs(av: [Str]) -> Unit:
 // A project (velo.toml discovered upward from the source file, or an
 // existing .velo/ directory from dependency installs) keeps its
 // incremental cache inside the project: <root>/.velo/incremental/
-// (units/ + manifests + exe cache), next to .velo/cache (dependencies)
-// and .velo/registry, which are never touched here. Per-project caches
-// stay organized, survive temp cleaning, and are removed with the
+// (units/ + manifests + exe cache), next to the materialized
+// dependencies in <root>/.velo/cache/<sha>/ (the shared per-user cache
+// is only the download source they were copied from). Per-project
+// caches stay organized, survive temp cleaning, and are removed with the
 // project (.gitignore already covers .velo/). A monolith with no
 // manifest falls back to the shared temp cache as before. Old temp
 // entries are simply not consulted for projects, so no stale hit can
@@ -1196,13 +1820,150 @@ dfn cmdUnits(av: [Str]) -> Unit:
         i = i + 1
     println("units: " + str(len(g.paths)) + " written to " + outDir)
 
-// cmdRunMem is the in-memory AOT path: compile the file to a PE image
-// buffer, map it into this process and jump to the entry point without
-// writing a .exe or spawning a child.
-dfn cmdRunMem(av: [Str]) -> Unit:
-    if hostElfDefault() != 0:
-        eprintln("velocodex: mem: in-memory loader is currently Windows x64 PE only")
+// extensionAvailableCommands lists the extension commands declared by
+// the project at or above the working directory, for the unknown
+// command diagnostic. It only inspects manifests already on disk.
+dfn extensionAvailableCommands() -> Str:
+    var st = pkgDiscoverLoad(".")
+    if not st.found or len(st.errMsg) > 0:
+        return ""
+    var out = ""
+    if pkgTypeOf(st) == "extension":
+        out = pkgExtensionCommand(st)
+    var i = 0
+    while i < len(st.depNames):
+        if pkgDepIsExtension(st, i):
+            var depSt = pkgDepManifest(st, i)
+            if depSt.found and len(depSt.errMsg) == 0 and pkgTypeOf(depSt) == "extension":
+                if len(out) > 0:
+                    out = out + ", "
+                out = out + pkgExtensionCommand(depSt)
+        i = i + 1
+    return out
+
+// cmdExtension dispatches a new command added by an extension package.
+// The project declares extensions under [extensions]; the extension
+// package itself declares [extension] command and execution. Built-in
+// verbs are dispatched before this is consulted and reserved command
+// names are rejected in the manifest, so an extension can add a
+// command but never shadow or modify a built-in one. Arguments after
+// the command pass through untouched. Returns false when no declared
+// extension provides the command, so the caller reports it unknown.
+dfn cmdExtension(av: [Str]) -> Bool:
+    if len(av) == 0 or pkgHasVeloSuffix(av[0]) or (len(av[0]) > 0 and av[0][0] == 45):
+        return false
+    var st = pkgDiscoverLoad(".")
+    if not st.found:
+        return false
+    if len(st.errMsg) > 0:
+        pkgDieManifest(st)
+    pkgCheckCompilerReq(st)
+    var declared = 0
+    var i = 0
+    while i < len(st.depNames):
+        if pkgDepIsExtension(st, i):
+            declared = declared + 1
+        i = i + 1
+    var rootMatch = pkgTypeOf(st) == "extension" and pkgExtensionCommand(st) == av[0]
+    if not rootMatch and declared == 0:
+        return false
+    // Fetch/validate the whole declared graph first: a github
+    // extension is pinned and materialized exactly like a dependency, and a
+    // local extension of the wrong type fails here, not at exec time.
+    pkgEnsureEnv(st)
+    var est = pkgBlank()
+    var found = false
+    var foundName = ""
+    if rootMatch:
+        est = st
+        found = true
+        foundName = st.name
+    i = 0
+    while i < len(st.depNames):
+        if pkgDepIsExtension(st, i):
+            var depSt = pkgDepManifest(st, i)
+            if not depSt.found:
+                pkgDie2("extension " + st.depNames[i] + " has no velo.toml (declared as \"" + pkgDepSpec(st, i) + "\" in " + st.mpath + ")")
+            if len(depSt.errMsg) > 0:
+                pkgDieManifest(depSt)
+            pkgCheckCompilerReq(depSt)
+            var typeErr = pkgDependencyTypeErrorFor(st, st.depNames[i], depSt, true)
+            if len(typeErr) > 0:
+                eprintln(typeErr)
+                exit(1)
+            if pkgExtensionCommand(depSt) == av[0]:
+                if found:
+                    pkgDie2("extension command \"" + av[0] + "\" is provided by both " + foundName + " and " + depSt.name + "; rename one [extension] command")
+                est = depSt
+                found = true
+                foundName = depSt.name
+        i = i + 1
+    if not found:
+        return false
+    var entry = pkgEntryPath(est)
+    if not file_exists(entry):
+        pkgDie2("extension " + est.name + ": entry file not found: " + entry + " (set [package] entry in " + est.mpath + ")")
+    if @platform() == "wasm":
+        pkgDie2("extension " + est.name + ": command \"" + av[0] + "\" cannot execute on a wasm host (no process spawn and no in-memory loader); use a native velocodex")
+    var execution = pkgExtensionExecution(est)
+    if execution == "inmemory-aot":
+        // Compiled and entered in this process: PE image on Windows
+        // x64, ELF image on Linux x64/ARM64. Arguments reach the
+        // extension through args() with the command name first,
+        // exactly as the compiler received them; the extension's exit
+        // terminates the compiler with its exit code.
+        var mbo = buildOutNew("")
+        mbo.runMem = 1
+        if hostElfDefault() != 0:
+            mbo.runMemBase = elfMemReserve()
+            if mbo.runMemBase == 0:
+                pkgDie2("extension " + est.name + ": cannot reserve address space for in-memory execution; set execution = \"native\" in " + est.mpath)
+            buildFileOut(entry, mbo)
+            elfMemRun(mbo.runMemImage, mbo.runMemBase, av)
+            exit(0)
+        buildFileOut(entry, mbo)
+        exit(0)
+    // Native: compile the extension entry on demand into the declaring
+    // project's .velo/extensions/, then spawn it with the caller's
+    // arguments untouched and preserve its exit code. The incremental
+    // cache makes repeat invocations of a large extension cheap; a
+    // small one simply recompiles, which is already fast and always
+    // current.
+    var root = st.dir
+    if len(root) == 0:
+        root = "."
+    var exe = modJoin(modJoin(modJoin(root, ".velo"), "extensions"), av[0])
+    if hostElfDefault() == 0:
+        exe = exe + ".exe"
+    var bo = buildOutNew(exe)
+    if len(env("VELOCODEX_NO_CACHE")) == 0:
+        bo.incMode = 1
+        bo.incTag = "inc8|extension|" + av[0] + "|" + entry
+        bo.incManifest = exe + ".veloinc"
+        bo.unitCacheDir = incCacheBase(entry) + "/units"
+    buildFileOut(entry, bo)
+    var line = runQuote(exe)
+    if len(exe) > 0 and exe[0] != 47 and not (len(exe) > 1 and exe[1] == 58):
+        line = runQuote("./" + exe)
+    i = 1
+    while i < len(av):
+        line = line + " " + runQuote(av[i])
+        i = i + 1
+    var code = run_wait_max(line, 0)
+    if code < 0:
+        eprintln("velocodex: extension " + est.name + ": cannot start " + exe)
+        exit(67)
+    if code > 255:
+        eprintln("velocodex: extension " + est.name + ": " + runCrashText(code - 4294967296))
         exit(1)
+    exit(code)
+    return true
+
+// cmdRunMem is the in-memory AOT path: compile the file to an image
+// buffer (PE on Windows, ELF on Linux), map it into this process and
+// jump to the entry point without writing an executable or spawning a
+// child.
+dfn cmdRunMem(av: [Str]) -> Unit:
     if len(av) < 2:
         eprintln("usage: velocodex mem <file.velo>")
         exit(1)
@@ -1212,6 +1973,14 @@ dfn cmdRunMem(av: [Str]) -> Unit:
         exit(66)
     var bo = buildOutNew("")
     bo.runMem = 1
+    if hostElfDefault() != 0:
+        bo.runMemBase = elfMemReserve()
+        if bo.runMemBase == 0:
+            eprintln("velocodex: mem: cannot reserve address space for in-memory execution")
+            exit(1)
+        buildFileOut(path, bo)
+        elfMemRun(bo.runMemImage, bo.runMemBase, av)
+        return
     buildFileOut(path, bo)
 
 // printUsage is the one help text: shown on --help (stdout, exit 0) and on
@@ -1222,7 +1991,7 @@ dfn printUsage(toErr: Int) -> Unit:
     push(lines, "usage: velocodex <file.velo>")
     push(lines, "       velocodex <lex|parse|check|build|run> <file.velo> [<out.exe> | -o <out.exe>] [--emit-map <out.velomap>] [--emit-src <out.velosrc>] [--emit-bytes <out.velobytes>] [--emit-asm <out.asm>]")
     push(lines, "       velocodex run <file.velo> [--timeout-ms <ms>|--timeout-ms=<ms>] [args...]   (default: hang detection kills only a silent CPU loop after 10s; --timeout-ms <ms> = hard limit, 0 = no limit)")
-    push(lines, "       velocodex mem <file.velo>   (in-memory AOT: map the PE image and jump to entry, no file written)")
+    push(lines, "       velocodex mem <file.velo>   (in-memory AOT: map the image and jump to entry, no file written)")
     push(lines, "       velocodex modules <file.velo>   (print the module graph and content hashes)")
     push(lines, "       velocodex units <file.velo> [-o <dir>]   (write per-module .velounit descriptors)")
     push(lines, "       velocodex link <unit...> [-o <out.bin>]   (link VELOUNIT2 code objects)")
@@ -1230,11 +1999,28 @@ dfn printUsage(toErr: Int) -> Unit:
     push(lines, "       velocodex unitmap <file.velo>   (function/module code map + relocation census)")
     push(lines, "       velocodex unitobjs <file.velo> [-o <dir>]   (emit per-module VELOUNIT2 code objects)")
     push(lines, "       incremental cache is enabled automatically for module graphs >= 2000 lines (project: .velo/incremental/, monolith: temp); VELOCODEX_NO_CACHE=1 disables it")
-    push(lines, "       velocodex new <name>")
+    push(lines, "       velocodex new <name> [--type library|app|extension]")
     push(lines, "       velocodex lock [dir]")
-    push(lines, "       velocodex add github:<owner>/<repo>[@<ref>] [name]   (fetch a GitHub dependency into .velo/cache)")
-    push(lines, "       velocodex add local:<path> [name]   |   velocodex add <path> [name]   (declare a local path dependency)")
-    push(lines, "       velocodex remove <name>   |   velocodex install")
+    push(lines, "       velocodex add [--dev|--extension] github:<owner>/<repo>[@<ref>] [name]   (fetch and materialize into .velo/cache)")
+    push(lines, "       velocodex add --global <alias>[@<ref>] [name]   (install into ~/.velo/cache as the active version for scripts with no velo.toml)")
+    push(lines, "       velocodex add [--dev|--extension] local:<path> [name]   |   velocodex add <path> [name]   (declare a local path dependency)")
+    push(lines, "       velocodex remove <name>   |   velocodex install [--offline] [--locked]   |   velocodex update [<name>]")
+    push(lines, "       velocodex search [<query>] [--offline]   (official registry, cached per user with a 24h TTL)")
+    push(lines, "       velocodex tree [--features <a,b>]   |   velocodex outdated [--offline]   |   velocodex workspace")
+    push(lines, "       velocodex publish [--dry-run] [--registry <dir>]   (local artifact in dist/, never touches the network)")
+    push(lines, "       [package] type = \"library\" (importable), \"app\" (runnable end product), or \"extension\" (adds a new compiler command);")
+    push(lines, "       an extension declares [extension] command = \"<new-command>\" and execution = \"native\" or \"inmemory-aot\";")
+    push(lines, "       a project declares it under [extensions] and runs it as `velocodex <new-command> [args...]` (arguments pass through);")
+    push(lines, "       extensions add commands only and cannot shadow built-in commands; inmemory-aot runs in-process on Windows x64 and Linux x64/ARM64")
+    push(lines, "       [dev-dependencies] install locally but never propagate; [features] enable optional dependencies;")
+    push(lines, "       --features <a,b> / VELOCODEX_FEATURES select them (no-default drops the default feature)")
+    push(lines, "       dependencies materialize in <project>/.velo/cache (copy the project, dependencies included);")
+    push(lines, "       ~/.velo/cache is the shared download source (VELOCODEX_CACHE_DIR overrides) and the global environment:")
+    push(lines, "       `add --global` records the active version per package in ~/.velo/velo.lock, and a script with no velo.toml")
+    push(lines, "       resolves pkg: imports to that active version (several cached versions are never guessed between);")
+    push(lines, "       --offline never touches the network,")
+    push(lines, "       --locked requires velo.lock pins (SHA + sha256) and never rewrites it; VELOCODEX_OFFLINE/VELOCODEX_LOCKED do the same")
+    push(lines, "       private GitHub repositories: set VELOCODEX_GITHUB_TOKEN or GITHUB_TOKEN")
     push(lines, "       velocodex build|check|run [<dir>]   (project mode when no .velo file is given)")
     push(lines, "       velocodex check <file.velo> [--json]")
     push(lines, "       velocodex fmt [-w | --check] <file.velo>")
@@ -1260,7 +2046,7 @@ if av[0] == "--help" or av[0] == "-h" or av[0] == "help":
     printUsage(0)
     exit(0)
 if av[0] == "--version" or av[0] == "-version" or av[0] == "version":
-    println("velocodex 0.3.0 (Alpha)")
+    println("velocodex 0.3.1 (Alpha)")
     exit(0)
 if av[0] == "--emit-stub":
     if len(av) < 2:
@@ -1325,6 +2111,24 @@ if av[0] == "remove":
 if av[0] == "install":
     cmdInstall(av)
     exit(0)
+if av[0] == "update":
+    cmdUpdate(av)
+    exit(0)
+if av[0] == "search":
+    cmdSearch(av)
+    exit(0)
+if av[0] == "tree":
+    cmdTree(av)
+    exit(0)
+if av[0] == "outdated":
+    cmdOutdated(av)
+    exit(0)
+if av[0] == "publish":
+    cmdPublish(av)
+    exit(0)
+if av[0] == "workspace":
+    cmdWorkspace(av)
+    exit(0)
 if av[0] == "fmt":
     cmdFmt(av)
     exit(0)
@@ -1339,17 +2143,40 @@ if av[0] == "build":
     var experimental = 0
     var qi = 0
     while qi < len(av):
-        if av[qi] == "--experimental":
-            experimental = 1
-            var qj = qi
-            while qj + 1 < len(av):
-                av[qj] = av[qj + 1]
-                qj = qj + 1
+        if len(av[qi]) > 11 and slice(av[qi], 0, 11) == "--features=":
+            pkgSetFeatures(slice(av[qi], 11, len(av[qi])))
+            var qf = qi
+            while qf + 1 < len(av):
+                av[qf] = av[qf + 1]
+                qf = qf + 1
             pop(av)
         else:
-            qi = qi + 1
+            if av[qi] == "--offline" or av[qi] == "--locked":
+                if av[qi] == "--offline":
+                    pkgSetModes(1, 0)
+                else:
+                    pkgSetModes(0, 1)
+                var qk = qi
+                while qk + 1 < len(av):
+                    av[qk] = av[qk + 1]
+                    qk = qk + 1
+                pop(av)
+            else:
+                if av[qi] == "--experimental":
+                    experimental = 1
+                    var qj = qi
+                    while qj + 1 < len(av):
+                        av[qj] = av[qj + 1]
+                        qj = qj + 1
+                    pop(av)
+                else:
+                    qi = qi + 1
     var srcFile = ""
     var projOut = ""
+    var projType = ""
+    var projName = ""
+    var projExecution = ""
+    var projCommand = ""
     var argStart = 2
     var isProj = 0
     if len(av) < 2:
@@ -1365,6 +2192,17 @@ if av[0] == "build":
         var pst = pkgLoadOrDie(pdir, 0)
         srcFile = pkgEntryPath(pst)
         projOut = pkgDefaultOut(pst)
+        projType = pkgTypeOf(pst)
+        projName = pst.name
+        projExecution = pkgExtensionExecution(pst)
+        projCommand = pkgExtensionCommand(pst)
+        if projType == "extension" and projExecution == "native":
+            var proot = pst.dir
+            if len(proot) == 0:
+                proot = "."
+            projOut = modJoin(modJoin(modJoin(proot, ".velo"), "extensions"), projCommand)
+            if hostElfDefault() == 0:
+                projOut = projOut + ".exe"
     else:
         if len(av) < 3:
             eprintln("usage: velocodex build <file.velo> <out.exe> [--check] [--json] [--emit-map <out.velomap>] [--emit-src <out.velosrc>] [--emit-bytes <out.velobytes>] [--emit-asm <out.asm>]")
@@ -1375,12 +2213,19 @@ if av[0] == "build":
     var checkOnly = 0
     var jsonCheck = 0
     var checkManual = 0 - 1
+    var checkTargetName = targetSpec(targetHostDefault()).name
     var ci = argStart
     while ci < len(av):
         if av[ci] == "--check":
             checkOnly = 1
         if av[ci] == "--json":
             jsonCheck = 1
+        if (av[ci] == "-t" or av[ci] == "--target") and ci + 1 < len(av):
+            var ctt = targetParse(av[ci + 1])
+            if ctt >= 0:
+                checkTargetName = targetSpec(ctt).name
+        if av[ci] == "--elf":
+            checkTargetName = "linux_x64"
         if len(av[ci]) >= 15 and slice(av[ci], 0, 15) == "--check-manual=":
             checkManual = parseCheckManual(slice(av[ci], 15, len(av[ci])))
             if checkManual < 0:
@@ -1390,7 +2235,34 @@ if av[0] == "build":
     if checkOnly != 0:
         if checkManual < 0:
             checkManual = 1
-        checkFileMode(srcFile, jsonCheck, checkManual)
+        checkFileMode(srcFile, jsonCheck, checkManual, checkTargetName)
+        exit(0)
+    if projType == "library" or (projType == "extension" and projExecution == "inmemory-aot"):
+        // A library has no executable artifact yet, and an
+        // inmemory-aot extension is compiled and entered in-process
+        // when its command runs, so building either is a full check
+        // of its entry. An explicit output or target asks for an
+        // artifact the type does not produce, so refuse it instead of
+        // silently writing a misleading .exe. A native extension
+        // falls through to the normal build below and produces its
+        // command executable under .velo/extensions/.
+        var bi = argStart
+        while bi < len(av):
+            var a = av[bi]
+            if a == "-o" or a == "-t" or a == "--target" or a == "--elf" or a == "--emit-map" or a == "--emit-src" or a == "--emit-bytes" or a == "--emit-asm" or a == "--interp" or (len(a) > 0 and a[0] != 45):
+                if projType == "extension":
+                    eprintln("velocodex: build: " + projName + " is an inmemory-aot extension and produces no artifact file; it is compiled in-process when `velocodex " + projCommand + "` runs -- drop the output/target arguments to check its entry, or set execution = \"native\"")
+                else:
+                    eprintln("velocodex: build: " + projName + " is a library package and produces no executable; drop the output/target arguments (building a library checks its entry), or set [package] type = \"app\" if it is a runnable program")
+                exit(1)
+            bi = bi + 1
+        if checkManual < 0:
+            checkManual = 1
+        checkFileMode(srcFile, jsonCheck, checkManual, targetSpec(targetHostDefault()).name)
+        if projType == "extension":
+            println("extension " + projName + " checked: " + srcFile + " (inmemory-aot command \"" + projCommand + "\"; compiled in-process when it runs)")
+        else:
+            println("library " + projName + " checked: " + srcFile + " (no executable; publish it or depend on it from an app)")
         exit(0)
     var out = ""
     var mapOut = ""
@@ -1595,7 +2467,12 @@ if av[0] == "build":
 // help instead of letting read_file panic on a word like `--version`.
 // A .velo path that does not exist reports through readSource (exit 66).
 if not pkgHasVeloSuffix(av[0]):
+    if cmdExtension(av):
+        exit(0)
     eprintln("velocodex: unknown command or argument: " + av[0])
+    var extCommands = extensionAvailableCommands()
+    if len(extCommands) > 0:
+        eprintln("velocodex: extension commands declared by this project: " + extCommands)
     printUsage(1)
     exit(1)
 

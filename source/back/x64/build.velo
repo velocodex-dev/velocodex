@@ -55,6 +55,14 @@ dfn cgBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t
         print(cgUnitReport(g))
         bo.report = cgBuildReport(g, bo.needExplain)
         return
+    if bo.runMem != 0 and targetSpec(bo.tgt).elf != 0:
+        // Linux in-memory AOT: link at the loader reservation and hand
+        // the image back; main maps it and jumps to the entry.
+        bo.runMemImage = buildElfImage(g, bo.interp, bo.runMemBase)
+        if g.fail != 0:
+            die(g.diag)
+        bo.report = cgBuildReport(g, bo.needExplain)
+        return
     if bo.runMem != 0:
         let img = buildExeImage(g)
         if g.fail != 0:

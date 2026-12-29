@@ -211,6 +211,8 @@ struct AGCg:
     usesArgs: Int
     rtBufFree: Int
     rtBufGrow: Int
+    // Finished ELF image for in-memory AOT (empty on the file path).
+    memImage: [Int]
 
 struct AGFn:
     ret: Str
@@ -278,7 +280,7 @@ struct AGFn:
     pnStubLine: [Int]
 
 dfn agBegin(p: Parse) -> AGCg:
-    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0)
+    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0))
     stReg(g.st, p.ast)
     cgEnReg(g.en, p.ast)
     g.rtExit = agLab(g)

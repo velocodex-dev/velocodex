@@ -116,6 +116,11 @@ dfn agGuess(g: AGCg, id: Int) -> Str:
             return ""
         if nm == "str":
             return "Str"
+        if nm == "show" and agFnFind(g, nm) < 0 and stFind(g.st, nm) < 0:
+            var sah = g.ast.nc[id - 1]
+            if sah != 0:
+                return agGuess(g, sah)
+            return ""
         if nm == "print" or nm == "println" or nm == "eprint" or nm == "eprintln" or nm == "exit" or nm == "panic":
             return "Unit"
         var fi = agFnFind(g, nm)

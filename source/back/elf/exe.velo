@@ -104,12 +104,12 @@ dfn eb4(x: Bytes, a: Int, b: Int, c: Int, d: Int) -> Unit:
     bbyte(x, c)
     bbyte(x, d)
 
-dfn elfPreamble(bssVa: Int, entryVa: Int, ownOff: Int) -> Bytes:
+dfn elfPreamble(base: Int, bssVa: Int, entryVa: Int, ownOff: Int) -> Bytes:
     var x = newBytes()
     eb3(x, 72, 137, 37)
-    bdword(x, (bssVa + ELFK_STACK) - (ELF_TEXT_VA + ownOff + 7))
+    bdword(x, (bssVa + ELFK_STACK) - (base + ownOff + 7))
     bbyte(x, 233)
-    bdword(x, entryVa - (ELF_TEXT_VA + ownOff + 12))
+    bdword(x, entryVa - (base + ownOff + 12))
     return x
 
 dfn elfStubExit() -> Bytes:
@@ -1328,10 +1328,14 @@ dfn elfStubLen(slot: Int) -> Int:
     // Lengths are VA-independent; measure with dummy addresses.
     return bcur(elfStubBytes(slot, 0, make_array(5, 0)))
 
-dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
+// buildElfImage links the complete ELF at `base` (ELF_TEXT_VA for a file
+// image, the loader reservation for in-memory AOT) and returns its bytes;
+// every absolute address in stubs, PLT and dynamic entries derives from
+// that base, while code references stay RIP-relative.
+dfn buildElfImage(g: Cg, interpOvr: Str, base: Int) -> [Int]:
     var codeLen = bcur(g.code)
     var roLen = bcur(g.ro)
-    var preLen = bcur(elfPreamble(0, 0, 0))
+    var preLen = bcur(elfPreamble(0, 0, 0, 0))
     // Dynamic mode when the program goes through @dlopen/@dlsym: the two
     // IAT slots then call libc PLT entries instead of the clean-fail stubs.
     var dynMode = false
@@ -1358,7 +1362,7 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         stubLens[si] = len
         stubsTotal = stubsTotal + len
         si = si + 1
-    var codeVa = ELF_TEXT_VA + hdrSize + preLen
+    var codeVa = base + hdrSize + preLen
     var stubsOff = hdrSize + preLen + codeLen
     // Dynamic-linking payload after the stubs: PLT (3 slots), rela.plt
     // (2), .dynsym (3), .dynstr, SysV hash, PT_DYNAMIC entries, interp.
@@ -1380,10 +1384,10 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         interpOff = dynEntOff + 240
         dynExtra = interpOff + len(interp) + 1 - (stubsOff + stubsTotal)
     var roOff = elfAlign(stubsOff + stubsTotal + dynExtra, 8)
-    var roVa = ELF_TEXT_VA + roOff
+    var roVa = base + roOff
     var load1Size = roOff + roLen
-    var load2Va = elfAlign(ELF_TEXT_VA + load1Size, 4096)
-    var load2Off = load2Va - ELF_TEXT_VA
+    var load2Va = elfAlign(base + load1Size, 4096)
+    var load2Off = load2Va - base
     var heapBase = elfAlign(load2Va + g.arenaBase + ARENA_LIMIT, 16)
     var heapEnd = heapBase + ELF_HEAP_SIZE
     var bufVa = heapEnd - ELF_CMDLINE_SIZE
@@ -1391,12 +1395,12 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
     // of the PLT in segment 1, unlike the heap end (~3 GiB out).
     var gotVa = load2Va + g.arenaBase - ELF_GOT_RESERVE
     var load2Size = heapEnd - load2Va
-    if not fitsLimit(codeLen, REL32_MAX - ELF_TEXT_VA):
+    if not fitsLimit(codeLen, REL32_MAX):
         elfErr(g)
-        return
-    if not fitsLimit(load2Va, REL32_MAX - ELF_HEAP_SIZE):
+        return make_array(0, 0)
+    if not fitsLimit(load2Off, REL32_MAX - ELF_HEAP_SIZE):
         elfErr(g)
-        return
+        return make_array(0, 0)
     var elfCtx = make_array(5, 0)
     elfCtx[0] = load2Va
     elfCtx[1] = heapBase
@@ -1407,7 +1411,7 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
     var stubs = newBytes()
     si = 0
     while si < IAT_SLOTS:
-        var vaHere = ELF_TEXT_VA + stubsOff + bcur(stubs)
+        var vaHere = base + stubsOff + bcur(stubs)
         elfCtx[4] = stubVas[4]
         var sb = elfStubBytes(IAT_GETSTD + si * 8, vaHere, elfCtx)
         // An unsupported slot emits nothing and keeps VA 0: a call site that
@@ -1422,16 +1426,16 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         si = si + 1
     if bcur(stubs) != stubsTotal:
         elfErr(g)
-        return
+        return make_array(0, 0)
     // Patch call sites, literal references, and .bss references.
     var i = 0
-    var pltVa = ELF_TEXT_VA + pltOff
+    var pltVa = base + pltOff
     while i < len(g.iatAt):
         var at = g.iatAt[i]
         var sidx = (g.iatSlot[i] - IAT_GETSTD) / 8
         if sidx < 0 or sidx >= IAT_SLOTS:
             elfErr(g)
-            return
+            return make_array(0, 0)
         var tVa = stubVas[sidx]
         if dynMode and g.iatSlot[i] == IAT_LOADLIB:
             tVa = pltVa + 16
@@ -1441,7 +1445,7 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
             else:
                 if tVa == 0:
                     cgerr(g, "VLE4901", "codegen: the ELF target has no runtime stub for this import yet", 1)
-                    return
+                    return make_array(0, 0)
         patch(g.code, at, tVa - (codeVa + at + 4))
         i = i + 1
     i = 0
@@ -1454,7 +1458,7 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         var dat = g.dtAt[i]
         patch(g.code, dat, (load2Va + g.dtSlot[i]) - (codeVa + dat + 4))
         i = i + 1
-    var pre = elfPreamble(load2Va, codeVa + g.entry, hdrSize)
+    var pre = elfPreamble(base, load2Va, codeVa + g.entry, hdrSize)
     var image = make_array(load2Off, 0)
     // ELF header.
     image[0] = 127
@@ -1467,7 +1471,7 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
     put16(image, 16, 2)
     put16(image, 18, 62)
     put32(image, 20, 1)
-    put64(image, 24, ELF_TEXT_VA + hdrSize)
+    put64(image, 24, base + hdrSize)
     put64(image, 32, 64)
     put16(image, 52, 64)
     put16(image, 54, 56)
@@ -1479,8 +1483,8 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
     put32(image, 64, 1)
     put32(image, 68, 5)
     put64(image, 72, 0)
-    put64(image, 80, ELF_TEXT_VA)
-    put64(image, 88, ELF_TEXT_VA)
+    put64(image, 80, base)
+    put64(image, 88, base)
     put64(image, 96, load1Size)
     put64(image, 104, load1Size)
     put64(image, 112, 4096)
@@ -1498,8 +1502,8 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         put32(image, 176, 2)
         put32(image, 180, 4)
         put64(image, 184, dynEntOff)
-        put64(image, 192, ELF_TEXT_VA + dynEntOff)
-        put64(image, 200, ELF_TEXT_VA + dynEntOff)
+        put64(image, 192, base + dynEntOff)
+        put64(image, 200, base + dynEntOff)
         put64(image, 208, 240)
         put64(image, 216, 240)
         put64(image, 224, 8)
@@ -1507,8 +1511,8 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         put32(image, 232, 3)
         put32(image, 236, 4)
         put64(image, 240, interpOff)
-        put64(image, 248, ELF_TEXT_VA + interpOff)
-        put64(image, 256, ELF_TEXT_VA + interpOff)
+        put64(image, 248, base + interpOff)
+        put64(image, 256, base + interpOff)
         put64(image, 264, len(interp) + 1)
         put64(image, 272, len(interp) + 1)
         put64(image, 280, 1)
@@ -1536,11 +1540,11 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
             var po = pltOff + 16 + pi * 16
             image[po] = 255
             image[po + 1] = 37
-            put32(image, po + 2, (gotVa + 24 + pi * 8) - (ELF_TEXT_VA + po + 6))
+            put32(image, po + 2, (gotVa + 24 + pi * 8) - (base + po + 6))
             image[po + 6] = 104
             put32(image, po + 7, pi)
             image[po + 11] = 233
-            put32(image, po + 12, pltVa - (ELF_TEXT_VA + po + 16))
+            put32(image, po + 12, pltVa - (base + po + 16))
             pi = pi + 1
         // rela.plt: JUMP_SLOT for symbol 1 at GOT+24, symbol 2 at GOT+32.
         put64(image, relaOff, gotVa + 24)
@@ -1577,14 +1581,14 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         var doff = dynEntOff
         doff = elfPutDyn(image, doff, 1, 14)
         doff = elfPutDyn(image, doff, 1, 24)
-        doff = elfPutDyn(image, doff, 4, ELF_TEXT_VA + hashOff)
-        doff = elfPutDyn(image, doff, 5, ELF_TEXT_VA + strOff)
-        doff = elfPutDyn(image, doff, 6, ELF_TEXT_VA + symOff)
+        doff = elfPutDyn(image, doff, 4, base + hashOff)
+        doff = elfPutDyn(image, doff, 5, base + strOff)
+        doff = elfPutDyn(image, doff, 6, base + symOff)
         doff = elfPutDyn(image, doff, 10, 34)
         doff = elfPutDyn(image, doff, 11, 24)
         doff = elfPutDyn(image, doff, 3, gotVa)
         doff = elfPutDyn(image, doff, 2, 48)
-        doff = elfPutDyn(image, doff, 23, ELF_TEXT_VA + relaOff)
+        doff = elfPutDyn(image, doff, 23, base + relaOff)
         doff = elfPutDyn(image, doff, 20, 7)
         doff = elfPutDyn(image, doff, 24, 0)
         doff = elfPutDyn(image, doff, 30, 8)
@@ -1595,5 +1599,11 @@ dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
         while ci < len(interp):
             image[interpOff + ci] = interp[ci]
             ci = ci + 1
+    return image
+
+dfn emitElf(g: Cg, path: Str, interpOvr: Str) -> Unit:
+    var image = buildElfImage(g, interpOvr, ELF_TEXT_VA)
+    if g.fail != 0:
+        return
     write_bytes(path, image)
     stdEmbAppend(path, g.mod)

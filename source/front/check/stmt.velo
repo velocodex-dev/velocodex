@@ -90,7 +90,16 @@ dfn checkAssign(k: Chk, id: Int) -> Unit:
                 cerr(k, "VLE4001", "type mismatch: cannot assign " + rt4 + " to " + k.sym.gt[gi], line)
             return
     if vi < 0:
-        cerr(k, "VLE3301", "unknown name " + name, nodeLine(k, left))
+        // Assignment never declares. Say so, with the exact fix, unless
+        // the name is already a function/struct/const (then a `var`
+        // hint would mislead: the problem is assigning to that kind).
+        if platErr(k, name, nodeLine(k, left)):
+            checkExpr(k, k.ast.nb[id - 1])
+            return
+        if fnFind(k, name) < 0 and syFind(k, name) < 0 and cnFind(k, name) < 0:
+            cerr(k, "VLE3301", "unknown name " + name + " (assignment does not declare it; write var " + name + " = ... first)", nodeLine(k, left))
+        else:
+            cerr(k, "VLE3301", "unknown name " + name, nodeLine(k, left))
     if vi >= 0 and len(k.lamStop) > 0:
         if vi < k.lamStop[len(k.lamStop) - 1]:
             cerr(k, "VLE4001", "cannot assign to captured variable " + name + " (closures capture by value)", line)

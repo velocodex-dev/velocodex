@@ -775,18 +775,18 @@ dfn agTextRva(g: AGCg) -> Int:
         return 288
     return 176
 
-dfn agResolve(g: AGCg) -> Unit:
+dfn agResolve(g: AGCg, base: Int) -> Unit:
     var dynMeta = agDynMeta(g)
     var hdrSize = 176
     if dynMeta[0] > 0:
         hdrSize = 288
-    var codeVa = 4194304 + hdrSize
+    var codeVa = base + hdrSize
     var roVa = codeVa + agAlignUp(bcur(g.code), 8)
     var seg1Size = hdrSize + agAlignUp(bcur(g.code), 8) + bcur(g.ro)
     if dynMeta[0] > 0:
         seg1Size = agAlignUp(seg1Size, 8) + dynMeta[1]
     var seg2Off = agAlignUp(seg1Size, 4096)
-    var globVa = 4194304 + seg2Off
+    var globVa = base + seg2Off
     var i = 0
     while i < len(g.patAt):
         var at = g.patAt[i]

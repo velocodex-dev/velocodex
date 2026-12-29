@@ -608,20 +608,27 @@ dfn tarIsArm64() -> Int:
         return 1
     return 0
 
-// tarMkdirP creates every level of a directory path.
+// tarMkdirP creates every level of a directory path. Absolute paths
+// keep their root ("/tmp/..." and "C:/..." alike): the per-user package
+// cache lives under an absolute home directory.
 dfn tarMkdirP(dir: Str) -> Unit:
     var cur = ""
     var segStart = 0
-    var i = 0
+    if len(dir) > 0 and (dir[0] == 47 or dir[0] == 92):
+        cur = "/"
+        segStart = 1
+    var i = segStart
     while i <= len(dir):
-        if i == len(dir) or dir[i] == 47:
+        if i == len(dir) or dir[i] == 47 or dir[i] == 92:
             var seg = slice(dir, segStart, i)
-            if len(cur) == 0:
-                cur = seg
-            else:
-                if len(seg) > 0:
-                    cur = cur + "/" + seg
             if len(seg) > 0:
+                if len(cur) == 0:
+                    cur = seg
+                else:
+                    if cur == "/":
+                        cur = cur + seg
+                    else:
+                        cur = cur + "/" + seg
                 tarMkdirOne(cur)
             segStart = i + 1
         i = i + 1
@@ -717,3 +724,117 @@ dfn tarStripRoot(name: Str) -> Str:
             return slice(name, i + 1, len(name))
         i = i + 1
     return name
+
+// --- tar.gz writer (publish artifacts) ---
+// Stored (uncompressed) DEFLATE blocks inside a gzip member: valid
+// everywhere, deterministic, and no compressor state to get wrong.
+// Package sources are small; the artifact hash is what matters.
+
+dfn tarPutStr(b: [Int], at: Int, s: Str) -> Unit:
+    var i = 0
+    while i < len(s):
+        b[at + i] = s[i] & 255
+        i = i + 1
+    return
+
+dfn tarPutOctal(b: [Int], at: Int, width: Int, value: Int) -> Unit:
+    var digits = "01234567"
+    var v = value
+    var i = width - 2
+    while i >= 0:
+        b[at + i] = digits[v & 7]
+        v = v >> 3
+        i = i - 1
+    b[at + width - 1] = 0
+    return
+
+// tarWriteGz builds a .tar.gz holding files[i] (archive path) with
+// contents[i], ustar headers, mtime 0 for reproducibility.
+dfn tarWriteGz(files: [Str], contents: [Str]) -> Str:
+    var plain = make_array(0, 0)
+    var f = 0
+    while f < len(files):
+        var hdr = make_array(512, 0)
+        tarPutStr(hdr, 0, files[f])
+        tarPutOctal(hdr, 100, 8, 420)
+        tarPutOctal(hdr, 108, 8, 0)
+        tarPutOctal(hdr, 116, 8, 0)
+        tarPutOctal(hdr, 124, 12, len(contents[f]))
+        tarPutOctal(hdr, 136, 12, 0)
+        var c = 0
+        while c < 8:
+            hdr[148 + c] = 32
+            c = c + 1
+        hdr[156] = 48
+        tarPutStr(hdr, 257, "ustar")
+        hdr[263] = 48
+        hdr[264] = 48
+        var sum = 0
+        c = 0
+        while c < 512:
+            sum = sum + hdr[c]
+            c = c + 1
+        tarPutOctal(hdr, 148, 8, sum)
+        hdr[155] = 32
+        c = 0
+        while c < 512:
+            push(plain, hdr[c])
+            c = c + 1
+        var body = contents[f]
+        c = 0
+        while c < len(body):
+            push(plain, body[c] & 255)
+            c = c + 1
+        var pad = (512 - (len(body) % 512)) % 512
+        c = 0
+        while c < pad:
+            push(plain, 0)
+            c = c + 1
+        f = f + 1
+    var z = 0
+    while z < 1024:
+        push(plain, 0)
+        z = z + 1
+    var out = make_array(0, 0)
+    push(out, 31)
+    push(out, 139)
+    push(out, 8)
+    push(out, 0)
+    push(out, 0)
+    push(out, 0)
+    push(out, 0)
+    push(out, 0)
+    push(out, 0)
+    push(out, 255)
+    var pos = 0
+    while true:
+        var chunk = len(plain) - pos
+        if chunk > 65535:
+            chunk = 65535
+        if pos + chunk >= len(plain):
+            push(out, 1)
+        else:
+            push(out, 0)
+        push(out, chunk & 255)
+        push(out, (chunk >> 8) & 255)
+        var nchunk = 65535 - chunk
+        push(out, nchunk & 255)
+        push(out, (nchunk >> 8) & 255)
+        var c = 0
+        while c < chunk:
+            push(out, plain[pos + c])
+            c = c + 1
+        pos = pos + chunk
+        if pos >= len(plain):
+            break
+    var crc = gzCrc32(plain)
+    push(out, crc & 255)
+    push(out, (crc >> 8) & 255)
+    push(out, (crc >> 16) & 255)
+    push(out, (crc >> 24) & 255)
+    var isize = len(plain) & 4294967295
+    push(out, isize & 255)
+    push(out, (isize >> 8) & 255)
+    push(out, (isize >> 16) & 255)
+    push(out, (isize >> 24) & 255)
+    return str_from_bytes(out)

@@ -3166,6 +3166,8 @@ dfn cgCall(g: Cg, f: Fn, id: Int) -> Str:
         return cgSpawnSafe(g, f, argv, line)
     if name == "equal" or name == "same":
         return cgEqualCall(g, f, argv, name == "same")
+    if name == "show" and cgFnFind(g, name) < 0 and stFind(g.st, name) < 0:
+        return cgShow(g, f, argv, line)
     if name == "println" or name == "eprintln":
         var h = 0 - 11
         if name == "eprintln":
@@ -3769,20 +3771,28 @@ dfn cgPrint(g: Cg, f: Fn, argv: [Int], h: Int, raw: Int) -> Str:
     var ty = cgExpr(g, f, argv[0])
     if ty == "<error>":
         return "<error>"
+    if not cgPrintValue(g, ty, h, raw, g.ast.nl[argv[0] - 1]):
+        return "<error>"
+    return "Unit"
+
+// cgPrintValue prints the value already in rax, converting it in place.
+// show() parks the original value in a frame temp first and reloads it
+// afterwards, so the argument is evaluated exactly once.
+dfn cgPrintValue(g: Cg, ty: Str, h: Int, raw: Int, line: Int) -> Bool:
     if ty == "Str":
         cgStrOut(g, h, raw)
-        return "Unit"
+        return true
     if ty == "Bool":
         cgBoolToStr(g)
         cgStrOut(g, h, raw)
-        return "Unit"
+        return true
     if ty == "Float":
         cgFloatToStrCall(g)
         cgStrOut(g, h, raw)
-        return "Unit"
+        return true
     if ty != "Int" and not cgEnIsEnum(g.en, ty):
-        cgerr(g, "VLE4901", "codegen: printing " + ty + " is not implemented yet", g.ast.nl[argv[0] - 1])
-        return "<error>"
+        cgerr(g, "VLE4901", "codegen: printing " + ty + " is not implemented yet", line)
+        return false
     if cgEnIsEnum(g.en, ty):
         var pei = cgEnFind(g.en, ty)
         if cgEnFat(g.en, pei):
@@ -3794,10 +3804,36 @@ dfn cgPrint(g: Cg, f: Fn, argv: [Int], h: Int, raw: Int) -> Str:
         // left off; rcx still selects the stream and rdx still carries the value.
         var fat = iCallRel(g.code)
         patch(g.code, fat, g.putIntRaw - (fat + 4))
-        return "Unit"
+        return true
     var at = iCallRel(g.code)
     patch(g.code, at, g.putInt - (at + 4))
-    return "Unit"
+    return true
+
+// cgShow implements show(x): print x like println(x), then return x itself
+// with its original type. The temp is reserved before evaluating x so a
+// nested show (or any other temp user) in the argument cannot clobber the
+// parked value; a Str argument clears its accumulator marker like str(s),
+// because the returned handle may alias the source variable.
+dfn cgShow(g: Cg, f: Fn, argv: [Int], line: Int) -> Str:
+    if len(argv) != 1:
+        cgerr(g, "VLE4001", "codegen: show expects one argument", line)
+        return "<error>"
+    var base = f.tmpd
+    f.tmpd = base + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    var ty = cgExpr(g, f, argv[0])
+    if ty == "<error>":
+        f.tmpd = base
+        return "<error>"
+    cgAccClearTransfer(g, f, argv[0], ty)
+    iStoreRax(g.code, cgTmp(g, f, base))
+    if not cgPrintValue(g, ty, 0 - 11, 0, line):
+        f.tmpd = base
+        return "<error>"
+    iLoadRbpRax(g.code, cgTmp(g, f, base))
+    f.tmpd = base
+    return ty
 
 // cgSlice copies a Str or array range into a fresh managed value. The subject
 // and both bounds land in frame temporaries so a nested call cannot clobber

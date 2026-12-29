@@ -1,0 +1,424 @@
+// Velocodex self-host: in-memory AOT loader for Linux ELF images
+// (x86_64 and aarch64).
+//
+// The image is linked for an address reserved here before codegen
+// (elfMemReserve), so no relocation of code is needed: the loader copies
+// each PT_LOAD segment into the reservation, resolves the dynamic
+// relocations the file loader would have applied (dlopen/dlsym PLT slots
+// on x64, extern GLOB_DAT slots on ARM64), applies each segment's final
+// protection, builds a Linux initial stack (argc/argv/envp/auxv) on a
+// fresh 256 MiB stack, and jumps to the entry point through a small
+// trampoline that switches the stack pointer. No executable file is
+// written and no child process is spawned; the extension runs in this
+// process and its exit terminates the compiler with its exit code,
+// exactly like the Windows PE loader. A crash in the extension is a
+// crash of the compiler -- that is the documented inmemory-aot trade,
+// and execution = "native" remains the isolated choice.
+
+import "../../front/host.velo"
+
+const ELF_MEM_SPAN = 4294967296
+const ELF_MEM_STACK = 268435456
+
+dfn elfMemFail(msg: Str) -> Unit:
+    eprintln("velocodex: mem: " + msg)
+    exit(1)
+
+dfn elfMemSysMmap() -> Int:
+    if hostIsArm64() != 0:
+        return 222
+    return 9
+
+dfn elfMemSysMprotect() -> Int:
+    if hostIsArm64() != 0:
+        return 226
+    return 10
+
+dfn elfMemMmap(len: Int, prot: Int) -> Int:
+    var r = 0 - 1
+    [unlock-memory-partial]:
+        r = @syscall(elfMemSysMmap(), 0, len, prot, 34, 0 - 1, 0)
+    if r < 0 and r > 0 - 4096:
+        return 0
+    return r
+
+dfn elfMemMprotect(addr: Int, len: Int, prot: Int) -> Bool:
+    var r = 0 - 1
+    [unlock-memory-partial]:
+        r = @syscall(elfMemSysMprotect(), addr, len, prot, 0, 0, 0)
+    return r == 0
+
+// elfMemReserve reserves the address span the image will be linked for.
+// PROT_NONE: pages are only committed by the loader's mprotect calls, so
+// the multi-GiB BSS/arena span costs virtual space only.
+dfn elfMemReserve() -> Int:
+    if @platform() == "wasm" or hostElfDefault() == 0:
+        return 0
+    return elfMemMmap(ELF_MEM_SPAN, 0)
+
+dfn elfMemU16(b: [Int], o: Int) -> Int:
+    return b[o] | (b[o + 1] << 8)
+
+dfn elfMemU32(b: [Int], o: Int) -> Int:
+    return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)
+
+dfn elfMemU64(b: [Int], o: Int) -> Int:
+    return elfMemU32(b, o) | (elfMemU32(b, o + 4) << 32)
+
+dfn elfMemStore64(addr: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(@pfrombits(addr), v)
+
+dfn elfMemLoad64(addr: Int) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @load_u64(@pfrombits(addr))
+    return v
+
+dfn elfMemCStr(addr: Int) -> Str:
+    var bytes = make_array(0, 0)
+    [unlock-memory-partial]:
+        var i = 0
+        var c = @load_u8(@pfrombits(addr))
+        while c != 0 and i < 4096:
+            push(bytes, c)
+            i = i + 1
+            c = @load_u8(@pfrombits(addr + i))
+    return str_from_bytes(bytes)
+
+// elfMemResolveDynamic applies the image's dynamic relocations in place.
+// The dynamic entries carry absolute addresses (the image was linked for
+// this base), so offsets are vaddr - base throughout.
+dfn elfMemResolveDynamic(image: [Int], base: Int, dynOff: Int) -> Unit:
+    var needed = make_array(0, 0)
+    var strtab = 0
+    var symtab = 0
+    var rela = 0
+    var relasz = 0
+    var pltgot = 0
+    var o = dynOff
+    var tag = elfMemU64(image, o)
+    while tag != 0:
+        var val = elfMemU64(image, o + 8)
+        if tag == 1:
+            push(needed, val)
+        if tag == 5:
+            strtab = val
+        if tag == 6:
+            symtab = val
+        if tag == 7 or tag == 23:
+            rela = val
+        if tag == 8 or tag == 2:
+            relasz = val
+        if tag == 3:
+            pltgot = val
+        o = o + 16
+        tag = elfMemU64(image, o)
+    if pltgot != 0:
+        // PLT0's link-map/resolver slots: never used because every
+        // JUMP_SLOT below is bound eagerly here.
+        elfMemStore64(pltgot + 8, 0)
+        elfMemStore64(pltgot + 16, 0)
+    if rela == 0 or relasz == 0:
+        return
+    if strtab == 0 or symtab == 0:
+        elfMemFail("dynamic image is missing its symbol/string table")
+        return
+    var handles = make_array(0, 0)
+    var i = 0
+    while i < len(needed):
+        var lib = elfMemCStr(strtab + needed[i])
+        var h = @dlopen(lib)
+        var hb = 0
+        [unlock-memory-partial]:
+            hb = @pbits(h)
+        if hb == 0:
+            elfMemFail("cannot load library " + lib + " for in-memory extension")
+            return
+        push(handles, hb)
+        i = i + 1
+    var ro = rela - base
+    var count = relasz / 24
+    i = 0
+    while i < count:
+        var rOff = elfMemU64(image, ro + i * 24)
+        var rInfo = elfMemU64(image, ro + i * 24 + 8)
+        var rAdd = elfMemU64(image, ro + i * 24 + 16)
+        var rType = rInfo & 4294967295
+        var rSym = rInfo >> 32
+        if rType == 8 or rType == 1027:
+            elfMemStore64(rOff, base + rAdd)
+        else:
+            if rType != 6 and rType != 7 and rType != 1025 and rType != 1026:
+                elfMemFail("unsupported dynamic relocation type " + str(rType))
+                return
+            var nameOff = elfMemU32(image, symtab - base + rSym * 24)
+            var name = elfMemCStr(strtab + nameOff)
+            var addr = 0
+            var hi = 0
+            while hi < len(handles) and addr == 0:
+                [unlock-memory-partial]:
+                    var sym = @dlsym(@pfrombits(handles[hi]), name)
+                    addr = @pbits(sym)
+                hi = hi + 1
+            if addr == 0:
+                elfMemFail("cannot resolve symbol " + name + " for in-memory extension")
+                return
+            elfMemStore64(rOff, addr + rAdd)
+        i = i + 1
+
+// elfMemEnviron reads /proc/self/environ raw: read_file sizes the file
+// first and proc files report size 0, so this goes through openat/read.
+dfn elfMemEnviron() -> Str:
+    var path = "/proc/self/environ" + str_from_bytes(make_array(1, 0))
+    var holder = str_from_bytes(make_array(1048576, 0))
+    var total = 0
+    var fd = 0 - 1
+    [unlock-memory-partial]:
+        var openat = 257
+        var readNr = 0
+        var closeNr = 3
+        if hostIsArm64() != 0:
+            openat = 56
+            readNr = 63
+            closeNr = 57
+        fd = @syscall(openat, 0 - 100, @pbits(@str_ptr(path)), 0, 0, 0, 0)
+        if fd >= 0:
+            var done = false
+            while not done:
+                var n = @syscall(readNr, fd, @pbits(@str_ptr(holder)) + total, 1048576 - total, 0, 0, 0)
+                if n <= 0:
+                    done = true
+                else:
+                    total = total + n
+                    if total >= 1048576:
+                        done = true
+            var cr = @syscall(closeNr, fd, 0, 0, 0, 0, 0)
+    if total >= 1048576:
+        elfMemFail("environment exceeds the in-memory loader limit")
+        return ""
+    return slice(holder, 0, total)
+
+// elfMemStack builds a Linux initial stack at the top of a fresh
+// mapping: argc, argv pointers, NULL, envp pointers, NULL, auxv pairs,
+// then the argument/environment strings above the pointer array. The
+// environment is inherited through /proc/self/environ. Returns the
+// initial stack pointer (16-byte aligned, as the kernel leaves it).
+dfn elfMemStack(argv: [Str]) -> Int:
+    var envText = elfMemEnviron()
+    var envs = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i < len(envText):
+        if envText[i] == 0:
+            if i > start:
+                push(envs, slice(envText, start, i))
+            start = i + 1
+        i = i + 1
+    if start < len(envText):
+        push(envs, slice(envText, start, len(envText)))
+    var stackBase = elfMemMmap(ELF_MEM_STACK + 4096, 0)
+    if stackBase == 0:
+        elfMemFail("cannot reserve extension stack")
+        return 0
+    if not elfMemMprotect(stackBase + 4096, ELF_MEM_STACK, 3):
+        elfMemFail("cannot commit extension stack")
+        return 0
+    var top = stackBase + 4096 + ELF_MEM_STACK
+    var strBytes = 16
+    i = 0
+    while i < len(argv):
+        strBytes = strBytes + len(argv[i]) + 1
+        i = i + 1
+    i = 0
+    while i < len(envs):
+        strBytes = strBytes + len(envs[i]) + 1
+        i = i + 1
+    var words = 1 + len(argv) + 1 + len(envs) + 1 + 16
+    var sp = (top - strBytes - words * 8) & -16
+    var cur = sp + words * 8
+    elfMemStore64(sp, len(argv))
+    i = 0
+    while i < len(argv):
+        elfMemStore64(sp + 8 + i * 8, cur)
+        var j = 0
+        while j < len(argv[i]):
+            [unlock-memory-partial]:
+                @store_u8(@pfrombits(cur + j), argv[i][j])
+            j = j + 1
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(cur + len(argv[i])), 0)
+        cur = cur + len(argv[i]) + 1
+        i = i + 1
+    var envAt = sp + 8 + (len(argv) + 1) * 8
+    elfMemStore64(envAt - 8, 0)
+    i = 0
+    while i < len(envs):
+        elfMemStore64(envAt + i * 8, cur)
+        var j2 = 0
+        while j2 < len(envs[i]):
+            [unlock-memory-partial]:
+                @store_u8(@pfrombits(cur + j2), envs[i][j2])
+            j2 = j2 + 1
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(cur + len(envs[i])), 0)
+        cur = cur + len(envs[i]) + 1
+        i = i + 1
+    var auxAt = envAt + (len(envs) + 1) * 8
+    elfMemStore64(auxAt - 8, 0)
+    // AT_PAGESZ, AT_CLKTCK, AT_SECURE, AT_RANDOM, AT_NULL; the random
+    // bytes sit in the 16 spare bytes reserved after the strings.
+    var rnd = top - 16
+    elfMemStore64(rnd, 0x9e3779b97f4a7c15)
+    elfMemStore64(rnd + 8, 0xc2b2ae3d27d4eb4f)
+    elfMemStore64(auxAt, 6)
+    elfMemStore64(auxAt + 8, 4096)
+    elfMemStore64(auxAt + 16, 17)
+    elfMemStore64(auxAt + 24, 100)
+    elfMemStore64(auxAt + 32, 23)
+    elfMemStore64(auxAt + 40, 0)
+    elfMemStore64(auxAt + 48, 25)
+    elfMemStore64(auxAt + 56, rnd)
+    elfMemStore64(auxAt + 64, 0)
+    elfMemStore64(auxAt + 72, 0)
+    return sp
+
+dfn elfMemPut32(addr: Int, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u32(@pfrombits(addr), v)
+
+dfn elfMemMovImm(addr: Int, reg: Int, v: Int) -> Unit:
+    var hw = 0
+    while hw < 4:
+        var chunk = (v >> (hw * 16)) & 65535
+        var word = 0xF2800000 | (hw << 21) | (chunk << 5) | reg
+        if hw == 0:
+            word = 0xD2800000 | (chunk << 5) | reg
+        elfMemPut32(addr + hw * 4, word)
+        hw = hw + 1
+
+// elfMemJump switches to the fabricated initial stack and jumps to the
+// entry point. It never returns: the entry exits the process itself.
+dfn elfMemJump(entry: Int, sp: Int) -> Unit:
+    var page = elfMemMmap(4096, 3)
+    if page == 0:
+        elfMemFail("cannot allocate entry trampoline")
+        return
+    if hostIsArm64() != 0:
+        elfMemMovImm(page, 9, sp)
+        elfMemPut32(page + 16, 0x9100013F)
+        elfMemMovImm(page + 20, 10, entry)
+        elfMemPut32(page + 36, 0xAA1F03FD)
+        elfMemPut32(page + 40, 0xD61F0140)
+    else:
+        var o = page
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(o), 72)
+            @store_u8(@pfrombits(o + 1), 188)
+        elfMemStore64(o + 2, sp)
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(o + 10), 72)
+            @store_u8(@pfrombits(o + 11), 184)
+        elfMemStore64(o + 12, entry)
+        [unlock-memory-partial]:
+            @store_u8(@pfrombits(o + 20), 72)
+            @store_u8(@pfrombits(o + 21), 49)
+            @store_u8(@pfrombits(o + 22), 237)
+            @store_u8(@pfrombits(o + 23), 255)
+            @store_u8(@pfrombits(o + 24), 224)
+    if not elfMemMprotect(page, 4096, 5):
+        elfMemFail("cannot make entry trampoline executable")
+        return
+    if hostIsArm64() != 0:
+        [unlock-memory-partial]:
+            var r = @syscall(983042, page, page + 44, 0, 0, 0, 0)
+    var code = 0
+    [unlock-memory-partial]:
+        code = @call_ptr(@pfrombits(page))
+    exit(code)
+
+// elfMemRun maps the image linked for `base` into the reservation and
+// enters it with `argv` as its argument vector (argv[0] is the command
+// name, so args() inside the extension sees the arguments after it).
+dfn elfMemRun(image: [Int], base: Int, argv: [Str]) -> Unit:
+    if len(image) < 176 or image[0] != 127 or image[1] != 69 or image[2] != 76 or image[3] != 70:
+        elfMemFail("in-memory image is not an ELF executable")
+        return
+    var machine = elfMemU16(image, 18)
+    var wantMachine = 62
+    if hostIsArm64() != 0:
+        wantMachine = 183
+    if machine != wantMachine:
+        elfMemFail("in-memory image architecture does not match this host")
+        return
+    var entry = elfMemU64(image, 24)
+    var phOff = elfMemU64(image, 32)
+    var phEnt = elfMemU16(image, 54)
+    var phNum = elfMemU16(image, 56)
+    var span = 0
+    var dynOff = 0 - 1
+    var i = 0
+    while i < phNum:
+        var ph = phOff + i * phEnt
+        var pType = elfMemU32(image, ph)
+        var pOff = elfMemU64(image, ph + 8)
+        var pVa = elfMemU64(image, ph + 16)
+        var pFilesz = elfMemU64(image, ph + 32)
+        var pMemsz = elfMemU64(image, ph + 40)
+        if pType == 1:
+            if pVa < base or pVa + pMemsz - base > ELF_MEM_SPAN or pOff + pFilesz > len(image):
+                elfMemFail("in-memory image segment lies outside the reservation")
+                return
+            if pVa + pMemsz - base > span:
+                span = pVa + pMemsz - base
+        if pType == 2:
+            dynOff = pOff
+        i = i + 1
+    if span == 0 or entry < base or entry - base >= span:
+        elfMemFail("in-memory image has no loadable entry segment")
+        return
+    var spanPages = (span + 4095) & -4096
+    if not elfMemMprotect(base, spanPages, 3):
+        elfMemFail("cannot commit in-memory image")
+        return
+    i = 0
+    while i < phNum:
+        var ph2 = phOff + i * phEnt
+        if elfMemU32(image, ph2) == 1:
+            var off = elfMemU64(image, ph2 + 8)
+            var va = elfMemU64(image, ph2 + 16)
+            var filesz = elfMemU64(image, ph2 + 32)
+            [unlock-memory-partial]:
+                var j = 0
+                while j < filesz:
+                    @store_u8(@pfrombits(va + j), image[off + j])
+                    j = j + 1
+        i = i + 1
+    if dynOff >= 0:
+        elfMemResolveDynamic(image, base, dynOff)
+    // Final segment protections: ELF PF_X/PF_W/PF_R to PROT_EXEC/WRITE/READ.
+    i = 0
+    while i < phNum:
+        var ph3 = phOff + i * phEnt
+        if elfMemU32(image, ph3) == 1:
+            var flags = elfMemU32(image, ph3 + 4)
+            var va3 = elfMemU64(image, ph3 + 16)
+            var memsz = elfMemU64(image, ph3 + 40)
+            var prot = 0
+            if (flags & 4) != 0:
+                prot = prot | 1
+            if (flags & 2) != 0:
+                prot = prot | 2
+            if (flags & 1) != 0:
+                prot = prot | 4
+            var segStart = va3 & -4096
+            var segEnd = (va3 + memsz + 4095) & -4096
+            if segEnd > segStart and not elfMemMprotect(segStart, segEnd - segStart, prot):
+                elfMemFail("cannot protect in-memory image segment")
+                return
+        i = i + 1
+    if hostIsArm64() != 0:
+        [unlock-memory-partial]:
+            var r2 = @syscall(983042, base, base + spanPages, 0, 0, 0, 0)
+    var sp = elfMemStack(argv)
+    elfMemJump(entry, sp)

@@ -254,8 +254,11 @@ var _acPkUsed: [Int] = make_array(0, 0)
 var _acPkHead: [Int] = make_array(0, 0)
 var _acPkNext: [Int] = make_array(0, 0)
 
-dfn astcConfigure(dir: Str) -> Unit:
+var _acTarget: Str = ""
+
+dfn astcConfigure(dir: Str, target: Str) -> Unit:
     _acDir = dir
+    _acTarget = target
     if len(dir) > 0:
         _acOn = 1
     else:
@@ -268,6 +271,13 @@ dfn astcReset() -> Unit:
     _acSkipImp = 0
     _acEnv1 = 2166136261
     _acEnv2 = 5381
+    // The compilation target is part of every cache identity: the same
+    // source parsed for another target may splice different platform
+    // blocks, so its slices and check records must never be reused here.
+    var ths = [_acEnv1, _acEnv2]
+    astcFoldStr(ths, "target:" + _acTarget)
+    _acEnv1 = ths[0]
+    _acEnv2 = ths[1]
     _acVolatile = 0
     _acFrFile = make_array(0, 0)
     _acFrPath = make_array(0, "")
@@ -335,6 +345,10 @@ dfn astcReset() -> Unit:
     _acCmLineCnt = make_array(0, 0)
     _acChkFp1 = 2166136261
     _acChkFp2 = 5381
+    var chs = [_acChkFp1, _acChkFp2]
+    astcFoldStr(chs, "target:" + _acTarget)
+    _acChkFp1 = chs[0]
+    _acChkFp2 = chs[1]
     _acChkPoison = 0
     _acChkEnabled = 0
     _acChkReady = 0
@@ -780,6 +794,17 @@ dfn astcSpecChar(c: Int) -> Bool:
 // when the import header was scanned strictly. Scanning stops at the
 // first declaration line; the rest of the file is not inspected.
 dfn astcScanImports(src: Str) -> Bool:
+    // A module with platform header blocks always takes the ordinary
+    // parse path: its imports may live inside a matching block (which
+    // this scanner cannot see) and its discarded definitions must be
+    // recorded for VLE3303 on every build, cache hit or not. A mention
+    // inside a string or comment only costs the slice, never correctness.
+    var pi = 0
+    while pi < len(src):
+        if src[pi] == 91 and pi + 9 <= len(src):
+            if (pi + 14 <= len(src) and (slice(src, pi, pi + 14) == "[windows_x64]:" or slice(src, pi, pi + 14) == "[linux_arm64]:")) or (pi + 12 <= len(src) and slice(src, pi, pi + 12) == "[linux_x64]:") or slice(src, pi, pi + 9) == "[wasm32]:":
+                return false
+        pi = pi + 1
     _acScSpec = make_array(0, "")
     _acScAlias = make_array(0, "")
     _acScLine = make_array(0, 0)

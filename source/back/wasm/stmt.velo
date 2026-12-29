@@ -231,15 +231,20 @@ dfn wgPrint(g: WG, id: Int, newline: Int) -> Unit:
         wgErr(g, "wasm: print needs one argument", g.ast.nl[id - 1])
         return
     var e = argv[0]
+    var slot = wgTmp(g)
+    wgExpr(g, e)
+    wrLSet(g, slot)
+    wgPrintValue(g, wgTypeOf(g, e), slot, newline)
+
+// wgPrintValue prints the already-evaluated value in slot, exactly like
+// println. show(x) evaluates x once into a slot, prints it through here,
+// then reloads the slot as its result.
+dfn wgPrintValue(g: WG, ety: Str, slot: Int, newline: Int) -> Unit:
     var nlOff = wgLit(g, "\n")
-    var ety = wgTypeOf(g, e)
     if ety == "Bool":
-        var bval = wgTmp(g)
-        wgExpr(g, e)
-        wgLSet(g, bval)
         var tfOff = wgLit(g, "true")
         var ffOff = wgLit(g, "false")
-        wgLGet(g, bval)
+        wgLGet(g, slot)
         append(g.code, i64const(0))
         push(g.code, 82)
         push(g.code, 4)
@@ -256,29 +261,29 @@ dfn wgPrint(g: WG, id: Int, newline: Int) -> Unit:
             wgPrintStrSlot(g, nlSp2, 0, 0)
         return
     if ety == "Str":
-        var sp = wgTmp(g)
-        wgExpr(g, e)
-        wgLSet(g, sp)
-        wgPrintStrSlot(g, sp, newline, nlOff)
+        wgPrintStrSlot(g, slot, newline, nlOff)
         return
     if ety == "Float":
         var fp = wgTmp(g)
-        wrFloatToStr(g, e)
-        wgLSet(g, fp)
+        var ffi = wgFnFind(g, "#rt_ftoa")
+        if ffi >= 0:
+            wrLGet(g, slot)
+            wgCallDef(g, ffi)
+        else:
+            wrFloatToStrSlot(g, slot)
+        wrLSet(g, fp)
         wgPrintStrSlot(g, fp, newline, nlOff)
         return
-    var val = wgTmp(g)
+    var val = slot
     if wgEnFind(g, ety) >= 0:
-        var ep = wgTmp(g)
-        wgExpr(g, e)
-        wgLSet(g, ep)
-        wrLGet(g, ep)
+        val = wgTmp(g)
+        wrLGet(g, slot)
         wrWrap(g)
         wgLoad64(g, 0)
         wgLSet(g, val)
-    else:
-        wgExpr(g, e)
-        wgLSet(g, val)
+    elif ety != "Int":
+        wgErr(g, "wasm: printing " + ety + " is not implemented yet", 1)
+        return
     var pfi = wgFnFind(g, "#rt_printint")
     if pfi >= 0:
         wgLGet(g, val)

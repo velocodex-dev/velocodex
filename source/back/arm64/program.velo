@@ -33,7 +33,7 @@ dfn agAstUsesArrays(a: Ast) -> Int:
         i = i + 1
     return 0
 
-dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str) -> AGCg:
+dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int) -> AGCg:
     var g = agBegin(p)
     g.checkMem = checkMem
     g.interp = interp
@@ -106,8 +106,14 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str) -> AGCg:
         while bfi < len(blob):
             g.ro.b[g.pn.blobOff + bfi] = blob[bfi]
             bfi = bfi + 1
-    agResolve(g)
-    agWriteElf(g, out)
+    if memBase != 0:
+        // In-memory AOT: link at the loader reservation, no file and
+        // no embedded-std trailer (the compiler already carries std).
+        agResolve(g, memBase)
+        g.memImage = agBuildElfImage(g, memBase)
+        return g
+    agResolve(g, 4194304)
+    write_bytes(out, agBuildElfImage(g, 4194304))
     stdEmbAppend(out, p.mod)
     return g
 

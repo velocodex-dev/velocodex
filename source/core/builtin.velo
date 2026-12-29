@@ -6,7 +6,7 @@
 // hand-maintained copies in the language server.
 
 dfn builtinNames() -> [Str]:
-    return ["len", "push", "pop", "println", "eprintln", "print", "eprint", "str", "int", "float", "slice", "make_array", "read_file", "write_file", "write_bytes", "str_from_bytes", "args", "exit", "panic", "assert", "equal", "same", "ticks", "env", "cwd", "list_dir", "file_exists", "remove_file", "rename_file", "run_wait", "run_wait_max"]
+    return ["len", "push", "pop", "println", "show", "eprintln", "print", "eprint", "str", "int", "float", "slice", "make_array", "read_file", "write_file", "write_bytes", "str_from_bytes", "args", "exit", "panic", "assert", "equal", "same", "ticks", "env", "cwd", "list_dir", "file_exists", "remove_file", "rename_file", "run_wait", "run_wait_max"]
 
 dfn builtinSig(name: Str) -> Str:
     if name == "len":
@@ -17,6 +17,8 @@ dfn builtinSig(name: Str) -> Str:
         return "pop(a: [T]) -> T"
     if name == "println":
         return "println(x) -> Unit"
+    if name == "show":
+        return "show(x) -> x (prints x, then returns it)"
     if name == "eprintln":
         return "eprintln(x) -> Unit"
     if name == "print":
