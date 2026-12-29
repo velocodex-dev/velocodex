@@ -2385,7 +2385,11 @@ dfn rcAccContains(cx: ReclaimCtx, e: Int, name: Str) -> Bool:
                 return true
             s = cx.ast.nn[s - 1]
         return false
-    if t == N_LET or t == N_VAR or t == N_CONST:
+    if t == N_CONST:
+        // nb holds the folded literal value, not a node id; a const
+        // initializer cannot mention the accumulator.
+        return false
+    if t == N_LET or t == N_VAR:
         return rcAccContains(cx, cx.ast.nb[e - 1], name)
     if t == N_RETURN or t == N_EXPR or t == N_DISCARD or t == N_CLEANUP or t == N_REGION or t == N_MANUAL:
         return rcAccContains(cx, cx.ast.na[e - 1], name)
@@ -2547,7 +2551,7 @@ dfn rcAccExpr(cx: ReclaimCtx, e: Int, name: Str, isGlobal: Int, state: [Int], ca
             // mirrors the cgCall dispatch in the x64 backend; a shadowed
             // name goes through the closure/user call path instead, which
             // clears transfer arguments, so it stays sound either way.
-            if cname == "len" or cname == "println" or cname == "print" or cname == "eprintln" or cname == "eprint" or cname == "slice" or cname == "int" or cname == "float" or cname == "panic" or cname == "equal" or cname == "same" or cname == "read_file" or cname == "list_dir" or cname == "env" or cname == "file_exists" or cname == "run_wait" or cname == "run_wait_max" or cname == "remove_file" or cname == "rename_file" or cname == "write_file" or cname == "write_bytes" or cname == "assert" or cname == "pop" or cname == "str_from_bytes" or cname == "str_join" or cname == "str_upper" or cname == "str_lower" or cname == "str_split" or cname == "str_buf_append" or cname == "str_buf_append_byte" or cname == "str_buf_str":
+            if cname == "len" or cname == "show" or cname == "println" or cname == "print" or cname == "eprintln" or cname == "eprint" or cname == "slice" or cname == "int" or cname == "float" or cname == "panic" or cname == "equal" or cname == "same" or cname == "read_file" or cname == "list_dir" or cname == "env" or cname == "file_exists" or cname == "run_wait" or cname == "run_wait_max" or cname == "remove_file" or cname == "rename_file" or cname == "write_file" or cname == "write_bytes" or cname == "assert" or cname == "pop" or cname == "str_from_bytes" or cname == "str_join" or cname == "str_upper" or cname == "str_lower" or cname == "str_split" or cname == "str_buf_append" or cname == "str_buf_append_byte" or cname == "str_buf_str":
                 var i3 = 0
                 while i3 < len(args):
                     if not rcAccExpr(cx, args[i3], name, isGlobal, state, cap, 0):
@@ -2774,8 +2778,7 @@ dfn rcAccScanTop(cx: ReclaimCtx, name: Str, isGlobal: Int, state: [Int]) -> Bool
         if t == N_CONST:
             if cx.ast.nx[it - 1] == name:
                 state[0] = state[0] + state[1]
-            if rcAccContains(cx, cx.ast.nb[it - 1], name):
-                return false
+            // nb is the folded literal value, not a node id.
         else:
             if t != N_FN and t != N_STRUCT and t != N_ENUM and t != N_EXTERN:
                 if not rcAccStmt(cx, it, name, isGlobal, state, 0):
