@@ -26,6 +26,23 @@ dfn agCpSave(g: AGCg, slot: Int) -> Unit:
         agStSlot(g, 9, slot + 1)
 
 dfn agCpRestore(g: AGCg, slot: Int) -> Unit:
+    // A saved cursor of 0 means the heap reservation did not exist yet
+    // at save time (entry no longer builds args() unconditionally,
+    // which used to initialize it first), so no bump value predates
+    // the checkpoint: everything allocated since sits above the heap
+    // base (globals slot heapIdx+2) and the checkpoint's proof covers
+    // it. Normalize the saved cursor to that base and store it back,
+    // so a loop checkpoint taken before the first allocation rewinds
+    // on every iteration instead of keeping the cursor forever and
+    // exhausting the arena. When the heap still does not exist the
+    // base is 0 too and the restore below stays a no-op.
+    agLdSlot(g, 9, slot)
+    var lHaveSaved = agLab(g)
+    agEmitCbnz(g, g.code, 9, lHaveSaved)
+    agAddrGlob(g, 10, g.heapIdx + 2)
+    aLdrImm(g.code, 9, 10, 0)
+    agStSlot(g, 9, slot)
+    agSet(g, lHaveSaved)
     if g.hasArr != 0:
         aPush16(g.code, 0)
         agLdSlot(g, 0, slot + 1)
@@ -50,11 +67,10 @@ dfn agCpRestore(g: AGCg, slot: Int) -> Unit:
         agEmitBcond(g, g.code, 11, loop)
         agSet(g, skip)
         aPop16(g.code, 0)
-    // A saved cursor of 0 means the heap reservation did not exist
-    // yet at save time (entry no longer builds args() unconditionally,
-    // which used to initialize it first): the frame initialized it,
-    // and rewinding to 0 would make the next allocation re-mmap a
-    // fresh reservation over the live one. Keep the current cursor.
+    // Rewind to the saved cursor. It is still 0 only when the heap
+    // was never initialized, in which case there is nothing to
+    // reclaim and writing 0 would make the next allocation re-mmap
+    // a fresh reservation over the live one, so keep the cursor.
     agLdSlot(g, 9, slot)
     var lKeepCursor = agLab(g)
     agEmitCbz(g, g.code, 9, lKeepCursor)

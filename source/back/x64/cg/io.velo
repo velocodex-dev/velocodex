@@ -19,8 +19,9 @@ dfn cgReadFileCall(g: Cg) -> Unit:
 dfn cgFileExistsCall(g: Cg) -> Unit:
     cgFix(g, 18)
 
-// cgRunWaitCall records a .run_wait call; rax carries the command line and the
-// helper returns the child exit code, or -1 when it cannot start.
+// cgRunWaitCall records a .run_wait call; rax carries the command line, rdx
+// the millisecond budget (0 = wait forever), and the helper returns the
+// child exit code, or -1 when it cannot start.
 dfn cgRunWaitCall(g: Cg) -> Unit:
     cgFix(g, 19)
 

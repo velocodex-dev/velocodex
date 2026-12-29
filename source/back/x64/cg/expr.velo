@@ -3599,8 +3599,11 @@ dfn cgRunWait(g: Cg, f: Fn, argv: [Int]) -> Str:
     if ct != "Str":
         cgerr(g, "VLE4001", "codegen: run_wait expects Str, got " + ct, line)
         return "<error>"
-    // Zero field: the helper keeps writing the historical budget (0 = wait
-    // forever) at the call site, so no register setup is needed here.
+    // The helper reads its budget from rdx, so clear it explicitly:
+    // 0 = wait forever. Leaving rdx untouched turned whatever the previous
+    // expression left there (e.g. a modulo remainder) into a random
+    // millisecond timeout that killed slow children with -2.
+    iXorEdxEdx(g.code)
     cgRunWaitCall(g)
     return "Int"
 

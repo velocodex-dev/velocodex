@@ -21,6 +21,9 @@ What's new since 0.3.0:
   with offline mode and locked versions.
 - Packages can be libraries, apps, or extensions that add new compiler
   commands.
+- Long-running programs are more reliable: running another program no
+  longer stops it early by mistake, and ARM64 programs that reuse memory
+  in a loop no longer run out of space.
 
 ## 0.3.0 Alpha — 2026-12-28
 
