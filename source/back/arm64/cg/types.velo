@@ -44,8 +44,10 @@ dfn agGuess(g: AGCg, id: Int) -> Str:
     if tag == N_ID:
         var ci = agConstFind(g, g.ast.nx[id - 1])
         if ci >= 0:
-            if g.cIsStr[ci] != 0:
+            if g.cIsStr[ci] == 1:
                 return "Str"
+            if g.cIsStr[ci] == 2:
+                return "Float"
             return "Int"
         var gi = agGlobFind(g, g.ast.nx[id - 1])
         if gi >= 0:
