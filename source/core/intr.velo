@@ -54,8 +54,10 @@ dfn intrSpec(n: Str) -> [Str]:
         return ["Int", "1", "Int", "Int", "Int", "Int", "Int", "Int", "Int"]
     if n == "addr":
         return ["Ptr", "1", "*"]
-    if n == "write" or n == "read":
+    if n == "write":
         return ["Int", "0", "Int", "Ptr", "Int"]
+    if n == "read":
+        return ["Int", "1", "Int", "Ptr", "Int"]
     if n == "pipe":
         return ["[Int]", "0"]
     if n == "spawn":
@@ -85,9 +87,9 @@ dfn intrSpec(n: Str) -> [Str]:
     if n == "ffrombits":
         return ["Float", "0", "Int"]
     if n == "atomic_add":
-        return ["Int", "0", "Ptr", "Int"]
+        return ["Int", "1", "Ptr", "Int"]
     if n == "cas":
-        return ["Bool", "0", "Ptr", "Int", "Int"]
+        return ["Bool", "1", "Ptr", "Int", "Int"]
     if n == "fence":
         return ["Unit", "0"]
     if n == "str_ptr":
@@ -114,6 +116,8 @@ dfn intrSpec(n: Str) -> [Str]:
         return ["Unit", "0"]
     if n == "task_cancel":
         return ["Bool", "0", "Ptr"]
+    if n == "task_free":
+        return ["Unit", "0", "Ptr"]
     if n == "chan_new":
         return ["Ptr", "0", "Int"]
     if n == "chan_send":
@@ -132,6 +136,8 @@ dfn intrSpec(n: Str) -> [Str]:
         return ["Int", "0", "Ptr", "Ptr", "Ptr"]
     if n == "chan_select3":
         return ["Int", "0", "Ptr", "Ptr", "Ptr", "Ptr"]
+    if n == "chan_free":
+        return ["Unit", "0", "Ptr"]
     if n == "net_listen" or n == "net_connect" or n == "net_accept" or n == "net_close":
         return ["Int", "1", "Int"]
     if n == "net_read" or n == "net_write":
@@ -170,16 +176,23 @@ dfn intrKnown(n: Str) -> Bool:
 dfn intrMemoryAccess(n: Str) -> Bool:
     if n == "memcpy" or n == "memset" or n == "addr" or n == "pbits" or n == "pfrombits":
         return true
-    if len(n) >= 5 and slice(n, 0, 5) == "load_":
+    if n == "read" or n == "atomic_add" or n == "cas":
         return true
-    if len(n) >= 6 and slice(n, 0, 6) == "store_":
+    if len(n) >= 5 and n[0] == 108 and n[1] == 111 and n[2] == 97 and n[3] == 100 and n[4] == 95:
+        return true
+    if len(n) >= 6 and n[0] == 115 and n[1] == 116 and n[2] == 111 and n[3] == 114 and n[4] == 101 and n[5] == 95:
         return true
     return false
 
-// intrTouchesManual includes the ownership intrinsics (@alloc/@free/@realloc)
-// and @str_ptr that the static manual-memory checker must inspect, in addition
-// to the raw-memory subset above.
+// intrTouchesManual includes the ownership intrinsics (@alloc/@free/@realloc),
+// @str_ptr, and the gated pointer-writing/calling intrinsics (@read,
+// @atomic_add, @cas, @call_ptr) that the static manual-memory checker must
+// inspect, in addition to the raw-memory subset above. @write/@dlopen/@dlsym
+// stay ungated and do not by themselves wake the checker: any tracked
+// pointer they could misuse was produced by a construct above.
 dfn intrTouchesManual(n: Str) -> Bool:
     if n == "alloc" or n == "free" or n == "realloc" or n == "str_ptr":
+        return true
+    if n == "read" or n == "atomic_add" or n == "cas" or n == "call_ptr":
         return true
     return intrMemoryAccess(n)

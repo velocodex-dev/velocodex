@@ -22,6 +22,18 @@
 //   chan_select2/3  block until any listed channel can receive;
 //                   store the value into `out`, return its index
 //                   (0-based), or -1 when all are closed and empty
+//   chan_free       release the channel's memory back to the OS/heap;
+//                   call it once nobody will use the channel again
+//
+// chan_free is explicit: a channel that is never freed keeps its
+// block+buffer until the program ends (fine for a few long-lived
+// channels, a leak in a create-per-request loop). Freeing is
+// fail-closed: freeing twice, or using any copy of the handle after
+// chan_free, panics ("channel already freed") instead of touching
+// freed memory, and chan_free itself panics ("channel still in
+// use") while another task is blocked or operating inside the
+// channel — close it and let the waiters drain first. Values still
+// buffered at chan_free are discarded.
 //
 // Limits v1: 32 queued waiters per channel direction (further
 // senders/receivers yield-retry instead of queueing — correct but
@@ -57,3 +69,7 @@ dfn chan_select2(a: Ptr, b: Ptr, out: Ptr) -> Int:
 
 dfn chan_select3(a: Ptr, b: Ptr, c: Ptr, out: Ptr) -> Int:
     return @chan_select3(a, b, c, out)
+
+dfn chan_free(ch: Ptr) -> Unit:
+    @chan_free(ch)
+    return

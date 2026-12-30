@@ -14,6 +14,31 @@ import "../ast/tags.velo"
 import "../tokens.velo"
 import "state.velo"
 
+// Shared empty place tables: most functions never create a place, and
+// branch copies (tens of thousands on selfhost) must not slice four empty
+// arrays each. manPlaceSet replaces an empty table with fresh arrays
+// before the first push, so the singletons are never mutated.
+var _manNoPlaceNames: [Str] = make_array(0, "")
+var _manNoPlaceInts: [Int] = make_array(0, 0)
+
+// --stats=time manual-checker sub-phase clocks (ns).
+var _manTmCollect: Int = 0
+var _manTmScan: Int = 0
+var _manTmSummary: Int = 0
+var _manTmFinal: Int = 0
+
+dfn manTmCollect() -> Int:
+    return _manTmCollect
+
+dfn manTmScan() -> Int:
+    return _manTmScan
+
+dfn manTmSummary() -> Int:
+    return _manTmSummary
+
+dfn manTmFinal() -> Int:
+    return _manTmFinal
+
 struct ManPtr:
     kind: Int
     aid: Int
@@ -22,7 +47,12 @@ struct ManPtr:
 // Interprocedural summaries (strict mode only). The function tables live here
 // and are shared by every Man branch; the cur* fields accumulate the summary
 // being computed for one function (flow-insensitive may-summary, so a branch
-// that returns early still contributes).
+// that returns early still contributes). retManaged is 1 when a function may
+// return a managed pointer (@str_ptr/@addr), 2 when it may return null.
+// The ext/fn/struct tables are collected in every mode: extern argument
+// checks, @call_ptr arity, and struct-constructor place tracking need them
+// even without summaries. stSorted/stSortedIdx binary-search struct names
+// so a declare-with-call right-hand side never linear-scans every struct.
 struct ManSum:
     names: [Str]
     retOwned: [Int]
@@ -30,11 +60,69 @@ struct ManSum:
     freeMay: [Int]
     escMask: [Int]
     paramCount: [Int]
+    retManaged: [Int]
     curFree: Int
     curEsc: Int
     curRetOwned: Int
     curRetParam: Int
+    curRetManaged: Int
     curParamAids: [Int]
+    extNames: [Str]
+    fnNames: [Str]
+    fnParams: [Int]
+    stNames: [Str]
+    stFields: [Str]
+    stOff: [Int]
+    stCnt: [Int]
+    stSorted: [Str]
+    stSortedIdx: [Int]
+    stFirst: [Int]
+    // Batch F2 tables: globals, enum payloads, struct field types,
+    // summary hash index, relevance scan result, container-element
+    // return/free summaries, and global-free summaries.
+    globNames: [Str]
+    globTys: [Str]
+    enNames: [Str]
+    enTys: [Str]
+    stFieldTys: [Str]
+    fnHashNames: [Str]
+    fnHashIdx: [Int]
+    fnRel: [Int]
+    fnRelBase: [Int]
+    topRel: Int
+    topRelBase: Int
+    edgeCaller: [Int]
+    edgeName: [Str]
+    scanOk: Int
+    globFree: [Int]
+    curGlobFree: Int
+    reFn: [Int]
+    rePath: [Str]
+    reKind: [Int]
+    reParam: [Int]
+    curRePath: [Str]
+    curReKind: [Int]
+    curReParam: [Int]
+    feFn: [Int]
+    feParam: [Int]
+    fePath: [Str]
+    curFeParam: [Int]
+    curFePath: [Str]
+    curParamIdx: [Int]
+    curParamNames: [Str]
+    curParamPaths: [Str]
+    curReSrcPath: [Str]
+    reSrcPath: [Str]
+    eeFn: [Int]
+    eeParam: [Int]
+    eePath: [Str]
+    curEeParam: [Int]
+    curEePath: [Str]
+    retLambda: [Int]
+    curRetLambda: Int
+    edgeCallee: [Int]
+    retParamPath: [Str]
+    curRetParamPath: Str
 
 struct Man:
     ast: Ast
@@ -53,9 +141,41 @@ struct Man:
     loopmarks: [Int]
     sum: ManSum
     summary: Int
+    // Place table: "container.field" / "container.<const index>" -> ManPtr
+    // for local struct/array/tuple places. Only tracked (non-zero kind)
+    // elements create entries, so place-free functions pay nothing.
+    plNames: [Str]
+    plAids: [Int]
+    plOffs: [Int]
+    plKinds: [Int]
+    // Leading var slots that are globals, their pseudo-aids in this
+    // analysis, copy-on-write sharing bits (1 vars, 2 alloc, 4 cleans,
+    // 8 loopmarks, 16 places), lambda call depth, and the last
+    // return/call container-element results (paths like ".0"/".p").
+    globN: Int
+    gAids: [Int]
+    gAidGlob: [Int]
+    atTop: Int
+    shared: Int
+    lamDepth: Int
+    retKind: Int
+    retAid: Int
+    retOff: Int
+    retElemPaths: [Str]
+    retElemKinds: [Int]
+    retElemAids: [Int]
+    retElemOffs: [Int]
+    lastElemPaths: [Str]
+    lastElemKinds: [Int]
+    lastElemAids: [Int]
+    lastElemOffs: [Int]
+    lastCtor: Str
 
-// Pointer kinds: 0 unknown/non-pointer, 1 @alloc block, 2 @addr(managed),
-// 3 borrowed/foreign, 4 null (@pfrombits(0)).
+// Pointer kinds: 0 unknown/non-pointer, 1 @alloc block, 2 managed
+// (@addr/@str_ptr), 3 borrowed/foreign, 4 null (@pfrombits(0)).
+// Kinds 5-8 are @pbits provenance: the Int bits of a kind 1/2/4/3 pointer
+// respectively, carrying the same aid/offset so @pfrombits restores the
+// original pointer instead of laundering it into a foreign one.
 dfn manPtr(kind: Int, aid: Int, off: Int) -> ManPtr:
     return ManPtr(kind, aid, off)
 
@@ -69,32 +189,104 @@ dfn manNoConst() -> Int:
     return 0 - 9223372036854775807
 
 dfn manNewSum() -> ManSum:
-    return ManSum(make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0))
+    var s = ManSum(make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(256, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), 1, 1, make_array(0, 0), make_array(0, ""), 0, make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), "")
+    return s
 
 dfn manNew(k: Chk, mode: Int, inFn: Int) -> Man:
-    return Man(k.ast, k.diag, mode, inFn, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(1, 0), make_array(1, 0 - 1), make_array(1, 0), make_array(0, 0), make_array(0, 0), manNewSum(), 0)
+    return Man(k.ast, k.diag, mode, inFn, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(1, 0), make_array(1, 0 - 1), make_array(1, 0), make_array(0, 0), make_array(0, 0), manNewSum(), 0, _manNoPlaceNames, _manNoPlaceInts, _manNoPlaceInts, _manNoPlaceInts, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), "")
 
+// Branch copies share every table copy-on-write (Batch F2 velocity):
+// manCopy used to slice ten arrays at every if/while/match, tens of
+// thousands of times on selfhost, although most branches mutate few
+// of them. Sharing bits record which groups are still aliased with
+// another Man; the first mutation of a group slices just that group.
+// gAids/retElem*/lastElem* are only ever replaced wholesale, never
+// mutated in place, so sharing them needs no bit.
 dfn manCopy(m: Man) -> Man:
-    return Man(m.ast, m.diag, m.mode, m.inFn, slice(m.names, 0, len(m.names)), slice(m.aids, 0, len(m.aids)), slice(m.offs, 0, len(m.offs)), slice(m.pkinds, 0, len(m.pkinds)), slice(m.vline, 0, len(m.vline)), slice(m.astate, 0, len(m.astate)), slice(m.asize, 0, len(m.asize)), slice(m.aline, 0, len(m.aline)), slice(m.cleans, 0, len(m.cleans)), slice(m.loopmarks, 0, len(m.loopmarks)), m.sum, m.summary)
+    m.shared = 31
+    return Man(m.ast, m.diag, m.mode, m.inFn, m.names, m.aids, m.offs, m.pkinds, m.vline, m.astate, m.asize, m.aline, m.cleans, m.loopmarks, m.sum, m.summary, m.plNames, m.plAids, m.plOffs, m.plKinds, m.globN, m.gAids, m.gAidGlob, m.atTop, 31, m.lamDepth, m.retKind, m.retAid, m.retOff, m.retElemPaths, m.retElemKinds, m.retElemAids, m.retElemOffs, m.lastElemPaths, m.lastElemKinds, m.lastElemAids, m.lastElemOffs, m.lastCtor)
 
 dfn manLoad(dst: Man, src: Man) -> Unit:
-    dst.names = slice(src.names, 0, len(src.names))
-    dst.aids = slice(src.aids, 0, len(src.aids))
-    dst.offs = slice(src.offs, 0, len(src.offs))
-    dst.pkinds = slice(src.pkinds, 0, len(src.pkinds))
-    dst.vline = slice(src.vline, 0, len(src.vline))
-    dst.astate = slice(src.astate, 0, len(src.astate))
-    dst.asize = slice(src.asize, 0, len(src.asize))
-    dst.aline = slice(src.aline, 0, len(src.aline))
-    dst.cleans = slice(src.cleans, 0, len(src.cleans))
-    dst.loopmarks = slice(src.loopmarks, 0, len(src.loopmarks))
+    dst.names = src.names
+    dst.aids = src.aids
+    dst.offs = src.offs
+    dst.pkinds = src.pkinds
+    dst.vline = src.vline
+    dst.astate = src.astate
+    dst.asize = src.asize
+    dst.aline = src.aline
+    dst.cleans = src.cleans
+    dst.loopmarks = src.loopmarks
     dst.sum = src.sum
     dst.summary = src.summary
+    dst.plNames = src.plNames
+    dst.plAids = src.plAids
+    dst.plOffs = src.plOffs
+    dst.plKinds = src.plKinds
+    dst.globN = src.globN
+    dst.gAids = src.gAids
+    dst.gAidGlob = src.gAidGlob
+    dst.atTop = src.atTop
+    dst.lamDepth = src.lamDepth
+    dst.retKind = src.retKind
+    dst.retAid = src.retAid
+    dst.retOff = src.retOff
+    dst.retElemPaths = src.retElemPaths
+    dst.retElemKinds = src.retElemKinds
+    dst.retElemAids = src.retElemAids
+    dst.retElemOffs = src.retElemOffs
+    dst.lastElemPaths = src.lastElemPaths
+    dst.lastElemKinds = src.lastElemKinds
+    dst.lastElemAids = src.lastElemAids
+    dst.lastElemOffs = src.lastElemOffs
+    dst.lastCtor = src.lastCtor
+    dst.shared = 31
+    src.shared = 31
 
+dfn manEnsureVars(m: Man) -> Unit:
+    if (m.shared & 1) != 0:
+        m.names = slice(m.names, 0, len(m.names))
+        m.aids = slice(m.aids, 0, len(m.aids))
+        m.offs = slice(m.offs, 0, len(m.offs))
+        m.pkinds = slice(m.pkinds, 0, len(m.pkinds))
+        m.vline = slice(m.vline, 0, len(m.vline))
+        m.shared = m.shared & 30
+
+dfn manEnsureAlloc(m: Man) -> Unit:
+    if (m.shared & 2) != 0:
+        m.astate = slice(m.astate, 0, len(m.astate))
+        m.asize = slice(m.asize, 0, len(m.asize))
+        m.aline = slice(m.aline, 0, len(m.aline))
+        m.shared = m.shared & 29
+
+dfn manEnsureCleans(m: Man) -> Unit:
+    if (m.shared & 4) != 0:
+        m.cleans = slice(m.cleans, 0, len(m.cleans))
+        m.shared = m.shared & 27
+
+dfn manEnsurePlaces(m: Man) -> Unit:
+    if (m.shared & 16) != 0:
+        if len(m.plNames) > 0:
+            m.plNames = slice(m.plNames, 0, len(m.plNames))
+            m.plAids = slice(m.plAids, 0, len(m.plAids))
+            m.plOffs = slice(m.plOffs, 0, len(m.plOffs))
+            m.plKinds = slice(m.plKinds, 0, len(m.plKinds))
+        m.shared = m.shared & 15
+
+dfn manPushLoopmark(m: Man, v: Int) -> Unit:
+    if (m.shared & 8) != 0:
+        m.loopmarks = slice(m.loopmarks, 0, len(m.loopmarks))
+        m.shared = m.shared & 23
+    push(m.loopmarks, v)
+
+// Severity split: safety codes (double/interior/managed free, OOB, overlap,
+// null, use-after-free) are errors from mode 2 (the default) up. A leak
+// (VLE5001) is only a warning in mode 2 and becomes an error in strict
+// mode 3, so a forgotten @free never blocks a build by default.
 dfn manReport(m: Man, code: Str, msg: Str, line: Int) -> Unit:
     if m.summary != 0:
         return
-    if m.mode >= 2:
+    if m.mode >= 3 or (m.mode == 2 and code != "VLE5001"):
         if m.diag.failed == 0:
             m.diag.failed = 1
             m.diag.code = code
@@ -193,6 +385,7 @@ dfn manVarPtr(m: Man, i: Int) -> ManPtr:
     return ManPtr(m.pkinds[i], m.aids[i], m.offs[i])
 
 dfn manDeclare(m: Man, name: Str, pv: ManPtr, line: Int) -> Unit:
+    manEnsureVars(m)
     push(m.names, name)
     push(m.aids, pv.aid)
     push(m.offs, pv.off)
@@ -205,14 +398,163 @@ dfn manRestoreVars(m: Man, n: Int) -> Unit:
     m.offs = slice(m.offs, 0, n)
     m.pkinds = slice(m.pkinds, 0, n)
     m.vline = slice(m.vline, 0, n)
+    m.shared = m.shared & 30
+
+dfn manPlaceFind(m: Man, key: Str) -> Int:
+    var i = len(m.plNames) - 1
+    while i >= 0:
+        if m.plNames[i] == key:
+            return i
+        i = i - 1
+    return 0 - 1
+
+dfn manPlaceSet(m: Man, key: Str, pv: ManPtr) -> Unit:
+    if len(m.plNames) == 0:
+        m.plNames = make_array(0, "")
+        m.plAids = make_array(0, 0)
+        m.plOffs = make_array(0, 0)
+        m.plKinds = make_array(0, 0)
+        m.shared = m.shared & 15
+    else:
+        manEnsurePlaces(m)
+    var i = manPlaceFind(m, key)
+    if i >= 0:
+        m.plAids[i] = pv.aid
+        m.plOffs[i] = pv.off
+        m.plKinds[i] = pv.kind
+        return
+    push(m.plNames, key)
+    push(m.plAids, pv.aid)
+    push(m.plOffs, pv.off)
+    push(m.plKinds, pv.kind)
+
+// manPlaceClear invalidates every place under one container name. It runs
+// when the container variable itself is (re)declared or assigned a fresh
+// value, so a stale place from a previous incarnation can never be read.
+// Char-wise prefix test: no slice allocation on the declare hot path.
+dfn manPlaceClear(m: Man, name: Str) -> Unit:
+    if len(m.plNames) == 0:
+        return
+    manEnsurePlaces(m)
+    var i = 0
+    while i < len(m.plNames):
+        var key = m.plNames[i]
+        if len(key) > len(name) and key[len(name)] == 46:
+            var j = 0
+            var same = 1
+            while j < len(name):
+                if key[j] != name[j]:
+                    same = 0
+                    j = len(name)
+                else:
+                    j = j + 1
+            if same != 0:
+                m.plKinds[i] = 0
+                m.plAids[i] = 0
+                m.plOffs[i] = 0
+        i = i + 1
+
+// manPlaceKey spells a local place: a plain name, field chains under it,
+// and constant array/tuple indices. Anything else (call result, dynamic
+// index, deep chain) is not a tracked place and yields "".
+dfn manPlaceKey(m: Man, e: Int) -> Str:
+    var ast = m.ast
+    var depth = 0
+    var cur = e
+    var suffix = ""
+    while cur != 0 and depth <= 16:
+        var t = ast.ntag[cur - 1]
+        if t == N_ID:
+            return ast.nx[cur - 1] + suffix
+        if t == N_FIELD:
+            suffix = "." + ast.nx[cur - 1] + suffix
+            cur = ast.na[cur - 1]
+            depth = depth + 1
+        else:
+            if t == N_INDEX:
+                var c = manConst(ast, ast.nb[cur - 1])
+                if c == manNoConst() or c < 0:
+                    return ""
+                suffix = "." + str(c) + suffix
+                cur = ast.na[cur - 1]
+                depth = depth + 1
+            else:
+                return ""
+    return ""
+
+// manPlaceRootHas reports whether any place exists under the root name of
+// a field/index chain, without allocating the full key string. Most field
+// reads in a function with places belong to other containers.
+dfn manPlaceRootHas(m: Man, e: Int) -> Bool:
+    var ast = m.ast
+    var cur = e
+    var depth = 0
+    while cur != 0 and depth <= 16:
+        var t = ast.ntag[cur - 1]
+        if t == N_ID:
+            var root = ast.nx[cur - 1]
+            var i = 0
+            while i < len(m.plNames):
+                var key = m.plNames[i]
+                if len(key) > len(root) and key[len(root)] == 46 and key[0] == root[0]:
+                    var j = 1
+                    var same = 1
+                    while j < len(root):
+                        if key[j] != root[j]:
+                            same = 0
+                            j = len(root)
+                        else:
+                            j = j + 1
+                    if same != 0:
+                        return true
+                i = i + 1
+            return false
+        if t == N_FIELD or t == N_INDEX:
+            cur = ast.na[cur - 1]
+            depth = depth + 1
+        else:
+            return false
+    return false
+
+dfn manIsExtern(m: Man, name: Str) -> Bool:
+    var i = 0
+    while i < len(m.sum.extNames):
+        if m.sum.extNames[i] == name:
+            return true
+        i = i + 1
+    return false
+
+dfn manFnParams(m: Man, name: Str) -> Int:
+    var i = 0
+    while i < len(m.sum.fnNames):
+        if m.sum.fnNames[i] == name:
+            return m.sum.fnParams[i]
+        i = i + 1
+    return 0 - 1
+
+dfn manStructIdx(m: Man, name: Str) -> Int:
+    var lo = 0
+    var hi = len(m.sum.stSorted) - 1
+    while lo <= hi:
+        var mid = (lo + hi) / 2
+        if m.sum.stSorted[mid] == name:
+            return m.sum.stSortedIdx[mid]
+        if m.sum.stSorted[mid] < name:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return 0 - 1
 
 dfn manNewAlloc(m: Man, size: Int, line: Int) -> Int:
+    manEnsureAlloc(m)
     var id = len(m.astate)
     push(m.astate, 1)
     push(m.asize, size)
     push(m.aline, line)
     return id
 
+// curParamAids/curParamIdx are parallel (aid -> parameter index): a
+// container parameter contributes one pseudo-aid per Ptr element.
 dfn manParamBit(m: Man, aid: Int) -> Int:
     if aid <= 0:
         return 0
@@ -220,11 +562,21 @@ dfn manParamBit(m: Man, aid: Int) -> Int:
     var i = 0
     while i < len(pa):
         if pa[i] == aid:
-            if i < 62:
-                return 1 << i
+            var pi = m.sum.curParamIdx[i]
+            if pi < 62:
+                return 1 << pi
             return 0
         i = i + 1
     return 0
+
+dfn manParamIdxOfAid(m: Man, aid: Int) -> Int:
+    var pa = m.sum.curParamAids
+    var i = 0
+    while i < len(pa):
+        if pa[i] == aid:
+            return m.sum.curParamIdx[i]
+        i = i + 1
+    return 0 - 1
 
 dfn manMergeState(sa: Int, sb: Int) -> Int:
     if sa == 0:
@@ -243,105 +595,230 @@ dfn manMergeState(sa: Int, sb: Int) -> Int:
         return 4
     return 3
 
+dfn manMergeRetKind(ka: Int, kb: Int) -> Int:
+    if ka == kb:
+        return ka
+    if ka == 0:
+        return kb
+    if kb == 0:
+        return ka
+    if ka == 2 or kb == 2:
+        return 2
+    if ka == 1 or kb == 1:
+        return 1
+    return 3
+
 dfn manMerge(a: Man, b: Man) -> Man:
     var out = manCopy(a)
-    var n = len(a.names)
-    if len(b.names) > n:
-        n = len(b.names)
-    var names2 = make_array(0, "")
-    var aids2 = make_array(0, 0)
-    var offs2 = make_array(0, 0)
-    var pk2 = make_array(0, 0)
-    var vl2 = make_array(0, 0)
-    var i = 0
-    while i < n:
-        var an = ""
-        var aa = 0
-        var ao = 0
-        var ak = 0
-        var al = 0
-        var bn = ""
-        var ba = 0
-        var bo = 0
-        var bk = 0
-        var bl = 0
-        if i < len(a.names):
-            an = a.names[i]
-            aa = a.aids[i]
-            ao = a.offs[i]
-            ak = a.pkinds[i]
-            al = a.vline[i]
-        if i < len(b.names):
-            bn = b.names[i]
-            ba = b.aids[i]
-            bo = b.offs[i]
-            bk = b.pkinds[i]
-            bl = b.vline[i]
-        if an == bn and ak == bk and aa == ba and ao == bo:
-            push(names2, an)
-            push(aids2, aa)
-            push(offs2, ao)
-            push(pk2, ak)
-            push(vl2, al)
-        else:
-            if an != "":
-                push(names2, an)
+    // Return-value merge (lambda call results): identical keeps the
+    // aid, otherwise the may-kind lattice in manMergeRetKind.
+    if a.retKind != b.retKind or a.retAid != b.retAid or a.retOff != b.retOff:
+        out.retKind = manMergeRetKind(a.retKind, b.retKind)
+        out.retAid = 0
+        out.retOff = 0
+        if out.retKind == a.retKind and a.retKind != 0:
+            out.retAid = a.retAid
+            out.retOff = a.retOff
+        if out.retKind == b.retKind and b.retKind != 0 and a.retKind != out.retKind:
+            out.retAid = b.retAid
+            out.retOff = b.retOff
+    if not same(a.retElemPaths, b.retElemPaths):
+        // Element results from different branches: keep the union of
+        // paths with merged kinds (aids only when both sides agree).
+        var rp = make_array(0, "")
+        var rk = make_array(0, 0)
+        var ra = make_array(0, 0)
+        var ro = make_array(0, 0)
+        var ri = 0
+        while ri < len(a.retElemPaths):
+            var bj = 0 - 1
+            var rj = 0
+            while rj < len(b.retElemPaths):
+                if b.retElemPaths[rj] == a.retElemPaths[ri]:
+                    bj = rj
+                rj = rj + 1
+            push(rp, a.retElemPaths[ri])
+            if bj >= 0:
+                push(rk, manMergeRetKind(a.retElemKinds[ri], b.retElemKinds[bj]))
+                if a.retElemAids[ri] == b.retElemAids[bj] and a.retElemKinds[ri] == b.retElemKinds[bj]:
+                    push(ra, a.retElemAids[ri])
+                    push(ro, a.retElemOffs[ri])
+                else:
+                    push(ra, 0)
+                    push(ro, 0)
             else:
-                push(names2, bn)
-            push(aids2, 0)
-            push(offs2, 0)
-            push(pk2, 3)
-            push(vl2, al)
-        i = i + 1
-    out.names = names2
-    out.aids = aids2
-    out.offs = offs2
-    out.pkinds = pk2
-    out.vline = vl2
-    var na = len(a.astate)
-    var nb = len(b.astate)
-    var nn = na
-    if nb > nn:
-        nn = nb
-    var st2 = make_array(1, 0)
-    var sz2 = make_array(1, 0 - 1)
-    var ln2 = make_array(1, 0)
-    var j = 1
-    while j < nn:
-        var sa = 0
-        var sb = 0
-        var za = 0 - 1
-        var zb = 0 - 1
-        var la = 0
-        var lb = 0
-        if j < na:
-            sa = a.astate[j]
-            za = a.asize[j]
-            la = a.aline[j]
-        if j < nb:
-            sb = b.astate[j]
-            zb = b.asize[j]
-            lb = b.aline[j]
-        push(st2, manMergeState(sa, sb))
-        if za >= 0:
-            push(sz2, za)
+                push(rk, a.retElemKinds[ri])
+                push(ra, a.retElemAids[ri])
+                push(ro, a.retElemOffs[ri])
+            ri = ri + 1
+        ri = 0
+        while ri < len(b.retElemPaths):
+            var seen = 0
+            var rj2 = 0
+            while rj2 < len(a.retElemPaths):
+                if a.retElemPaths[rj2] == b.retElemPaths[ri]:
+                    seen = 1
+                rj2 = rj2 + 1
+            if seen == 0:
+                push(rp, b.retElemPaths[ri])
+                push(rk, b.retElemKinds[ri])
+                push(ra, b.retElemAids[ri])
+                push(ro, b.retElemOffs[ri])
+            ri = ri + 1
+        out.retElemPaths = rp
+        out.retElemKinds = rk
+        out.retElemAids = ra
+        out.retElemOffs = ro
+    // COW identity fast paths: a branch that never mutated a table
+    // group still shares the array object with its sibling, so the
+    // merge of that group is the shared table itself.
+    if not same(a.names, b.names):
+        var n = len(a.names)
+        if len(b.names) > n:
+            n = len(b.names)
+        var names2 = make_array(n, "")
+        var aids2 = make_array(n, 0)
+        var offs2 = make_array(n, 0)
+        var pk2 = make_array(n, 0)
+        var vl2 = make_array(n, 0)
+        var i = 0
+        while i < n:
+            var an = ""
+            var aa = 0
+            var ao = 0
+            var ak = 0
+            var al = 0
+            var bn = ""
+            var ba = 0
+            var bo = 0
+            var bk = 0
+            var bl = 0
+            if i < len(a.names):
+                an = a.names[i]
+                aa = a.aids[i]
+                ao = a.offs[i]
+                ak = a.pkinds[i]
+                al = a.vline[i]
+            if i < len(b.names):
+                bn = b.names[i]
+                ba = b.aids[i]
+                bo = b.offs[i]
+                bk = b.pkinds[i]
+                bl = b.vline[i]
+            if an == bn and ak == bk and aa == ba and ao == bo:
+                names2[i] = an
+                aids2[i] = aa
+                offs2[i] = ao
+                pk2[i] = ak
+                vl2[i] = al
+            else:
+                if an != "":
+                    names2[i] = an
+                else:
+                    names2[i] = bn
+                pk2[i] = 3
+                vl2[i] = al
+            i = i + 1
+        out.names = names2
+        out.aids = aids2
+        out.offs = offs2
+        out.pkinds = pk2
+        out.vline = vl2
+        out.shared = out.shared & 30
+    if not same(a.astate, b.astate):
+        var na = len(a.astate)
+        var nb = len(b.astate)
+        var nn = na
+        if nb > nn:
+            nn = nb
+        var st2 = make_array(nn, 0)
+        var sz2 = make_array(nn, 0 - 1)
+        var ln2 = make_array(nn, 0)
+        var j = 1
+        while j < nn:
+            var sa = 0
+            var sb = 0
+            var za = 0 - 1
+            var zb = 0 - 1
+            var la = 0
+            var lb = 0
+            if j < na:
+                sa = a.astate[j]
+                za = a.asize[j]
+                la = a.aline[j]
+            if j < nb:
+                sb = b.astate[j]
+                zb = b.asize[j]
+                lb = b.aline[j]
+            st2[j] = manMergeState(sa, sb)
+            if za >= 0:
+                sz2[j] = za
+            else:
+                sz2[j] = zb
+            if la != 0:
+                ln2[j] = la
+            else:
+                ln2[j] = lb
+            j = j + 1
+        out.astate = st2
+        out.asize = sz2
+        out.aline = ln2
+        out.shared = out.shared & 29
+    // Places merge by key union: identical values keep tracking, a place
+    // set on only one side or with different values degrades to foreign.
+    if same(a.plNames, b.plNames):
+        return out
+    if len(a.plNames) == 0 and len(b.plNames) == 0:
+        return out
+    if len(a.plNames) == len(b.plNames):
+        var samePl = 1
+        var si3 = 0
+        while si3 < len(a.plNames):
+            if a.plNames[si3] != b.plNames[si3] or a.plKinds[si3] != b.plKinds[si3] or a.plAids[si3] != b.plAids[si3] or a.plOffs[si3] != b.plOffs[si3]:
+                samePl = 0
+                si3 = len(a.plNames)
+            else:
+                si3 = si3 + 1
+        if samePl != 0:
+            return out
+    var pn = make_array(0, "")
+    var pa = make_array(0, 0)
+    var po = make_array(0, 0)
+    var pk = make_array(0, 0)
+    var pi = 0
+    while pi < len(a.plNames):
+        var key = a.plNames[pi]
+        var bi = manPlaceFind(b, key)
+        push(pn, key)
+        if bi >= 0 and b.plKinds[bi] == a.plKinds[pi] and b.plAids[bi] == a.plAids[pi] and b.plOffs[bi] == a.plOffs[pi]:
+            push(pa, a.plAids[pi])
+            push(po, a.plOffs[pi])
+            push(pk, a.plKinds[pi])
         else:
-            push(sz2, zb)
-        if la != 0:
-            push(ln2, la)
-        else:
-            push(ln2, lb)
-        j = j + 1
-    out.astate = st2
-    out.asize = sz2
-    out.aline = ln2
+            push(pa, 0)
+            push(po, 0)
+            push(pk, 3)
+        pi = pi + 1
+    pi = 0
+    while pi < len(b.plNames):
+        if manPlaceFind(a, b.plNames[pi]) < 0:
+            push(pn, b.plNames[pi])
+            push(pa, 0)
+            push(po, 0)
+            push(pk, 3)
+        pi = pi + 1
+    out.plNames = pn
+    out.plAids = pa
+    out.plOffs = po
+    out.plKinds = pk
+    out.shared = out.shared & 15
     return out
 
 dfn manCheckLeaks(m: Man) -> Unit:
     var i = 1
     while i < len(m.astate):
         var st = m.astate[i]
-        if (st == 1 or st == 4) and manParamBit(m, i) == 0:
+        if (st == 1 or st == 4) and manParamBit(m, i) == 0 and manGlobIdxOfAid(m, i) < 0:
             var ln = m.aline[i]
             var msg = "manual leak: @alloc block is not freed on every normal path"
             if st == 4:
@@ -356,6 +833,7 @@ dfn manRunClean(m: Man, start: Int) -> Unit:
         var r = manExpr(m, cexpr)
         i = i - 1
     m.cleans = slice(m.cleans, 0, start)
+    m.shared = m.shared & 27
 
 dfn manPtrUse(m: Man, pv: ManPtr, width: Int, line: Int) -> Unit:
     if pv.kind == 4:
@@ -373,6 +851,16 @@ dfn manPtrUse(m: Man, pv: ManPtr, width: Int, line: Int) -> Unit:
             if sz >= 0 and pv.off != manUnknownOff():
                 if pv.off < 0 or pv.off + width > sz:
                     manReport(m, "VLE5005", "manual memory access out of bounds (" + str(width) + " byte(s) at offset " + str(pv.off) + ", block is " + str(sz) + " B)", line)
+
+// manForeignUse checks a pointer handed to foreign code (extern argument,
+// @call_ptr argument). A freed or out-of-bounds block is a bug, but a null
+// argument is a legitimate foreign convention (WinHTTP optional parameters
+// in selfhost/front/project/fetch.velo pass ghNullPtr()), so kind 4 is
+// allowed here; only a null @call_ptr callee is VLE5010.
+dfn manForeignUse(m: Man, pv: ManPtr, line: Int) -> Unit:
+    if pv.kind == 4:
+        return
+    manPtrUse(m, pv, 0, line)
 
 dfn manCheckRange(m: Man, pv: ManPtr, n: Int, line: Int) -> Unit:
     if pv.kind == 4:
@@ -396,6 +884,13 @@ dfn manMarkParamFree(m: Man, pv: ManPtr) -> Unit:
         var bit = manParamBit(m, pv.aid)
         if bit != 0:
             m.sum.curFree = m.sum.curFree | bit
+            var ai = 0
+            while ai < len(m.sum.curParamAids):
+                if m.sum.curParamAids[ai] == pv.aid and len(m.sum.curParamPaths[ai]) > 0:
+                    push(m.sum.curFeParam, m.sum.curParamIdx[ai])
+                    push(m.sum.curFePath, m.sum.curParamPaths[ai])
+                ai = ai + 1
+    manMarkGlobFree(m, pv)
 
 dfn manFree(m: Man, pv: ManPtr, line: Int) -> Unit:
     if pv.kind == 4:
@@ -416,21 +911,53 @@ dfn manFree(m: Man, pv: ManPtr, line: Int) -> Unit:
         return
     if st == 4 or st == 5:
         manReport(m, "VLE5002", "possible double free of @alloc block", line)
+        manEnsureAlloc(m)
         m.astate[pv.aid] = 2
         return
+    manEnsureAlloc(m)
     m.astate[pv.aid] = 2
 
+// manEscapeValue marks an owned block as handed to code the checker cannot
+// see (unknown/extern call, container, return, @syscall, stored to memory).
+// @pbits provenance (kind 5) escapes exactly like the pointer itself: bits
+// that leave the function can be turned back into a pointer anywhere.
 dfn manEscapeValue(m: Man, pv: ManPtr) -> Unit:
-    if pv.kind == 1 and pv.aid > 0:
+    if pv.kind == 9 and pv.aid > 0:
+        manLambdaEscape(m, pv.aid)
+        return
+    if (pv.kind == 1 or pv.kind == 5) and pv.aid > 0:
         if m.summary != 0:
             var bit = manParamBit(m, pv.aid)
             if bit != 0:
                 m.sum.curEsc = m.sum.curEsc | bit
+                var ai = 0
+                while ai < len(m.sum.curParamAids):
+                    if m.sum.curParamAids[ai] == pv.aid and len(m.sum.curParamPaths[ai]) > 0:
+                        push(m.sum.curEeParam, m.sum.curParamIdx[ai])
+                        push(m.sum.curEePath, m.sum.curParamPaths[ai])
+                    ai = ai + 1
         if pv.aid < len(m.astate):
             if m.astate[pv.aid] == 1 or m.astate[pv.aid] == 4:
+                manEnsureAlloc(m)
                 m.astate[pv.aid] = 3
 
+dfn manHashName(name: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(name):
+        h = (h * 33 + name[i]) & 1073741823
+        i = i + 1
+    return h
+
 dfn manFindFn(s: ManSum, name: Str) -> Int:
+    if len(s.fnHashNames) > 0:
+        var mask = len(s.fnHashNames) - 1
+        var slot = manHashName(name) & mask
+        while len(s.fnHashNames[slot]) > 0:
+            if s.fnHashNames[slot] == name:
+                return s.fnHashIdx[slot]
+            slot = (slot + 1) & mask
+        return 0 - 1
     var i = 0
     while i < len(s.names):
         if s.names[i] == name:
@@ -457,8 +984,10 @@ dfn manApplyCalleeFree(m: Man, pv: ManPtr, line: Int) -> Unit:
             manReport(m, "VLE5002", "double free of @alloc block", line)
         elif st == 4 or st == 5:
             manReport(m, "VLE5002", "possible double free of @alloc block", line)
+            manEnsureAlloc(m)
             m.astate[pv.aid] = 5
         else:
+            manEnsureAlloc(m)
             m.astate[pv.aid] = 5
 
 dfn manSingleParamIndex(mask: Int) -> Int:
@@ -474,53 +1003,474 @@ dfn manSingleParamIndex(mask: Int) -> Int:
         i = i + 1
     return found
 
+// manDeclareBinder binds a match case payload from the scrutinee
+// element records (path ".0"), or as foreign/pseudo when the
+// scrutinee shape is unknown but the variant payload carries a Ptr.
+dfn manDeclareBinder(m: Man, caseNode: Int, paths: [Str], kinds: [Int], aids: [Int], offs: [Int], ctor: Str) -> Unit:
+    var ast = m.ast
+    var bind = ast.nd[caseNode - 1]
+    if bind == 0:
+        return
+    var bname = ast.nx[bind - 1]
+    if len(m.plNames) > 0:
+        manPlaceClear(m, bname)
+    var pat = ast.na[caseNode - 1]
+    var payloadTy = ""
+    var variant = ""
+    if pat != 0 and ast.ntag[pat - 1] == PAT_QUAL:
+        variant = ast.nx[pat - 1] + "." + ast.nt[pat - 1]
+        var ei = 0
+        while ei < len(m.sum.enNames):
+            if m.sum.enNames[ei] == variant:
+                payloadTy = m.sum.enTys[ei]
+            ei = ei + 1
+    var pv = manNone()
+    var found = 0
+    if len(ctor) == 0 or ctor == variant:
+        var ri = manFindElem(paths, ".0")
+        if ri >= 0:
+            pv = ManPtr(kinds[ri], aids[ri], offs[ri])
+            found = 1
+    if found == 0 and payloadTy == "Ptr":
+        pv = manPtr(3, 0, 0)
+    manDeclare(m, bname, pv, ast.nl[caseNode - 1])
+    var i = 0
+    while i < len(paths):
+        if len(paths[i]) > 2 and slice(paths[i], 0, 3) == ".0." and (len(ctor) == 0 or ctor == variant):
+            manPlaceSet(m, bname + slice(paths[i], 2, len(paths[i])), ManPtr(kinds[i], aids[i], offs[i]))
+        i = i + 1
+    if found == 0 and len(payloadTy) > 0 and payloadTy != "Ptr" and manTyHasPtr(m.sum, payloadTy, 0):
+        var epaths = make_array(0, "")
+        manTyElemPaths(m.sum, payloadTy, "", 0, epaths)
+        var pi = 0
+        while pi < len(epaths):
+            var id = manNewAlloc(m, 0 - 1, ast.nl[caseNode - 1])
+            manEnsureAlloc(m)
+            m.astate[id] = 3
+            manPlaceSet(m, bname + epaths[pi], manPtr(1, id, 0))
+            pi = pi + 1
+
+dfn manCheckLambdaLeaks(m: Man, fromAid: Int) -> Unit:
+    var i = fromAid
+    while i < len(m.astate):
+        var st = m.astate[i]
+        if st == 1 or st == 4:
+            var referenced = 0
+            var vi = 0
+            while vi < len(m.names):
+                if m.aids[vi] == i and (m.pkinds[vi] == 1 or m.pkinds[vi] == 5):
+                    referenced = 1
+                vi = vi + 1
+            var pli = 0
+            while pli < len(m.plNames):
+                if m.plAids[pli] == i and (m.plKinds[pli] == 1 or m.plKinds[pli] == 5):
+                    referenced = 1
+                pli = pli + 1
+            if m.retAid == i:
+                referenced = 1
+            var ri = 0
+            while ri < len(m.retElemAids):
+                if m.retElemAids[ri] == i:
+                    referenced = 1
+                ri = ri + 1
+            if referenced == 0 and manParamBit(m, i) == 0:
+                manReport(m, "VLE5001", "manual leak: @alloc block is not freed on every normal path (allocated around line " + str(diagLineAt(m.diag, m.aline[i])) + ")", m.aline[i])
+        i = i + 1
+
+// manLambdaBody analyzes a lambda body in a copy of the caller state
+// (captures are by reference, so captured variables read/write the
+// caller's slots). Summary return accumulators are saved/restored:
+// a lambda return is not the enclosing function's return, while
+// free/escape of captured parameters still counts toward it.
+dfn manLambdaBody(m: Man, node: Int, argPvs: [Int], argKinds: [Int], argAids: [Int], argOffs: [Int], elemArg: [Int], elemPaths: [Str], elemKinds: [Int], elemAids: [Int], elemOffs: [Int], unknownArgs: Int) -> Man:
+    var ast = m.ast
+    var lm = manCopy(m)
+    lm.cleans = make_array(0, 0)
+    lm.loopmarks = make_array(0, 0)
+    lm.shared = lm.shared & 19
+    lm.lamDepth = m.lamDepth + 1
+    lm.retKind = 0
+    lm.retAid = 0
+    lm.retOff = 0
+    lm.retElemPaths = make_array(0, "")
+    lm.retElemKinds = make_array(0, 0)
+    lm.retElemAids = make_array(0, 0)
+    lm.retElemOffs = make_array(0, 0)
+    var savedRetOwned = m.sum.curRetOwned
+    var savedRetParam = m.sum.curRetParam
+    var savedRetManaged = m.sum.curRetManaged
+    var savedRetLambda = m.sum.curRetLambda
+    var savedRetParamPath = m.sum.curRetParamPath
+    var savedRePath = m.sum.curRePath
+    var savedReKind = m.sum.curReKind
+    var savedReParam = m.sum.curReParam
+    var savedReSrc = m.sum.curReSrcPath
+    m.sum.curRetOwned = 0
+    m.sum.curRetParam = 0
+    m.sum.curRetManaged = 0
+    m.sum.curRetLambda = 0
+    m.sum.curRetParamPath = ""
+    m.sum.curRePath = make_array(0, "")
+    m.sum.curReKind = make_array(0, 0)
+    m.sum.curReParam = make_array(0, 0)
+    m.sum.curReSrcPath = make_array(0, "")
+    var p = ast.na[node - 1]
+    var pidx = 0
+    while p != 0:
+        var pl = ast.nl[p - 1]
+        var pty = ast.nt[p - 1]
+        var pname = ast.nx[p - 1]
+        if len(lm.plNames) > 0:
+            manPlaceClear(lm, pname)
+        if unknownArgs != 0:
+            if pty == "Ptr":
+                var id = manNewAlloc(lm, 0 - 1, pl)
+                manEnsureAlloc(lm)
+                lm.astate[id] = 3
+                manDeclare(lm, pname, manPtr(1, id, 0), pl)
+            elif manTyHasPtr(m.sum, pty, 0):
+                manDeclare(lm, pname, manNone(), pl)
+                var paths = make_array(0, "")
+                manTyElemPaths(m.sum, pty, "", 0, paths)
+                var pi = 0
+                while pi < len(paths):
+                    var id2 = manNewAlloc(lm, 0 - 1, pl)
+                    manEnsureAlloc(lm)
+                    lm.astate[id2] = 3
+                    manPlaceSet(lm, pname + paths[pi], manPtr(1, id2, 0))
+                    pi = pi + 1
+            else:
+                manDeclare(lm, pname, manNone(), pl)
+        else:
+            var pv = manNone()
+            if pidx < len(argKinds):
+                pv = ManPtr(argKinds[pidx], argAids[pidx], argOffs[pidx])
+            manDeclare(lm, pname, pv, pl)
+            var ei = 0
+            while ei < len(elemPaths):
+                if elemArg[ei] == pidx:
+                    manPlaceSet(lm, pname + elemPaths[ei], ManPtr(elemKinds[ei], elemAids[ei], elemOffs[ei]))
+                ei = ei + 1
+        pidx = pidx + 1
+        p = ast.nn[p - 1]
+    var aidBefore = len(lm.astate)
+    var c = manBlock(lm, ast.nc[node - 1])
+    manCheckLambdaLeaks(lm, aidBefore)
+    m.sum.curRetOwned = savedRetOwned
+    m.sum.curRetParam = savedRetParam
+    m.sum.curRetManaged = savedRetManaged
+    m.sum.curRetLambda = savedRetLambda
+    m.sum.curRetParamPath = savedRetParamPath
+    m.sum.curRePath = savedRePath
+    m.sum.curReKind = savedReKind
+    m.sum.curReParam = savedReParam
+    m.sum.curReSrcPath = savedReSrc
+    return lm
+
+dfn manLambdaCall(m: Man, node: Int, args: [Int], line: Int) -> ManPtr:
+    var argKinds = make_array(0, 0)
+    var argAids = make_array(0, 0)
+    var argOffs = make_array(0, 0)
+    var elemArg = make_array(0, 0)
+    var elemPaths = make_array(0, "")
+    var elemKinds = make_array(0, 0)
+    var elemAids = make_array(0, 0)
+    var elemOffs = make_array(0, 0)
+    var i = 0
+    while i < len(args):
+        var paths = make_array(0, "")
+        var kinds = make_array(0, 0)
+        var aids = make_array(0, 0)
+        var offs = make_array(0, 0)
+        var pv = manEvalElems(m, args[i], "", paths, kinds, aids, offs)
+        push(argKinds, pv.kind)
+        push(argAids, pv.aid)
+        push(argOffs, pv.off)
+        var ei = 0
+        while ei < len(paths):
+            push(elemArg, i)
+            push(elemPaths, paths[ei])
+            push(elemKinds, kinds[ei])
+            push(elemAids, aids[ei])
+            push(elemOffs, offs[ei])
+            ei = ei + 1
+        i = i + 1
+    if m.lamDepth >= 8:
+        i = 0
+        while i < len(args):
+            manEscapeValue(m, ManPtr(argKinds[i], argAids[i], argOffs[i]))
+            i = i + 1
+        manEscapeElems(m, elemKinds, elemAids, elemOffs)
+        m.lastElemPaths = make_array(0, "")
+        m.lastElemKinds = make_array(0, 0)
+        m.lastElemAids = make_array(0, 0)
+        m.lastElemOffs = make_array(0, 0)
+        return manPtr(3, 0, 0)
+    var varBefore = len(m.names)
+    var lm = manLambdaBody(m, node, make_array(0, 0), argKinds, argAids, argOffs, elemArg, elemPaths, elemKinds, elemAids, elemOffs, 0)
+    var retPv = ManPtr(lm.retKind, lm.retAid, lm.retOff)
+    var retPaths = lm.retElemPaths
+    var retKinds = lm.retElemKinds
+    var retAids = lm.retElemAids
+    var retOffs = lm.retElemOffs
+    manRestoreVars(lm, varBefore)
+    var p = m.ast.na[node - 1]
+    while p != 0:
+        if len(lm.plNames) > 0:
+            manPlaceClear(lm, m.ast.nx[p - 1])
+        p = m.ast.nn[p - 1]
+    lm.cleans = m.cleans
+    lm.loopmarks = m.loopmarks
+    lm.lamDepth = m.lamDepth
+    lm.atTop = m.atTop
+    manLoad(m, lm)
+    m.lastElemPaths = retPaths
+    m.lastElemKinds = retKinds
+    m.lastElemAids = retAids
+    m.lastElemOffs = retOffs
+    return retPv
+
+// manLambdaEscape analyzes an escaping lambda as if called now with
+// unknown arguments, then escapes its captured tracked values: a
+// capture already freed at the escape point is diagnosed, and the
+// block does not false-leak when the unknown caller uses it.
+dfn manLambdaEscape(m: Man, node: Int) -> Unit:
+    if m.lamDepth >= 8:
+        return
+    var lm = manLambdaBody(m, node, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), 1)
+    var cap = m.ast.nd[node - 1]
+    while cap != 0:
+        var ci = cap - 1
+        var vi = manFindVar(m, m.ast.capName[ci])
+        if vi >= 0:
+            manEscapeValue(m, manVarPtr(m, vi))
+        if len(m.plNames) > 0:
+            var key = m.ast.capName[ci]
+            var pli = 0
+            while pli < len(m.plNames):
+                var pk = m.plNames[pli]
+                if len(pk) > len(key) and pk[len(key)] == 46 and slice(pk, 0, len(key)) == key:
+                    manEscapeValue(m, ManPtr(m.plKinds[pli], m.plAids[pli], m.plOffs[pli]))
+                pli = pli + 1
+        cap = m.ast.capNext[ci]
+
+dfn manMatchExpr(m: Man, e: Int) -> ManPtr:
+    var ast = m.ast
+    var paths = make_array(0, "")
+    var kinds = make_array(0, 0)
+    var aids = make_array(0, 0)
+    var offs = make_array(0, 0)
+    manEvalElems(m, ast.na[e - 1], "", paths, kinds, aids, offs)
+    var ctor = m.lastCtor
+    var vlen = len(m.names)
+    var acc = manCopy(m)
+    var has = 0
+    var retPv = manNone()
+    var retPaths = make_array(0, "")
+    var retKinds = make_array(0, 0)
+    var retAids = make_array(0, 0)
+    var retOffs = make_array(0, 0)
+    var cnode = ast.nb[e - 1]
+    while cnode != 0:
+        var branch = manCopy(m)
+        manDeclareBinder(branch, cnode, paths, kinds, aids, offs, ctor)
+        var body = ast.nb[cnode - 1]
+        var bpv = manNone()
+        var bpaths = make_array(0, "")
+        var bkinds = make_array(0, 0)
+        var baids = make_array(0, 0)
+        var boffs = make_array(0, 0)
+        if body != 0 and ast.ntag[body - 1] == N_BLOCK and ast.nc[body - 1] == 1:
+            var stmt = ast.na[body - 1]
+            if stmt != 0 and ast.ntag[stmt - 1] == N_EXPR:
+                bpv = manEvalElems(branch, ast.na[stmt - 1], "", bpaths, bkinds, baids, boffs)
+            else:
+                manBlock(branch, body)
+        else:
+            manBlock(branch, body)
+        manRestoreVars(branch, vlen)
+        if has == 0:
+            acc = manCopy(branch)
+            retPv = bpv
+            has = 1
+        else:
+            acc = manMerge(acc, branch)
+            if retPv.kind != bpv.kind or retPv.aid != bpv.aid:
+                retPv = manPtr(manMergeRetKind(retPv.kind, bpv.kind), 0, 0)
+        var bi = 0
+        while bi < len(bpaths):
+            manRecordElem(retPaths, retKinds, retAids, retOffs, bpaths[bi], ManPtr(bkinds[bi], baids[bi], boffs[bi]))
+            bi = bi + 1
+        cnode = ast.nn[cnode - 1]
+    if has != 0:
+        manLoad(m, acc)
+        manRestoreVars(m, vlen)
+    m.lastElemPaths = retPaths
+    m.lastElemKinds = retKinds
+    m.lastElemAids = retAids
+    m.lastElemOffs = retOffs
+    return retPv
+
 dfn manCall(m: Man, e: Int, line: Int) -> ManPtr:
     var ast = m.ast
     var callee = ast.na[e - 1]
+    var args = manArgv(ast, ast.nc[e - 1])
     var cidx = 0 - 1
     if ast.ntag[callee - 1] == N_ID:
-        cidx = manFindFn(m.sum, ast.nx[callee - 1])
+        var vi = manFindVar(m, ast.nx[callee - 1])
+        if vi >= 0 and m.pkinds[vi] == 9:
+            return manLambdaCall(m, m.aids[vi], args, line)
+        if m.mode >= 3:
+            cidx = manFindFn(m.sum, ast.nx[callee - 1])
     else:
-        manExpr(m, callee)
-    var args = manArgv(ast, ast.nc[e - 1])
+        var cpv = manExpr(m, callee)
+        if cpv.kind == 9:
+            return manLambdaCall(m, cpv.aid, args, line)
+        manEscapeValue(m, cpv)
     var ak = make_array(0, 0)
     var aa = make_array(0, 0)
     var ao = make_array(0, 0)
+    var elemArg = make_array(0, 0)
+    var elemPaths = make_array(0, "")
+    var elemKinds = make_array(0, 0)
+    var elemAids = make_array(0, 0)
+    var elemOffs = make_array(0, 0)
     var i = 0
     while i < len(args):
-        var pv = manExpr(m, args[i])
+        var paths = make_array(0, "")
+        var kinds = make_array(0, 0)
+        var aids = make_array(0, 0)
+        var offs = make_array(0, 0)
+        var pv = manEvalElems(m, args[i], "", paths, kinds, aids, offs)
         push(ak, pv.kind)
         push(aa, pv.aid)
         push(ao, pv.off)
+        var ei = 0
+        while ei < len(paths):
+            push(elemArg, i)
+            push(elemPaths, paths[ei])
+            push(elemKinds, kinds[ei])
+            push(elemAids, aids[ei])
+            push(elemOffs, offs[ei])
+            ei = ei + 1
         i = i + 1
+    m.lastElemPaths = make_array(0, "")
+    m.lastElemKinds = make_array(0, 0)
+    m.lastElemAids = make_array(0, 0)
+    m.lastElemOffs = make_array(0, 0)
     if cidx < 0:
+        var isExt = false
+        if ast.ntag[callee - 1] == N_ID:
+            isExt = manIsExtern(m, ast.nx[callee - 1])
         var iu = 0
         while iu < len(args):
-            manEscapeValue(m, ManPtr(ak[iu], aa[iu], ao[iu]))
+            var ev = ManPtr(ak[iu], aa[iu], ao[iu])
+            if isExt:
+                manForeignUse(m, ev, line)
+            manEscapeValue(m, ev)
             iu = iu + 1
+        var eu = 0
+        while eu < len(elemPaths):
+            var ev2 = ManPtr(elemKinds[eu], elemAids[eu], elemOffs[eu])
+            if isExt:
+                manForeignUse(m, ev2, line)
+            manEscapeValue(m, ev2)
+            eu = eu + 1
         return manNone()
     var pc = m.sum.paramCount[cidx]
     var fm = m.sum.freeMay[cidx]
     var em = m.sum.escMask[cidx]
     var ro = m.sum.retOwned[cidx]
     var rp = m.sum.retParam[cidx]
+    var rm = m.sum.retManaged[cidx]
     i = 0
     while i < len(args):
         var av = ManPtr(ak[i], aa[i], ao[i])
         if i < pc:
-            if i < 62 and ((fm >> i) & 1) != 0:
+            if i < 62 and ((fm >> i) & 1) != 0 and av.kind != 0:
                 manApplyCalleeFree(m, av, line)
             if i < 62 and ((em >> i) & 1) != 0:
                 manEscapeValue(m, av)
         else:
             manEscapeValue(m, av)
         i = i + 1
+    var fi2 = 0
+    while fi2 < len(m.sum.feFn):
+        if m.sum.feFn[fi2] == cidx:
+            var ei2 = 0
+            while ei2 < len(elemPaths):
+                if elemArg[ei2] == m.sum.feParam[fi2] and elemPaths[ei2] == m.sum.fePath[fi2]:
+                    manApplyCalleeFree(m, ManPtr(elemKinds[ei2], elemAids[ei2], elemOffs[ei2]), line)
+                ei2 = ei2 + 1
+        fi2 = fi2 + 1
+    fi2 = 0
+    while fi2 < len(m.sum.eeFn):
+        if m.sum.eeFn[fi2] == cidx:
+            var ei3 = 0
+            while ei3 < len(elemPaths):
+                if elemArg[ei3] == m.sum.eeParam[fi2] and elemPaths[ei3] == m.sum.eePath[fi2]:
+                    manEscapeValue(m, ManPtr(elemKinds[ei3], elemAids[ei3], elemOffs[ei3]))
+                ei3 = ei3 + 1
+        fi2 = fi2 + 1
+    var gf = m.sum.globFree[cidx]
+    var gi = 0
+    while gi < 62 and gi < m.globN:
+        if ((gf >> gi) & 1) != 0 and m.pkinds[gi] != 0:
+            manApplyCalleeFree(m, manVarPtr(m, gi), line)
+        gi = gi + 1
+    var rePaths = make_array(0, "")
+    var reKinds = make_array(0, 0)
+    var reAids = make_array(0, 0)
+    var reOffs = make_array(0, 0)
+    var ri = 0
+    while ri < len(m.sum.reFn):
+        if m.sum.reFn[ri] == cidx:
+            var rkind = m.sum.reKind[ri]
+            var rparam = m.sum.reParam[ri]
+            var rpv = manNone()
+            if rkind == 9:
+                rpv = manPtr(9, rparam, 0)
+            elif rparam >= 0 and rparam < len(args):
+                if len(m.sum.reSrcPath[ri]) == 0:
+                    rpv = ManPtr(ak[rparam], aa[rparam], ao[rparam])
+                else:
+                    var ei4 = 0
+                    while ei4 < len(elemPaths):
+                        if elemArg[ei4] == rparam and elemPaths[ei4] == m.sum.reSrcPath[ri]:
+                            rpv = ManPtr(elemKinds[ei4], elemAids[ei4], elemOffs[ei4])
+                        ei4 = ei4 + 1
+                    if rpv.kind == 0:
+                        rpv = manPtr(rkind, 0, 0)
+            elif rkind == 1 or rkind == 5:
+                var nid = manNewAlloc(m, 0 - 1, line)
+                rpv = manPtr(rkind, nid, 0)
+            else:
+                rpv = manPtr(rkind, 0, 0)
+            manRecordElem(rePaths, reKinds, reAids, reOffs, m.sum.rePath[ri], rpv)
+        ri = ri + 1
+    m.lastElemPaths = rePaths
+    m.lastElemKinds = reKinds
+    m.lastElemAids = reAids
+    m.lastElemOffs = reOffs
+    if m.sum.retLambda[cidx] > 0:
+        return manPtr(9, m.sum.retLambda[cidx], 0)
+    if rm == 1:
+        return manPtr(2, 0, 0)
+    if rm == 2:
+        return manPtr(4, 0, 0)
     if ro != 0:
-        var nid = manNewAlloc(m, 0 - 1, line)
-        return manPtr(1, nid, 0)
+        var nid2 = manNewAlloc(m, 0 - 1, line)
+        return manPtr(1, nid2, 0)
     if rp != 0:
         var pi = manSingleParamIndex(rp)
         if pi >= 0 and pi < len(args):
+            if len(m.sum.retParamPath[cidx]) > 0 and m.sum.retParamPath[cidx] != "?":
+                var ei5 = 0
+                while ei5 < len(elemPaths):
+                    if elemArg[ei5] == pi and elemPaths[ei5] == m.sum.retParamPath[cidx]:
+                        return ManPtr(elemKinds[ei5], elemAids[ei5], elemOffs[ei5])
+                    ei5 = ei5 + 1
+                return manPtr(3, 0, 0)
             return ManPtr(ak[pi], aa[pi], ao[pi])
         return manPtr(3, 0, 0)
     return manNone()
@@ -547,7 +1497,9 @@ dfn manExpr(m: Man, e: Int) -> ManPtr:
             var r = manExpr(m, ast.nc[node - 1])
             var op = ast.nd[node - 1]
             var nxt = manNone()
-            if acc.kind != 0 and (op == T_PLUS or op == T_MINUS):
+            if acc.kind >= 5 and r.kind >= 5:
+                nxt = manNone()
+            elif acc.kind != 0 and (op == T_PLUS or op == T_MINUS):
                 var k = manConst(ast, ast.nc[node - 1])
                 if k != manNoConst() and acc.off != manUnknownOff():
                     if op == T_PLUS:
@@ -599,6 +1551,9 @@ dfn manExpr(m: Man, e: Int) -> ManPtr:
         var l = manExpr(m, ast.nb[e - 1])
         var r = manExpr(m, ast.nc[e - 1])
         var op = ast.nd[e - 1]
+        if l.kind >= 5 and r.kind >= 5:
+            // bits op bits is an integer difference/sum, not provenance.
+            return manNone()
         if l.kind != 0 and (op == T_PLUS or op == T_MINUS):
             var k = manConst(ast, ast.nc[e - 1])
             if k != manNoConst() and l.off != manUnknownOff():
@@ -613,35 +1568,36 @@ dfn manExpr(m: Man, e: Int) -> ManPtr:
             return manPtr(r.kind, r.aid, manUnknownOff())
         return manNone()
     if t == N_UNARY:
-        return manExpr(m, ast.na[e - 1])
-    if t == N_FIELD:
+        var uv = manExpr(m, ast.na[e - 1])
+        if uv.kind >= 5:
+            return manNone()
+        return uv
+    if t == N_FIELD or t == N_INDEX:
+        if len(m.plNames) > 0 and manPlaceRootHas(m, e):
+            var key = manPlaceKey(m, e)
+            if len(key) > 0:
+                var pli = manPlaceFind(m, key)
+                if pli >= 0 and m.plKinds[pli] != 0:
+                    return ManPtr(m.plKinds[pli], m.plAids[pli], m.plOffs[pli])
         manExpr(m, ast.na[e - 1])
-        return manNone()
-    if t == N_INDEX:
-        manExpr(m, ast.na[e - 1])
-        manExpr(m, ast.nb[e - 1])
+        if t == N_INDEX:
+            manExpr(m, ast.nb[e - 1])
         return manNone()
     if t == N_ARRAY or t == N_TUPLE:
-        var els = manArgv(ast, ast.na[e - 1])
-        var i = 0
-        while i < len(els):
-            var ev = manExpr(m, els[i])
+        // Elements chain through N_AEL nodes: na is the element, nb the
+        // next link (not the nn chain manArgv follows for call arguments).
+        var el = ast.na[e - 1]
+        while el != 0:
+            var ev = manExpr(m, ast.na[el - 1])
             manEscapeValue(m, ev)
-            i = i + 1
+            el = ast.nb[el - 1]
         return manNone()
     if t == N_FN:
-        // Nested manual blocks in lambdas are outside this local pass.
-        return manNone()
+        return manPtr(9, e, 0)
+    if t == N_MATCH:
+        return manMatchExpr(m, e)
     if t == N_CALL:
-        if m.mode >= 3:
-            return manCall(m, e, line)
-        var args = manArgv(ast, ast.nc[e - 1])
-        var i2 = 0
-        while i2 < len(args):
-            var av = manExpr(m, args[i2])
-            manEscapeValue(m, av)
-            i2 = i2 + 1
-        return manNone()
+        return manCall(m, e, line)
     if t == N_INTRINSIC:
         return manIntrinsic(m, e)
     return manNone()
@@ -695,33 +1651,35 @@ dfn manIntrinsic(m: Man, e: Int) -> ManPtr:
             if ost == 2 or ost == 4 or ost == 5:
                 manReport(m, "VLE5011", "use after free in @realloc", line)
             if ost != 2:
+                manEnsureAlloc(m)
                 m.astate[old.aid] = 2
         else:
             if old.kind == 2:
                 manReport(m, "VLE5003", "@realloc of managed memory pointer", line)
         var nid = manNewAlloc(m, size2, line)
         return manPtr(1, nid, 0)
-    if name == "load_u8" or name == "load_u16" or name == "load_u32" or name == "load_u64" or name == "load_f64":
+    if name == "load_u8" or name == "load_u16" or name == "load_u32" or name == "load_u64" or name == "load_f64" or name == "load_i8" or name == "load_i16" or name == "load_i32" or name == "load_f32":
         if len(args) >= 1:
             var pv = manExpr(m, args[0])
             var w = 1
-            if name == "load_u16":
+            if name == "load_u16" or name == "load_i16":
                 w = 2
-            if name == "load_u32":
+            if name == "load_u32" or name == "load_i32" or name == "load_f32":
                 w = 4
             if name == "load_u64" or name == "load_f64":
                 w = 8
             manPtrUse(m, pv, w, line)
         return manNone()
-    if name == "store_u8" or name == "store_u16" or name == "store_u32" or name == "store_u64" or name == "store_f64":
+    if name == "store_u8" or name == "store_u16" or name == "store_u32" or name == "store_u64" or name == "store_f64" or name == "store_i8" or name == "store_i16" or name == "store_i32" or name == "store_f32":
         if len(args) >= 1:
             var pv = manExpr(m, args[0])
             if len(args) >= 2:
-                manExpr(m, args[1])
+                var sv = manExpr(m, args[1])
+                manEscapeValue(m, sv)
             var w = 1
-            if name == "store_u16":
+            if name == "store_u16" or name == "store_i16":
                 w = 2
-            if name == "store_u32":
+            if name == "store_u32" or name == "store_i32" or name == "store_f32":
                 w = 4
             if name == "store_u64" or name == "store_f64":
                 w = 8
@@ -764,29 +1722,131 @@ dfn manIntrinsic(m: Man, e: Int) -> ManPtr:
         return manPtr(2, 0, 0)
     if name == "pfrombits":
         if len(args) >= 1:
-            manExpr(m, args[0])
+            var bv = manExpr(m, args[0])
             var c = manConst(ast, args[0])
             if c != manNoConst() and c == 0:
                 return manPtr(4, 0, 0)
+            // Provenance round-trip: bits of a tracked pointer restore that
+            // pointer (kind 5-8 -> 1/2/4/3), so laundering through Int
+            // cannot hide a double free, UAF, interior free, or OOB access.
+            // A direct kind 1/2/4 argument is a summary result standing in
+            // for returned bits and passes through unchanged.
+            if bv.kind == 5:
+                return manPtr(1, bv.aid, bv.off)
+            if bv.kind == 6:
+                return manPtr(2, 0, bv.off)
+            if bv.kind == 7 or bv.kind == 4:
+                return manPtr(4, 0, 0)
+            if bv.kind == 1 or bv.kind == 2:
+                return bv
         return manPtr(3, 0, 0)
     if name == "pbits":
         if len(args) >= 1:
             var pb = manExpr(m, args[0])
-            // Converting a pointer to Int loses typed ownership; treat it as
-            // escaped rather than reporting a bogus leak on @pbits(@alloc).
-            manEscapeValue(m, pb)
+            // No escape here: provenance travels with the bits and only
+            // escapes when the bits themselves leave tracked code (unknown
+            // call argument, return, container, @syscall, stored to memory).
+            if pb.kind == 1:
+                return manPtr(5, pb.aid, pb.off)
+            if pb.kind == 2:
+                return manPtr(6, 0, pb.off)
+            if pb.kind == 4:
+                return manPtr(7, 0, 0)
+            if pb.kind == 3:
+                return manPtr(8, 0, pb.off)
+            if pb.kind >= 5:
+                return pb
         return manNone()
     if name == "str_ptr":
         if len(args) >= 1:
             manExpr(m, args[0])
-        return manPtr(3, 0, 0)
+        // Managed memory, exactly like @addr: @free/@realloc of it is
+        // VLE5003 in every mode. Writing through it stays unpoliced here
+        // (the holder-Str idiom); @read/@atomic_add/@cas are gated by
+        // needsManual instead.
+        return manPtr(2, 0, 0)
     if name == "call_ptr":
         var i3 = 0
         while i3 < len(args):
             var pv3 = manExpr(m, args[i3])
-            if i3 > 0:
-                manEscapeValue(m, pv3)
+            if i3 == 0:
+                manPtrUse(m, pv3, 0, line)
+            else:
+                manForeignUse(m, pv3, line)
+            manEscapeValue(m, pv3)
             i3 = i3 + 1
+        // Static arity: @call_ptr(@addr(fn), args...) must pass exactly
+        // fn's parameter count. No selfhost/std site intentionally differs
+        // (verified by grep: no @call_ptr(@addr(...)) sites at all).
+        if len(args) >= 1 and ast.ntag[args[0] - 1] == N_INTRINSIC and ast.nx[args[0] - 1] == "addr":
+            var inner = manArgv(ast, ast.na[args[0] - 1])
+            if len(inner) == 1 and ast.ntag[inner[0] - 1] == N_ID:
+                var pc = manFnParams(m, ast.nx[inner[0] - 1])
+                if pc >= 0 and len(args) - 1 != pc:
+                    manReport(m, "VLE4001", "@call_ptr(@addr(" + ast.nx[inner[0] - 1] + ")) passes " + str(len(args) - 1) + " argument(s) but " + ast.nx[inner[0] - 1] + " takes " + str(pc), line)
+        return manNone()
+    if name == "read" or name == "write" or name == "net_read" or name == "net_write":
+        if len(args) >= 3:
+            manExpr(m, args[0])
+            var bp = manExpr(m, args[1])
+            manExpr(m, args[2])
+            var rn = manConst(ast, args[2])
+            var rlen = 0 - 1
+            if rn != manNoConst():
+                rlen = rn
+            manCheckRange(m, bp, rlen, line)
+        return manNone()
+    if name == "syscall":
+        var si2 = 0
+        while si2 < len(args):
+            var syv = manExpr(m, args[si2])
+            manEscapeValue(m, syv)
+            si2 = si2 + 1
+        return manNone()
+    if name == "simd_add_f64" or name == "simd_mul_f64" or name == "sse_add_f64" or name == "sse_mul_f64":
+        if len(args) >= 4:
+            var d0 = manExpr(m, args[0])
+            var d1 = manExpr(m, args[1])
+            var d2 = manExpr(m, args[2])
+            manExpr(m, args[3])
+            var dn = manConst(ast, args[3])
+            var dlen = 0 - 1
+            if dn != manNoConst() and dn >= 0 and dn < 1000000000000:
+                dlen = dn * 8
+            manCheckRange(m, d0, dlen, line)
+            manCheckRange(m, d1, dlen, line)
+            manCheckRange(m, d2, dlen, line)
+        return manNone()
+    if name == "simd_dot_f64" or name == "sse_dot_f64":
+        if len(args) >= 3:
+            var e0 = manExpr(m, args[0])
+            var e1 = manExpr(m, args[1])
+            manExpr(m, args[2])
+            var en = manConst(ast, args[2])
+            var elen = 0 - 1
+            if en != manNoConst() and en >= 0 and en < 1000000000000:
+                elen = en * 8
+            manCheckRange(m, e0, elen, line)
+            manCheckRange(m, e1, elen, line)
+        return manNone()
+    if name == "simd_sum_f64" or name == "sse_sum_f64":
+        if len(args) >= 2:
+            var f0 = manExpr(m, args[0])
+            manExpr(m, args[1])
+            var fn2 = manConst(ast, args[1])
+            var flen = 0 - 1
+            if fn2 != manNoConst() and fn2 >= 0 and fn2 < 1000000000000:
+                flen = fn2 * 8
+            manCheckRange(m, f0, flen, line)
+        return manNone()
+    if name == "open":
+        if len(args) >= 1:
+            var op = manExpr(m, args[0])
+            manPtrUse(m, op, 0, line)
+            var oi = 1
+            while oi < len(args):
+                manExpr(m, args[oi])
+                oi = oi + 1
         return manNone()
     if name == "dlopen" or name == "dlsym":
         var i4 = 0
@@ -807,10 +1867,176 @@ dfn manIntrinsic(m: Man, e: Int) -> ManPtr:
     var i5 = 0
     while i5 < len(args):
         var xv = manExpr(m, args[i5])
-        if name == "thread_spawn" or name == "task_spawn":
+        if name == "thread_spawn" or name == "task_spawn" or name == "chan_send":
             manEscapeValue(m, xv)
+        if name == "chan_try_recv" and i5 == 1:
+            manPtrUse(m, xv, 8, line)
         i5 = i5 + 1
     return manNone()
+
+// Container-element tracking (Batch F2): manEvalElems evaluates an
+// expression once and records every tracked Ptr leaf inside it as
+// (path, kind, aid, off) with paths like ".0" (tuple/array/enum) and
+// ".field" (struct), nested combinations included. It does not
+// escape leaves; the caller decides (bind/return escape them,
+// destructure/match binder take ownership). Kind 9 is a lambda value
+// (aid = lambda node), so a lambda stored in a tuple/struct place
+// stays callable through that place.
+dfn manRecordElem(paths: [Str], kinds: [Int], aids: [Int], offs: [Int], path: Str, pv: ManPtr) -> Unit:
+    var i = 0
+    while i < len(paths):
+        if paths[i] == path:
+            var nk = manMergeRetKind(kinds[i], pv.kind)
+            if nk != kinds[i] or aids[i] != pv.aid:
+                kinds[i] = nk
+                if kinds[i] == pv.kind:
+                    aids[i] = pv.aid
+                    offs[i] = pv.off
+                else:
+                    aids[i] = 0
+                    offs[i] = 0
+            return
+        i = i + 1
+    push(paths, path)
+    push(kinds, pv.kind)
+    push(aids, pv.aid)
+    push(offs, pv.off)
+
+dfn manFindElem(paths: [Str], path: Str) -> Int:
+    var i = 0
+    while i < len(paths):
+        if paths[i] == path:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn manEscapeElems(m: Man, kinds: [Int], aids: [Int], offs: [Int]) -> Unit:
+    var i = 0
+    while i < len(kinds):
+        manEscapeValue(m, ManPtr(kinds[i], aids[i], offs[i]))
+        i = i + 1
+
+dfn manEnumCtorName(m: Man, e: Int) -> Str:
+    var ast = m.ast
+    if ast.ntag[e - 1] != N_CALL:
+        return ""
+    var callee = ast.na[e - 1]
+    if ast.ntag[callee - 1] != N_FIELD:
+        return ""
+    var base = ast.na[callee - 1]
+    if ast.ntag[base - 1] != N_ID:
+        return ""
+    var key = ast.nx[base - 1] + "." + ast.nx[callee - 1]
+    var i = 0
+    while i < len(m.sum.enNames):
+        if m.sum.enNames[i] == key:
+            return key
+        i = i + 1
+    return ""
+
+dfn manEvalElems(m: Man, e: Int, prefix: Str, paths: [Str], kinds: [Int], aids: [Int], offs: [Int]) -> ManPtr:
+    if e == 0:
+        return manNone()
+    var ast = m.ast
+    var t = ast.ntag[e - 1]
+    m.lastCtor = ""
+    if len(prefix) == 0 and t != N_TUPLE and t != N_ARRAY and t != N_CALL and t != N_MATCH and t != N_FN:
+        if len(m.plNames) == 0 or (t != N_ID and t != N_FIELD and t != N_INDEX):
+            return manExpr(m, e)
+    if t == N_TUPLE or t == N_ARRAY:
+        var el = ast.na[e - 1]
+        var idx = 0
+        while el != 0:
+            manEvalElems(m, ast.na[el - 1], prefix + "." + str(idx), paths, kinds, aids, offs)
+            el = ast.nb[el - 1]
+            idx = idx + 1
+        return manNone()
+    if t == N_FN:
+        var lpv = manPtr(9, e, 0)
+        if len(prefix) > 0:
+            manRecordElem(paths, kinds, aids, offs, prefix, lpv)
+        return lpv
+    if t == N_MATCH:
+        var mpv = manMatchExpr(m, e)
+        var mi = 0
+        while mi < len(m.lastElemPaths):
+            manRecordElem(paths, kinds, aids, offs, prefix + m.lastElemPaths[mi], ManPtr(m.lastElemKinds[mi], m.lastElemAids[mi], m.lastElemOffs[mi]))
+            mi = mi + 1
+        if mpv.kind != 0 and len(prefix) > 0:
+            manRecordElem(paths, kinds, aids, offs, prefix, mpv)
+        return mpv
+    if t == N_CALL:
+        var ctor = manEnumCtorName(m, e)
+        if len(ctor) > 0:
+            var eargs = manArgv(ast, ast.nc[e - 1])
+            if len(eargs) >= 1:
+                manEvalElems(m, eargs[0], prefix + ".0", paths, kinds, aids, offs)
+            var ei = 1
+            while ei < len(eargs):
+                var epv = manExpr(m, eargs[ei])
+                manEscapeValue(m, epv)
+                ei = ei + 1
+            m.lastCtor = ctor
+            return manNone()
+        var callee = ast.na[e - 1]
+        if ast.ntag[callee - 1] == N_ID:
+            var cname = ast.nx[callee - 1]
+            if len(cname) > 0 and m.sum.stFirst[cname[0] & 255] != 0:
+                var si = manStructIdx(m, cname)
+                if si >= 0:
+                    var sargs = manArgv(ast, ast.nc[e - 1])
+                    var i = 0
+                    while i < len(sargs):
+                        if i < m.sum.stCnt[si]:
+                            manEvalElems(m, sargs[i], prefix + "." + m.sum.stFields[m.sum.stOff[si] + i], paths, kinds, aids, offs)
+                        else:
+                            var spv = manExpr(m, sargs[i])
+                            manEscapeValue(m, spv)
+                        i = i + 1
+                    return manNone()
+        var cpv = manExpr(m, e)
+        var ci = 0
+        while ci < len(m.lastElemPaths):
+            manRecordElem(paths, kinds, aids, offs, prefix + m.lastElemPaths[ci], ManPtr(m.lastElemKinds[ci], m.lastElemAids[ci], m.lastElemOffs[ci]))
+            ci = ci + 1
+        if cpv.kind != 0 and len(prefix) > 0:
+            manRecordElem(paths, kinds, aids, offs, prefix, cpv)
+        return cpv
+    var pv = manExpr(m, e)
+    if pv.kind != 0 and len(prefix) > 0:
+        manRecordElem(paths, kinds, aids, offs, prefix, pv)
+    if len(m.plNames) > 0 and (t == N_ID or t == N_FIELD or t == N_INDEX):
+        var key = manPlaceKey(m, e)
+        if len(key) > 0:
+            var i2 = 0
+            while i2 < len(m.plNames):
+                var pk = m.plNames[i2]
+                if len(pk) > len(key) and pk[len(key)] == 46:
+                    var j = 0
+                    var same = 1
+                    while j < len(key):
+                        if pk[j] != key[j]:
+                            same = 0
+                            j = len(key)
+                        else:
+                            j = j + 1
+                    if same != 0 and m.plKinds[i2] != 0:
+                        manRecordElem(paths, kinds, aids, offs, prefix + slice(pk, len(key), len(pk)), ManPtr(m.plKinds[i2], m.plAids[i2], m.plOffs[i2]))
+                i2 = i2 + 1
+    return pv
+
+// manApplyBind records container leaves in the place table under
+// name.path and escapes them (so WaitGroup(p)/Mutex(p) and returned
+// containers never false-leak, while @free(b.p) twice is still
+// caught through the place aid). Lambda leaves stay tracked.
+dfn manApplyBind(m: Man, name: Str, paths: [Str], kinds: [Int], aids: [Int], offs: [Int]) -> Unit:
+    var i = 0
+    while i < len(paths):
+        if len(paths[i]) > 0:
+            manPlaceSet(m, name + paths[i], ManPtr(kinds[i], aids[i], offs[i]))
+            if kinds[i] != 9:
+                manEscapeValue(m, ManPtr(kinds[i], aids[i], offs[i]))
+        i = i + 1
 
 dfn manCollectBlockClean(m: Man, bid: Int) -> Unit:
     if bid == 0:
@@ -818,6 +2044,7 @@ dfn manCollectBlockClean(m: Man, bid: Int) -> Unit:
     var ast = m.ast
     if ast.ntag[bid - 1] != N_BLOCK:
         if ast.ntag[bid - 1] == N_CLEANUP:
+            manEnsureCleans(m)
             push(m.cleans, ast.na[bid - 1])
         return
     var s = ast.na[bid - 1]
@@ -825,6 +2052,7 @@ dfn manCollectBlockClean(m: Man, bid: Int) -> Unit:
     var i = 0
     while i < n and s != 0:
         if ast.ntag[s - 1] == N_CLEANUP:
+            manEnsureCleans(m)
             push(m.cleans, ast.na[s - 1])
         s = ast.nn[s - 1]
         i = i + 1
@@ -866,36 +2094,89 @@ dfn manStmt(m: Man, id: Int) -> Int:
         return manBlock(m, ast.na[id - 1])
     if t == N_LET or t == N_VAR:
         if ast.na[id - 1] == 1:
-            manExpr(m, ast.nb[id - 1])
+            var dpaths = make_array(0, "")
+            var dkinds = make_array(0, 0)
+            var daids = make_array(0, 0)
+            var doffs = make_array(0, 0)
+            manEvalElems(m, ast.nb[id - 1], "", dpaths, dkinds, daids, doffs)
             var names = splitComma(ast.nx[id - 1])
             var i = 0
             while i < len(names):
-                manDeclare(m, names[i], manNone(), line)
+                if len(m.plNames) > 0:
+                    manPlaceClear(m, names[i])
+                var dpv = manNone()
+                var dri = manFindElem(dpaths, "." + str(i))
+                if dri >= 0:
+                    dpv = ManPtr(dkinds[dri], daids[dri], doffs[dri])
+                manDeclare(m, names[i], dpv, line)
+                var prefix = "." + str(i) + "."
+                var di = 0
+                while di < len(dpaths):
+                    if len(dpaths[di]) > len(prefix) and slice(dpaths[di], 0, len(prefix)) == prefix:
+                        manPlaceSet(m, names[i] + slice(dpaths[di], len(prefix) - 1, len(dpaths[di])), ManPtr(dkinds[di], daids[di], doffs[di]))
+                    di = di + 1
                 i = i + 1
             return 0
         var name = ast.nx[id - 1]
-        var pv = manExpr(m, ast.nb[id - 1])
+        var paths = make_array(0, "")
+        var kinds = make_array(0, 0)
+        var aids = make_array(0, 0)
+        var offs = make_array(0, 0)
+        var pv = manEvalElems(m, ast.nb[id - 1], "", paths, kinds, aids, offs)
         if ast.nt[id - 1] == "Ptr" and ast.ntag[ast.nb[id - 1] - 1] == N_INT:
             if manConst(ast, ast.nb[id - 1]) == 0:
                 pv = manPtr(4, 0, 0)
-        manDeclare(m, name, pv, line)
+        if len(m.plNames) > 0:
+            manPlaceClear(m, name)
+        manApplyBind(m, name, paths, kinds, aids, offs)
+        var gvi = manFindVar(m, name)
+        if m.atTop != 0 and gvi >= 0 and gvi < m.globN:
+            manEnsureVars(m)
+            m.aids[gvi] = pv.aid
+            m.offs[gvi] = pv.off
+            m.pkinds[gvi] = pv.kind
+            manEscapeValue(m, pv)
+        else:
+            manDeclare(m, name, pv, line)
         return 0
     if t == N_ASSIGN:
         var rhs = ast.nb[id - 1]
-        var pv2 = manExpr(m, rhs)
         var lhs = ast.na[id - 1]
         var lt = ast.ntag[lhs - 1]
+        var paths2 = make_array(0, "")
+        var kinds2 = make_array(0, 0)
+        var aids2 = make_array(0, 0)
+        var offs2 = make_array(0, 0)
+        var pv2 = manEvalElems(m, rhs, "", paths2, kinds2, aids2, offs2)
         if lt == N_ID:
-            var vi = manFindVar(m, ast.nx[lhs - 1])
+            var lname = ast.nx[lhs - 1]
+            if len(m.plNames) > 0:
+                manPlaceClear(m, lname)
+            manApplyBind(m, lname, paths2, kinds2, aids2, offs2)
+            var vi = manFindVar(m, lname)
             if vi >= 0:
+                manEnsureVars(m)
                 m.aids[vi] = pv2.aid
                 m.offs[vi] = pv2.off
                 m.pkinds[vi] = pv2.kind
+                if vi < m.globN:
+                    manEscapeValue(m, pv2)
             else:
+                manEscapeValue(m, pv2)
+            return 0
+        var key = manPlaceKey(m, lhs)
+        if len(key) > 0:
+            if len(m.plNames) > 0:
+                manPlaceClear(m, key)
+            manApplyBind(m, key, paths2, kinds2, aids2, offs2)
+            if pv2.kind != 0 or manPlaceFind(m, key) >= 0:
+                manPlaceSet(m, key, pv2)
+            if pv2.kind != 9:
                 manEscapeValue(m, pv2)
             return 0
         manExpr(m, lhs)
         manEscapeValue(m, pv2)
+        manEscapeElems(m, kinds2, aids2, offs2)
         return 0
     if t == N_EXPR or t == N_DISCARD:
         var ex = ast.na[id - 1]
@@ -909,18 +2190,61 @@ dfn manStmt(m: Man, id: Int) -> Int:
     if t == N_RETURN:
         var rex = ast.na[id - 1]
         if rex != 0:
-            var rp = manExpr(m, rex)
-            if m.summary != 0 and rp.kind == 1 and rp.aid > 0:
+            var rpaths = make_array(0, "")
+            var rkinds = make_array(0, 0)
+            var raids = make_array(0, 0)
+            var roffs = make_array(0, 0)
+            var rp = manEvalElems(m, rex, "", rpaths, rkinds, raids, roffs)
+            m.retKind = rp.kind
+            m.retAid = rp.aid
+            m.retOff = rp.off
+            m.retElemPaths = rpaths
+            m.retElemKinds = rkinds
+            m.retElemAids = raids
+            m.retElemOffs = roffs
+            if m.summary != 0:
+                var ri = 0
+                while ri < len(rpaths):
+                    if len(rpaths[ri]) > 0 and rkinds[ri] != 0:
+                        var rparam = 0 - 1
+                        var rsrc = ""
+                        if rkinds[ri] == 9:
+                            rparam = raids[ri]
+                        elif raids[ri] > 0:
+                            var ai = 0
+                            while ai < len(m.sum.curParamAids):
+                                if m.sum.curParamAids[ai] == raids[ri]:
+                                    rparam = m.sum.curParamIdx[ai]
+                                    rsrc = m.sum.curParamPaths[ai]
+                                ai = ai + 1
+                        push(m.sum.curRePath, rpaths[ri])
+                        push(m.sum.curReKind, rkinds[ri])
+                        push(m.sum.curReParam, rparam)
+                        push(m.sum.curReSrcPath, rsrc)
+                    ri = ri + 1
+            if m.summary != 0 and rp.kind == 9:
+                m.sum.curRetLambda = rp.aid
+            if m.summary != 0 and (rp.kind == 1 or rp.kind == 5) and rp.aid > 0:
                 var rbit = manParamBit(m, rp.aid)
                 if rbit != 0:
                     m.sum.curRetParam = m.sum.curRetParam | rbit
+                    var ai2 = 0
+                    while ai2 < len(m.sum.curParamAids):
+                        if m.sum.curParamAids[ai2] == rp.aid and len(m.sum.curParamPaths[ai2]) > 0:
+                            m.sum.curRetParamPath = m.sum.curParamPaths[ai2]
+                        ai2 = ai2 + 1
                 else:
                     m.sum.curRetOwned = 1
                     manEscapeValue(m, rp)
             else:
+                if m.summary != 0 and (rp.kind == 2 or rp.kind == 6):
+                    m.sum.curRetManaged = 1
+                if m.summary != 0 and (rp.kind == 4 or rp.kind == 7) and m.sum.curRetManaged == 0:
+                    m.sum.curRetManaged = 2
                 manEscapeValue(m, rp)
+            manEscapeElems(m, rkinds, raids, roffs)
         manRunClean(m, 0)
-        if m.inFn != 0 and m.summary == 0:
+        if m.inFn != 0 and m.summary == 0 and m.lamDepth == 0:
             manCheckLeaks(m)
         return 1
     if t == N_BREAK:
@@ -957,45 +2281,85 @@ dfn manStmt(m: Man, id: Int) -> Int:
             manLoad(m, elseb)
             return 0
         if c1 == 1 and c2 == 1:
+            var merged = manMerge(thenb, elseb)
+            m.retKind = merged.retKind
+            m.retAid = merged.retAid
+            m.retOff = merged.retOff
+            m.retElemPaths = merged.retElemPaths
+            m.retElemKinds = merged.retElemKinds
+            m.retElemAids = merged.retElemAids
+            m.retElemOffs = merged.retElemOffs
             return 1
         return c1
     if t == N_WHILE:
         manExpr(m, ast.na[id - 1])
         var pre = manCopy(m)
         var body = manCopy(m)
-        push(body.loopmarks, len(body.cleans))
+        manPushLoopmark(body, len(body.cleans))
         var cb = manBlock(body, ast.nb[id - 1])
         if cb == 1:
+            m.retKind = body.retKind
+            m.retAid = body.retAid
+            m.retOff = body.retOff
+            m.retElemPaths = body.retElemPaths
+            m.retElemKinds = body.retElemKinds
+            m.retElemAids = body.retElemAids
+            m.retElemOffs = body.retElemOffs
             return 1
         manLoad(m, manMerge(pre, body))
         return 0
     if t == N_FOR:
-        manExpr(m, ast.nb[id - 1])
+        var fpaths = make_array(0, "")
+        var fkinds = make_array(0, 0)
+        var faids = make_array(0, 0)
+        var foffs = make_array(0, 0)
+        manEvalElems(m, ast.nb[id - 1], "", fpaths, fkinds, faids, foffs)
         var vlen2 = len(m.names)
-        manDeclare(m, ast.nx[id - 1], manNone(), line)
+        if len(m.plNames) > 0:
+            manPlaceClear(m, ast.nx[id - 1])
+        var fpv = manNone()
+        var fri = manFindElem(fpaths, ".0")
+        if fri >= 0:
+            fpv = ManPtr(fkinds[fri], faids[fri], foffs[fri])
+        manDeclare(m, ast.nx[id - 1], fpv, line)
         var pre2 = manCopy(m)
         var body2 = manCopy(m)
-        push(body2.loopmarks, len(body2.cleans))
+        manPushLoopmark(body2, len(body2.cleans))
         var cf = manBlock(body2, ast.nc[id - 1])
         if cf == 1:
+            m.retKind = body2.retKind
+            m.retAid = body2.retAid
+            m.retOff = body2.retOff
+            m.retElemPaths = body2.retElemPaths
+            m.retElemKinds = body2.retElemKinds
+            m.retElemAids = body2.retElemAids
+            m.retElemOffs = body2.retElemOffs
             return 1
         manLoad(m, manMerge(pre2, body2))
         manRestoreVars(m, vlen2)
         return 0
     if t == N_MATCH:
-        manExpr(m, ast.na[id - 1])
+        var mpaths = make_array(0, "")
+        var mkinds = make_array(0, 0)
+        var maids = make_array(0, 0)
+        var moffs = make_array(0, 0)
+        manEvalElems(m, ast.na[id - 1], "", mpaths, mkinds, maids, moffs)
+        var ctor = m.lastCtor
         var vlen3 = len(m.names)
         var acc = manCopy(m)
         var has = 0
+        var allRet = 1
+        var retBranch = manCopy(m)
         var cnode = ast.nb[id - 1]
         while cnode != 0:
             var branch = manCopy(m)
-            var bind = ast.nd[cnode - 1]
-            if bind != 0:
-                manDeclare(branch, ast.nx[bind - 1], manNone(), ast.nl[cnode - 1])
+            manDeclareBinder(branch, cnode, mpaths, mkinds, maids, moffs, ctor)
             var cm = manBlock(branch, ast.nb[cnode - 1])
             manRestoreVars(branch, vlen3)
-            if cm != 1:
+            if cm == 1:
+                retBranch = manCopy(branch)
+            else:
+                allRet = 0
                 if has == 0:
                     acc = manCopy(branch)
                     has = 1
@@ -1005,35 +2369,493 @@ dfn manStmt(m: Man, id: Int) -> Int:
         if has != 0:
             manLoad(m, acc)
         manRestoreVars(m, vlen3)
+        if allRet != 0 and has == 0:
+            m.retKind = retBranch.retKind
+            m.retAid = retBranch.retAid
+            m.retOff = retBranch.retOff
+            m.retElemPaths = retBranch.retElemPaths
+            m.retElemKinds = retBranch.retElemKinds
+            m.retElemAids = retBranch.retElemAids
+            m.retElemOffs = retBranch.retElemOffs
+            return 1
         return 0
     if t == N_CLEANUP:
         return 0
     // Unknown statement shapes are handled by the normal checker.
     return 0
 
-dfn manCheckHasManual(k: Chk) -> Bool:
+// manCollectTables fills the extern/function/struct tables every mode
+// needs, in one item scan. Struct names get a sorted index for binary
+// search; duplicate names across modules keep the first declaration.
+dfn manCollectTables(k: Chk, sums: ManSum) -> Unit:
     var ast = k.ast
+    var it = ast.ihead
+    while it != 0:
+        var t = ast.ntag[it - 1]
+        if t == N_FN or t == N_EXTERN:
+            var fnx = it
+            if t == N_EXTERN:
+                fnx = ast.na[it - 1]
+            while fnx != 0:
+                var nxt = ast.nn[fnx - 1]
+                if t == N_FN:
+                    nxt = 0
+                if t == N_EXTERN:
+                    push(sums.extNames, ast.nx[fnx - 1])
+                push(sums.fnNames, ast.nx[fnx - 1])
+                var pc = 0
+                var p = ast.na[fnx - 1]
+                while p != 0:
+                    pc = pc + 1
+                    p = ast.nn[p - 1]
+                push(sums.fnParams, pc)
+                fnx = nxt
+        if t == N_STRUCT:
+            var dup = false
+            var di = 0
+            while di < len(sums.stNames):
+                if sums.stNames[di] == ast.nx[it - 1]:
+                    dup = true
+                di = di + 1
+            if not dup:
+                if len(ast.nx[it - 1]) > 0:
+                    sums.stFirst[ast.nx[it - 1][0] & 255] = 1
+                push(sums.stNames, ast.nx[it - 1])
+                push(sums.stOff, len(sums.stFields))
+                var cnt = 0
+                var f = ast.na[it - 1]
+                while f != 0:
+                    push(sums.stFields, ast.nx[f - 1])
+                    push(sums.stFieldTys, ast.nt[f - 1])
+                    cnt = cnt + 1
+                    f = ast.nn[f - 1]
+                push(sums.stCnt, cnt)
+        if t == N_ENUM:
+            var v = ast.na[it - 1]
+            while v != 0:
+                push(sums.enNames, ast.nx[it - 1] + "." + ast.nx[v - 1])
+                push(sums.enTys, ast.nt[v - 1])
+                v = ast.nn[v - 1]
+        if (t == N_VAR or t == N_LET) and ast.na[it - 1] != 1:
+            // Candidate globals; filtered to Ptr-bearing types below,
+            // once struct/enum tables are complete.
+            push(sums.globNames, ast.nx[it - 1])
+            push(sums.globTys, ast.nt[it - 1])
+        it = ast.nn[it - 1]
+    var si = 0
+    while si < len(sums.stNames):
+        var pos = len(sums.stSorted)
+        push(sums.stSorted, sums.stNames[si])
+        push(sums.stSortedIdx, si)
+        while pos > 0 and sums.stSorted[pos] < sums.stSorted[pos - 1]:
+            var tn = sums.stSorted[pos]
+            sums.stSorted[pos] = sums.stSorted[pos - 1]
+            sums.stSorted[pos - 1] = tn
+            var ti = sums.stSortedIdx[pos]
+            sums.stSortedIdx[pos] = sums.stSortedIdx[pos - 1]
+            sums.stSortedIdx[pos - 1] = ti
+            pos = pos - 1
+        si = si + 1
+    var gn = make_array(0, "")
+    var gt = make_array(0, "")
+    var gi = 0
+    while gi < len(sums.globNames):
+        if manTyHasPtr(sums, sums.globTys[gi], 0):
+            push(gn, sums.globNames[gi])
+            push(gt, sums.globTys[gi])
+        gi = gi + 1
+    sums.globNames = gn
+    sums.globTys = gt
+
+// manTyHasPtr reports whether a type spelling carries a Ptr somewhere
+// inside (tuple/array/struct/enum payload), bounded recursion.
+dfn manTyHasPtr(sums: ManSum, ty: Str, depth: Int) -> Bool:
+    if ty == "Ptr":
+        return true
+    if ty == "Int" or ty == "Str" or ty == "Bool" or ty == "Float" or ty == "Unit" or ty == "Bytes":
+        return false
+    if depth > 8 or len(ty) == 0:
+        return false
+    if isTuple(ty):
+        var parts = tupleTyParts(ty)
+        var i = 0
+        while i < len(parts):
+            if manTyHasPtr(sums, parts[i], depth + 1):
+                return true
+            i = i + 1
+        return false
+    if len(ty) > 2 and ty[0] == 91 and ty[len(ty) - 1] == 93:
+        return manTyHasPtr(sums, slice(ty, 1, len(ty) - 1), depth + 1)
+    var si = 0
+    while si < len(sums.stNames):
+        if sums.stNames[si] == ty:
+            var fi = 0
+            while fi < sums.stCnt[si]:
+                if manTyHasPtr(sums, sums.stFieldTys[sums.stOff[si] + fi], depth + 1):
+                    return true
+                fi = fi + 1
+            return false
+        si = si + 1
+    var ei = 0
+    while ei < len(sums.enNames):
+        var en = sums.enNames[ei]
+        if len(en) > len(ty) and slice(en, 0, len(ty)) == ty and en[len(ty)] == 46:
+            if manTyHasPtr(sums, sums.enTys[ei], depth + 1):
+                return true
+        ei = ei + 1
+    return false
+
+// manTyElemPaths lists the place paths of Ptr leaves inside a type:
+// tuple ".0", array ".0" (first element stands for the array),
+// struct ".field", enum payload ".0", nested combinations.
+dfn manTyElemPaths(sums: ManSum, ty: Str, prefix: Str, depth: Int, out: [Str]) -> Unit:
+    if depth > 8:
+        return
+    if ty == "Ptr":
+        push(out, prefix)
+        return
+    if isTuple(ty):
+        var parts = tupleTyParts(ty)
+        var i = 0
+        while i < len(parts):
+            manTyElemPaths(sums, parts[i], prefix + "." + str(i), depth + 1, out)
+            i = i + 1
+        return
+    if len(ty) > 2 and ty[0] == 91 and ty[len(ty) - 1] == 93:
+        manTyElemPaths(sums, slice(ty, 1, len(ty) - 1), prefix + ".0", depth + 1, out)
+        return
+    var si = 0
+    while si < len(sums.stNames):
+        if sums.stNames[si] == ty:
+            var fi = 0
+            while fi < sums.stCnt[si]:
+                manTyElemPaths(sums, sums.stFieldTys[sums.stOff[si] + fi], prefix + "." + sums.stFields[sums.stOff[si] + fi], depth + 1, out)
+                fi = fi + 1
+            return
+        si = si + 1
+    var ei = 0
+    while ei < len(sums.enNames):
+        var en = sums.enNames[ei]
+        if len(en) > len(ty) and slice(en, 0, len(ty)) == ty and en[len(ty)] == 46:
+            manTyElemPaths(sums, sums.enTys[ei], prefix + ".0", depth + 1, out)
+        ei = ei + 1
+
+// manDeclareGlobals pre-declares every Ptr-bearing global as a tracked
+// slot with a pseudo-aid in state 3 (escaped/foreign): freeing it
+// twice or using it after a free inside one function is diagnosed,
+// a single free is fine, and assigning an @alloc block into it
+// escapes the block (no false leak when another function frees it).
+dfn manDeclareGlobals(m: Man) -> Unit:
+    var sums = m.sum
+    var gi = 0
+    while gi < len(sums.globNames):
+        var name = sums.globNames[gi]
+        var ty = sums.globTys[gi]
+        if ty == "Ptr":
+            var id = manNewAlloc(m, 0 - 1, 0)
+            manEnsureAlloc(m)
+            m.astate[id] = 3
+            push(m.gAids, id)
+            push(m.gAidGlob, gi)
+            manDeclare(m, name, manPtr(1, id, 0), 0)
+        else:
+            manDeclare(m, name, manNone(), 0)
+            var paths = make_array(0, "")
+            manTyElemPaths(sums, ty, "", 0, paths)
+            var pi = 0
+            while pi < len(paths):
+                var id2 = manNewAlloc(m, 0 - 1, 0)
+                manEnsureAlloc(m)
+                m.astate[id2] = 3
+                push(m.gAids, id2)
+                push(m.gAidGlob, gi)
+                manPlaceSet(m, name + paths[pi], manPtr(1, id2, 0))
+                pi = pi + 1
+        gi = gi + 1
+    m.globN = len(sums.globNames)
+
+dfn manGlobIdxOfAid(m: Man, aid: Int) -> Int:
+    var i = 0
+    while i < len(m.gAids):
+        if m.gAids[i] == aid:
+            return m.gAidGlob[i]
+        i = i + 1
+    return 0 - 1
+
+dfn manMarkGlobFree(m: Man, pv: ManPtr) -> Unit:
+    if m.summary != 0 and pv.kind == 1 and pv.aid > 0:
+        var gi = manGlobIdxOfAid(m, pv.aid)
+        if gi >= 0 and gi < 62:
+            m.sum.curGlobFree = m.sum.curGlobFree | (1 << gi)
+
+// manDeclareParams declares globals then parameters. A Ptr parameter
+// (and each Ptr element of a container parameter) gets a pseudo-aid:
+// state 1 in strict summary/final analysis (so summaries record
+// free/escape/return of it), state 3 in warn/error mode (freeing it
+// twice or using it after a free is still diagnosed, a single free
+// or load is not, and it never leaks).
+dfn manDeclareParams(m: Man, fnNode: Int) -> Unit:
+    manDeclareGlobals(m)
+    var ast = m.ast
+    var p = ast.na[fnNode - 1]
+    var pidx = 0
+    while p != 0:
+        var pl = ast.nl[p - 1]
+        var pty = ast.nt[p - 1]
+        var pname = ast.nx[p - 1]
+        if pty == "Ptr":
+            var id = manNewAlloc(m, 0 - 1, pl)
+            manEnsureAlloc(m)
+            if m.mode >= 3:
+                m.astate[id] = 1
+                push(m.sum.curParamAids, id)
+                push(m.sum.curParamIdx, pidx)
+                push(m.sum.curParamNames, pname)
+                push(m.sum.curParamPaths, "")
+            else:
+                m.astate[id] = 3
+            manDeclare(m, pname, manPtr(1, id, 0), pl)
+        elif manTyHasPtr(m.sum, pty, 0):
+            manDeclare(m, pname, manNone(), pl)
+            var paths = make_array(0, "")
+            manTyElemPaths(m.sum, pty, "", 0, paths)
+            var pi = 0
+            while pi < len(paths):
+                var id2 = manNewAlloc(m, 0 - 1, pl)
+                manEnsureAlloc(m)
+                if m.mode >= 3:
+                    m.astate[id2] = 1
+                    push(m.sum.curParamAids, id2)
+                    push(m.sum.curParamIdx, pidx)
+                    push(m.sum.curParamNames, pname)
+                    push(m.sum.curParamPaths, paths[pi])
+                else:
+                    m.astate[id2] = 3
+                manPlaceSet(m, pname + paths[pi], manPtr(1, id2, 0))
+                pi = pi + 1
+        else:
+            manDeclare(m, pname, manNone(), pl)
+        pidx = pidx + 1
+        p = ast.nn[p - 1]
+
+// manScanRelevance is the velocity gate (Batch F2): one node scan
+// decides which functions can possibly produce a diagnostic or a
+// summary contribution, so the per-function analysis (the ~535 ms
+// selfhost cost) only runs there. Items partition the node arena in
+// parse order -- an item's subtree nodes all precede the item node --
+// so a node belongs to the first item with a larger id. Any doubt
+// (non-monotonic items, a manual node past the last item from an
+// inline clone) sets scanOk=0 and everything is analyzed, exactly
+// as before. Relevance: manual constructs and Ptr-global references
+// in every mode; strict also calls (summary application), lambdas,
+// match binders, destructures, and Ptr-bearing parameter/return
+// types (container summaries). Returns whether any manual construct
+// exists at all.
+dfn manScanRelevance(k: Chk, sums: ManSum) -> Bool:
+    var ast = k.ast
+    var itemIds = make_array(0, 0)
+    var itemFn = make_array(0, 0)
+    var fnCount = 0
+    var it = ast.ihead
+    var prev = 0
+    sums.scanOk = 1
+    while it != 0:
+        if it <= prev:
+            sums.scanOk = 0
+        prev = it
+        push(itemIds, it)
+        if ast.ntag[it - 1] == N_FN:
+            push(itemFn, fnCount)
+            fnCount = fnCount + 1
+        else:
+            push(itemFn, 0 - 1)
+        it = ast.nn[it - 1]
+    sums.fnRel = make_array(fnCount, 0)
+    sums.fnRelBase = make_array(fnCount, 0)
+    sums.topRel = 0
+    sums.topRelBase = 0
+    if k.manualMode >= 3:
+        var ii = 0
+        var fit = ast.ihead
+        while fit != 0:
+            if ast.ntag[fit - 1] == N_FN:
+                if manTyHasPtr(sums, ast.nt[fit - 1], 0):
+                    sums.fnRel[ii] = 1
+                var pp = ast.na[fit - 1]
+                while pp != 0:
+                    if manTyHasPtr(sums, ast.nt[pp - 1], 0):
+                        sums.fnRel[ii] = 1
+                    pp = ast.nn[pp - 1]
+                ii = ii + 1
+            fit = ast.nn[fit - 1]
+    var hasManual = false
+    var itemIdx = 0
+    var ntag = ast.ntag
+    var nx = ast.nx
+    var na = ast.na
     var i = 1
     while i <= ast.nnode:
-        var t = ast.ntag[i - 1]
+        while itemIdx < len(itemIds) and i > itemIds[itemIdx]:
+            itemIdx = itemIdx + 1
+        var t = ntag[i - 1]
+        var rel = 0
+        var relBase = 0
         if t == N_MANUAL:
+            rel = 1
+            relBase = 1
+            hasManual = true
+        elif t == N_INTRINSIC and len(nx[i - 1]) > 0 and (nx[i - 1][0] == 97 or nx[i - 1][0] == 99 or nx[i - 1][0] == 102 or nx[i - 1][0] == 108 or nx[i - 1][0] == 109 or nx[i - 1][0] == 112 or nx[i - 1][0] == 114 or nx[i - 1][0] == 115) and intrTouchesManual(nx[i - 1]):
+            rel = 1
+            relBase = 1
+            hasManual = true
+        elif t == N_ID and len(sums.globNames) > 0:
+            var gi = 0
+            while gi < len(sums.globNames):
+                if sums.globNames[gi] == nx[i - 1]:
+                    rel = 1
+                    relBase = 1
+                gi = gi + 1
+        elif k.manualMode >= 3 and t == N_CALL:
+            // Calls alone do not make a summary relevant: the worklist
+            // enqueues callers when a callee summary actually grows.
+            var callee = na[i - 1]
+            if callee != 0 and ntag[callee - 1] == N_ID:
+                if itemIdx < len(itemIds):
+                    push(sums.edgeCaller, itemFn[itemIdx])
+                else:
+                    push(sums.edgeCaller, 0 - 1)
+                push(sums.edgeName, nx[callee - 1])
+        // Lambda/match/destructure alone create no summary: anything
+        // they can free/escape/return traces to a manual construct, a
+        // Ptr global, a Ptr-bearing parameter/return type, or a call
+        // whose summary growth enqueues this function as a caller.
+        if rel != 0:
+            if itemIdx >= len(itemIds):
+                if t == N_MANUAL or t == N_INTRINSIC:
+                    sums.scanOk = 0
+                sums.topRel = 1
+                if relBase != 0:
+                    sums.topRelBase = 1
+            elif itemFn[itemIdx] >= 0:
+                sums.fnRel[itemFn[itemIdx]] = 1
+                if relBase != 0:
+                    sums.fnRelBase[itemFn[itemIdx]] = 1
+            else:
+                sums.topRel = 1
+                if relBase != 0:
+                    sums.topRelBase = 1
+        i = i + 1
+    return hasManual
+
+
+// Container-element summaries merge monotonically: a new path, a
+// stronger kind (managed > owned/bits > foreign > null), or a param
+// source becoming non-param all count as growth for the worklist.
+dfn manMergeCurRetElem(sums: ManSum, fi: Int) -> Int:
+    var changed = 0
+    var i = 0
+    while i < len(sums.curRePath):
+        var found = 0 - 1
+        var j = 0
+        while j < len(sums.reFn):
+            if sums.reFn[j] == fi and sums.rePath[j] == sums.curRePath[i]:
+                found = j
+            j = j + 1
+        if found < 0:
+            push(sums.reFn, fi)
+            push(sums.rePath, sums.curRePath[i])
+            push(sums.reKind, sums.curReKind[i])
+            push(sums.reParam, sums.curReParam[i])
+            push(sums.reSrcPath, sums.curReSrcPath[i])
+            changed = 1
+        else:
+            var nk = manMergeRetKind(sums.reKind[found], sums.curReKind[i])
+            var np = sums.reParam[found]
+            var nsrc = sums.reSrcPath[found]
+            if sums.curReKind[i] == 9 or sums.reKind[found] == 9:
+                if sums.curReKind[i] != sums.reKind[found] or sums.curReParam[i] != sums.reParam[found]:
+                    nk = 3
+                    np = 0 - 1
+                    nsrc = ""
+            elif sums.reParam[found] != sums.curReParam[i] or sums.reSrcPath[found] != sums.curReSrcPath[i]:
+                np = 0 - 1
+                nsrc = ""
+            if nk != sums.reKind[found] or np != sums.reParam[found] or nsrc != sums.reSrcPath[found]:
+                sums.reKind[found] = nk
+                sums.reParam[found] = np
+                sums.reSrcPath[found] = nsrc
+                changed = 1
+        i = i + 1
+    return changed
+
+dfn manMergeCurFreeElem(sums: ManSum, fi: Int) -> Int:
+    var changed = 0
+    var i = 0
+    while i < len(sums.curFeParam):
+        var found = 0
+        var j = 0
+        while j < len(sums.feFn):
+            if sums.feFn[j] == fi and sums.feParam[j] == sums.curFeParam[i] and sums.fePath[j] == sums.curFePath[i]:
+                found = 1
+            j = j + 1
+        if found == 0:
+            push(sums.feFn, fi)
+            push(sums.feParam, sums.curFeParam[i])
+            push(sums.fePath, sums.curFePath[i])
+            changed = 1
+        i = i + 1
+    i = 0
+    while i < len(sums.curEeParam):
+        var found2 = 0
+        var j2 = 0
+        while j2 < len(sums.eeFn):
+            if sums.eeFn[j2] == fi and sums.eeParam[j2] == sums.curEeParam[i] and sums.eePath[j2] == sums.curEePath[i]:
+                found2 = 1
+            j2 = j2 + 1
+        if found2 == 0:
+            push(sums.eeFn, fi)
+            push(sums.eeParam, sums.curEeParam[i])
+            push(sums.eePath, sums.curEePath[i])
+            changed = 1
+        i = i + 1
+    return changed
+
+dfn manSummaryNontrivial(sums: ManSum, fi: Int) -> Bool:
+    if sums.freeMay[fi] != 0 or sums.escMask[fi] != 0 or sums.retOwned[fi] != 0 or sums.retParam[fi] != 0 or sums.retManaged[fi] != 0 or sums.globFree[fi] != 0 or sums.retLambda[fi] != 0:
+        return true
+    var i = 0
+    while i < len(sums.reFn):
+        if sums.reFn[i] == fi:
             return true
-        if t == N_INTRINSIC:
-            if intrTouchesManual(ast.nx[i - 1]):
-                return true
+        i = i + 1
+    i = 0
+    while i < len(sums.feFn):
+        if sums.feFn[i] == fi:
+            return true
+        i = i + 1
+    i = 0
+    while i < len(sums.eeFn):
+        if sums.eeFn[i] == fi:
+            return true
         i = i + 1
     return false
 
 dfn manBuildSummaries(k: Chk, sums: ManSum) -> Unit:
     var ast = k.ast
+    var fnNodes = make_array(0, 0)
     var it = ast.ihead
     while it != 0:
         if ast.ntag[it - 1] == N_FN:
+            push(fnNodes, it)
             push(sums.names, ast.nx[it - 1])
             push(sums.retOwned, 0)
             push(sums.retParam, 0)
             push(sums.freeMay, 0)
             push(sums.escMask, 0)
+            push(sums.retManaged, 0)
+            push(sums.globFree, 0)
+            push(sums.retLambda, 0)
+            push(sums.retParamPath, "")
             var pc = 0
             var p = ast.na[it - 1]
             while p != 0:
@@ -1043,105 +2865,203 @@ dfn manBuildSummaries(k: Chk, sums: ManSum) -> Unit:
         it = ast.nn[it - 1]
     var nf = len(sums.names)
     if nf == 0:
+        sums.edgeCallee = make_array(len(sums.edgeCaller), 0 - 1)
         return
-    var maxIter = nf * 2 + 8
-    if maxIter > 512:
-        maxIter = 512
-    var changed = 1
-    var iter = 0
-    while changed != 0 and iter < maxIter:
-        changed = 0
-        iter = iter + 1
-        var fi = 0
-        var n2 = ast.ihead
-        while n2 != 0:
-            if ast.ntag[n2 - 1] == N_FN:
-                var mf = manNew(k, k.manualMode, 1)
-                mf.summary = 1
-                mf.sum = sums
-                sums.curFree = 0
-                sums.curEsc = 0
-                sums.curRetOwned = 0
-                sums.curRetParam = 0
-                var pc2 = sums.paramCount[fi]
-                sums.curParamAids = make_array(pc2, 0)
-                var p2 = ast.na[n2 - 1]
-                var pi = 0
-                while p2 != 0:
-                    var pl = ast.nl[p2 - 1]
-                    if ast.nt[p2 - 1] == "Ptr":
-                        var id = manNewAlloc(mf, 0 - 1, pl)
-                        mf.astate[id] = 1
-                        sums.curParamAids[pi] = id
-                        manDeclare(mf, ast.nx[p2 - 1], manPtr(1, id, 0), pl)
-                    else:
-                        manDeclare(mf, ast.nx[p2 - 1], manNone(), pl)
-                    pi = pi + 1
-                    p2 = ast.nn[p2 - 1]
-                var csum = manBlock(mf, ast.nc[n2 - 1])
-                var nfFree = sums.freeMay[fi] | sums.curFree
-                var nfEsc = sums.escMask[fi] | sums.curEsc
-                var nfRO = sums.retOwned[fi] | sums.curRetOwned
-                var nfRP = sums.retParam[fi] | sums.curRetParam
-                if nfFree != sums.freeMay[fi] or nfEsc != sums.escMask[fi] or nfRO != sums.retOwned[fi] or nfRP != sums.retParam[fi]:
-                    changed = 1
-                sums.freeMay[fi] = nfFree
-                sums.escMask[fi] = nfEsc
-                sums.retOwned[fi] = nfRO
-                sums.retParam[fi] = nfRP
-                fi = fi + 1
-            n2 = ast.nn[n2 - 1]
+    // Name -> summary index hash (first declaration wins, matching
+    // the old linear scan); manFindFn was O(functions) per call site.
+    var hsize = 16
+    while hsize < nf * 2:
+        hsize = hsize * 2
+    sums.fnHashNames = make_array(hsize, "")
+    sums.fnHashIdx = make_array(hsize, 0 - 1)
+    var hi = 0
+    while hi < nf:
+        var slot = manHashName(sums.names[hi]) & (hsize - 1)
+        while len(sums.fnHashNames[slot]) > 0 and sums.fnHashNames[slot] != sums.names[hi]:
+            slot = (slot + 1) & (hsize - 1)
+        if len(sums.fnHashNames[slot]) == 0:
+            sums.fnHashNames[slot] = sums.names[hi]
+            sums.fnHashIdx[slot] = hi
+        hi = hi + 1
+    // Reverse call adjacency for the worklist: when a summary grows,
+    // only its callers need re-analysis (summaries are monotone).
+    var callerCnt = make_array(nf, 0)
+    sums.edgeCallee = make_array(len(sums.edgeCaller), 0 - 1)
+    var ei = 0
+    while ei < len(sums.edgeCaller):
+        var callee = manFindFn(sums, sums.edgeName[ei])
+        sums.edgeCallee[ei] = callee
+        if callee >= 0 and sums.edgeCaller[ei] >= 0:
+            callerCnt[callee] = callerCnt[callee] + 1
+        ei = ei + 1
+    var callerOff = make_array(nf + 1, 0)
+    var ci = 0
+    while ci < nf:
+        callerOff[ci + 1] = callerOff[ci] + callerCnt[ci]
+        ci = ci + 1
+    var callers = make_array(callerOff[nf], 0)
+    var callerFill = slice(callerOff, 0, nf)
+    ei = 0
+    while ei < len(sums.edgeCaller):
+        var callee2 = sums.edgeCallee[ei]
+        if callee2 >= 0 and sums.edgeCaller[ei] >= 0:
+            callers[callerFill[callee2]] = sums.edgeCaller[ei]
+            callerFill[callee2] = callerFill[callee2] + 1
+        ei = ei + 1
+    var queue = make_array(0, 0)
+    var inqueue = make_array(nf, 0)
+    var fi0 = 0
+    while fi0 < nf:
+        if sums.scanOk == 0 or (fi0 < len(sums.fnRel) and sums.fnRel[fi0] != 0):
+            push(queue, fi0)
+            inqueue[fi0] = 1
+        fi0 = fi0 + 1
+    var qhead = 0
+    var processed = 0
+    var processCap = nf * 64 + 1024
+    while qhead < len(queue) and processed < processCap:
+        var fi = queue[qhead]
+        qhead = qhead + 1
+        inqueue[fi] = 0
+        processed = processed + 1
+        var n2 = fnNodes[fi]
+        var mf = manNew(k, k.manualMode, 1)
+        mf.summary = 1
+        mf.sum = sums
+        sums.curFree = 0
+        sums.curEsc = 0
+        sums.curRetOwned = 0
+        sums.curRetParam = 0
+        sums.curRetManaged = 0
+        sums.curRetLambda = 0
+        sums.curRetParamPath = ""
+        sums.curGlobFree = 0
+        sums.curRePath = make_array(0, "")
+        sums.curReKind = make_array(0, 0)
+        sums.curReParam = make_array(0, 0)
+        sums.curFeParam = make_array(0, 0)
+        sums.curFePath = make_array(0, "")
+        sums.curParamAids = make_array(0, 0)
+        sums.curParamIdx = make_array(0, 0)
+        sums.curParamNames = make_array(0, "")
+        sums.curParamPaths = make_array(0, "")
+        sums.curEeParam = make_array(0, 0)
+        sums.curEePath = make_array(0, "")
+        sums.curReSrcPath = make_array(0, "")
+        manDeclareParams(mf, n2)
+        var csum = manBlock(mf, ast.nc[n2 - 1])
+        var changed = 0
+        var nfFree = sums.freeMay[fi] | sums.curFree
+        var nfEsc = sums.escMask[fi] | sums.curEsc
+        var nfRO = sums.retOwned[fi] | sums.curRetOwned
+        var nfRP = sums.retParam[fi] | sums.curRetParam
+        var nfGF = sums.globFree[fi] | sums.curGlobFree
+        var nfRM = sums.retManaged[fi]
+        if sums.curRetManaged == 1 or nfRM == 0:
+            nfRM = sums.curRetManaged
+        if nfFree != sums.freeMay[fi] or nfEsc != sums.escMask[fi] or nfRO != sums.retOwned[fi] or nfRP != sums.retParam[fi] or nfRM != sums.retManaged[fi] or nfGF != sums.globFree[fi]:
+            changed = 1
+        if sums.curRetLambda != 0 and sums.retLambda[fi] != sums.curRetLambda:
+            if sums.retLambda[fi] == 0:
+                sums.retLambda[fi] = sums.curRetLambda
+            else:
+                sums.retLambda[fi] = 0 - 1
+            changed = 1
+        sums.freeMay[fi] = nfFree
+        sums.escMask[fi] = nfEsc
+        sums.retOwned[fi] = nfRO
+        sums.retParam[fi] = nfRP
+        sums.retManaged[fi] = nfRM
+        sums.globFree[fi] = nfGF
+        if len(sums.curRetParamPath) > 0 and sums.retParamPath[fi] != sums.curRetParamPath:
+            if len(sums.retParamPath[fi]) == 0:
+                sums.retParamPath[fi] = sums.curRetParamPath
+            else:
+                sums.retParamPath[fi] = "?"
+            changed = 1
+        if manMergeCurRetElem(sums, fi) != 0:
+            changed = 1
+        if manMergeCurFreeElem(sums, fi) != 0:
+            changed = 1
+        if changed != 0:
+            var cj = callerOff[fi]
+            while cj < callerOff[fi + 1]:
+                var caller = callers[cj]
+                if inqueue[caller] == 0:
+                    push(queue, caller)
+                    inqueue[caller] = 1
+                cj = cj + 1
     sums.curParamAids = make_array(0, 0)
+    sums.curParamIdx = make_array(0, 0)
 
 dfn manualCheck(k: Chk) -> Unit:
     if k.manualMode == 0:
         return
     if k.diag.failed != 0:
         return
-    if not manCheckHasManual(k):
-        return
     var ast = k.ast
     var sums = manNewSum()
+    var _t0 = @time_ns()
+    manCollectTables(k, sums)
+    _manTmCollect = @time_ns() - _t0
+    _t0 = @time_ns()
+    var hasManual = manScanRelevance(k, sums)
+    _manTmScan = @time_ns() - _t0
+    if not hasManual:
+        return
+    _t0 = @time_ns()
     if k.manualMode >= 3:
         manBuildSummaries(k, sums)
+    _manTmSummary = @time_ns() - _t0
+    _t0 = @time_ns()
+    // Final-pass relevance: manual/global functions, plus (strict)
+    // callers of functions whose summary can affect the caller.
+    var fnFinal = slice(sums.fnRelBase, 0, len(sums.fnRelBase))
+    var topFinal = sums.topRelBase
+    if k.manualMode >= 3 and sums.scanOk != 0:
+        var nontrivial = make_array(len(sums.names), 0)
+        var nti = 0
+        while nti < len(sums.names):
+            if manSummaryNontrivial(sums, nti):
+                nontrivial[nti] = 1
+            nti = nti + 1
+        var ei = 0
+        while ei < len(sums.edgeCaller):
+            var callee = sums.edgeCallee[ei]
+            if callee >= 0 and nontrivial[callee] != 0:
+                if sums.edgeCaller[ei] >= 0:
+                    fnFinal[sums.edgeCaller[ei]] = 1
+                else:
+                    topFinal = 1
+            ei = ei + 1
     var it = ast.ihead
+    var fnIdx = 0
     while it != 0:
         if ast.ntag[it - 1] == N_FN:
-            var mf = manNew(k, k.manualMode, 1)
-            mf.sum = sums
-            if k.manualMode >= 3:
-                var pc0 = 0
-                var pp0 = ast.na[it - 1]
-                while pp0 != 0:
-                    pc0 = pc0 + 1
-                    pp0 = ast.nn[pp0 - 1]
-                sums.curParamAids = make_array(pc0, 0)
-            var p = ast.na[it - 1]
-            var pidx = 0
-            while p != 0:
-                var pty = ast.nt[p - 1]
-                if pty == "Ptr":
-                    if k.manualMode >= 3:
-                        var pid = manNewAlloc(mf, 0 - 1, ast.nl[p - 1])
-                        mf.astate[pid] = 1
-                        sums.curParamAids[pidx] = pid
-                        manDeclare(mf, ast.nx[p - 1], manPtr(1, pid, 0), ast.nl[p - 1])
-                    else:
-                        manDeclare(mf, ast.nx[p - 1], manPtr(3, 0, 0), ast.nl[p - 1])
-                else:
-                    manDeclare(mf, ast.nx[p - 1], manNone(), ast.nl[p - 1])
-                pidx = pidx + 1
-                p = ast.nn[p - 1]
-            var c = manBlock(mf, ast.nc[it - 1])
-            if c == 0:
-                manCheckLeaks(mf)
-            if k.diag.failed != 0:
-                return
+            if sums.scanOk == 0 or (fnIdx < len(fnFinal) and fnFinal[fnIdx] != 0):
+                var mf = manNew(k, k.manualMode, 1)
+                mf.sum = sums
+                sums.curParamAids = make_array(0, 0)
+                sums.curParamIdx = make_array(0, 0)
+                sums.curParamNames = make_array(0, "")
+                sums.curParamPaths = make_array(0, "")
+                manDeclareParams(mf, it)
+                var c = manBlock(mf, ast.nc[it - 1])
+                if c == 0:
+                    manCheckLeaks(mf)
+                if k.diag.failed != 0:
+                    _manTmFinal = @time_ns() - _t0
+                    return
+            fnIdx = fnIdx + 1
         it = ast.nn[it - 1]
+    if sums.scanOk != 0 and topFinal == 0:
+        _manTmFinal = @time_ns() - _t0
+        return
     var mt = manNew(k, k.manualMode, 0)
     mt.sum = sums
-    if k.manualMode >= 3:
-        sums.curParamAids = make_array(0, 0)
+    sums.curParamAids = make_array(0, 0)
+    sums.curParamIdx = make_array(0, 0)
+    manDeclareGlobals(mt)
     var ti = ast.ihead
     while ti != 0:
         if ast.ntag[ti - 1] == N_CLEANUP:
@@ -1151,11 +3071,16 @@ dfn manualCheck(k: Chk) -> Unit:
     while ti != 0:
         var tt = ast.ntag[ti - 1]
         if tt != N_FN and tt != N_STRUCT and tt != N_CONST and tt != N_ENUM and tt != N_EXTERN and tt != N_CLEANUP:
+            mt.atTop = 1
             var ct = manStmt(mt, ti)
+            mt.atTop = 0
             if ct == 1:
+                _manTmFinal = @time_ns() - _t0
                 return
             if k.diag.failed != 0:
+                _manTmFinal = @time_ns() - _t0
                 return
         ti = ast.nn[ti - 1]
     manRunClean(mt, 0)
     manCheckLeaks(mt)
+    _manTmFinal = @time_ns() - _t0

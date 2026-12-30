@@ -329,7 +329,7 @@ dfn wgAccEligible(g: WG, name: Str, isGlobal: Int) -> Bool:
         i = i + 1
     var empty: [Int] = make_array(0, 0)
     var emptyS: [Str] = make_array(0, "")
-    var cx = ReclaimCtx(g.ast, 2, 0, g.locName, g.locType, g.glName, g.glType, g.fnName, g.fnRet, empty, empty, g.fnNpar, g.fnBody, g.fnPar, emptyS, empty, empty, empty, g.glHashHead, g.glHashNext, empty, empty, empty, newStructs(), newEnums())
+    var cx = ReclaimCtx(g.ast, 2, 0, g.locName, g.locType, g.glName, g.glType, g.fnName, g.fnRet, empty, empty, g.fnNpar, g.fnBody, g.fnPar, emptyS, empty, empty, empty, g.glHashHead, g.glHashNext, empty, empty, empty, newStructs(), newEnums(), empty, empty)
     var state = make_array(2, 0)
     state[1] = 1
     var ok = false
@@ -462,7 +462,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
                     while ti < len(targv):
                         var tv = wgTmp(g)
                         wgExpr(g, targv[ti])
-                        wrAccClearTransfer(g, targv[ti], wgTypeOf(g, targv[ti]))
+                        wrAccClearTransferCall(g, targv[ti], wgTypeOf(g, targv[ti]), g.curFn, ti)
                         wgLSet(g, tv)
                         push(tslts, tv)
                         ti = ti + 1
@@ -486,12 +486,8 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         if g.fnRestore != 0 and g.fnCp >= 0:
             wrCursorRestore(g, g.fnCp)
         elif g.fnManaged != 0 and g.fnCp >= 0:
-            wrI32(g, 16)
-            wrLGet(g, g.fnCp)
-            wrWrap(g)
-            wrStore32(g, 0)
             rout = wgTmp(g)
-            wrCompactVal(g, g.curRetTy, rv, rout)
+            wrCompactReloc(g, g.curRetTy, rv, rout, g.fnCp)
         wrStackLeave(g)
         wgLGet(g, rout)
         push(g.code, 15)       // return (user functions return i64)
@@ -507,7 +503,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
                 wrCursorRestore(g, g.regCp[rj0])
                 rj0 = rj0 - 1
             if g.loopCp[len(g.loopCp) - 1] >= 0:
-                wrCursorRestore(g, g.loopCp[len(g.loopCp) - 1])
+                wrLiveRestoreTop(g, g.loopCp[len(g.loopCp) - 1])
         var bd = g.ctl - g.loopBr[len(g.loopBr) - 1] - 1
         if bd < 0:
             wgErr(g, "wasm: invalid break depth", g.ast.nl[id - 1])
@@ -526,7 +522,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
                 wrCursorRestore(g, g.regCp[rj1])
                 rj1 = rj1 - 1
             if g.loopCp[len(g.loopCp) - 1] >= 0:
-                wrCursorRestore(g, g.loopCp[len(g.loopCp) - 1])
+                wrLiveRestoreTop(g, g.loopCp[len(g.loopCp) - 1])
         var cd = g.ctl - g.loopCont[len(g.loopCont) - 1]
         if cd < 0:
             wgErr(g, "wasm: invalid continue depth", g.ast.nl[id - 1])
@@ -606,8 +602,17 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
     if t == N_WHILE:
         var wb = g.ctl
         var wcp = 0 - 1
-        if not wgEscNode(g, g.ast.nb[id - 1]):
+        var liveNamesW = make_array(0, "")
+        var liveTysW = make_array(0, "")
+        var liveOkW = wgLoopEsc(g, g.ast.nb[id - 1], "", false, g.ast.na[id - 1], 1, liveNamesW, liveTysW)
+        var liveEncW = wgLiveResolve(g, liveNamesW)
+        if not wgLiveEncOk(liveEncW):
+            liveOkW = false
+            liveNamesW = make_array(0, "")
+            liveTysW = make_array(0, "")
+        if liveOkW:
             wcp = wrCursorSave(g)
+            wgLivePush(liveNamesW, liveTysW, liveEncW, wcp)
         push(g.code, 2)
         push(g.code, 64)
         g.ctl = g.ctl + 1
@@ -633,7 +638,8 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         push(g.code, 11)
         g.ctl = g.ctl - 1
         if wcp >= 0:
-            wrCursorRestore(g, wcp)
+            wgLivePop()
+            wrLiveRestore(g, wcp, liveNamesW, liveTysW, liveEncW)
         push(g.code, 12)
         uleb(0, g.code)
         push(g.code, 11)
@@ -673,8 +679,17 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         var fv = wgDeclare(g, g.ast.nx[id - 1])
         var fb = g.ctl
         var fcp = 0 - 1
-        if not wgEscNode(g, g.ast.nc[id - 1]):
+        var liveNamesR = make_array(0, "")
+        var liveTysR = make_array(0, "")
+        var liveOkR = wgLoopEsc(g, g.ast.nc[id - 1], g.ast.nx[id - 1], true, it, 3, liveNamesR, liveTysR)
+        var liveEncR = wgLiveResolve(g, liveNamesR)
+        if not wgLiveEncOk(liveEncR):
+            liveOkR = false
+            liveNamesR = make_array(0, "")
+            liveTysR = make_array(0, "")
+        if liveOkR:
             fcp = wrCursorSave(g)
+            wgLivePush(liveNamesR, liveTysR, liveEncR, fcp)
         push(g.code, 2)
         push(g.code, 64)
         g.ctl = g.ctl + 1
@@ -706,7 +721,8 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         push(g.code, 11)
         g.ctl = g.ctl - 1
         if fcp >= 0:
-            wrCursorRestore(g, fcp)
+            wgLivePop()
+            wrLiveRestore(g, fcp, liveNamesR, liveTysR, liveEncR)
         wgLGet(g, cnt)
         append(g.code, i64const(1))
         push(g.code, 124)   // i64.add

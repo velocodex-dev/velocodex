@@ -81,6 +81,10 @@ dfn emitArenaAlloc(g: Cg) -> Unit:
 dfn emitArenaAllocElf(g: Cg) -> Unit:
     var retry = cgLab(g)
     var fail = cgLabSet(g, 0)
+    // A request larger than the whole reservation can never fit; reject
+    // it before cursor+size+24 wraps into a small in-range top.
+    iCmpRcxImm32(g.code, ARENA_VIRT_SIZE)
+    cgPatch(g, iJa(g.code), fail)
     // The bump is a CAS loop so concurrent worker threads can allocate
     // without handing out the same block twice: load the cursor, check
     // the limit against the would-be top, then publish the top only if
@@ -132,6 +136,8 @@ dfn emitArenaAllocPE(g: Cg) -> Unit:
     var retry = cgLab(g)
     var docas = cgLab(g)
     var fail = cgLabSet(g, 0)
+    iCmpRcxImm32(g.code, ARENA_VIRT_SIZE)
+    cgPatch(g, iJa(g.code), fail)
     cgSet(g, retry)
     push(g.dtAt, iRipLoadRdx(g.code))
     push(g.dtSlot, ARENA_OFF)

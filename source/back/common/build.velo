@@ -44,8 +44,11 @@ struct BuildOut:
 
 // buildOutNew starts a build request with no sidecar outputs requested. The
 // target defaults to this host; cmdBuild overrides it when -t/--elf is given.
+// manualMode defaults to 2 (manual-memory safety errors, leak warnings) so
+// every build path -- build, run, mem, extension -- is protected unless a
+// verb explicitly passes --check-manual=off|warn.
 dfn buildOutNew(exe: Str) -> BuildOut:
-    return BuildOut(0, exe, "", "", "", "", 0, 0, "", targetHostDefault(), 0, 0, 0, 0, 0, reportNew(), 0, 0, "", "", 0, "", "", make_array(0, ""), 0, 0, make_array(0, 0))
+    return BuildOut(0, exe, "", "", "", "", 0, 0, "", targetHostDefault(), 0, 0, 0, 2, 0, reportNew(), 0, 0, "", "", 0, "", "", make_array(0, ""), 0, 0, make_array(0, 0))
 
 dfn sidecarWanted(path: Str) -> Int:
     if len(path) > 0:

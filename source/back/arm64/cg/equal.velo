@@ -25,15 +25,17 @@ dfn agEqLoadResult(g: AGCg, slot: Int) -> Unit:
     agLdSlot(g, 0, slot)
 
 dfn agEqCmpWord(g: AGCg, dst: Int, a: Int, b: Int) -> Unit:
-    agLdSlot(g, 9, a)
+    // x10 first: agLdSlot past slot 32 uses x9 as address temp.
     agLdSlot(g, 10, b)
+    agLdSlot(g, 9, a)
     aCmpReg(g.code, 9, 10)
     aCset(g.code, 0, 0)
     agStSlot(g, 0, dst)
 
 dfn agEqCmpFloat(g: AGCg, dst: Int, a: Int, b: Int) -> Unit:
-    agLdSlot(g, 9, a)
+    // x10 first: agLdSlot past slot 32 uses x9 as address temp.
     agLdSlot(g, 10, b)
+    agLdSlot(g, 9, a)
     aFmovG2F(g.code, 0, 9)
     aFmovG2F(g.code, 1, 10)
     aFcmp(g.code, 0, 1)

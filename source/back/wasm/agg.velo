@@ -160,6 +160,12 @@ dfn wrArrAlloc(g: WG, capSlot: Int, outSlot: Int) -> Unit:
     var hd = wgTmp(g)
     var data = wgTmp(g)
     var sz = wgTmp(g)
+    // Reject capacities whose byte size (cap*8) would wrap or exceed
+    // the 32-bit heap; negative caps fold into the unsigned compare.
+    wrLGet(g, capSlot)
+    wrI64(g, 268435456)
+    push(g.code, 86)
+    wrPanicIf(g, "panic: out of memory\n")
     wrI64(g, 16)
     wrLSet(g, sz)
     wrAlloc(g, sz, hd)
@@ -199,6 +205,41 @@ dfn wrArrData(g: WG, arrSlot: Int) -> Unit:
     wrWrap(g)
     wrLoad32(g, 8)
     wrExtend(g)
+
+// wrPanicIf consumes an i32 condition and panics with msg when true.
+// Bounds checks are part of the safety contract on every backend:
+// wasm linear memory would otherwise turn an out-of-range index into
+// a silent read/write of neighbouring heap (native backends panic).
+dfn wrPanicIf(g: WG, msg: Str) -> Unit:
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, msg)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrNullCheck panics when the pointer slot is null. Linear memory
+// address 0 is readable/writable scratch on wasm, so without this a
+// null dereference silently reads/writes the runtime cells instead of
+// panicking like the native backends.
+dfn wrNullCheck(g: WG, ptrSlot: Int) -> Unit:
+    wrLGet(g, ptrSlot)
+    push(g.code, 80)   // i64.eqz
+    wrPanicIf(g, "panic: null pointer dereference\n")
+
+dfn wrNegCheck(g: WG, slot: Int, msg: Str) -> Unit:
+    wrLGet(g, slot)
+    wrI64(g, 0)
+    push(g.code, 83)   // i64.lt_s
+    wrPanicIf(g, msg)
+
+// wrArrBounds panics unless 0 <= idx < len(arr). The unsigned compare
+// folds the negative case into the same test.
+dfn wrArrBounds(g: WG, arrSlot: Int, idxSlot: Int) -> Unit:
+    wrLGet(g, idxSlot)
+    wrArrLen64(g, arrSlot)
+    push(g.code, 90)
+    wrPanicIf(g, "panic: index out of bounds\n")
 
 dfn wrArrGetIdx(g: WG, arrSlot: Int, idxSlot: Int) -> Unit:
     wrArrData(g, arrSlot)
@@ -253,6 +294,7 @@ dfn wrArrayGet(g: WG, id: Int) -> Unit:
     wrLSet(g, arr)
     wgExpr(g, g.ast.nb[id - 1])
     wrLSet(g, idx)
+    wrArrBounds(g, arr, idx)
     wrArrGetIdx(g, arr, idx)
 
 dfn wrArraySet(g: WG, id: Int) -> Unit:
@@ -266,6 +308,7 @@ dfn wrArraySet(g: WG, id: Int) -> Unit:
     wgExpr(g, g.ast.nb[id - 1])
     wrAccClearTransfer(g, g.ast.nb[id - 1], wgTypeOf(g, g.ast.nb[id - 1]))
     wrLSet(g, val)
+    wrArrBounds(g, arr, idx)
     wrArrSetIdx(g, arr, idx, val)
 
 dfn wrArgList(g: WG, head: Int) -> [Int]:
@@ -595,7 +638,7 @@ dfn wrArrayPop(g: WG, callId: Int) -> Unit:
     push(g.code, 4)
     push(g.code, 126)
     g.ctl = g.ctl + 1
-    wrI64(g, 0)
+    wrPanicRaw(g, "panic: pop from empty array\n")
     push(g.code, 5)
     wrLGet(g, curLen)
     wrI64(g, 1)
@@ -630,6 +673,19 @@ dfn wrArraySlice(g: WG, callId: Int) -> Unit:
     wrLSet(g, st)
     wgExpr(g, args[2])
     wrLSet(g, en)
+    // Native slice panics unless 0 <= st <= en <= len.
+    wrLGet(g, st)
+    wrI64(g, 0)
+    push(g.code, 83)
+    wrPanicIf(g, "panic: index out of bounds\n")
+    wrLGet(g, en)
+    wrLGet(g, st)
+    push(g.code, 83)
+    wrPanicIf(g, "panic: index out of bounds\n")
+    wrLGet(g, en)
+    wrArrLen64(g, arr)
+    push(g.code, 86)
+    wrPanicIf(g, "panic: index out of bounds\n")
     wrLGet(g, en)
     wrLGet(g, st)
     push(g.code, 125)
@@ -1136,8 +1192,17 @@ dfn wgForArray(g: WG, id: Int) -> Unit:
     var fv = wgDeclareTy(g, g.ast.nx[id - 1], ety)
     var b = g.ctl
     var fcp = 0 - 1
-    if not wgEscNode(g, g.ast.nc[id - 1]):
+    var liveNamesA = make_array(0, "")
+    var liveTysA = make_array(0, "")
+    var liveOkA = wgLoopEsc(g, g.ast.nc[id - 1], g.ast.nx[id - 1], not wgEscMayAlias(g, iter, make_array(0, "")), iter, 2, liveNamesA, liveTysA)
+    var liveEncA = wgLiveResolve(g, liveNamesA)
+    if not wgLiveEncOk(liveEncA):
+        liveOkA = false
+        liveNamesA = make_array(0, "")
+        liveTysA = make_array(0, "")
+    if liveOkA:
         fcp = wrCursorSave(g)
+        wgLivePush(liveNamesA, liveTysA, liveEncA, fcp)
     push(g.code, 2)
     push(g.code, 64)
     g.ctl = g.ctl + 1
@@ -1168,7 +1233,8 @@ dfn wgForArray(g: WG, id: Int) -> Unit:
     push(g.code, 11)
     g.ctl = g.ctl - 1
     if fcp >= 0:
-        wrCursorRestore(g, fcp)
+        wgLivePop()
+        wrLiveRestore(g, fcp, liveNamesA, liveTysA, liveEncA)
     wrLGet(g, idx)
     wrI64(g, 1)
     push(g.code, 124)
@@ -1369,21 +1435,57 @@ dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
     var argSlots: [Int] = make_array(0, 0)
     wgExpr(g, callee)
     wrLSet(g, rec)
+    // A null callee record is a null function pointer (@call_ptr of
+    // @pfrombits(0), a null closure): panic instead of loading the
+    // runtime cells at address 0 and returning 0 (native parity).
+    wrLGet(g, rec)
+    push(g.code, 80)   // i64.eqz
+    wrPanicIf(g, RT_PANIC_NULL_FN)
+    // A record outside linear memory, or whose first word lacks the
+    // closure magic, is a data/freed/foreign pointer: panic like
+    // native ("call of data pointer") instead of trapping on the
+    // record load or in call_indirect, or calling whatever function
+    // the data word happens to encode.
+    wrLGet(g, rec)
+    push(g.code, 63)   // memory.size
+    push(g.code, 0)
+    wrExtend(g)
+    wrI64(g, 65536)
+    push(g.code, 126)  // i64.mul
+    wrI64(g, 16)
+    push(g.code, 125)  // i64.sub
+    push(g.code, 90)   // i64.gt_u
+    wrPanicIf(g, RT_PANIC_CALL_DATA)
     wrLGet(g, rec)
     wrWrap(g)
     wgLoad64(g, 0)
     wrLSet(g, rfi)
-    // first word is (fi << 1) | lambdaFlag; decode both
+    wrLGet(g, rfi)
+    wrI64(g, 48)
+    push(g.code, 136)  // i64.shr_u
+    wrI64(g, WG_FN_MAGIC)
+    push(g.code, 82)   // i64.ne
+    wrPanicIf(g, RT_PANIC_CALL_DATA)
+    // Record word: magic | arity<<40 | rank<<1 | lambdaFlag (wgFnVal).
     var fidx = wgTmp(g)
     var lflag = wgTmp(g)
+    var farity = wgTmp(g)
     wrLGet(g, rfi)
     wrI64(g, 1)
     push(g.code, 131)
     wrLSet(g, lflag)
     wrLGet(g, rfi)
     wrI64(g, 1)
-    push(g.code, 135)
+    push(g.code, 136)  // i64.shr_u
+    wrI64(g, 549755813887)
+    push(g.code, 131)  // i64.and
     wrLSet(g, fidx)
+    wrLGet(g, rfi)
+    wrI64(g, 40)
+    push(g.code, 136)  // i64.shr_u
+    wrI64(g, 255)
+    push(g.code, 131)  // i64.and
+    wrLSet(g, farity)
     wrLGet(g, rec)
     wrWrap(g)
     wgLoad64(g, 8)
@@ -1404,6 +1506,18 @@ dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
     // (ac+1 params). Signatures are uniform i64, so the type index is
     // resolved from the arity alone at assembly (wgCallInd fixup);
     // plainTy/lamTy here only record whether each class exists at all.
+    // The record's own arity is authoritative: a mismatch (too few or
+    // too many @call_ptr arguments for this callee) panics here
+    // instead of trapping on the call_indirect signature. Arity 255
+    // means unknown (a >254-parameter function) and skips the check.
+    wrLGet(g, farity)
+    wrI64(g, ac)
+    push(g.code, 82)   // i64.ne
+    wrLGet(g, farity)
+    wrI64(g, 255)
+    push(g.code, 82)   // i64.ne
+    push(g.code, 113)  // i32.and
+    wrPanicIf(g, RT_PANIC_ARITY)
     var plainTy = 0 - 1
     var lamTy = 0 - 1
     var fi = 0
@@ -1432,6 +1546,10 @@ dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
         push(g.code, 167)
         wgCallInd(g, ac)
     else:
+        // No plain function of this arity exists in the module, so
+        // the callee cannot have that signature: panic instead of
+        // silently returning 0 (extra/missing @call_ptr arguments).
+        wrPanicRaw(g, RT_PANIC_ARITY)
         wrI64(g, 0)
     push(g.code, 5)
     if lamTy >= 0:
@@ -1444,10 +1562,110 @@ dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
         push(g.code, 167)
         wgCallInd(g, ac + 1)
     else:
+        wrPanicRaw(g, RT_PANIC_ARITY)
         wrI64(g, 0)
     push(g.code, 11)
     g.ctl = g.ctl - 1
+// Manual allocation layout: [capacity i64][free-next i64][payload],
+// with a live/freed magic word in the allocation header at payload-8
+// (the word wrAlloc zeroes for managed blocks). @free validates the
+// magic, so double free, interior free, and freeing a managed
+// (@str_ptr/@addr) or foreign pointer panic instead of corrupting the
+// heap; freed blocks go on a first-fit free list (head at address 24)
+// so an alloc/free loop reuses memory instead of growing it forever.
+const WR_MANUAL_LIVE = 1447907395
+const WR_MANUAL_FREED = 1179208773
+
 dfn wrManualAllocSlot(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
+    // Negative size: panic instead of wrapping into a small block.
+    wrLGet(g, sizeSlot)
+    wrI64(g, 0)
+    push(g.code, 83)   // i64.lt_s
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: invalid allocation size\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    var prev = wgTmp(g)
+    var cur = wgTmp(g)
+    var found = wgTmp(g)
+    wrI64(g, 0)
+    wrLSet(g, prev)
+    wrI32(g, 24)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cur)
+    wrI64(g, 0)
+    wrLSet(g, found)
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cur)
+    push(g.code, 80)   // i64.eqz
+    push(g.code, 13)
+    uleb(1, g.code)
+    wrLGet(g, cur)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLGet(g, sizeSlot)
+    push(g.code, 89)   // i64.ge_s capacity >= size
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, cur)
+    wrLSet(g, found)
+    var nxt = wgTmp(g)
+    wrLGet(g, cur)
+    wrI64(g, 8)
+    push(g.code, 124)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLSet(g, nxt)
+    wrLGet(g, prev)
+    push(g.code, 80)   // i64.eqz
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI32(g, 24)
+    wrLGet(g, nxt)
+    wrWrap(g)
+    wrStore32(g, 0)
+    push(g.code, 5)
+    wrLGet(g, prev)
+    wrI64(g, 8)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, nxt)
+    wgStore64(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 12)
+    uleb(2, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, cur)
+    wrLSet(g, prev)
+    wrLGet(g, cur)
+    wrI64(g, 8)
+    push(g.code, 124)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLSet(g, cur)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, found)
+    push(g.code, 80)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
     var block = wgTmp(g)
     var total = wgTmp(g)
     wrLGet(g, sizeSlot)
@@ -1463,6 +1681,88 @@ dfn wrManualAllocSlot(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
     wrI64(g, 16)
     push(g.code, 124)
     wrLSet(g, outSlot)
+    push(g.code, 5)
+    wrLGet(g, found)
+    wrI64(g, 16)
+    push(g.code, 124)
+    wrLSet(g, outSlot)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // Live magic at payload-8.
+    wrLGet(g, outSlot)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrI64(g, WR_MANUAL_LIVE)
+    wgStore64(g, 0)
+
+dfn wrManualFreeSlot(g: WG, ptrSlot: Int) -> Unit:
+    wrLGet(g, ptrSlot)
+    push(g.code, 80)   // i64.eqz: free(null) is a no-op
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 5)
+    // Range/alignment validation before touching the header word.
+    wrLGet(g, ptrSlot)
+    wrI64(g, 1024)
+    push(g.code, 84)   // i64.lt_u
+    wrLGet(g, ptrSlot)
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    push(g.code, 86)   // i64.gt_u ptr > heap cursor
+    push(g.code, 114)  // i32.or
+    wrLGet(g, ptrSlot)
+    wrI64(g, 7)
+    push(g.code, 131)  // i64.and
+    push(g.code, 80)
+    push(g.code, 69)   // i32.eqz
+    push(g.code, 114)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: invalid or double free\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ptrSlot)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrI64(g, WR_MANUAL_LIVE)
+    push(g.code, 82)   // i64.ne
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: invalid or double free\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ptrSlot)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrI64(g, WR_MANUAL_FREED)
+    wgStore64(g, 0)
+    var block = wgTmp(g)
+    wrLGet(g, ptrSlot)
+    wrI64(g, 16)
+    push(g.code, 125)
+    wrLSet(g, block)
+    wrLGet(g, block)
+    wrI64(g, 8)
+    push(g.code, 124)
+    wrWrap(g)
+    wrI32(g, 24)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wgStore64(g, 0)
+    wrI32(g, 24)
+    wrLGet(g, block)
+    wrWrap(g)
+    wrStore32(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
 
 // wrEvalDropArgs evaluates intrinsic arguments for their side effects and
 // discards the values, mirroring native evaluation order up to the call.
@@ -1972,6 +2272,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p16)
+        wrNullCheck(g, p16)
         wrLGet(g, p16)
         wrWrap(g)
         wrLoad16(g, 0)
@@ -1986,6 +2287,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, pp8)
+        wrNullCheck(g, pp8)
         wrLGet(g, pp8)
         wrWrap(g)
         wgLoad64(g, 0)
@@ -1998,6 +2300,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, sp8)
+        wrNullCheck(g, sp8)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2021,9 +2324,13 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         wrLGet(g, ptr)
         return
     if nm == "free":
+        var fp = wgTmp(g)
         if len(args) > 0:
             wgExpr(g, args[0])
-            push(g.code, 26)
+        else:
+            wrI64(g, 0)
+        wrLSet(g, fp)
+        wrManualFreeSlot(g, fp)
         wrI64(g, 0)
         return
     if nm == "realloc":
@@ -2072,6 +2379,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         push(g.code, 11)
         g.ctl = g.ctl - 1
         wrCopy(g, np, 0, op, 0, cp)
+        wrManualFreeSlot(g, op)
         wrLGet(g, np)
         push(g.code, 11)
         g.ctl = g.ctl - 1
@@ -2083,6 +2391,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p)
+        wrNullCheck(g, p)
         wrLGet(g, p)
         wrWrap(g)
         wrLoad8(g, 0)
@@ -2097,6 +2406,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p2)
+        wrNullCheck(g, p2)
         wrLGet(g, p2)
         wrWrap(g)
         wrLoad32(g, 0)
@@ -2111,6 +2421,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p3)
+        wrNullCheck(g, p3)
         wrLGet(g, p3)
         wrWrap(g)
         wgLoad64(g, 0)
@@ -2171,6 +2482,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, pf)
+        wrNullCheck(g, pf)
         wrLGet(g, pf)
         wrWrap(g)
         wrLoad32(g, 0)
@@ -2185,6 +2497,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p4)
+        wrNullCheck(g, p4)
         var v4 = wgTmp(g)
         if len(args) > 1:
             wgExpr(g, args[1])
@@ -2206,6 +2519,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p16s)
+        wrNullCheck(g, p16s)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2226,6 +2540,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p5)
+        wrNullCheck(g, p5)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2246,6 +2561,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, p6)
+        wrNullCheck(g, p6)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2265,6 +2581,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, pf2)
+        wrNullCheck(g, pf2)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2289,6 +2606,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, mp)
+        wrNullCheck(g, mp)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2299,6 +2617,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, ml)
+        wrNegCheck(g, ml, "panic: negative length\n")
         wrI64(g, 0)
         wrLSet(g, mi)
         var b = g.ctl
@@ -2341,16 +2660,19 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, dp)
+        wrNullCheck(g, dp)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
             wrI64(g, 0)
         wrLSet(g, sp)
+        wrNullCheck(g, sp)
         if len(args) > 2:
             wgExpr(g, args[2])
         else:
             wrI64(g, 0)
         wrLSet(g, clen)
+        wrNegCheck(g, clen, "panic: negative length\n")
         wrCopy(g, dp, 0, sp, 0, clen)
         wrI64(g, 0)
         return
@@ -2463,6 +2785,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, ap)
+        wrNullCheck(g, ap)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2491,6 +2814,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, cp2)
+        wrNullCheck(g, cp2)
         if len(args) > 1:
             wgExpr(g, args[1])
         else:
@@ -2653,15 +2977,1900 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
     // order a scalar loop would not reproduce). Fail closed with a named
     // runtime panic instead of the old constant-0 stub.
     wrUnsupportedIntrinsic(g, nm, args)
-dfn wgEscList(g: WG, head: Int) -> Bool:
-    var x = head
-    while x != 0:
-        if wgEscNode(g, x):
+// wgEscIn is the wasm checkpoint escape proof, scope-aware like the
+// native reclaim proof: names declared inside the checkpointed region
+// are inner, and only a managed value stored into something that
+// outlives the region (an outer local, a global, or a field/element of
+// an outer container) escapes. Scalar stores never escape: a scalar is
+// a value copy and cannot dangle after the cursor rewinds. Allocation
+// alone (struct/enum constructor, array/tuple literal, string concat,
+// make_array, str) is not an escape; that distinction is what lets a
+// loop build a struct per iteration and read scalars out of it under a
+// checkpoint instead of leaking one block per iteration.
+dfn wgEscHas(inner: [Str], name: Str) -> Bool:
+    var i = 0
+    while i < len(inner):
+        if inner[i] == name:
             return true
-        x = g.ast.nn[x - 1]
+        i = i + 1
     return false
 
+dfn wgEscRoot(g: WG, e: Int) -> Str:
+    var x = e
+    while x != 0:
+        var t = g.ast.ntag[x - 1]
+        if t == N_FIELD or t == N_INDEX:
+            x = g.ast.na[x - 1]
+        else:
+            if t == N_ID:
+                return g.ast.nx[x - 1]
+            return ""
+    return ""
+
+dfn wgEscScalarTy(ty: Str) -> Bool:
+    return ty == "Int" or ty == "Float" or ty == "Bool" or ty == "Unit"
+
+// wgEscShadowed: name currently resolves to a variable, not to the
+// function/struct/builtin of the same name. Declarations the walk has
+// passed but codegen has not reached leave a "#sh:" marker in inner;
+// declarations codegen already emitted are in the locals/globals
+// tables. Without this a closure variable shadowing a helper would
+// borrow the helper's escape summary.
+dfn wgEscShadowed(g: WG, inner: [Str], name: Str) -> Bool:
+    if wgEscHas(inner, "#sh:" + name):
+        return true
+    if wgFind(g, name) >= 0:
+        return true
+    return wgGlobFind(g, name) >= 0
+
+// wgEscMayAlias: the value may wrap/extract a container rooted outside
+// the region (Box(out), (out, 0), [out], pop(holder), b.items with b
+// outer). Such a binding must not count as inner, or a store through
+// it looks region-local while writing into the outer container.
+// Scalar/Str values are copies/immutable and never alias this way.
+dfn wgEscMayAlias(g: WG, e: Int, inner: [Str]) -> Bool:
+    if e == 0:
+        return false
+    var t = g.ast.ntag[e - 1]
+    if t == N_ID:
+        var nm = g.ast.nx[e - 1]
+        if wgEscHas(inner, nm):
+            return false
+        if wgStFind(g, nm) >= 0 or wgEnFind(g, nm) >= 0 or wgFnFind(g, nm) >= 0:
+            return false
+        var ty = wgTypeOf(g, e)
+        return not wgEscScalarTy(ty) and ty != "Str"
+    if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT:
+        return false
+    var ety = wgTypeOf(g, e)
+    if t != N_FN and (wgEscScalarTy(ety) or ety == "Str"):
+        return false
+    if t == N_BIN:
+        if wgEscMayAlias(g, g.ast.nb[e - 1], inner):
+            return true
+        return wgEscMayAlias(g, g.ast.nc[e - 1], inner)
+    if t == N_UNARY or t == N_FIELD or t == N_AEL or t == N_INDEX:
+        return wgEscMayAlias(g, g.ast.na[e - 1], inner)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[e - 1]
+        while el != 0:
+            if wgEscMayAlias(g, g.ast.na[el - 1], inner):
+                return true
+            el = g.ast.nb[el - 1]
+        return false
+    if t == N_CALL:
+        var callee = g.ast.na[e - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cnm = g.ast.nx[callee - 1]
+            var ufi = wgFnFind(g, cnm)
+            if ufi >= 0 and not wgEscHas(inner, cnm) and not wgEscShadowed(g, inner, cnm):
+                // User call: the result graph may alias an outer root
+                // only through a sumRet bit argument that itself may
+                // alias outer, or through a global/unknown root (-1).
+                // A 0 summary is a fresh result (sb_new, mp.new), so
+                // the binding counts as inner. No summary (program
+                // over the 20,000-node cap) fails closed.
+                if g.sumOk == 0 or ufi >= len(g.sumRet):
+                    return true
+                var ra = g.sumRet[ufi]
+                if ra < 0:
+                    return true
+                var rargs: [Int] = make_array(0, 0)
+                var rax = g.ast.nc[e - 1]
+                while rax != 0:
+                    push(rargs, rax)
+                    rax = g.ast.nn[rax - 1]
+                var rj = 0
+                var rpw = 1
+                while rj < 62 and rpw <= ra:
+                    if (ra & rpw) != 0:
+                        if rj >= len(rargs):
+                            return true
+                        if wgEscMayAlias(g, rargs[rj], inner):
+                            return true
+                    rpw = rpw * 2
+                    rj = rj + 1
+                return false
+            if wgStFind(g, cnm) < 0 and cnm != "push" and cnm != "arr_extend" and cnm != "pop" and cnm != "show" and cnm != "slice" and cnm != "make_array" and cnm != "str" and cnm != "int" and cnm != "float" and cnm != "bool" and cnm != "len" and cnm != "str_buf_str" and cnm != "str_join" and cnm != "str_split" and cnm != "str_upper" and cnm != "str_lower":
+                // Closure variable or extern call: the result may
+                // alias a captured/global container.
+                return true
+        var args = g.ast.nc[e - 1]
+        while args != 0:
+            if wgEscMayAlias(g, args, inner):
+                return true
+            args = g.ast.nn[args - 1]
+        return false
+    if t == N_INTRINSIC:
+        var args2 = g.ast.na[e - 1]
+        while args2 != 0:
+            if wgEscMayAlias(g, args2, inner):
+                return true
+            args2 = g.ast.nn[args2 - 1]
+        return false
+    if t == N_FN:
+        // A closure record is a fresh block whose env holds the
+        // captured handles. It may alias outer only through a
+        // captured mutable container rooted outside the region;
+        // scalar/Str captures are copies. Calling it is an indirect
+        // call and escapes in wgEscIn regardless.
+        var capE = g.ast.nd[e - 1]
+        while capE != 0:
+            var cty = g.ast.capTy[capE - 1]
+            if not wgEscScalarTy(cty) and cty != "Str" and cty != "Unit":
+                if not wgEscHas(inner, g.ast.capName[capE - 1]):
+                    return true
+            capE = g.ast.capNext[capE - 1]
+        return false
+    return false
+
+dfn wgEscRemove(inner: [Str], name: Str) -> Unit:
+    var i = 0
+    while i < len(inner):
+        if inner[i] == name:
+            inner[i] = inner[len(inner) - 1]
+            pop(inner)
+            return
+        i = i + 1
+
+
+// ---------------------------------------------------------------------------
+// Inner closure calls and loop live-out compaction (Batch E), wasm
+// mirror of the native proof in back/common/reclaim.velo. A closure
+// variable declared inside the checkpointed region whose initializer
+// is a lambda literal (or a copy of a tracked binding) may be called
+// when the lambda's escape summary maps safely onto the arguments,
+// exactly like a user call; a body that stores fresh into a captured
+// container or assigns a capture records esc -1 and rejects. A loop
+// live-out is an outer variable the body reassigns a fresh
+// compactable value (Str, [scalar], [Str], nested arrays of those,
+// structs over those fields, scalar tuples) or mutates with fresh
+// values through push/field/index stores; the loop end compacts each
+// live-out graph to the checkpoint watermark (wrLiveRestore) instead
+// of rejecting the checkpoint. The uniqueness scan rejects any other
+// retained alias of a candidate (same() observes identity), and a
+// return inside the loop still rejects the checkpoint.
+// ---------------------------------------------------------------------------
+var _wgLamName: [Str] = make_array(0, "")
+var _wgLamNode: [Int] = make_array(0, 0)
+var _wgLiveOn: Int = 0
+var _wgLiveName: [Str] = make_array(0, "")
+var _wgLiveTy: [Str] = make_array(0, "")
+var _wgLiveCloNodes: [[Int]] = make_array(0, make_array(0, 0))
+var _wgLiveScanCandCall: Int = 0
+var _wgLiveScanAlias: [Str] = make_array(0, "")
+var _wgLiveAliasOf: [Str] = make_array(0, "")
+
+dfn wgLamReset() -> Unit:
+    _wgLamName = make_array(0, "")
+    _wgLamNode = make_array(0, 0)
+    _wgLiveOn = 0
+    _wgLiveName = make_array(0, "")
+    _wgLiveTy = make_array(0, "")
+    _wgLiveCloNodes = make_array(0, make_array(0, 0))
+    _wgLiveScanCandCall = 0
+    _wgLiveScanAlias = make_array(0, "")
+    _wgLiveAliasOf = make_array(0, "")
+
+dfn wgLamLookup(name: Str) -> Int:
+    var i = len(_wgLamName) - 1
+    while i >= 0:
+        if _wgLamName[i] == name:
+            return _wgLamNode[i]
+        i = i - 1
+    return 0
+
+dfn wgLamPush(name: Str, node: Int) -> Unit:
+    push(_wgLamName, name)
+    push(_wgLamNode, node)
+
+dfn wgLamTrack(g: WG, name: Str, rhs: Int) -> Unit:
+    if rhs != 0 and g.ast.ntag[rhs - 1] == N_FN and g.ast.nx[rhs - 1] == "":
+        wgLamPush(name, rhs)
+        return
+    if rhs != 0 and g.ast.ntag[rhs - 1] == N_ID:
+        wgLamPush(name, wgLamLookup(g.ast.nx[rhs - 1]))
+        return
+    wgLamPush(name, 0)
+
+dfn wgLamFnIdx(g: WG, node: Int) -> Int:
+    return wgFnFind(g, "#lam" + str(node))
+
+dfn wgSummaryCallOk(g: WG, ufi: Int, args: [Int], inner: [Str]) -> Bool:
+    if g.sumOk == 0 or ufi >= len(g.sumEsc):
+        return false
+    if g.sumEsc[ufi] < 0 or g.sumFlow[ufi] < 0 or g.sumMut[ufi] != 0:
+        return false
+    var bits = g.sumEsc[ufi] | g.sumFlow[ufi]
+    var uj = 0
+    var upw = 1
+    while uj < 62 and upw <= bits:
+        if (bits & upw) != 0:
+            if uj >= len(args):
+                return false
+            var barg = args[uj]
+            if g.ast.ntag[barg - 1] != N_ID:
+                return false
+            if not wgEscHas(inner, g.ast.nx[barg - 1]):
+                return false
+            if wgEscMayAlias(g, barg, inner):
+                return false
+        upw = upw * 2
+        uj = uj + 1
+    return true
+
+dfn wgCollectAssigns(g: WG, id: Int, out: [Str]) -> Unit:
+    if id == 0:
+        return
+    var t = g.ast.ntag[id - 1]
+    if t == N_FN:
+        return
+    if t == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        if tgt != 0 and g.ast.ntag[tgt - 1] == N_ID:
+            push(out, g.ast.nx[tgt - 1])
+        wgCollectAssigns(g, g.ast.nb[id - 1], out)
+        return
+    if t == N_LET or t == N_VAR:
+        wgCollectAssigns(g, g.ast.nb[id - 1], out)
+        return
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var s = g.ast.na[id - 1]
+        while s != 0:
+            wgCollectAssigns(g, s, out)
+            s = g.ast.nn[s - 1]
+        return
+    if t == N_IF:
+        wgCollectAssigns(g, g.ast.na[id - 1], out)
+        wgCollectAssigns(g, g.ast.nb[id - 1], out)
+        wgCollectAssigns(g, g.ast.nc[id - 1], out)
+        return
+    if t == N_WHILE:
+        wgCollectAssigns(g, g.ast.na[id - 1], out)
+        wgCollectAssigns(g, g.ast.nb[id - 1], out)
+        return
+    if t == N_FOR:
+        wgCollectAssigns(g, g.ast.nb[id - 1], out)
+        wgCollectAssigns(g, g.ast.nc[id - 1], out)
+        return
+    if t == N_MATCH:
+        wgCollectAssigns(g, g.ast.na[id - 1], out)
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            wgCollectAssigns(g, g.ast.nb[c - 1], out)
+            c = g.ast.nn[c - 1]
+        return
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP:
+        wgCollectAssigns(g, g.ast.na[id - 1], out)
+        return
+    if t == N_CALL:
+        var a = g.ast.nc[id - 1]
+        while a != 0:
+            wgCollectAssigns(g, a, out)
+            a = g.ast.nn[a - 1]
+        return
+    if t == N_BIN:
+        wgCollectAssigns(g, g.ast.nb[id - 1], out)
+        wgCollectAssigns(g, g.ast.nc[id - 1], out)
+        return
+    if t == N_UNARY or t == N_FIELD or t == N_AEL:
+        wgCollectAssigns(g, g.ast.na[id - 1], out)
+        return
+    if t == N_INDEX:
+        wgCollectAssigns(g, g.ast.na[id - 1], out)
+        wgCollectAssigns(g, g.ast.nb[id - 1], out)
+        return
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            wgCollectAssigns(g, g.ast.na[el - 1], out)
+            el = g.ast.nb[el - 1]
+        return
+    if t == N_INTRINSIC:
+        var a2 = g.ast.na[id - 1]
+        while a2 != 0:
+            wgCollectAssigns(g, a2, out)
+            a2 = g.ast.nn[a2 - 1]
+        return
+
+dfn wgLamInvalidateLoop(g: WG, bodyId: Int) -> Unit:
+    var names = make_array(0, "")
+    wgCollectAssigns(g, bodyId, names)
+    var i = 0
+    while i < len(names):
+        if wgLamLookup(names[i]) > 0:
+            wgLamPush(names[i], 0)
+        i = i + 1
+
+dfn wgHasReturn(g: WG, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_FN:
+        return false
+    if t == N_RETURN:
+        return true
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var s = g.ast.na[id - 1]
+        while s != 0:
+            if wgHasReturn(g, s):
+                return true
+            s = g.ast.nn[s - 1]
+        return false
+    if t == N_IF:
+        return wgHasReturn(g, g.ast.na[id - 1]) or wgHasReturn(g, g.ast.nb[id - 1]) or wgHasReturn(g, g.ast.nc[id - 1])
+    if t == N_WHILE:
+        return wgHasReturn(g, g.ast.na[id - 1]) or wgHasReturn(g, g.ast.nb[id - 1])
+    if t == N_FOR:
+        return wgHasReturn(g, g.ast.nb[id - 1]) or wgHasReturn(g, g.ast.nc[id - 1])
+    if t == N_MATCH:
+        if wgHasReturn(g, g.ast.na[id - 1]):
+            return true
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            if wgHasReturn(g, g.ast.nb[c - 1]):
+                return true
+            c = g.ast.nn[c - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return wgHasReturn(g, g.ast.nb[id - 1])
+    if t == N_ASSIGN:
+        return wgHasReturn(g, g.ast.nb[id - 1])
+    if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP:
+        return wgHasReturn(g, g.ast.na[id - 1])
+    if t == N_CALL:
+        var a = g.ast.nc[id - 1]
+        while a != 0:
+            if wgHasReturn(g, a):
+                return true
+            a = g.ast.nn[a - 1]
+        return false
+    if t == N_BIN:
+        return wgHasReturn(g, g.ast.nb[id - 1]) or wgHasReturn(g, g.ast.nc[id - 1])
+    if t == N_UNARY or t == N_FIELD or t == N_AEL:
+        return wgHasReturn(g, g.ast.na[id - 1])
+    if t == N_INDEX:
+        return wgHasReturn(g, g.ast.na[id - 1]) or wgHasReturn(g, g.ast.nb[id - 1])
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            if wgHasReturn(g, g.ast.na[el - 1]):
+                return true
+            el = g.ast.nb[el - 1]
+        return false
+    return false
+
+// Closure live-out pseudo-type "#clo(CapTy1;CapTy2)" mirrors the
+// native proof (back/common/types.velo tyIsClo/tyCloCaps).
+dfn wgIsClo(ty: Str) -> Bool:
+    return len(ty) >= 6 and slice(ty, 0, 5) == "#clo(" and ty[len(ty) - 1] == 41
+
+dfn wgCloCaps(ty: Str) -> [Str]:
+    var out = make_array(0, "")
+    if not wgIsClo(ty):
+        return out
+    var inner = slice(ty, 5, len(ty) - 1)
+    if len(inner) == 0:
+        return out
+    var depth = 0
+    var start = 0
+    var i = 0
+    while i < len(inner):
+        var c = inner[i]
+        if c == 40 or c == 91:
+            depth = depth + 1
+        elif c == 41 or c == 93:
+            depth = depth - 1
+        elif c == 59 and depth == 0:
+            push(out, slice(inner, start, i))
+            start = i + 1
+        i = i + 1
+    push(out, slice(inner, start, len(inner)))
+    return out
+
+dfn wgCloBuild(caps: [Str]) -> Str:
+    var out = "#clo("
+    var i = 0
+    while i < len(caps):
+        if i > 0:
+            out = out + ";"
+        out = out + caps[i]
+        i = i + 1
+    return out + ")"
+
+dfn wgLiveCandTy(name: Str) -> Str:
+    var i = 0
+    while i < len(_wgLiveName):
+        if _wgLiveName[i] == name:
+            return _wgLiveTy[i]
+        i = i + 1
+    return ""
+
+dfn wgLiveScalarTy(ty: Str) -> Bool:
+    return ty == "Int" or ty == "Bool" or ty == "Float" or ty == "Unit"
+
+dfn wgLiveTyOk(g: WG, ty: Str, depth: Int) -> Bool:
+    if depth > 8:
+        return false
+    if ty == "Str":
+        return true
+    if wgIsArrTy(ty):
+        var et = wgArrElemTy(ty)
+        if wgLiveScalarTy(et):
+            return true
+        return wgLiveTyOk(g, et, depth + 1)
+    if wgIsTupleTy(ty):
+        var i = 0
+        while i < wgTupleCount(ty):
+            var pt = wgTupleElemTy(ty, i)
+            if not wgLiveScalarTy(pt) and not wgLiveTyOk(g, pt, depth + 1):
+                return false
+            i = i + 1
+        return true
+    var si = wgStFind(g, ty)
+    if si >= 0:
+        var fi = 0
+        while fi < wgFieldCount(g, si):
+            var ft = wgFieldTypeAt(g, si, fi)
+            if not wgLiveScalarTy(ft) and not wgLiveTyOk(g, ft, depth + 1):
+                return false
+            fi = fi + 1
+        return true
+    var ei = wgEnFind(g, ty)
+    if ei >= 0:
+        var vi = 0
+        while vi < wgVariantCount(g, ei):
+            var pt2 = wgVariantPayload(g, ei, vi)
+            if pt2 != "" and not wgLiveScalarTy(pt2) and not wgLiveTyOk(g, pt2, depth + 1):
+                return false
+            vi = vi + 1
+        return true
+    return false
+
+dfn wgLiveVarTy(g: WG, name: Str) -> Str:
+    var lt = wgLocalType(g, name)
+    if len(lt) > 0:
+        return lt
+    var gi = wgGlobFind(g, name)
+    if gi >= 0:
+        return g.glType[gi]
+    return ""
+
+dfn wgLiveIsGlobal(g: WG, name: Str) -> Bool:
+    if wgFind(g, name) >= 0:
+        return false
+    return wgGlobFind(g, name) >= 0
+
+// wgLiveCloTy derives the closure pseudo-type from a lambda
+// literal's capture types, or "" when a capture type is not
+// live-out compactable (nested closures and Ptr stay rejected).
+dfn wgLiveCloTy(g: WG, rhs: Int) -> Str:
+    if rhs == 0 or g.ast.ntag[rhs - 1] != N_FN:
+        return ""
+    var caps = make_array(0, "")
+    var capE = g.ast.nd[rhs - 1]
+    while capE != 0:
+        var cty = g.ast.capTy[capE - 1]
+        if not wgLiveScalarTy(cty) and not wgLiveTyOk(g, cty, 0):
+            return ""
+        push(caps, cty)
+        capE = g.ast.capNext[capE - 1]
+    return wgCloBuild(caps)
+
+// wgLiveCloCaptureOk: scalar captures snapshot; a managed capture
+// must be declared inside the region (inner, untainted) so its
+// graph is iteration-owned; capturing the candidate itself or an
+// outer managed value would diverge at compaction.
+dfn wgLiveCloCaptureOk(g: WG, root: Str, rhs: Int, inner: [Str]) -> Bool:
+    var capE = g.ast.nd[rhs - 1]
+    while capE != 0:
+        var cnm = g.ast.capName[capE - 1]
+        var cty = g.ast.capTy[capE - 1]
+        if cnm == root:
+            return false
+        if not wgLiveScalarTy(cty) and not wgEscHas(inner, cnm):
+            return false
+        capE = g.ast.capNext[capE - 1]
+    return true
+
+dfn wgLiveRecord(g: WG, root: Str, inner: [Str], rhs: Int) -> Bool:
+    if _wgLiveOn == 0 or root == "":
+        return false
+    if wgEscHas(inner, root) or wgEscHas(inner, "#sh:" + root):
+        return false
+    var varTy = wgLiveVarTy(g, root)
+    var isCloVar = len(varTy) >= 4 and slice(varTy, 0, 4) == "dfn("
+    var i = 0
+    while i < len(_wgLiveName):
+        if _wgLiveName[i] == root:
+            if wgIsClo(_wgLiveTy[i]):
+                if rhs == 0 or wgLiveCloTy(g, rhs) != _wgLiveTy[i]:
+                    return false
+                push(_wgLiveCloNodes[i], rhs)
+            elif isCloVar:
+                return false
+            return true
+        i = i + 1
+    var ty = varTy
+    var nodes: [Int] = make_array(0, 0)
+    if isCloVar:
+        ty = wgLiveCloTy(g, rhs)
+        if ty == "":
+            return false
+        push(nodes, rhs)
+    elif not wgLiveTyOk(g, ty, 0):
+        return false
+    push(_wgLiveName, root)
+    push(_wgLiveTy, ty)
+    push(_wgLiveCloNodes, nodes)
+    push(_wgLiveAliasOf, "")
+    return true
+
+dfn wgLiveTypeOf(g: WG, e: Int, decl: [Str], dty: [Str]) -> Str:
+    if e == 0:
+        return ""
+    var t = g.ast.ntag[e - 1]
+    if t == N_ID:
+        var nm = g.ast.nx[e - 1]
+        var i = len(decl) - 1
+        while i >= 0:
+            if decl[i] == nm:
+                return dty[i]
+            i = i - 1
+        return wgLiveVarTy(g, nm)
+    if t == N_STR:
+        return "Str"
+    if t == N_INT:
+        return "Int"
+    if t == N_FLOAT:
+        return "Float"
+    if t == N_BOOL:
+        return "Bool"
+    if t == N_BIN:
+        var lt = wgLiveTypeOf(g, g.ast.nb[e - 1], decl, dty)
+        var rt = wgLiveTypeOf(g, g.ast.nc[e - 1], decl, dty)
+        if g.ast.nd[e - 1] == T_PLUS and (lt == "Str" or rt == "Str"):
+            return "Str"
+        return wgTypeOf(g, e)
+    if t == N_INDEX:
+        var bt = wgLiveTypeOf(g, g.ast.na[e - 1], decl, dty)
+        if bt == "Str":
+            return "Int"
+        return wgArrElemTy(bt)
+    if t == N_FIELD:
+        var bt2 = wgLiveTypeOf(g, g.ast.na[e - 1], decl, dty)
+        if wgIsTupleTy(bt2):
+            return wgTupleElemTy(bt2, wgParseDigits(g.ast.nx[e - 1]))
+        var si = wgStFind(g, bt2)
+        if si >= 0:
+            return wgFieldType(g, si, g.ast.nx[e - 1])
+        return wgTypeOf(g, e)
+    if t == N_ARRAY:
+        var ae = g.ast.na[e - 1]
+        if ae == 0:
+            return "[]"
+        return "[" + wgLiveTypeOf(g, g.ast.na[ae - 1], decl, dty) + "]"
+    if t == N_TUPLE:
+        if g.ast.na[e - 1] == 0:
+            return "Unit"
+        var ts = "("
+        var te = g.ast.na[e - 1]
+        var ti = 0
+        while te != 0:
+            if ti > 0:
+                ts = ts + ","
+            ts = ts + wgLiveTypeOf(g, g.ast.na[te - 1], decl, dty)
+            ti = ti + 1
+            te = g.ast.nb[te - 1]
+        return ts + ")"
+    if t == N_CALL:
+        var callee = g.ast.na[e - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_FN and g.ast.nx[callee - 1] == "":
+            var lfi = wgLamFnIdx(g, callee)
+            if lfi >= 0:
+                return g.fnRet[lfi]
+            return ""
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            var lamNode = wgLamLookup(cn)
+            if lamNode > 0:
+                var lfi2 = wgLamFnIdx(g, lamNode)
+                if lfi2 >= 0:
+                    return g.fnRet[lfi2]
+                return ""
+            if cn == "show" or cn == "slice":
+                var a0 = g.ast.nc[e - 1]
+                if a0 != 0:
+                    return wgLiveTypeOf(g, a0, decl, dty)
+                return ""
+            if cn == "make_array":
+                var a1 = g.ast.nc[e - 1]
+                if a1 != 0 and g.ast.nn[a1 - 1] != 0:
+                    return "[" + wgLiveTypeOf(g, g.ast.nn[a1 - 1], decl, dty) + "]"
+                return ""
+        return wgTypeOf(g, e)
+    return wgTypeOf(g, e)
+
+dfn wgLiveFreshBlock(g: WG, e: Int, inner: [Str]) -> Bool:
+    if e == 0:
+        return false
+    var ty = wgTypeOf(g, e)
+    if wgLiveScalarTy(ty):
+        return false
+    var t = g.ast.ntag[e - 1]
+    if t == N_STR:
+        return false
+    if t == N_ID:
+        return wgEscHas(inner, g.ast.nx[e - 1])
+    if t == N_BIN:
+        return ty == "Str"
+    if t == N_FIELD or t == N_INDEX:
+        var root = wgEscRoot(g, e)
+        return root != "" and wgEscHas(inner, root)
+    if t == N_ARRAY or t == N_TUPLE or t == N_FN:
+        return true
+    if t == N_CALL:
+        var callee = g.ast.na[e - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            if wgStFind(g, cn) >= 0 and not wgEscHas(inner, cn):
+                return true
+            if cn == "str" or cn == "slice" or cn == "make_array" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "args" or cn == "str_from_bytes":
+                return true
+            if cn == "push" or cn == "arr_extend" or cn == "show" or cn == "pop":
+                var a0 = g.ast.nc[e - 1]
+                if a0 != 0:
+                    return wgLiveFreshBlock(g, a0, inner)
+                return false
+            var ufi = wgFnFind(g, cn)
+            if ufi >= 0 and not wgEscHas(inner, cn):
+                if g.sumOk == 0 or ufi >= len(g.sumRet):
+                    return true
+                return g.sumRet[ufi] == 0
+            if wgLamLookup(cn) > 0:
+                return true
+            return true
+        return true
+    if t == N_INTRINSIC:
+        return g.ast.nx[e - 1] == "slice"
+    return false
+
+dfn wgLiveValueOk(g: WG, e: Int, inner: [Str]) -> Bool:
+    if e == 0:
+        return false
+    var ty = wgTypeOf(g, e)
+    if wgLiveScalarTy(ty):
+        return true
+    var t = g.ast.ntag[e - 1]
+    if t == N_STR or t == N_INT or t == N_BOOL or t == N_FLOAT:
+        return true
+    if t == N_ID:
+        var nm = g.ast.nx[e - 1]
+        if wgEscHas(inner, nm):
+            return not wgEscMayAlias(g, e, inner)
+        return false
+    if t == N_BIN:
+        return true
+    if t == N_FIELD or t == N_INDEX:
+        if t == N_FIELD and wgLiveEnumCtor(g, e):
+            return true
+        var root = wgEscRoot(g, e)
+        if root != "" and wgEscHas(inner, root):
+            return not wgEscMayAlias(g, e, inner)
+        return false
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[e - 1]
+        while el != 0:
+            if not wgLiveValueOk(g, g.ast.na[el - 1], inner):
+                return false
+            el = g.ast.nb[el - 1]
+        return true
+    if t == N_CALL:
+        var callee = g.ast.na[e - 1]
+        if wgLiveEnumCtor(g, callee):
+            var eargs = wgLiveArgs(g, g.ast.nc[e - 1])
+            var ei2 = 0
+            while ei2 < len(eargs):
+                if not wgLiveValueOk(g, eargs[ei2], inner):
+                    return false
+                ei2 = ei2 + 1
+            return true
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            var args: [Int] = make_array(0, 0)
+            var ax = g.ast.nc[e - 1]
+            while ax != 0:
+                push(args, ax)
+                ax = g.ast.nn[ax - 1]
+            if wgStFind(g, cn) >= 0 and not wgEscHas(inner, cn):
+                var i = 0
+                while i < len(args):
+                    if not wgLiveValueOk(g, args[i], inner):
+                        return false
+                    i = i + 1
+                return true
+            if cn == "slice" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "args" or cn == "str_from_bytes" or cn == "str":
+                return true
+            if cn == "make_array":
+                if len(args) > 1:
+                    return wgLiveValueOk(g, args[1], inner)
+                return false
+            if cn == "push" or cn == "arr_extend":
+                return len(args) > 0 and g.ast.ntag[args[0] - 1] == N_ID
+            if cn == "show":
+                if len(args) > 0:
+                    return wgLiveValueOk(g, args[0], inner)
+                return false
+            var ufi = wgFnFind(g, cn)
+            if ufi >= 0 and not wgEscHas(inner, cn):
+                if g.sumOk == 0 or ufi >= len(g.sumRet):
+                    return false
+                return g.sumRet[ufi] == 0
+            var lamNode = wgLamLookup(cn)
+            if lamNode > 0:
+                var lfi = wgLamFnIdx(g, lamNode)
+                if lfi < 0 or g.sumOk == 0 or lfi >= len(g.sumRet):
+                    return false
+                return g.sumRet[lfi] == 0
+            return false
+        return false
+    if t == N_INTRINSIC:
+        return g.ast.nx[e - 1] == "slice"
+    return false
+
+
+dfn wgLiveArgs(g: WG, head: Int) -> [Int]:
+    var out: [Int] = make_array(0, 0)
+    var cur = head
+    while cur != 0:
+        push(out, cur)
+        cur = g.ast.nn[cur - 1]
+    return out
+
+dfn wgLiveBuiltin(cn: Str) -> Bool:
+    return cn == "len" or cn == "str_len" or cn == "println" or cn == "print" or cn == "eprintln" or cn == "eprint" or cn == "slice" or cn == "equal" or cn == "same" or cn == "assert" or cn == "panic" or cn == "exit" or cn == "int" or cn == "float" or cn == "bool" or cn == "str" or cn == "show" or cn == "push" or cn == "pop" or cn == "arr_extend" or cn == "make_array" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "str_buf_append" or cn == "str_buf_append_byte" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "file_exists" or cn == "remove_file" or cn == "rename_file" or cn == "write_file" or cn == "write_bytes" or cn == "run_wait" or cn == "run_wait_max" or cn == "args" or cn == "str_from_bytes"
+
+dfn wgLiveEnumCtor(g: WG, callee: Int) -> Bool:
+    if callee == 0 or g.ast.ntag[callee - 1] != N_FIELD:
+        return false
+    var eb = g.ast.na[callee - 1]
+    return eb != 0 and g.ast.ntag[eb - 1] == N_ID and wgEnFind(g, g.ast.nx[eb - 1]) >= 0
+
+// wgLiveContains reports whether name occurs anywhere in the tree
+// (capture/shadow mentions included; the scan treats any mention
+// inside a lambda or intrinsic argument as retaining).
+dfn wgLiveContains(g: WG, id: Int, name: Str) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_ID:
+        return g.ast.nx[id - 1] == name
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var s = g.ast.na[id - 1]
+        while s != 0:
+            if wgLiveContains(g, s, name):
+                return true
+            s = g.ast.nn[s - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return wgLiveContains(g, g.ast.nb[id - 1], name)
+    if t == N_ASSIGN:
+        return wgLiveContains(g, g.ast.na[id - 1], name) or wgLiveContains(g, g.ast.nb[id - 1], name)
+    if t == N_IF:
+        return wgLiveContains(g, g.ast.na[id - 1], name) or wgLiveContains(g, g.ast.nb[id - 1], name) or wgLiveContains(g, g.ast.nc[id - 1], name)
+    if t == N_WHILE:
+        return wgLiveContains(g, g.ast.na[id - 1], name) or wgLiveContains(g, g.ast.nb[id - 1], name)
+    if t == N_FOR:
+        return wgLiveContains(g, g.ast.nb[id - 1], name) or wgLiveContains(g, g.ast.nc[id - 1], name)
+    if t == N_MATCH:
+        if wgLiveContains(g, g.ast.na[id - 1], name):
+            return true
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            if wgLiveContains(g, g.ast.nb[c - 1], name):
+                return true
+            c = g.ast.nn[c - 1]
+        return false
+    if t == N_FN:
+        return wgLiveContains(g, g.ast.nc[id - 1], name)
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP:
+        return wgLiveContains(g, g.ast.na[id - 1], name)
+    if t == N_CALL:
+        if wgLiveContains(g, g.ast.na[id - 1], name):
+            return true
+        var a = g.ast.nc[id - 1]
+        while a != 0:
+            if wgLiveContains(g, a, name):
+                return true
+            a = g.ast.nn[a - 1]
+        return false
+    if t == N_BIN:
+        return wgLiveContains(g, g.ast.nb[id - 1], name) or wgLiveContains(g, g.ast.nc[id - 1], name)
+    if t == N_UNARY or t == N_FIELD or t == N_AEL:
+        return wgLiveContains(g, g.ast.na[id - 1], name)
+    if t == N_INDEX:
+        return wgLiveContains(g, g.ast.na[id - 1], name) or wgLiveContains(g, g.ast.nb[id - 1], name)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            if wgLiveContains(g, g.ast.na[el - 1], name):
+                return true
+            el = g.ast.nb[el - 1]
+        return false
+    if t == N_INTRINSIC:
+        var a2 = g.ast.na[id - 1]
+        while a2 != 0:
+            if wgLiveContains(g, a2, name):
+                return true
+            a2 = g.ast.nn[a2 - 1]
+        return false
+    return false
+
+// ---------------------------------------------------------------------------
+// Live-out uniqueness scan. Compaction moves the candidate's graph, so
+// no other slot, container, closure capture, or helper may hold a
+// handle into it (or into a subvalue of it) across the iteration end:
+// that alias would keep pointing at the pre-compaction blocks, which
+// the cursor reset then reuses. Even a Str alias is rejected because
+// same() observes handle identity. The scan walks the loop body (and
+// the condition/bounds/subject expression) once per candidate and
+// classifies every occurrence of the candidate name:
+//
+//   - reads are fine: len/println/slice/equal/same, arithmetic and
+//     concat operands, field/index reads yielding scalars, passing to
+//     a helper whose summary proves it neither retains the argument
+//     (esc/flow bit clear) nor returns it into a sink (retAlias bit);
+//   - the candidate's own whole assignment and stores into its graph
+//     (field/index/push) are fine when the stored value carries no
+//     outside alias (wgLiveValueOk shapes, re-checked syntactically);
+//   - everything else rejects: storing the candidate or a managed
+//     subvalue into another variable/container/closure capture,
+//     passing it to a closure/extern/intrinsic, extracting a managed
+//     subvalue into a sink, shadowing binders over it, @addr-style
+//     intrinsic mentions, and any mention inside a lambda literal.
+//
+// Names declared inside the body shadow the candidate from their
+// declaration to the end of their block; occurrences there denote the
+// inner variable. A global candidate additionally rejects any
+// user/closure call in the loop, because the callee could reach the
+// global by name through paths the argument summaries do not model.
+// ---------------------------------------------------------------------------
+
+// wgLiveRhsShapeOk is the scan-side value gate for a whole assignment
+// to the candidate: the same shapes wgLiveValueOk admits, judged with
+// the scan's declared-inside set instead of the walker's fresh set.
+// An inner-declared root is iteration-local; an outer root other than
+// the candidate may only contribute a Str read or a fresh-producing
+// expression, never a mutable alias.
+dfn wgLiveRhsShapeOk(g: WG, e: Int, cand: Str, decl: [Str], dty: [Str]) -> Bool:
+    if e == 0:
+        return false
+    var ty = wgLiveTypeOf(g, e, decl, dty)
+    if wgLiveScalarTy(ty):
+        return true
+    var t = g.ast.ntag[e - 1]
+    if t == N_STR or t == N_INT or t == N_BOOL or t == N_FLOAT:
+        return true
+    if t == N_ID:
+        var nm = g.ast.nx[e - 1]
+        if nm == cand:
+            return true
+        if nm != "" and nm == wgLiveAliasSource(cand):
+            return true
+        if wgEscHas(decl, nm):
+            return true
+        return false
+    if t == N_BIN:
+        return true
+    if t == N_FIELD or t == N_INDEX:
+        if t == N_FIELD and wgLiveEnumCtor(g, e):
+            return true
+        var root = wgEscRoot(g, e)
+        return root != "" and root != cand and wgEscHas(decl, root)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[e - 1]
+        while el != 0:
+            if not wgLiveRhsShapeOk(g, g.ast.na[el - 1], cand, decl, dty):
+                return false
+            el = g.ast.nb[el - 1]
+        return true
+    if t == N_FN:
+        if not wgIsClo(wgLiveCandTy(cand)) or wgLiveCloTy(g, e) != wgLiveCandTy(cand):
+            return false
+        var capE = g.ast.nd[e - 1]
+        while capE != 0:
+            var cnm = g.ast.capName[capE - 1]
+            if cnm == cand:
+                return false
+            if not wgLiveScalarTy(g.ast.capTy[capE - 1]) and not wgEscHas(decl, cnm):
+                return false
+            capE = g.ast.capNext[capE - 1]
+        return true
+    if t == N_CALL:
+        var callee = g.ast.na[e - 1]
+        if wgLiveEnumCtor(g, callee):
+            var eargs = wgLiveArgs(g, g.ast.nc[e - 1])
+            var ei2 = 0
+            while ei2 < len(eargs):
+                if not wgLiveRhsShapeOk(g, eargs[ei2], cand, decl, dty):
+                    return false
+                ei2 = ei2 + 1
+            return true
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            var args = wgLiveArgs(g, g.ast.nc[e - 1])
+            if wgStFind(g, cn) >= 0 and not wgEscHas(decl, cn):
+                var i = 0
+                while i < len(args):
+                    if not wgLiveRhsShapeOk(g, args[i], cand, decl, dty):
+                        return false
+                    i = i + 1
+                return true
+            if cn == "slice" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "args" or cn == "str_from_bytes":
+                return true
+            if cn == "make_array":
+                if len(args) > 1:
+                    return wgLiveRhsShapeOk(g, args[1], cand, decl, dty)
+                return false
+            if cn == "push" or cn == "arr_extend":
+                return len(args) > 0 and g.ast.ntag[args[0] - 1] == N_ID and g.ast.nx[args[0] - 1] == cand
+            var ufi = wgFnFind(g, cn)
+            if ufi >= 0 and not wgEscHas(decl, cn):
+                if g.sumOk == 0 or ufi >= len(g.sumRet):
+                    return false
+                return g.sumRet[ufi] == 0
+            return false
+        return false
+    if t == N_INTRINSIC:
+        return g.ast.nx[e - 1] == "slice"
+    return false
+
+// wgLiveScanExpr: sink=1 means the value of e is retained by the
+// surrounding context (stored, captured, returned); shadow=1 means an
+// inner declaration currently shadows the candidate name.
+dfn wgLiveScanExpr(g: WG, e: Int, cand: Str, decl: [Str], dty: [Str], sink: Int, shadow: Int) -> Bool:
+    if e == 0:
+        return true
+    if wgBinSpineDeep(g, e):
+        var spine: [Int] = make_array(0, 0)
+        var cur = e
+        while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
+            push(spine, cur)
+            cur = g.ast.nb[cur - 1]
+        if not wgLiveScanExpr(g, cur, cand, decl, dty, 0, shadow):
+            return false
+        var i = len(spine) - 1
+        while i >= 0:
+            if not wgLiveScanExpr(g, g.ast.nc[spine[i] - 1], cand, decl, dty, 0, shadow):
+                return false
+            i = i - 1
+        return true
+    if wgPostSpineDeep(g, e):
+        var spine2: [Int] = make_array(0, 0)
+        var cur2 = e
+        while cur2 != 0 and (g.ast.ntag[cur2 - 1] == N_FIELD or g.ast.ntag[cur2 - 1] == N_INDEX or g.ast.ntag[cur2 - 1] == N_UNARY or g.ast.ntag[cur2 - 1] == N_AEL):
+            push(spine2, cur2)
+            cur2 = g.ast.na[cur2 - 1]
+        if sink != 0 and shadow == 0 and (wgEscRoot(g, e) == cand or wgEscHas(_wgLiveScanAlias, wgEscRoot(g, e))):
+            var ety = wgLiveTypeOf(g, e, decl, dty)
+            if not wgLiveScalarTy(ety):
+                return false
+        if not wgLiveScanExpr(g, cur2, cand, decl, dty, 0, shadow):
+            return false
+        var i2 = len(spine2) - 1
+        while i2 >= 0:
+            if g.ast.ntag[spine2[i2] - 1] == N_INDEX:
+                if not wgLiveScanExpr(g, g.ast.nb[spine2[i2] - 1], cand, decl, dty, 0, shadow):
+                    return false
+            i2 = i2 - 1
+        return true
+    var t = g.ast.ntag[e - 1]
+    if t == N_ID:
+        if g.ast.nx[e - 1] == cand and shadow == 0:
+            return sink == 0
+        if sink != 0 and wgEscHas(_wgLiveScanAlias, g.ast.nx[e - 1]):
+            return false
+        return true
+    if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT:
+        return true
+    if t == N_FN:
+        // Any mention inside a lambda is a capture (or a shadow the
+        // scan does not model): the closure record would hold the
+        // pre-compaction handle.
+        if wgLiveContains(g, e, cand):
+            return false
+        var fai = 0
+        while fai < len(_wgLiveScanAlias):
+            if wgLiveContains(g, e, _wgLiveScanAlias[fai]):
+                return false
+            fai = fai + 1
+        return true
+    if t == N_BIN:
+        if not wgLiveScanExpr(g, g.ast.nb[e - 1], cand, decl, dty, 0, shadow):
+            return false
+        return wgLiveScanExpr(g, g.ast.nc[e - 1], cand, decl, dty, 0, shadow)
+    if t == N_UNARY or t == N_AEL:
+        return wgLiveScanExpr(g, g.ast.na[e - 1], cand, decl, dty, sink, shadow)
+    if t == N_FIELD:
+        if sink != 0 and shadow == 0 and (wgEscRoot(g, e) == cand or wgEscHas(_wgLiveScanAlias, wgEscRoot(g, e))):
+            var fty = wgLiveTypeOf(g, e, decl, dty)
+            if not wgLiveScalarTy(fty):
+                return false
+        if not wgLiveScanExpr(g, g.ast.na[e - 1], cand, decl, dty, 0, shadow):
+            return false
+        var pay = g.ast.nc[e - 1]
+        while pay != 0:
+            var pv = pay
+            if g.ast.ntag[pay - 1] == N_AEL:
+                pv = g.ast.na[pay - 1]
+            if not wgLiveScanExpr(g, pv, cand, decl, dty, 1, shadow):
+                return false
+            pay = g.ast.nn[pay - 1]
+        return true
+    if t == N_INDEX:
+        if sink != 0 and shadow == 0 and (wgEscRoot(g, e) == cand or wgEscHas(_wgLiveScanAlias, wgEscRoot(g, e))):
+            var ity = wgLiveTypeOf(g, e, decl, dty)
+            if not wgLiveScalarTy(ity):
+                return false
+        if not wgLiveScanExpr(g, g.ast.na[e - 1], cand, decl, dty, 0, shadow):
+            return false
+        return wgLiveScanExpr(g, g.ast.nb[e - 1], cand, decl, dty, 0, shadow)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[e - 1]
+        while el != 0:
+            if not wgLiveScanExpr(g, g.ast.na[el - 1], cand, decl, dty, 1, shadow):
+                return false
+            el = g.ast.nb[el - 1]
+        return true
+    if t == N_MATCH:
+        return wgLiveScanMatch(g, e, cand, decl, dty, sink, shadow)
+    if t == N_INTRINSIC:
+        var inm = g.ast.nx[e - 1]
+        var iargs = wgLiveArgs(g, g.ast.na[e - 1])
+        if inm == "len" or inm == "str_len" or inm == "slice":
+            var ii = 0
+            while ii < len(iargs):
+                if not wgLiveScanExpr(g, iargs[ii], cand, decl, dty, 0, shadow):
+                    return false
+                ii = ii + 1
+            return true
+        if inm == "push" and len(iargs) > 1:
+            if not wgLiveScanExpr(g, iargs[0], cand, decl, dty, 0, shadow):
+                return false
+            return wgLiveScanExpr(g, iargs[1], cand, decl, dty, 1, shadow)
+        var ij = 0
+        while ij < len(iargs):
+            if shadow == 0 and wgLiveContains(g, iargs[ij], cand):
+                return false
+            var ij2 = 0
+            while ij2 < len(_wgLiveScanAlias):
+                if wgLiveContains(g, iargs[ij], _wgLiveScanAlias[ij2]):
+                    return false
+                ij2 = ij2 + 1
+            ij = ij + 1
+        return true
+    if t == N_CALL:
+        var callee = g.ast.na[e - 1]
+        var args = wgLiveArgs(g, g.ast.nc[e - 1])
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            if cn == cand and shadow == 0:
+                if _wgLiveScanCandCall == 0 or not wgIsClo(wgLiveCandTy(cand)):
+                    return false
+                if sink != 0 and not wgLiveScalarTy(wgTypeOf(g, e)):
+                    return false
+                var cci = 0
+                while cci < len(args):
+                    if not wgLiveScanExpr(g, args[cci], cand, decl, dty, 1, shadow):
+                        return false
+                    cci = cci + 1
+                return true
+            if not wgEscHas(decl, cn):
+                if cn == "len" or cn == "str_len" or cn == "println" or cn == "print" or cn == "eprintln" or cn == "eprint" or cn == "slice" or cn == "equal" or cn == "same" or cn == "assert" or cn == "panic" or cn == "exit" or cn == "int" or cn == "float" or cn == "bool" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "file_exists" or cn == "remove_file" or cn == "rename_file" or cn == "write_file" or cn == "write_bytes" or cn == "run_wait" or cn == "run_wait_max":
+                    var bi = 0
+                    while bi < len(args):
+                        if not wgLiveScanExpr(g, args[bi], cand, decl, dty, 0, shadow):
+                            return false
+                        bi = bi + 1
+                    return true
+                if cn == "show" or cn == "str":
+                    // Identity: the result aliases the argument.
+                    var si = 0
+                    while si < len(args):
+                        if not wgLiveScanExpr(g, args[si], cand, decl, dty, sink, shadow):
+                            return false
+                        si = si + 1
+                    return true
+                if cn == "pop":
+                    if len(args) > 0:
+                        return wgLiveScanExpr(g, args[0], cand, decl, dty, sink, shadow)
+                    return true
+                if cn == "push" or cn == "str_buf_append" or cn == "str_buf_append_byte":
+                    if len(args) > 0 and not wgLiveScanExpr(g, args[0], cand, decl, dty, 0, shadow):
+                        return false
+                    if len(args) > 1:
+                        return wgLiveScanExpr(g, args[1], cand, decl, dty, 1, shadow)
+                    return true
+                if cn == "arr_extend":
+                    if len(args) > 0 and not wgLiveScanExpr(g, args[0], cand, decl, dty, 0, shadow):
+                        return false
+                    if len(args) > 2:
+                        return wgLiveScanExpr(g, args[2], cand, decl, dty, 1, shadow)
+                    return true
+                if cn == "make_array":
+                    if len(args) > 1:
+                        return wgLiveScanExpr(g, args[1], cand, decl, dty, 1, shadow)
+                    return true
+                if wgStFind(g, cn) >= 0:
+                    var ci = 0
+                    while ci < len(args):
+                        if not wgLiveScanExpr(g, args[ci], cand, decl, dty, 1, shadow):
+                            return false
+                        ci = ci + 1
+                    return true
+                var ufi = wgFnFind(g, cn)
+                if ufi >= 0:
+                    // Helper call: the walker already rejected any
+                    // esc/flow bit on a non-inner argument; here the
+                    // return-alias bit matters when the result is
+                    // retained, and nested sinks inside arguments
+                    // are scanned as reads at this level.
+                    if sink != 0 and shadow == 0:
+                        if g.sumOk == 0 or ufi >= len(g.sumRet):
+                            return false
+                        var ra = g.sumRet[ufi]
+                        if ra < 0:
+                            var hi = 0
+                            while hi < len(args):
+                                if wgLiveContains(g, args[hi], cand):
+                                    return false
+                                hi = hi + 1
+                        else:
+                            var hj = 0
+                            var hpw = 1
+                            while hj < 62 and hpw <= ra:
+                                if (ra & hpw) != 0 and hj < len(args) and wgLiveContains(g, args[hj], cand):
+                                    return false
+                                hpw = hpw * 2
+                                hj = hj + 1
+                    var ui = 0
+                    while ui < len(args):
+                        if not wgLiveScanExpr(g, args[ui], cand, decl, dty, 0, shadow):
+                            return false
+                        ui = ui + 1
+                    return true
+            // Closure/extern/shadowed call: arguments may be retained
+            // or captured through paths the scan cannot see.
+            var xi = 0
+            while xi < len(args):
+                if shadow == 0 and wgLiveContains(g, args[xi], cand):
+                    return false
+                if not wgLiveScanExpr(g, args[xi], cand, decl, dty, 1, shadow):
+                    return false
+                xi = xi + 1
+            return true
+        if callee != 0:
+            if not wgLiveScanExpr(g, callee, cand, decl, dty, 0, shadow):
+                return false
+        var yi = 0
+        while yi < len(args):
+            if not wgLiveScanExpr(g, args[yi], cand, decl, dty, 1, shadow):
+                return false
+            yi = yi + 1
+        return true
+    return false
+
+dfn wgLiveScanMatch(g: WG, e: Int, cand: Str, decl: [Str], dty: [Str], sink: Int, shadow: Int) -> Bool:
+    var subj = g.ast.na[e - 1]
+    if not wgLiveScanExpr(g, subj, cand, decl, dty, 0, shadow):
+        return false
+    var subjRootCand = shadow == 0 and wgEscRoot(g, subj) == cand
+    var c = g.ast.nb[e - 1]
+    while c != 0:
+        var inner = make_array(0, "")
+        var itype = make_array(0, "")
+        var pat = g.ast.na[c - 1]
+        if pat != 0 and g.ast.ntag[pat - 1] == PAT_NAME and g.ast.nx[pat - 1] != "_":
+            push(inner, g.ast.nx[pat - 1])
+            push(itype, "")
+        elif g.ast.nd[c - 1] != 0 and g.ast.ntag[g.ast.nd[c - 1] - 1] == N_VAR:
+            push(inner, g.ast.nx[g.ast.nd[c - 1] - 1])
+            var pty = ""
+            if pat != 0:
+                var pei = wgEnFind(g, g.ast.nx[pat - 1])
+                if pei >= 0:
+                    var ptag = wgVariantTag(g, pei, g.ast.nt[pat - 1])
+                    if ptag >= 0:
+                        pty = wgVariantPayload(g, pei, ptag)
+            push(itype, pty)
+        var aliasMark = len(_wgLiveScanAlias)
+        if subjRootCand:
+            var sty = wgLiveTypeOf(g, subj, decl, dty)
+            var ai3 = 0
+            while ai3 < len(inner):
+                var bty = itype[ai3]
+                if bty == "":
+                    bty = sty
+                if not wgLiveScalarTy(bty):
+                    push(_wgLiveScanAlias, inner[ai3])
+                ai3 = ai3 + 1
+        var mark = len(decl)
+        var bi = 0
+        var bshadow = shadow
+        while bi < len(inner):
+            push(decl, inner[bi])
+            push(dty, itype[bi])
+            if inner[bi] == cand:
+                bshadow = 1
+            bi = bi + 1
+        var ok = wgLiveScanBlock(g, g.ast.nb[c - 1], cand, decl, dty, bshadow)
+        while len(_wgLiveScanAlias) > aliasMark:
+            pop(_wgLiveScanAlias)
+        while len(decl) > mark:
+            pop(decl)
+            pop(dty)
+        if not ok:
+            return false
+        if sink != 0 and shadow == 0 and wgLiveContains(g, e, cand):
+            return false
+        c = g.ast.nn[c - 1]
+    return true
+
+dfn wgLiveScanBlock(g: WG, bid: Int, cand: Str, decl: [Str], dty: [Str], shadow: Int) -> Bool:
+    if bid == 0:
+        return true
+    if g.ast.ntag[bid - 1] != N_BLOCK:
+        return wgLiveScanStmt(g, bid, cand, decl, dty, shadow)
+    var mark = len(decl)
+    var curShadow = shadow
+    var s = g.ast.na[bid - 1]
+    var ok = true
+    while s != 0:
+        if not wgLiveScanStmt(g, s, cand, decl, dty, curShadow):
+            ok = false
+        // A declaration of the candidate name shadows it for the
+        // rest of this block (the initializer still read the outer).
+        if g.ast.ntag[s - 1] == N_LET or g.ast.ntag[s - 1] == N_VAR:
+            if g.ast.na[s - 1] == 1:
+                var names = splitComma(g.ast.nx[s - 1])
+                var ni = 0
+                while ni < len(names):
+                    if names[ni] == cand:
+                        curShadow = 1
+                    ni = ni + 1
+            elif g.ast.nx[s - 1] == cand:
+                curShadow = 1
+        s = g.ast.nn[s - 1]
+    while len(decl) > mark:
+        pop(decl)
+        pop(dty)
+    return ok
+
+dfn wgLiveScanStmt(g: WG, id: Int, cand: Str, decl: [Str], dty: [Str], shadow: Int) -> Bool:
+    var t = g.ast.ntag[id - 1]
+    if t == N_LET or t == N_VAR:
+        var init = g.ast.nb[id - 1]
+        if g.ast.na[id - 1] == 1:
+            if not wgLiveScanExpr(g, init, cand, decl, dty, 1, shadow):
+                return false
+            var names = splitComma(g.ast.nx[id - 1])
+            var i = 0
+            while i < len(names):
+                push(decl, names[i])
+                push(dty, "")
+                i = i + 1
+            return true
+        var isCandDecl = g.ast.nx[id - 1] == cand and shadow == 0
+        var initSink = 1
+        if isCandDecl:
+            initSink = 0
+        if not wgLiveScanExpr(g, init, cand, decl, dty, initSink, shadow):
+            return false
+        var ty = g.ast.nt[id - 1]
+        if ty == "":
+            ty = wgLiveTypeOf(g, init, decl, dty)
+        push(decl, g.ast.nx[id - 1])
+        push(dty, ty)
+        return true
+    if t == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        var rhs = g.ast.nb[id - 1]
+        if tgt != 0 and g.ast.ntag[tgt - 1] == N_ID and g.ast.nx[tgt - 1] == cand and shadow == 0:
+            if not wgLiveRhsShapeOk(g, rhs, cand, decl, dty):
+                return false
+            return wgLiveScanExpr(g, rhs, cand, decl, dty, 0, shadow)
+        if tgt != 0 and g.ast.ntag[tgt - 1] == N_ID:
+            if shadow == 0 and wgLiveIsAliasOf(g.ast.nx[tgt - 1], cand) and rhs != 0 and g.ast.ntag[rhs - 1] == N_ID and g.ast.nx[rhs - 1] == cand:
+                return true
+            return wgLiveScanExpr(g, rhs, cand, decl, dty, 1, shadow)
+        if tgt != 0 and (g.ast.ntag[tgt - 1] == N_FIELD or g.ast.ntag[tgt - 1] == N_INDEX):
+            if not wgLiveScanExpr(g, g.ast.na[tgt - 1], cand, decl, dty, 0, shadow):
+                return false
+            if g.ast.ntag[tgt - 1] == N_INDEX and not wgLiveScanExpr(g, g.ast.nb[tgt - 1], cand, decl, dty, 0, shadow):
+                return false
+            return wgLiveScanExpr(g, rhs, cand, decl, dty, 1, shadow)
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP:
+        return wgLiveScanExpr(g, g.ast.na[id - 1], cand, decl, dty, 0, shadow)
+    if t == N_RETURN:
+        if g.ast.na[id - 1] == 0:
+            return true
+        return wgLiveScanExpr(g, g.ast.na[id - 1], cand, decl, dty, 1, shadow)
+    if t == N_IF:
+        if not wgLiveScanExpr(g, g.ast.na[id - 1], cand, decl, dty, 0, shadow):
+            return false
+        if not wgLiveScanBlock(g, g.ast.nb[id - 1], cand, decl, dty, shadow):
+            return false
+        var e2 = g.ast.nc[id - 1]
+        if e2 == 0:
+            return true
+        if g.ast.ntag[e2 - 1] == N_IF:
+            return wgLiveScanStmt(g, e2, cand, decl, dty, shadow)
+        return wgLiveScanBlock(g, e2, cand, decl, dty, shadow)
+    if t == N_WHILE:
+        if not wgLiveScanExpr(g, g.ast.na[id - 1], cand, decl, dty, 0, shadow):
+            return false
+        return wgLiveScanBlock(g, g.ast.nb[id - 1], cand, decl, dty, shadow)
+    if t == N_FOR:
+        if not wgLiveScanExpr(g, g.ast.nb[id - 1], cand, decl, dty, 0, shadow):
+            return false
+        var mark = len(decl)
+        push(decl, g.ast.nx[id - 1])
+        push(dty, "")
+        var fshadow = shadow
+        if g.ast.nx[id - 1] == cand:
+            fshadow = 1
+        var aliasMark = len(_wgLiveScanAlias)
+        if shadow == 0 and wgEscRoot(g, g.ast.nb[id - 1]) == cand:
+            var sty = wgLiveTypeOf(g, g.ast.nb[id - 1], decl, dty)
+            var ety = ""
+            if wgIsArrTy(sty):
+                ety = wgArrElemTy(sty)
+            if not wgLiveScalarTy(ety):
+                push(_wgLiveScanAlias, g.ast.nx[id - 1])
+        var ok = wgLiveScanBlock(g, g.ast.nc[id - 1], cand, decl, dty, fshadow)
+        while len(_wgLiveScanAlias) > aliasMark:
+            pop(_wgLiveScanAlias)
+        while len(decl) > mark:
+            pop(decl)
+            pop(dty)
+        return ok
+    if t == N_MATCH:
+        return wgLiveScanMatch(g, id, cand, decl, dty, 0, shadow)
+    if t == N_BLOCK:
+        return wgLiveScanBlock(g, id, cand, decl, dty, shadow)
+    if t == N_REGION or t == N_MANUAL:
+        return wgLiveScanBlock(g, g.ast.na[id - 1], cand, decl, dty, shadow)
+    if t == N_BREAK or t == N_CONTINUE:
+        return true
+    return false
+
+
+// wgLiveHasMutation reports whether the body stores into the
+// candidate's graph (field/index assignment, push/arr_extend)
+// anywhere, including nested blocks. Such a mutation is only sound
+// when the candidate root itself is fresh at the iteration end:
+// compaction deep-copies the graph, but a mutation-only candidate
+// would be copied whole every iteration and diverge from any
+// retained alias of its pre-loop value, so it stays rejected. wgLiveMutationOk therefore
+// requires the body's first top-level statement to be a whole
+// assignment to the candidate, which also dominates every
+// break/continue path.
+dfn wgLiveHasMutation(g: WG, id: Int, cand: Str) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_FN:
+        return false
+    if t == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        if tgt != 0 and (g.ast.ntag[tgt - 1] == N_FIELD or g.ast.ntag[tgt - 1] == N_INDEX):
+            if wgEscRoot(g, tgt) == cand:
+                return true
+        return wgLiveHasMutation(g, g.ast.nb[id - 1], cand)
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        var args = wgLiveArgs(g, g.ast.nc[id - 1])
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            if (cn == "push" or cn == "arr_extend") and len(args) > 0:
+                if wgEscRoot(g, args[0]) == cand:
+                    return true
+        var i = 0
+        while i < len(args):
+            if wgLiveHasMutation(g, args[i], cand):
+                return true
+            i = i + 1
+        return false
+    if t == N_INTRINSIC:
+        var iargs = wgLiveArgs(g, g.ast.na[id - 1])
+        if g.ast.nx[id - 1] == "push" and len(iargs) > 0:
+            if wgEscRoot(g, iargs[0]) == cand:
+                return true
+        var j = 0
+        while j < len(iargs):
+            if wgLiveHasMutation(g, iargs[j], cand):
+                return true
+            j = j + 1
+        return false
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var st = g.ast.na[id - 1]
+        while st != 0:
+            if wgLiveHasMutation(g, st, cand):
+                return true
+            st = g.ast.nn[st - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return wgLiveHasMutation(g, g.ast.nb[id - 1], cand)
+    if t == N_IF:
+        return wgLiveHasMutation(g, g.ast.na[id - 1], cand) or wgLiveHasMutation(g, g.ast.nb[id - 1], cand) or wgLiveHasMutation(g, g.ast.nc[id - 1], cand)
+    if t == N_WHILE:
+        return wgLiveHasMutation(g, g.ast.na[id - 1], cand) or wgLiveHasMutation(g, g.ast.nb[id - 1], cand)
+    if t == N_FOR:
+        return wgLiveHasMutation(g, g.ast.nb[id - 1], cand) or wgLiveHasMutation(g, g.ast.nc[id - 1], cand)
+    if t == N_MATCH:
+        if wgLiveHasMutation(g, g.ast.na[id - 1], cand):
+            return true
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            if wgLiveHasMutation(g, g.ast.nb[c - 1], cand):
+                return true
+            c = g.ast.nn[c - 1]
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP:
+        return wgLiveHasMutation(g, g.ast.na[id - 1], cand)
+    if t == N_BIN:
+        return wgLiveHasMutation(g, g.ast.nb[id - 1], cand) or wgLiveHasMutation(g, g.ast.nc[id - 1], cand)
+    if t == N_UNARY or t == N_FIELD or t == N_AEL:
+        return wgLiveHasMutation(g, g.ast.na[id - 1], cand)
+    if t == N_INDEX:
+        return wgLiveHasMutation(g, g.ast.na[id - 1], cand) or wgLiveHasMutation(g, g.ast.nb[id - 1], cand)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            if wgLiveHasMutation(g, g.ast.na[el - 1], cand):
+                return true
+            el = g.ast.nb[el - 1]
+        return false
+    return false
+
+dfn wgLiveMutationOk(g: WG, bodyId: Int, cand: Str) -> Bool:
+    if not wgLiveHasMutation(g, bodyId, cand):
+        return true
+    if bodyId == 0 or g.ast.ntag[bodyId - 1] != N_BLOCK:
+        return false
+    var first = g.ast.na[bodyId - 1]
+    if first == 0 or g.ast.ntag[first - 1] != N_ASSIGN:
+        return false
+    var tgt = g.ast.na[first - 1]
+    return tgt != 0 and g.ast.ntag[tgt - 1] == N_ID and g.ast.nx[tgt - 1] == cand
+
+// wgLiveIsAliasOf reports whether name is an alias candidate of cand.
+dfn wgLiveIsAliasOf(name: Str, cand: Str) -> Bool:
+    var i = 0
+    while i < len(_wgLiveName):
+        if _wgLiveName[i] == name:
+            return _wgLiveAliasOf[i] == cand and cand != ""
+        i = i + 1
+    return false
+
+dfn wgLiveAliasSource(name: Str) -> Str:
+    var i = 0
+    while i < len(_wgLiveName):
+        if _wgLiveName[i] == name:
+            return _wgLiveAliasOf[i]
+        i = i + 1
+    return ""
+
+dfn wgLiveHasBreak(g: WG, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_BREAK or t == N_CONTINUE or t == N_RETURN:
+        return true
+    if t == N_FN:
+        return false
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var s = g.ast.na[id - 1]
+        while s != 0:
+            if wgLiveHasBreak(g, s):
+                return true
+            s = g.ast.nn[s - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return wgLiveHasBreak(g, g.ast.nb[id - 1])
+    if t == N_ASSIGN:
+        return wgLiveHasBreak(g, g.ast.nb[id - 1])
+    if t == N_IF:
+        return wgLiveHasBreak(g, g.ast.na[id - 1]) or wgLiveHasBreak(g, g.ast.nb[id - 1]) or wgLiveHasBreak(g, g.ast.nc[id - 1])
+    if t == N_WHILE:
+        return wgLiveHasBreak(g, g.ast.na[id - 1]) or wgLiveHasBreak(g, g.ast.nb[id - 1])
+    if t == N_FOR:
+        return wgLiveHasBreak(g, g.ast.nb[id - 1]) or wgLiveHasBreak(g, g.ast.nc[id - 1])
+    if t == N_MATCH:
+        if wgLiveHasBreak(g, g.ast.na[id - 1]):
+            return true
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            if wgLiveHasBreak(g, g.ast.nb[c - 1]):
+                return true
+            c = g.ast.nn[c - 1]
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP:
+        return wgLiveHasBreak(g, g.ast.na[id - 1])
+    if t == N_CALL:
+        var args = wgLiveArgs(g, g.ast.nc[id - 1])
+        var i = 0
+        while i < len(args):
+            if wgLiveHasBreak(g, args[i]):
+                return true
+            i = i + 1
+        return false
+    if t == N_BIN:
+        return wgLiveHasBreak(g, g.ast.nb[id - 1]) or wgLiveHasBreak(g, g.ast.nc[id - 1])
+    if t == N_FIELD or t == N_INDEX or t == N_UNARY or t == N_AEL:
+        return wgLiveHasBreak(g, g.ast.na[id - 1]) or (t == N_INDEX and wgLiveHasBreak(g, g.ast.nb[id - 1]))
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            if wgLiveHasBreak(g, g.ast.na[el - 1]):
+                return true
+            el = g.ast.nb[el - 1]
+        return false
+    return false
+
+// wgLiveAliasValid: every assignment to alias in the body is the
+// plain alias assignment alias = cand, alias is never declared,
+// bound, mutated through, pushed into, or captured.
+dfn wgLiveAliasValid(g: WG, id: Int, alias: Str, cand: Str) -> Bool:
+    if id == 0:
+        return true
+    var t = g.ast.ntag[id - 1]
+    if t == N_FN:
+        return not wgLiveContains(g, id, alias)
+    if t == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        var rhs = g.ast.nb[id - 1]
+        if tgt != 0 and wgEscRoot(g, tgt) == alias:
+            if g.ast.ntag[tgt - 1] != N_ID:
+                return false
+            if rhs == 0 or g.ast.ntag[rhs - 1] != N_ID or g.ast.nx[rhs - 1] != cand:
+                return false
+            return true
+        return wgLiveAliasValid(g, rhs, alias, cand)
+    if t == N_LET or t == N_VAR:
+        if g.ast.na[id - 1] == 1:
+            if wgEscHas(splitComma(g.ast.nx[id - 1]), alias):
+                return false
+        elif g.ast.nx[id - 1] == alias:
+            return false
+        return wgLiveAliasValid(g, g.ast.nb[id - 1], alias, cand)
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        var args = wgLiveArgs(g, g.ast.nc[id - 1])
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            if (cn == "push" or cn == "arr_extend" or cn == "pop") and len(args) > 0 and wgEscRoot(g, args[0]) == alias:
+                return false
+        var i = 0
+        while i < len(args):
+            if not wgLiveAliasValid(g, args[i], alias, cand):
+                return false
+            i = i + 1
+        return true
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var s = g.ast.na[id - 1]
+        while s != 0:
+            if not wgLiveAliasValid(g, s, alias, cand):
+                return false
+            s = g.ast.nn[s - 1]
+        return true
+    if t == N_IF:
+        return wgLiveAliasValid(g, g.ast.na[id - 1], alias, cand) and wgLiveAliasValid(g, g.ast.nb[id - 1], alias, cand) and wgLiveAliasValid(g, g.ast.nc[id - 1], alias, cand)
+    if t == N_WHILE:
+        return wgLiveAliasValid(g, g.ast.na[id - 1], alias, cand) and wgLiveAliasValid(g, g.ast.nb[id - 1], alias, cand)
+    if t == N_FOR:
+        if g.ast.nx[id - 1] == alias:
+            return false
+        return wgLiveAliasValid(g, g.ast.nb[id - 1], alias, cand) and wgLiveAliasValid(g, g.ast.nc[id - 1], alias, cand)
+    if t == N_MATCH:
+        if not wgLiveAliasValid(g, g.ast.na[id - 1], alias, cand):
+            return false
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            var pat = g.ast.na[c - 1]
+            if pat != 0 and g.ast.ntag[pat - 1] == PAT_NAME and g.ast.nx[pat - 1] == alias:
+                return false
+            if g.ast.nd[c - 1] != 0 and g.ast.ntag[g.ast.nd[c - 1] - 1] == N_VAR and g.ast.nx[g.ast.nd[c - 1] - 1] == alias:
+                return false
+            if not wgLiveAliasValid(g, g.ast.nb[c - 1], alias, cand):
+                return false
+            c = g.ast.nn[c - 1]
+        return true
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP:
+        return wgLiveAliasValid(g, g.ast.na[id - 1], alias, cand)
+    if t == N_BIN:
+        return wgLiveAliasValid(g, g.ast.nb[id - 1], alias, cand) and wgLiveAliasValid(g, g.ast.nc[id - 1], alias, cand)
+    if t == N_FIELD or t == N_INDEX or t == N_UNARY or t == N_AEL:
+        return wgLiveAliasValid(g, g.ast.na[id - 1], alias, cand) and (t != N_INDEX or wgLiveAliasValid(g, g.ast.nb[id - 1], alias, cand))
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            if not wgLiveAliasValid(g, g.ast.na[el - 1], alias, cand):
+                return false
+            el = g.ast.nb[el - 1]
+        return true
+    if t == N_INTRINSIC:
+        var iargs = wgLiveArgs(g, g.ast.na[id - 1])
+        var j = 0
+        while j < len(iargs):
+            if not wgLiveAliasValid(g, iargs[j], alias, cand):
+                return false
+            j = j + 1
+        return true
+    return true
+
+// wgLiveCollectAliases appends alias candidates for cand: outer
+// variables of the same type assigned plain cand at the top level
+// of the body (so the assignment dominates the iteration end; any
+// break/continue/return anywhere disqualifies, since the restore on
+// that path would otherwise invent the alias assignment).
+dfn wgLiveCollectAliases(g: WG, bodyId: Int, cand: Str, srcIdx: Int) -> Unit:
+    if bodyId == 0 or g.ast.ntag[bodyId - 1] != N_BLOCK:
+        return
+    if wgIsClo(wgLiveCandTy(cand)):
+        return
+    if wgLiveHasBreak(g, bodyId):
+        return
+    var s = g.ast.na[bodyId - 1]
+    while s != 0:
+        if g.ast.ntag[s - 1] == N_ASSIGN:
+            var tgt = g.ast.na[s - 1]
+            var rhs = g.ast.nb[s - 1]
+            if tgt != 0 and rhs != 0 and g.ast.ntag[tgt - 1] == N_ID and g.ast.ntag[rhs - 1] == N_ID and g.ast.nx[rhs - 1] == cand:
+                var alias = g.ast.nx[tgt - 1]
+                if alias != cand and wgLiveCandTy(alias) == "" and wgLiveVarTy(g, alias) == wgLiveVarTy(g, cand) and wgLiveAliasValid(g, bodyId, alias, cand):
+                    push(_wgLiveName, alias)
+                    push(_wgLiveTy, "#alias" + str(srcIdx))
+                    push(_wgLiveCloNodes, make_array(0, 0))
+                    push(_wgLiveAliasOf, cand)
+        s = g.ast.nn[s - 1]
+
+// wgLiveSummaryClean: the callee cannot reach a global candidate
+// by name (globTouch clear) and retains/flows/returns/mutates
+// nothing (all summary dimensions exactly zero).
+dfn wgLiveSummaryClean(g: WG, fi: Int) -> Bool:
+    if g.sumOk == 0 or fi < 0 or fi >= len(g.sumEsc):
+        return false
+    return g.sumEsc[fi] == 0 and g.sumFlow[fi] == 0 and g.sumMut[fi] == 0 and g.sumStrMut[fi] == 0 and g.sumGlob[fi] == 0
+
+dfn wgLiveCloCallClean(g: WG, cand: Str) -> Bool:
+    var i = 0
+    while i < len(_wgLiveName):
+        if _wgLiveName[i] == cand:
+            if not wgIsClo(_wgLiveTy[i]) or len(_wgLiveCloNodes[i]) == 0:
+                return false
+            var j = 0
+            while j < len(_wgLiveCloNodes[i]):
+                var lfi = wgLamFnIdx(g, _wgLiveCloNodes[i][j])
+                if not wgLiveSummaryClean(g, lfi):
+                    return false
+                j = j + 1
+            return true
+        i = i + 1
+    return false
+
+// wgLiveHasUserCall reports whether a statement tree contains a call
+// that could reach a global candidate by name. Direct user calls
+// whose summary is fully clean (including globTouch) are allowed
+// when no argument mentions the candidate; calling the candidate
+// closure itself is allowed in the body when every lambda assigned
+// to it is summary-clean. Builtins and struct/enum constructors are
+// safe. Lambda literals are allowed only as the whole assignment
+// of the closure candidate.
+dfn wgLiveHasUserCall(g: WG, id: Int, cand: Str, allowCand: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        var args = wgLiveArgs(g, g.ast.nc[id - 1])
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cn = g.ast.nx[callee - 1]
+            if cn == cand:
+                if allowCand == 0 or not wgLiveCloCallClean(g, cand):
+                    return true
+            elif not wgLiveBuiltin(cn) and wgStFind(g, cn) < 0:
+                var fi = wgFnFind(g, cn)
+                if fi < 0 or not wgLiveSummaryClean(g, fi):
+                    return true
+                var ai = 0
+                while ai < len(args):
+                    if wgLiveContains(g, args[ai], cand):
+                        return true
+                    ai = ai + 1
+        elif callee != 0 and not wgLiveEnumCtor(g, callee):
+            return true
+        var i = 0
+        while i < len(args):
+            if wgLiveHasUserCall(g, args[i], cand, allowCand):
+                return true
+            i = i + 1
+        return false
+    if t == N_FN:
+        return true
+    if t == N_BLOCK:
+        var s = g.ast.na[id - 1]
+        while s != 0:
+            if wgLiveHasUserCall(g, s, cand, allowCand):
+                return true
+            s = g.ast.nn[s - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return wgLiveHasUserCall(g, g.ast.nb[id - 1], cand, allowCand)
+    if t == N_ASSIGN:
+        var tgt = g.ast.na[id - 1]
+        var rhs = g.ast.nb[id - 1]
+        if rhs != 0 and g.ast.ntag[rhs - 1] == N_FN and tgt != 0 and g.ast.ntag[tgt - 1] == N_ID and g.ast.nx[tgt - 1] == cand and wgIsClo(wgLiveCandTy(cand)):
+            return false
+        return wgLiveHasUserCall(g, tgt, cand, allowCand) or wgLiveHasUserCall(g, rhs, cand, allowCand)
+    if t == N_IF:
+        return wgLiveHasUserCall(g, g.ast.na[id - 1], cand, allowCand) or wgLiveHasUserCall(g, g.ast.nb[id - 1], cand, allowCand) or wgLiveHasUserCall(g, g.ast.nc[id - 1], cand, allowCand)
+    if t == N_WHILE:
+        return wgLiveHasUserCall(g, g.ast.na[id - 1], cand, allowCand) or wgLiveHasUserCall(g, g.ast.nb[id - 1], cand, allowCand)
+    if t == N_FOR:
+        return wgLiveHasUserCall(g, g.ast.nb[id - 1], cand, allowCand) or wgLiveHasUserCall(g, g.ast.nc[id - 1], cand, allowCand)
+    if t == N_MATCH:
+        if wgLiveHasUserCall(g, g.ast.na[id - 1], cand, allowCand):
+            return true
+        var c = g.ast.nb[id - 1]
+        while c != 0:
+            if wgLiveHasUserCall(g, g.ast.nb[c - 1], cand, allowCand):
+                return true
+            c = g.ast.nn[c - 1]
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP or t == N_REGION or t == N_MANUAL:
+        return wgLiveHasUserCall(g, g.ast.na[id - 1], cand, allowCand)
+    if t == N_BIN:
+        return wgLiveHasUserCall(g, g.ast.nb[id - 1], cand, allowCand) or wgLiveHasUserCall(g, g.ast.nc[id - 1], cand, allowCand)
+    if t == N_FIELD or t == N_INDEX or t == N_UNARY or t == N_AEL:
+        return wgLiveHasUserCall(g, g.ast.na[id - 1], cand, allowCand)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = g.ast.na[id - 1]
+        while el != 0:
+            if wgLiveHasUserCall(g, g.ast.na[el - 1], cand, allowCand):
+                return true
+            el = g.ast.nb[el - 1]
+        return false
+    if t == N_INTRINSIC:
+        var inm = g.ast.nx[id - 1]
+        if inm == "thread_spawn" or inm == "task_spawn" or inm == "call_ptr":
+            return true
+        var iargs = wgLiveArgs(g, g.ast.na[id - 1])
+        var j = 0
+        while j < len(iargs):
+            if wgLiveHasUserCall(g, iargs[j], cand, allowCand):
+                return true
+            j = j + 1
+        return false
+    return false
+
+// wgLoopEsc decides whether a loop body may run under a bump
+// checkpoint, collecting live-out candidates into outNames/outTys.
+// varName/varInner describe the loop variable; extraId/extraKind the
+// condition (1), for-in subject (2), or range bounds (3), walked and
+// scanned only when candidates exist.
+dfn wgLoopEsc(g: WG, bodyId: Int, varName: Str, varInner: Bool, extraId: Int, extraKind: Int, outNames: [Str], outTys: [Str]) -> Bool:
+    wgLamReset()
+    _wgLiveOn = 1
+    var inner = make_array(0, "")
+    if varName != "":
+        if varInner:
+            push(inner, varName)
+        else:
+            push(inner, "#sh:" + varName)
+        wgLamPush(varName, 0)
+    var ok = not wgEscIn(g, bodyId, inner)
+    if ok and wgHasReturn(g, bodyId):
+        ok = false
+    if ok and len(_wgLiveName) > 0:
+        var einner = make_array(0, "")
+        if extraKind == 1 and extraId != 0:
+            if wgEscIn(g, extraId, einner):
+                ok = false
+        if extraKind == 3 and extraId != 0:
+            if wgEscIn(g, g.ast.nb[extraId - 1], einner):
+                ok = false
+            if wgEscIn(g, g.ast.nc[extraId - 1], einner):
+                ok = false
+        var origCount = len(_wgLiveName)
+        var ai = 0
+        while ai < origCount:
+            wgLiveCollectAliases(g, bodyId, _wgLiveName[ai], ai)
+            ai = ai + 1
+        var ci = 0
+        while ok and ci < len(_wgLiveName):
+            var cand = _wgLiveName[ci]
+            var decl = make_array(0, "")
+            var dty = make_array(0, "")
+            if varName != "":
+                push(decl, varName)
+                push(dty, "")
+            var cshadow = 0
+            if varName == cand:
+                cshadow = 1
+            if not wgLiveMutationOk(g, bodyId, cand):
+                ok = false
+            _wgLiveScanCandCall = 1
+            if ok and not wgLiveScanBlock(g, bodyId, cand, decl, dty, cshadow):
+                ok = false
+            _wgLiveScanCandCall = 0
+            if ok and extraId != 0:
+                var edecl = make_array(0, "")
+                var edty = make_array(0, "")
+                if extraKind == 2:
+                    if wgLiveContains(g, extraId, cand):
+                        ok = false
+                elif extraKind == 1:
+                    if not wgLiveScanExpr(g, extraId, cand, edecl, edty, 0, 0):
+                        ok = false
+                elif extraKind == 3:
+                    if not wgLiveScanExpr(g, g.ast.nb[extraId - 1], cand, edecl, edty, 0, 0):
+                        ok = false
+                    if not wgLiveScanExpr(g, g.ast.nc[extraId - 1], cand, edecl, edty, 0, 0):
+                        ok = false
+            if ok and wgLiveIsGlobal(g, cand):
+                if wgLiveHasUserCall(g, bodyId, cand, 1):
+                    ok = false
+                if extraId != 0 and wgLiveHasUserCall(g, extraId, cand, 0):
+                    ok = false
+            ci = ci + 1
+    if ok:
+        var oi = 0
+        while oi < len(_wgLiveName):
+            push(outNames, _wgLiveName[oi])
+            push(outTys, _wgLiveTy[oi])
+            oi = oi + 1
+    wgLamReset()
+    return ok
+
+dfn wgEscListIn(g: WG, head: Int, inner: [Str]) -> Bool:
+    var mark = len(inner)
+    var esc = false
+    var x = head
+    while x != 0:
+        if wgEscIn(g, x, inner):
+            esc = true
+        x = g.ast.nn[x - 1]
+    while len(inner) > mark:
+        pop(inner)
+    return esc
+
 dfn wgEscNode(g: WG, id: Int) -> Bool:
+    wgLamReset()
+    return wgEscIn(g, id, make_array(0, ""))
+
+dfn wgEscIn(g: WG, id: Int, inner: [Str]) -> Bool:
     if id == 0:
         return false
     if wgBinSpineDeep(g, id):
@@ -2670,26 +4879,12 @@ dfn wgEscNode(g: WG, id: Int) -> Bool:
         while cur != 0 and g.ast.ntag[cur - 1] == N_BIN:
             push(spine, cur)
             cur = g.ast.nb[cur - 1]
-        var lt = wgTypeOf(g, cur)
-        if wgEscNode(g, cur):
+        if wgEscIn(g, cur, inner):
             return true
         var i = len(spine) - 1
         while i >= 0:
-            var node = spine[i]
-            var bo = g.ast.nd[node - 1]
-            var rt = wgTypeOf(g, g.ast.nc[node - 1])
-            var nt = "Int"
-            if bo == T_EQ or bo == T_NE or bo == T_LT or bo == T_GT or bo == T_LE or bo == T_GE or bo == T_AND or bo == T_OR:
-                nt = "Bool"
-            else if bo == T_PLUS and (lt == "Str" or rt == "Str"):
-                nt = "Str"
-            else if lt == "Float" or rt == "Float":
-                nt = "Float"
-            if bo == T_PLUS and nt == "Str":
+            if wgEscIn(g, g.ast.nc[spine[i] - 1], inner):
                 return true
-            if wgEscNode(g, g.ast.nc[node - 1]):
-                return true
-            lt = nt
             i = i - 1
         return false
     if wgPostSpineDeep(g, id):
@@ -2698,112 +4893,344 @@ dfn wgEscNode(g: WG, id: Int) -> Bool:
         while cur2 != 0 and (g.ast.ntag[cur2 - 1] == N_FIELD or g.ast.ntag[cur2 - 1] == N_INDEX):
             push(spine2, cur2)
             cur2 = g.ast.na[cur2 - 1]
-        if wgEscNode(g, cur2):
+        if wgEscIn(g, cur2, inner):
             return true
         var i2 = len(spine2) - 1
         while i2 >= 0:
             if g.ast.ntag[spine2[i2] - 1] == N_INDEX:
-                if wgEscNode(g, g.ast.nb[spine2[i2] - 1]):
+                if wgEscIn(g, g.ast.nb[spine2[i2] - 1], inner):
                     return true
             i2 = i2 - 1
         return false
     var t = g.ast.ntag[id - 1]
     if t == N_ASSIGN:
         var tgt = g.ast.na[id - 1]
+        var rhs = g.ast.nb[id - 1]
+        if wgEscIn(g, rhs, inner):
+            return true
         if tgt != 0:
             var tt = g.ast.ntag[tgt - 1]
-            if tt == N_INDEX or tt == N_FIELD:
+            if tt == N_FIELD or tt == N_INDEX:
+                if wgEscIn(g, g.ast.na[tgt - 1], inner):
+                    return true
+                if tt == N_INDEX and wgEscIn(g, g.ast.nb[tgt - 1], inner):
+                    return true
+            var root = wgEscRoot(g, tgt)
+            if tt == N_ID and root != "" and wgEscHas(inner, root):
+                if rhs != 0 and g.ast.ntag[rhs - 1] == N_FN and g.ast.nx[rhs - 1] == "":
+                    wgLamTrack(g, root, rhs)
+                elif wgEscMayAlias(g, rhs, inner):
+                    wgEscRemove(inner, root)
+                    push(inner, "#sh:" + root)
+                    wgLamPush(root, 0)
+                else:
+                    wgLamTrack(g, root, rhs)
+                return false
+            if wgEscScalarTy(wgTypeOf(g, rhs)):
+                if tt == N_ID and root != "":
+                    wgLamPush(root, 0)
+                return false
+            if root != "" and wgEscHas(inner, root):
+                if wgEscMayAlias(g, rhs, inner):
+                    // Storing a may-alias container into an inner
+                    // graph would launder the outer handle: a later
+                    // extraction reads as inner while writing outer.
+                    // Fail closed for the whole region.
+                    return true
+                return false
+            if tt == N_ID and root != "" and rhs != 0 and g.ast.ntag[rhs - 1] == N_FN and g.ast.nx[rhs - 1] == "":
+                // Whole assignment of a lambda literal to an outer
+                // closure variable: a closure live-out candidate.
+                // Track it so a later call in the iteration is
+                // summary-decided; capture rules in wgLiveCloCaptureOk.
+                if not wgLiveCloCaptureOk(g, root, rhs, inner):
+                    return true
+                if wgLiveRecord(g, root, inner, rhs):
+                    wgLamTrack(g, root, rhs)
+                    return false
                 return true
-            // Storing into a module global escapes any checkpoint: the
-            // global outlives the frame/loop/region, so a cursor restore
-            // must never rewind over the block it now points at. This
-            // mirrors the native reclaim proof ("fresh assign to a
-            // global" / "store into global root" reject checkpoints).
-            // A name that a later local declaration will shadow still
-            // resolves to the global here, matching checker semantics
-            // for assignment before that declaration; the reverse case
-            // (local already declared) is not a global store.
-            if tt == N_ID and wgFind(g, g.ast.nx[tgt - 1]) < 0 and wgGlobFind(g, g.ast.nx[tgt - 1]) >= 0:
-                return true
-            if wgEscNode(g, tgt):
-                return true
-        return wgEscNode(g, g.ast.nb[id - 1])
+            if tt == N_ID and root != "":
+                wgLamPush(root, 0)
+            if not wgLiveFreshBlock(g, rhs, inner):
+                // Storing a pre-checkpoint value into an outer root
+                // cannot dangle at the rewind.
+                return false
+            if wgLiveRecord(g, root, inner, rhs):
+                return not wgLiveValueOk(g, rhs, inner)
+            return true
+        return false
     if t == N_CALL:
         var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_FIELD:
+            var eb = g.ast.na[callee - 1]
+            if eb != 0 and g.ast.ntag[eb - 1] == N_ID and wgEnFind(g, g.ast.nx[eb - 1]) >= 0 and not wgEscHas(inner, g.ast.nx[eb - 1]) and not wgEscShadowed(g, inner, g.ast.nx[eb - 1]):
+                return wgEscListIn(g, g.ast.nc[id - 1], inner)
+            return true
+        if callee != 0 and g.ast.ntag[callee - 1] == N_FN and g.ast.nx[callee - 1] == "":
+            var lfi0 = wgLamFnIdx(g, callee)
+            if lfi0 < 0:
+                return true
+            if wgEscListIn(g, g.ast.nc[id - 1], inner):
+                return true
+            return not wgSummaryCallOk(g, lfi0, wgLiveArgs(g, g.ast.nc[id - 1]), inner)
         if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
             var nm = g.ast.nx[callee - 1]
-            if nm == "push" or nm == "pop" or nm == "slice" or nm == "arr_extend":
+            var lamNode = wgLamLookup(nm)
+            if lamNode > 0:
+                var lfi = wgLamFnIdx(g, lamNode)
+                if lfi < 0:
+                    return true
+                if wgEscListIn(g, g.ast.nc[id - 1], inner):
+                    return true
+                return not wgSummaryCallOk(g, lfi, wgLiveArgs(g, g.ast.nc[id - 1]), inner)
+            if wgEscHas(inner, nm) or wgEscShadowed(g, inner, nm):
+                // Closure variable (or a variable shadowing the
+                // function/builtin name): may retain fresh arguments
+                // or mutate a captured outer container.
                 return true
-            if nm != "print" and nm != "println" and nm != "eprint" and nm != "eprintln" and nm != "len" and nm != "exit" and nm != "assert" and nm != "panic":
-                return true
-        if g.ast.ntag[callee - 1] == N_FIELD:
+            if nm == "push" or nm == "arr_extend" or nm == "str_buf_append" or nm == "str_buf_append_byte":
+                // Growing an inner array is safe (its buffer dies with
+                // the region); growing an outer one may leave its buffer
+                // above the checkpoint, live after the rewind. Storing
+                // a may-alias container into the inner array launders
+                // the outer handle, so that fails closed too.
+                // str_buf_append(_byte) grows the packed buffer like
+                // push (it surfaces when sb_append is inlined into the
+                // loop body), so it takes the same root rule.
+                var pargs = g.ast.nc[id - 1]
+                if pargs == 0:
+                    return true
+                var proot = wgEscRoot(g, pargs)
+                var pval = g.ast.nn[pargs - 1]
+                if nm == "arr_extend" and pval != 0:
+                    pval = g.ast.nn[pval - 1]
+                if proot == "" or not wgEscHas(inner, proot):
+                    // A scalar element cannot dangle, but the array
+                    // buffer lives in the bump arena: growing an
+                    // outer array may move its buffer above the
+                    // checkpoint. Only a recorded live-out root
+                    // (whole-assigned fresh first, per the mutation
+                    // rule) may grow here; its graph is compacted
+                    // at the iteration end.
+                    if (nm == "push" or nm == "arr_extend") and pval != 0 and wgLiveScalarTy(wgTypeOf(g, pval)) and wgEscHas(_wgLiveName, proot):
+                        return wgEscListIn(g, g.ast.nc[id - 1], inner)
+                    // Growing a live-out array (or an array field of
+                    // a live-out struct): the graph is compacted at
+                    // the iteration end, so a fresh element carrying
+                    // no outside alias may be stored.
+                    if (nm == "push" or nm == "arr_extend") and pval != 0 and wgLiveFreshBlock(g, pval, inner) and wgLiveRecord(g, proot, inner, 0):
+                        if not wgLiveValueOk(g, pval, inner):
+                            return true
+                        return wgEscListIn(g, g.ast.nc[id - 1], inner)
+                    return true
+                if pval != 0 and wgEscMayAlias(g, pval, inner):
+                    return true
+                return wgEscListIn(g, g.ast.nc[id - 1], inner)
+            if wgStFind(g, nm) >= 0 and wgFnFind(g, nm) < 0:
+                return wgEscListIn(g, g.ast.nc[id - 1], inner)
+            if nm == "print" or nm == "println" or nm == "eprint" or nm == "eprintln" or nm == "len" or nm == "exit" or nm == "assert" or nm == "panic" or nm == "show" or nm == "make_array" or nm == "str" or nm == "int" or nm == "float" or nm == "bool" or nm == "slice" or nm == "pop" or nm == "str_buf_str" or nm == "str_join" or nm == "str_split" or nm == "str_upper" or nm == "str_lower":
+                // Pure builtins: fresh result, no argument handle is
+                // stored anywhere (str_buf_str materialises a fresh
+                // copy of the packed buffer), mirroring rcBuiltinCall.
+                return wgEscListIn(g, g.ast.nc[id - 1], inner)
+            var ufi = wgFnFind(g, nm)
+            if ufi >= 0:
+                // User call under the escape summaries, mapped to the
+                // actual arguments exactly like the native proof: a
+                // -1 summary (fresh/derived reaches a global or
+                // unknown root) always rejects, any sumMut store
+                // rejects (a derived container entering a parameter
+                // graph may alias inner to outer unseen), and an
+                // esc/flow bit only rejects when that argument is not
+                // a plain inner untainted name -- escape into an
+                // inner container (put(m, fresh), sb_append(b, ..))
+                // dies with the region, put(outerMap, fresh) does not.
+                // No summary (over the node cap) fails closed.
+                if wgEscListIn(g, g.ast.nc[id - 1], inner):
+                    return true
+                if g.sumOk == 0 or ufi >= len(g.sumEsc):
+                    return true
+                if g.sumEsc[ufi] < 0 or g.sumFlow[ufi] < 0 or g.sumMut[ufi] != 0:
+                    return true
+                var bits = g.sumEsc[ufi] | g.sumFlow[ufi]
+                if bits != 0:
+                    var uargs: [Int] = make_array(0, 0)
+                    var uax = g.ast.nc[id - 1]
+                    while uax != 0:
+                        push(uargs, uax)
+                        uax = g.ast.nn[uax - 1]
+                    var uj = 0
+                    var upw = 1
+                    while uj < 62 and upw <= bits:
+                        if (bits & upw) != 0:
+                            if uj >= len(uargs):
+                                return true
+                            var barg = uargs[uj]
+                            if g.ast.ntag[barg - 1] != N_ID:
+                                return true
+                            if not wgEscHas(inner, g.ast.nx[barg - 1]):
+                                return true
+                            if wgEscMayAlias(g, barg, inner):
+                                return true
+                        upw = upw * 2
+                        uj = uj + 1
+                return false
             return true
-        return wgEscList(g, g.ast.nc[id - 1])
+        return true
     if t == N_INTRINSIC:
         var inm = g.ast.nx[id - 1]
         if inm == "store_u8" or inm == "store_i8" or inm == "store_u16" or inm == "store_i16" or inm == "store_u32" or inm == "store_i32" or inm == "store_u64" or inm == "store_f64" or inm == "memcpy" or inm == "memset" or inm == "realloc" or inm == "free":
             return true
         if inm == "call_ptr":
             return true
-        return wgEscList(g, g.ast.na[id - 1])
+        return wgEscListIn(g, g.ast.na[id - 1], inner)
     if t == N_FN:
-        return true
+        // A closure record is a fresh arena block; its safety is
+        // decided by the assignment/store rules (a may-alias capture
+        // keeps the binding out of inner, storing it into an outer
+        // root escapes there) and calling it is an indirect call,
+        // which escapes above. Mirrors the native proof.
+        return false
     if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
-        return wgEscList(g, g.ast.na[id - 1])
+        var lamMark = len(_wgLamName)
+        var besc = wgEscListIn(g, g.ast.na[id - 1], inner)
+        // A binding tracked before the block and touched inside it
+        // (reassigned or shadowed) may hold either value after the
+        // block, which may not have executed: invalidate it.
+        var li = lamMark
+        while li < len(_wgLamName):
+            var lj = 0
+            var wasTracked = false
+            while lj < lamMark:
+                if _wgLamName[lj] == _wgLamName[li] and _wgLamNode[lj] > 0:
+                    wasTracked = true
+                lj = lj + 1
+            if (wasTracked or wgIsClo(wgLiveCandTy(_wgLamName[li]))) and wgLamLookup(_wgLamName[li]) > 0:
+                wgLamPush(_wgLamName[li], 0)
+            li = li + 1
+        return besc
     if t == N_IF:
-        if wgEscNode(g, g.ast.na[id - 1]):
+        if wgEscIn(g, g.ast.na[id - 1], inner):
             return true
-        if wgEscNode(g, g.ast.nb[id - 1]):
+        if wgEscIn(g, g.ast.nb[id - 1], inner):
             return true
-        return wgEscNode(g, g.ast.nc[id - 1])
+        return wgEscIn(g, g.ast.nc[id - 1], inner)
     if t == N_WHILE:
-        if wgEscNode(g, g.ast.na[id - 1]):
+        wgLamInvalidateLoop(g, g.ast.nb[id - 1])
+        if wgEscIn(g, g.ast.na[id - 1], inner):
             return true
-        return wgEscNode(g, g.ast.nb[id - 1])
+        return wgEscIn(g, g.ast.nb[id - 1], inner)
     if t == N_FOR:
-        if wgEscNode(g, g.ast.nb[id - 1]):
+        if wgEscIn(g, g.ast.nb[id - 1], inner):
             return true
-        return wgEscNode(g, g.ast.nc[id - 1])
+        var fname = g.ast.nx[id - 1]
+        var fwas = wgEscHas(inner, fname)
+        if wgEscMayAlias(g, g.ast.nb[id - 1], inner):
+            // The element may alias outer; it also shadows any inner
+            // name (and any function/builtin) for the body.
+            wgEscRemove(inner, fname)
+            push(inner, "#sh:" + fname)
+        else:
+            push(inner, fname)
+        wgLamPush(fname, 0)
+        wgLamInvalidateLoop(g, g.ast.nc[id - 1])
+        var fr = wgEscIn(g, g.ast.nc[id - 1], inner)
+        wgEscRemove(inner, fname)
+        wgEscRemove(inner, "#sh:" + fname)
+        if fwas:
+            push(inner, fname)
+        return fr
     if t == N_LET or t == N_VAR:
-        return wgEscNode(g, g.ast.nb[id - 1])
+        var esc0 = wgEscIn(g, g.ast.nb[id - 1], inner)
+        if g.ast.na[id - 1] == 1:
+            var names = splitComma(g.ast.nx[id - 1])
+            var ni = 0
+            while ni < len(names):
+                if wgEscMayAlias(g, g.ast.nb[id - 1], inner):
+                    wgEscRemove(inner, names[ni])
+                    push(inner, "#sh:" + names[ni])
+                else:
+                    push(inner, names[ni])
+                wgLamPush(names[ni], 0)
+                ni = ni + 1
+        elif g.ast.nb[id - 1] != 0 and g.ast.ntag[g.ast.nb[id - 1] - 1] == N_FN and g.ast.nx[g.ast.nb[id - 1] - 1] == "":
+            // Lambda literal: a fresh record declared here; captures
+            // are decided by the summary at the call site.
+            wgEscRemove(inner, "#sh:" + g.ast.nx[id - 1])
+            push(inner, g.ast.nx[id - 1])
+            wgLamTrack(g, g.ast.nx[id - 1], g.ast.nb[id - 1])
+        elif wgEscMayAlias(g, g.ast.nb[id - 1], inner):
+            // May-alias binding: not inner, shadows any inner name
+            // and any function/builtin of the same name. The outer
+            // inner entry is not restored at block exit (the list
+            // truncation only drops what was pushed), which only
+            // loses precision after the block, never soundness.
+            wgEscRemove(inner, g.ast.nx[id - 1])
+            push(inner, "#sh:" + g.ast.nx[id - 1])
+            wgLamPush(g.ast.nx[id - 1], 0)
+        else:
+            push(inner, g.ast.nx[id - 1])
+            wgLamTrack(g, g.ast.nx[id - 1], g.ast.nb[id - 1])
+        return esc0
     if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP or t == N_RETURN:
-        return wgEscNode(g, g.ast.na[id - 1])
+        return wgEscIn(g, g.ast.na[id - 1], inner)
     if t == N_MATCH:
-        if wgEscNode(g, g.ast.na[id - 1]):
+        if wgEscIn(g, g.ast.na[id - 1], inner):
             return true
         var mc = g.ast.nb[id - 1]
+        var mesc = false
         while mc != 0:
-            if wgEscNode(g, g.ast.nb[mc - 1]):
-                return true
+            var mark = len(inner)
+            var pat = g.ast.na[mc - 1]
+            // Binders are deliberately not inner: the payload may
+            // alias an outer container, and a store through the
+            // binder must count as an escape. The binder also
+            // shadows any inner name (and function/builtin) of the
+            // same name for the case body. (The qualified binder
+            // node lives in the case nd field, not the pattern na.)
+            var bname = ""
+            if pat != 0 and g.ast.ntag[pat - 1] == PAT_NAME:
+                bname = g.ast.nx[pat - 1]
+            elif g.ast.nd[mc - 1] != 0 and g.ast.ntag[g.ast.nd[mc - 1] - 1] == N_VAR:
+                bname = g.ast.nx[g.ast.nd[mc - 1] - 1]
+            var bwas = false
+            if len(bname) > 0 and bname != "_":
+                bwas = wgEscHas(inner, bname)
+                wgEscRemove(inner, bname)
+                push(inner, "#sh:" + bname)
+                wgLamPush(bname, 0)
+            if wgEscIn(g, g.ast.nb[mc - 1], inner):
+                mesc = true
+            while len(inner) > mark:
+                pop(inner)
+            if bwas:
+                push(inner, bname)
             mc = g.ast.nn[mc - 1]
-        return false
+        return mesc
     if t == N_BIN:
-        if g.ast.nd[id - 1] == T_PLUS:
-            var bty = wgTypeOf(g, id)
-            if bty == "Str":
-                return true
-        if wgEscNode(g, g.ast.nb[id - 1]):
+        if wgEscIn(g, g.ast.nb[id - 1], inner):
             return true
-        return wgEscNode(g, g.ast.nc[id - 1])
+        return wgEscIn(g, g.ast.nc[id - 1], inner)
     if t == N_UNARY:
-        return wgEscNode(g, g.ast.na[id - 1])
+        return wgEscIn(g, g.ast.na[id - 1], inner)
     if t == N_INDEX:
-        if wgEscNode(g, g.ast.na[id - 1]):
+        if wgEscIn(g, g.ast.na[id - 1], inner):
             return true
-        return wgEscNode(g, g.ast.nb[id - 1])
+        return wgEscIn(g, g.ast.nb[id - 1], inner)
     if t == N_FIELD:
-        if wgEscNode(g, g.ast.na[id - 1]):
-            return true
-        return false
+        return wgEscIn(g, g.ast.na[id - 1], inner)
     if t == N_ARRAY or t == N_TUPLE:
         var el = g.ast.na[id - 1]
+        var aesc = false
         while el != 0:
-            if wgEscNode(g, g.ast.na[el - 1]):
-                return true
+            if wgEscIn(g, g.ast.na[el - 1], inner):
+                aesc = true
             el = g.ast.nb[el - 1]
-        return false
+        return aesc
     return false
 dfn wgIsManagedTy(g: WG, ty: Str) -> Bool:
+    if wgIsClo(ty):
+        return true
     if ty == "Str":
         return true
     if wgIsArrTy(ty):
@@ -2820,7 +5247,10 @@ dfn wgCompactSafeTy(g: WG, ty: Str) -> Bool:
     if ty == "Str":
         return true
     if wgIsArrTy(ty):
-        return not wgIsManagedTy(g, wgArrElemTy(ty))
+        var et0 = wgArrElemTy(ty)
+        if wgIsManagedTy(g, et0):
+            return wgCompactSafeTy(g, et0)
+        return true
     if wgIsTupleTy(ty) and ty != "Unit" and ty != "()":
         var n = wgTupleCount(ty)
         var i = 0
@@ -2850,7 +5280,26 @@ dfn wgCompactSafeTy(g: WG, ty: Str) -> Bool:
         return true
     return false
 
+// wrCompactVal deep-copies the managed value at srcSlot into
+// outSlot; a null handle copies as null.
 dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
+    if not wgIsManagedTy(g, ty):
+        wrLGet(g, srcSlot)
+        wrLSet(g, outSlot)
+        return
+    wrLGet(g, srcSlot)
+    push(g.code, 80)    // i64.eqz
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0)
+    wrLSet(g, outSlot)
+    push(g.code, 5)     // else
+    wrCompactValInner(g, ty, srcSlot, outSlot)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
     if not wgIsManagedTy(g, ty):
         wrLGet(g, srcSlot)
         wrLSet(g, outSlot)
@@ -2866,6 +5315,66 @@ dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
         wrAlloc(g, sz, dst)
         wrCopy(g, dst, 0, srcSlot, 0, sz)
         wrLGet(g, dst)
+        wrLSet(g, outSlot)
+        return
+    if wgIsClo(ty):
+        // Closure record [fnval, envPtr]: copy the function value
+        // verbatim, deep-copy each capture into a fresh env.
+        var caps = wgCloCaps(ty)
+        var fnv = wgTmp(g)
+        var oenv = wgTmp(g)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, fnv)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wgLoad64(g, 8)
+        wrLSet(g, oenv)
+        var nenv = wgTmp(g)
+        wrI64(g, 0)
+        wrLSet(g, nenv)
+        if len(caps) > 0:
+            var esz = wgTmp(g)
+            wrI64(g, len(caps) * 8)
+            wrLSet(g, esz)
+            wrAlloc(g, esz, nenv)
+            var ci = 0
+            while ci < len(caps):
+                var oc = wgTmp(g)
+                wrLGet(g, oenv)
+                wrI64(g, ci * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wgLoad64(g, 0)
+                wrLSet(g, oc)
+                var nc = wgTmp(g)
+                if wgIsManagedTy(g, caps[ci]):
+                    wrCompactVal(g, caps[ci], oc, nc)
+                else:
+                    wrLGet(g, oc)
+                    wrLSet(g, nc)
+                wrLGet(g, nenv)
+                wrI64(g, ci * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wrLGet(g, nc)
+                wgStore64(g, 0)
+                ci = ci + 1
+        var rdst = wgTmp(g)
+        var rsz = wgTmp(g)
+        wrI64(g, 16)
+        wrLSet(g, rsz)
+        wrAlloc(g, rsz, rdst)
+        wrLGet(g, rdst)
+        wrWrap(g)
+        wrLGet(g, fnv)
+        wgStore64(g, 0)
+        wrLGet(g, rdst)
+        wrWrap(g)
+        wrLGet(g, nenv)
+        wgStore64(g, 8)
+        wrLGet(g, rdst)
         wrLSet(g, outSlot)
         return
     if wgIsArrTy(ty):
@@ -2909,6 +5418,55 @@ dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
         wrLGet(g, ndata)
         wrWrap(g)
         wrStore32(g, 8)
+        var et = wgArrElemTy(ty)
+        if wgIsManagedTy(g, et):
+            // Deep-copy managed elements too: the verbatim buffer
+            // copy would leave element handles pointing into the
+            // scratch the relocate step rewinds over.
+            var idx = wgTmp(g)
+            wrI64(g, 0)
+            wrLSet(g, idx)
+            var b = g.ctl
+            push(g.code, 2)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            push(g.code, 3)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            wrLGet(g, idx)
+            wrLGet(g, len)
+            push(g.code, 89)
+            push(g.code, 13)
+            uleb(g.ctl - b - 1, g.code)
+            var elem = wgTmp(g)
+            wrLGet(g, ndata)
+            wrLGet(g, idx)
+            wrI64(g, 8)
+            push(g.code, 126)
+            push(g.code, 124)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, elem)
+            var newElem = wgTmp(g)
+            wrCompactVal(g, et, elem, newElem)
+            wrLGet(g, ndata)
+            wrLGet(g, idx)
+            wrI64(g, 8)
+            push(g.code, 126)
+            push(g.code, 124)
+            wrWrap(g)
+            wrLGet(g, newElem)
+            wgStore64(g, 0)
+            wrLGet(g, idx)
+            wrI64(g, 1)
+            push(g.code, 124)
+            wrLSet(g, idx)
+            push(g.code, 12)
+            uleb(0, g.code)
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
         wrLGet(g, nhd)
         wrLSet(g, outSlot)
         return
@@ -3050,6 +5608,498 @@ dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
         return
     wrLGet(g, srcSlot)
     wrLSet(g, outSlot)
+// wrRelocAdjust subtracts delta from valSlot when it points into
+// [hi, end), the compacted block range being relocated down.
+dfn wrRelocAdjust(g: WG, valSlot: Int, hi: Int, end: Int, delta: Int) -> Unit:
+    wrLGet(g, valSlot)
+    wrLGet(g, hi)
+    push(g.code, 89)    // i64.ge_s
+    wrLGet(g, valSlot)
+    wrLGet(g, end)
+    push(g.code, 83)    // i64.lt_s
+    push(g.code, 113)   // i32.and
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, valSlot)
+    wrLGet(g, delta)
+    push(g.code, 125)   // i64.sub
+    wrLSet(g, valSlot)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrRelocFix walks the compacted value at ptrSlot by type, adjusting
+// every managed pointer word that points into [hi, end) down by delta
+// and recursing into it. Scalar words (including Ptr fields and array
+// elements) are never touched, however pointer-shaped their bits look;
+// Str payloads are bytes. The compacted graph is a tree (compaction
+// deep-copies every managed field), so each block is visited once.
+dfn wrRelocFix(g: WG, ty: Str, ptrSlot: Int, hi: Int, end: Int, delta: Int) -> Unit:
+    if ty == "Str" or not wgIsManagedTy(g, ty):
+        return
+    wrLGet(g, ptrSlot)
+    push(g.code, 80)    // i64.eqz
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 5)     // else
+    wrRelocFixInner(g, ty, ptrSlot, hi, end, delta)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrRelocFixInner(g: WG, ty: Str, ptrSlot: Int, hi: Int, end: Int, delta: Int) -> Unit:
+    if ty == "Str":
+        return
+    if wgIsClo(ty):
+        var caps = wgCloCaps(ty)
+        var env = wgTmp(g)
+        wrLGet(g, ptrSlot)
+        wrWrap(g)
+        wgLoad64(g, 8)
+        wrLSet(g, env)
+        wrRelocAdjust(g, env, hi, end, delta)
+        wrLGet(g, ptrSlot)
+        wrWrap(g)
+        wrLGet(g, env)
+        wgStore64(g, 8)
+        var ci = 0
+        while ci < len(caps):
+            if wgIsManagedTy(g, caps[ci]):
+                var cv = wgTmp(g)
+                wrLGet(g, env)
+                wrI64(g, ci * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wgLoad64(g, 0)
+                wrLSet(g, cv)
+                wrRelocAdjust(g, cv, hi, end, delta)
+                wrLGet(g, env)
+                wrI64(g, ci * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wrLGet(g, cv)
+                wgStore64(g, 0)
+                wrRelocFix(g, caps[ci], cv, hi, end, delta)
+            ci = ci + 1
+        return
+    if wgIsArrTy(ty):
+        var dp = wgTmp(g)
+        wrLGet(g, ptrSlot)
+        wrWrap(g)
+        wrLoad32(g, 8)
+        wrExtend(g)
+        wrLSet(g, dp)
+        wrRelocAdjust(g, dp, hi, end, delta)
+        wrLGet(g, ptrSlot)
+        wrWrap(g)
+        wrLGet(g, dp)
+        wrWrap(g)
+        wrStore32(g, 8)
+        var et2 = wgArrElemTy(ty)
+        if wgIsManagedTy(g, et2):
+            var len2 = wgTmp(g)
+            wrLGet(g, ptrSlot)
+            wrWrap(g)
+            wrLoad32(g, 0)
+            wrExtend(g)
+            wrLSet(g, len2)
+            var idx2 = wgTmp(g)
+            wrI64(g, 0)
+            wrLSet(g, idx2)
+            var b2 = g.ctl
+            push(g.code, 2)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            push(g.code, 3)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            wrLGet(g, idx2)
+            wrLGet(g, len2)
+            push(g.code, 89)
+            push(g.code, 13)
+            uleb(g.ctl - b2 - 1, g.code)
+            var elem2 = wgTmp(g)
+            wrLGet(g, dp)
+            wrLGet(g, idx2)
+            wrI64(g, 8)
+            push(g.code, 126)
+            push(g.code, 124)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, elem2)
+            wrRelocAdjust(g, elem2, hi, end, delta)
+            wrLGet(g, dp)
+            wrLGet(g, idx2)
+            wrI64(g, 8)
+            push(g.code, 126)
+            push(g.code, 124)
+            wrWrap(g)
+            wrLGet(g, elem2)
+            wgStore64(g, 0)
+            wrRelocFix(g, et2, elem2, hi, end, delta)
+            wrLGet(g, idx2)
+            wrI64(g, 1)
+            push(g.code, 124)
+            wrLSet(g, idx2)
+            push(g.code, 12)
+            uleb(0, g.code)
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+        return
+    var si = wgStFind(g, ty)
+    if si >= 0:
+        var fc = wgFieldCount(g, si)
+        var fi = 0
+        while fi < fc:
+            var ft = wgFieldTypeAt(g, si, fi)
+            if wgIsManagedTy(g, ft):
+                var fv = wgTmp(g)
+                wrLGet(g, ptrSlot)
+                wrI64(g, fi * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wgLoad64(g, 0)
+                wrLSet(g, fv)
+                wrRelocAdjust(g, fv, hi, end, delta)
+                wrLGet(g, ptrSlot)
+                wrI64(g, fi * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wrLGet(g, fv)
+                wgStore64(g, 0)
+                wrRelocFix(g, ft, fv, hi, end, delta)
+            fi = fi + 1
+        return
+    if wgIsTupleTy(ty):
+        var tc = wgTupleCount(ty)
+        var ti = 0
+        while ti < tc:
+            var tt = wgTupleElemTy(ty, ti)
+            if wgIsManagedTy(g, tt):
+                var tv = wgTmp(g)
+                wrLGet(g, ptrSlot)
+                wrI64(g, ti * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wgLoad64(g, 0)
+                wrLSet(g, tv)
+                wrRelocAdjust(g, tv, hi, end, delta)
+                wrLGet(g, ptrSlot)
+                wrI64(g, ti * 8)
+                push(g.code, 124)
+                wrWrap(g)
+                wrLGet(g, tv)
+                wgStore64(g, 0)
+                wrRelocFix(g, tt, tv, hi, end, delta)
+            ti = ti + 1
+        return
+    var ei = wgEnFind(g, ty)
+    if ei >= 0:
+        var tag = wgTmp(g)
+        var pv = wgTmp(g)
+        wrLGet(g, ptrSlot)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, tag)
+        wrLGet(g, ptrSlot)
+        wrWrap(g)
+        wgLoad64(g, 8)
+        wrLSet(g, pv)
+        var vc = wgVariantCount(g, ei)
+        var vi = 0
+        while vi < vc:
+            var pt = wgVariantPayload(g, ei, vi)
+            if len(pt) > 0 and wgIsManagedTy(g, pt):
+                wrLGet(g, tag)
+                wrI64(g, vi)
+                push(g.code, 81)
+                push(g.code, 4)
+                push(g.code, 64)
+                g.ctl = g.ctl + 1
+                wrRelocAdjust(g, pv, hi, end, delta)
+                wrLGet(g, ptrSlot)
+                wrWrap(g)
+                wrLGet(g, pv)
+                wgStore64(g, 8)
+                wrRelocFix(g, pt, pv, hi, end, delta)
+                push(g.code, 11)
+                g.ctl = g.ctl - 1
+            vi = vi + 1
+        return
+
+// wrCompactReloc is the managed-return compaction: deep-copy the
+// value above the current high-water mark, then relocate the whole
+// compacted range down to the frame checkpoint with typed pointer
+// fixup, leaving the cursor right after the result. Compacting
+// straight onto the checkpoint (the old shape) let the first field's
+// copy overwrite the source of the next field -- Pack{Str, [Int]}
+// trapped or read back zeroes -- because the source graph lives in
+// the scratch being overwritten. Up-copy first means no source byte
+// is touched until the copy is complete; the relocate copy is a
+// forward byte copy with dst < src, and every pointer in the result
+// is known by type, so the fixup is exact.
+dfn wrCompactReloc(g: WG, ty: Str, srcSlot: Int, outSlot: Int, cpSlot: Int) -> Unit:
+    var hi = wgTmp(g)
+    var end = wgTmp(g)
+    var delta = wgTmp(g)
+    var sz = wgTmp(g)
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, hi)
+    wrCompactVal(g, ty, srcSlot, outSlot)
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, end)
+    wrLGet(g, hi)
+    wrLGet(g, cpSlot)
+    push(g.code, 125)
+    wrLSet(g, delta)
+    wrLGet(g, delta)
+    wrI64(g, 0)
+    push(g.code, 85)    // i64.gt_s
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, end)
+    wrLGet(g, hi)
+    push(g.code, 125)
+    wrLSet(g, sz)
+    wrCopy(g, cpSlot, 0, hi, 0, sz)
+    wrRelocAdjust(g, outSlot, hi, end, delta)
+    wrRelocFix(g, ty, outSlot, hi, end, delta)
+    wrI32(g, 16)
+    wrLGet(g, cpSlot)
+    wrLGet(g, sz)
+    push(g.code, 124)
+    wrWrap(g)
+    wrStore32(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // The manual free-list head returns to its checkpoint value too:
+    // a block freed above the checkpoint must not stay reusable over
+    // the relocated result.
+    wrI32(g, 24)
+    wrLGet(g, cpSlot + 1)
+    wrWrap(g)
+    wrStore32(g, 0)
+
+
+// Loop live-out compaction (Batch E), wasm mirror of the native
+// cgLiveRestore sequence: up-copy each live-out graph above the
+// high-water mark with wrCompactVal, relocate the copied range down
+// to the checkpoint watermark with typed pointer fixup, update the
+// variable slots/globals, then poison (--check-mem) and reset the
+// cursor and free-list head. Loops without live-outs emit exactly
+// the old wrCursorRestore sequence. Variable encodings resolve at
+// loop entry (local slot, global index, or shadow cell) so a break
+// inside a shadowing block still updates the outer variable.
+var _wgLiveStackNames: [[Str]] = make_array(0, make_array(0, ""))
+var _wgLiveStackTys: [[Str]] = make_array(0, make_array(0, ""))
+var _wgLiveStackEnc: [[Int]] = make_array(0, make_array(0, 0))
+var _wgLiveStackCp: [Int] = make_array(0, 0)
+
+dfn wgLiveResolve(g: WG, names: [Str]) -> [Int]:
+    var enc = make_array(0, 0)
+    var i = 0
+    while i < len(names):
+        var l = wgFind(g, names[i])
+        if l >= 0:
+            var sh = wrShadowSlot(g, names[i], l)
+            if sh >= 0:
+                push(enc, sh * 4 + 2)
+            else:
+                push(enc, l * 4)
+        else:
+            var gi = wgGlobFind(g, names[i])
+            if gi >= 0:
+                push(enc, gi * 4 + 1)
+            else:
+                var sh2 = wrShadowAny(g, names[i])
+                if sh2 >= 0:
+                    push(enc, sh2 * 4 + 2)
+                else:
+                    push(enc, 0 - 1)
+        i = i + 1
+    return enc
+
+dfn wgLiveEncOk(enc: [Int]) -> Bool:
+    var i = 0
+    while i < len(enc):
+        if enc[i] < 0:
+            return false
+        i = i + 1
+    return true
+
+dfn wgLivePush(names: [Str], tys: [Str], enc: [Int], cpSlot: Int) -> Unit:
+    push(_wgLiveStackNames, names)
+    push(_wgLiveStackTys, tys)
+    push(_wgLiveStackEnc, enc)
+    push(_wgLiveStackCp, cpSlot)
+
+dfn wgLivePop() -> Unit:
+    pop(_wgLiveStackNames)
+    pop(_wgLiveStackTys)
+    pop(_wgLiveStackEnc)
+    pop(_wgLiveStackCp)
+
+dfn wgLiveLoad(g: WG, enc: Int) -> Unit:
+    var kind = enc % 4
+    var slot = enc / 4
+    if kind == 0:
+        wrLGet(g, slot)
+    elif kind == 1:
+        wrGlobGet(g, slot)
+    else:
+        wrLGet(g, slot)
+        wrWrap(g)
+        push(g.code, 41)
+        uleb(3, g.code)
+        uleb(0, g.code)
+
+dfn wgLiveStore(g: WG, enc: Int, valSlot: Int) -> Unit:
+    var kind = enc % 4
+    var slot = enc / 4
+    if kind == 0:
+        wrLGet(g, valSlot)
+        wrLSet(g, slot)
+    elif kind == 1:
+        wrLGet(g, valSlot)
+        wrGlobSet(g, slot)
+    else:
+        wrLGet(g, slot)
+        wrWrap(g)
+        wrLGet(g, valSlot)
+        push(g.code, 55)
+        uleb(3, g.code)
+        uleb(0, g.code)
+
+// wrLiveRestore is the iteration-end sequence for a loop with
+// live-outs; with an empty list it is exactly wrCursorRestore.
+dfn wrLiveRestore(g: WG, cpSlot: Int, names: [Str], tys: [Str], enc: [Int]) -> Unit:
+    if len(names) == 0:
+        wrCursorRestore(g, cpSlot)
+        return
+    var hi = wgTmp(g)
+    var end = wgTmp(g)
+    var delta = wgTmp(g)
+    var sz = wgTmp(g)
+    var newCur = wgTmp(g)
+    var roots: [Int] = make_array(0, 0)
+    var ri = 0
+    while ri < len(names):
+        push(roots, wgTmp(g))
+        ri = ri + 1
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, hi)
+    var i = 0
+    while i < len(names):
+        if len(tys[i]) > 6 and slice(tys[i], 0, 6) == "#alias":
+            var srcIdx = int(slice(tys[i], 6, len(tys[i])))
+            wrLGet(g, roots[srcIdx])
+            wrLSet(g, roots[i])
+        else:
+            var src = wgTmp(g)
+            wgLiveLoad(g, enc[i])
+            wrLSet(g, src)
+            wrCompactVal(g, tys[i], src, roots[i])
+        i = i + 1
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, end)
+    wrLGet(g, hi)
+    wrLGet(g, cpSlot)
+    push(g.code, 125)
+    wrLSet(g, delta)
+    wrLGet(g, end)
+    wrLGet(g, hi)
+    push(g.code, 125)
+    wrLSet(g, sz)
+    wrLGet(g, cpSlot)
+    wrLGet(g, sz)
+    push(g.code, 124)
+    wrLSet(g, newCur)
+    wrLGet(g, delta)
+    wrI64(g, 0)
+    push(g.code, 85)
+    wrLGet(g, sz)
+    wrI64(g, 0)
+    push(g.code, 85)
+    push(g.code, 113)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrCopy(g, cpSlot, 0, hi, 0, sz)
+    var j = 0
+    while j < len(names):
+        if len(tys[j]) > 6 and slice(tys[j], 0, 6) == "#alias":
+            var srcIdx2 = int(slice(tys[j], 6, len(tys[j])))
+            wrLGet(g, roots[srcIdx2])
+            wrLSet(g, roots[j])
+        else:
+            wrRelocAdjust(g, roots[j], hi, end, delta)
+            wrRelocFix(g, tys[j], roots[j], hi, end, delta)
+        j = j + 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    var k = 0
+    while k < len(names):
+        wgLiveStore(g, enc[k], roots[k])
+        k = k + 1
+    if g.checkMem != 0:
+        var ix = wgTmp(g)
+        wrLGet(g, newCur)
+        wrLSet(g, ix)
+        var pb = g.ctl
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.code, 3)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, ix)
+        wrLGet(g, end)
+        push(g.code, 89)
+        push(g.code, 13)
+        uleb(g.ctl - pb - 1, g.code)
+        wrLGet(g, ix)
+        wrWrap(g)
+        wrI32(g, 165)
+        wrStore8(g, 0)
+        wrLGet(g, ix)
+        wrI64(g, 1)
+        push(g.code, 124)
+        wrLSet(g, ix)
+        push(g.code, 12)
+        uleb(0, g.code)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    wrI32(g, 16)
+    wrLGet(g, newCur)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrI32(g, 24)
+    wrLGet(g, cpSlot + 1)
+    wrWrap(g)
+    wrStore32(g, 0)
+
+// wrLiveRestoreTop is the break/continue sequence: the innermost
+// loop's live-out compaction, or the plain rewind without live-outs.
+dfn wrLiveRestoreTop(g: WG, cpSlot: Int) -> Unit:
+    var top = len(_wgLiveStackCp) - 1
+    if top >= 0 and _wgLiveStackCp[top] == cpSlot and len(_wgLiveStackNames[top]) > 0:
+        wrLiveRestore(g, cpSlot, _wgLiveStackNames[top], _wgLiveStackTys[top], _wgLiveStackEnc[top])
+    else:
+        wrCursorRestore(g, cpSlot)
+
 dfn wrWasiCall(g: WG, idx: Int) -> Unit:
     wgCallImp(g, idx)
 
@@ -4345,6 +7395,10 @@ dfn wrStrIndex(g: WG, id: Int) -> Unit:
     wrLSet(g, p)
     wgExpr(g, g.ast.nb[id - 1])
     wrLSet(g, ix)
+    wrLGet(g, ix)
+    wrLoadLen64(g, p)
+    push(g.code, 90)
+    wrPanicIf(g, "panic: index out of bounds\n")
     wrLGet(g, p)
     wrI64(g, 4)
     push(g.code, 124)
@@ -4445,6 +7499,19 @@ dfn wrStrSliceSlots(g: WG, sp: Int, st: Int, en: Int) -> Unit:
     var out = wgTmp(g)
     var dst = wgTmp(g)
     var src = wgTmp(g)
+    // Native slice panics unless 0 <= st <= en <= len.
+    wrLGet(g, st)
+    wrI64(g, 0)
+    push(g.code, 83)
+    wrPanicIf(g, "panic: index out of bounds\n")
+    wrLGet(g, en)
+    wrLGet(g, st)
+    push(g.code, 83)
+    wrPanicIf(g, "panic: index out of bounds\n")
+    wrLGet(g, en)
+    wrLoadLen64(g, sp)
+    push(g.code, 86)
+    wrPanicIf(g, "panic: index out of bounds\n")
     wrLGet(g, en)
     wrLGet(g, st)
     push(g.code, 125)

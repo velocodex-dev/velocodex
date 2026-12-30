@@ -14,6 +14,11 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     // commit RW on demand, so the ELF carries no giant BSS segment that
     // small-RAM guests refuse to exec. Overflow traps like the x64 arena.
     agSet(g, g.rtBump)
+    // A request larger than the whole reservation can never fit; reject
+    // it before cursor+size wraps into a small in-range top.
+    aMovImm(x, 9, 1610612736)
+    aCmpReg(x, 0, 9)
+    agEmitBcond(g, x, 8, g.rtPanicOom)
     // Spinlock (slot heapIdx+6) serializes cursor/commit across clone
     // threads; x64 bump is CAS loop for the same reason. The overflow
     // path exits the process, so no unlock is needed there.
@@ -102,6 +107,11 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     // at checkpoints; threaded programs keep the old lock-protected bump path
     // without a free list.
     agSet(g, g.rtBumpBuf)
+    // Reject payloads whose mmap length (payload+4143 aligned) would
+    // wrap into a small mapping the fill then overruns.
+    aMovImm(x, 9, 1152921504606846975)
+    aCmpReg(x, 0, 9)
+    agEmitBcond(g, x, 8, g.rtPanicOom)
     agPushFrame(g)
     aAddImm(x, 9, 0, 15)
     aMovImm(x, 1, -16)

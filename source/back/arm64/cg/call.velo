@@ -1012,7 +1012,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
     var ai = 0
     while ai < len(argv):
         var aty = agExpr(g, f, argv[ai])
-        agAccClearTransfer(g, f, argv[ai], aty)
+        agAccClearTransferCall(g, f, argv[ai], aty, fi, ai)
         if aty == "<error>":
             agPopScope(f)
             return "<error>"
@@ -1336,9 +1336,9 @@ dfn agListDir(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     agPopScope(f)
     return "[Str]"
 
-// Runtime helpers for linux_arm64 (exe_path/env/cwd and friends).
-// The .velomap/.velosrc/.velobytes/.veloasm sidecars for ARM64 live in
-// arm64/sidecar.velo + arm64/decode.velo, same format as x64
+// Runtime helpers for linux_arm64 (exe_path/env/cwd and other helpers).
+// The ARM64 .velomap/.velosrc/.velobytes/.veloasm sidecars live in
+// arm64/sidecar.velo + arm64/decode.velo, in the same format as x64
 // (RVAs relative to image base 0x400000, code segment at 0x401000).
 dfn agExePath(g: AGCg, f: AGFn, line: Int) -> Str:
     // readlinkat(AT_FDCWD, "/proc/self/exe", buf, 511) = syscall 78 on

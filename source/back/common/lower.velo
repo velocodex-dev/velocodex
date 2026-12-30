@@ -54,6 +54,22 @@ struct SlotOps:
     callYield: dfn() -> Unit
     callEnq: dfn(Int) -> Unit
     panicClosed: dfn() -> Unit
+    resolveCh: dfn(Int, Int) -> Unit
+
+// rtChRefInc/rtChRefDec bracket every channel operation (blocked ones
+// included): chan_free fails closed while the count is non-zero, so a
+// channel can never be freed under a suspended or yield-retrying
+// operation. Slot 6 is the scratch both helpers clobber; callers place
+// them where slot 6 is dead (entry after resolve, exits before return).
+dfn rtChRefInc(o: SlotOps, chSlot: Int) -> Unit:
+    o.ldField(6, chSlot, RT_CH_REF)
+    o.addImm(6, 6, 1)
+    o.stField(6, chSlot, RT_CH_REF)
+
+dfn rtChRefDec(o: SlotOps, chSlot: Int) -> Unit:
+    o.ldField(6, chSlot, RT_CH_REF)
+    o.subImm(6, 6, 1)
+    o.stField(6, chSlot, RT_CH_REF)
 
 // rtChWake pops waiters from queue q (0 sendQ, 1 recvQ) until one live waiter
 // is woken or a cancelled waiter is converted. wakeAll keeps draining.
@@ -157,6 +173,8 @@ dfn rtChSendBody(o: SlotOps) -> Unit:
     o.inArg(1, 0)
     o.inArg(2, 1)
     o.callCurInit()
+    o.resolveCh(1, 1)
+    rtChRefInc(o, 1)
     var loop = o.newLab()
     var notclosed = o.newLab()
     var cappos = o.newLab()
@@ -204,6 +222,7 @@ dfn rtChSendBody(o: SlotOps) -> Unit:
     o.jz(6, done)
     o.jump(loop)
     o.setLab(done)
+    rtChRefDec(o, 1)
     o.leave()
 
 // rtChRecvBody: rtChRecv(chan) -> value, 0 once closed and drained.
@@ -211,12 +230,15 @@ dfn rtChRecvBody(o: SlotOps) -> Unit:
     o.enter(16)
     o.inArg(1, 0)
     o.callCurInit()
+    o.resolveCh(1, 1)
+    rtChRefInc(o, 1)
     var loop = o.newLab()
     var cappos = o.newLab()
     var takeslot = o.newLab()
     var block = o.newLab()
     var blockwait = o.newLab()
     var keepH = o.newLab()
+    var epi = o.newLab()
     o.setLab(loop)
     o.ldField(6, 1, RT_CH_CAP)
     o.jnz(6, cappos)
@@ -238,19 +260,23 @@ dfn rtChRecvBody(o: SlotOps) -> Unit:
     o.subImm(6, 6, 1)
     o.stField(6, 1, RT_CH_COUNT)
     rtChWake(o, 0, 0, 1, 3, 4)
-    o.retSlot(2)
+    o.jump(epi)
     o.setLab(takeslot)
     o.ldField(2, 1, RT_CH_SLOTV)
     o.stImm(1, RT_CH_SLOTF, 0)
     rtChWake(o, 0, 0, 1, 3, 4)
-    o.retSlot(2)
+    o.jump(epi)
     o.setLab(block)
     o.ldField(6, 1, RT_CH_CLOSED)
     o.jz(6, blockwait)
-    o.retImm(0)
+    o.setImm(2, 0)
+    o.jump(epi)
     o.setLab(blockwait)
     rtChBlock(o, 1, 1, 3, 4, loop)
     o.jump(loop)
+    o.setLab(epi)
+    rtChRefDec(o, 1)
+    o.retSlot(2)
 
 // rtChTrySendBody: rtChTrySend(chan, val) -> Bool.
 dfn rtChTrySendBody(o: SlotOps) -> Unit:
@@ -258,6 +284,8 @@ dfn rtChTrySendBody(o: SlotOps) -> Unit:
     o.inArg(1, 0)
     o.inArg(2, 1)
     o.callCurInit()
+    o.resolveCh(1, 1)
+    rtChRefInc(o, 1)
     var cappos = o.newLab()
     var yes = o.newLab()
     var no = o.newLab()
@@ -292,9 +320,13 @@ dfn rtChTrySendBody(o: SlotOps) -> Unit:
     rtChWake(o, 1, 0, 1, 3, 4)
     o.jump(yes)
     o.setLab(yes)
-    o.retImm(1)
+    o.setImm(2, 1)
+    rtChRefDec(o, 1)
+    o.retSlot(2)
     o.setLab(no)
-    o.retImm(0)
+    o.setImm(2, 0)
+    rtChRefDec(o, 1)
+    o.retSlot(2)
 
 // rtChTryRecvBody: rtChTryRecv(chan, outPtr) -> Bool.
 dfn rtChTryRecvBody(o: SlotOps) -> Unit:
@@ -302,6 +334,8 @@ dfn rtChTryRecvBody(o: SlotOps) -> Unit:
     o.inArg(1, 0)
     o.inArg(2, 1)
     o.callCurInit()
+    o.resolveCh(1, 1)
+    rtChRefInc(o, 1)
     var cappos = o.newLab()
     var yes = o.newLab()
     var no = o.newLab()
@@ -333,24 +367,32 @@ dfn rtChTryRecvBody(o: SlotOps) -> Unit:
     rtChWake(o, 0, 0, 1, 3, 4)
     o.jump(yes)
     o.setLab(yes)
-    o.retImm(1)
+    o.setImm(2, 1)
+    rtChRefDec(o, 1)
+    o.retSlot(2)
     o.setLab(no)
-    o.retImm(0)
+    o.setImm(2, 0)
+    rtChRefDec(o, 1)
+    o.retSlot(2)
 
 // rtChCloseBody: rtChClose(chan) — closed flag + wake-all both queues.
 dfn rtChCloseBody(o: SlotOps) -> Unit:
     o.enter(16)
     o.inArg(1, 0)
     o.callCurInit()
+    o.resolveCh(1, 1)
+    rtChRefInc(o, 1)
     o.stImm(1, RT_CH_CLOSED, 1)
     rtChWake(o, 1, 1, 1, 3, 4)
     rtChWake(o, 0, 1, 1, 3, 4)
+    rtChRefDec(o, 1)
     o.leave()
 
 // rtChIsClosedBody: rtChIsClosed(chan) -> Bool.
 dfn rtChIsClosedBody(o: SlotOps) -> Unit:
     o.enter(16)
     o.inArg(1, 0)
+    o.resolveCh(1, 1)
     o.ldField(6, 1, RT_CH_CLOSED)
     o.retSlot(6)
 
@@ -365,9 +407,15 @@ dfn rtChSelectBody(o: SlotOps, nch: Int) -> Unit:
     else:
         o.inArg(4, 2)
     o.callCurInit()
+    var ri = 0
+    while ri < nch:
+        o.resolveCh(1 + ri, 1 + ri)
+        rtChRefInc(o, 1 + ri)
+        ri = ri + 1
     var loop = o.newLab()
     var notall = o.newLab()
     var fail = o.newLab()
+    var epi = o.newLab()
     o.setLab(loop)
     o.loadCur(13)
     o.taskStoreImm(13, RTC_TF_SELWAKE, 0)
@@ -394,7 +442,8 @@ dfn rtChSelectBody(o: SlotOps, nch: Int) -> Unit:
         o.subImm(6, 6, 1)
         o.stField(6, 5, RT_CH_COUNT)
         rtChWake(o, 0, 0, 5, 12, 13)
-        o.retImm(ci)
+        o.setImm(14, ci)
+        o.jump(epi)
         o.setLab(cap0)
         o.ldField(6, 5, RT_CH_SLOTF)
         o.jz(6, nexti)
@@ -402,7 +451,8 @@ dfn rtChSelectBody(o: SlotOps, nch: Int) -> Unit:
         o.stField(6, 4, 0)
         o.stImm(5, RT_CH_SLOTF, 0)
         rtChWake(o, 0, 0, 5, 12, 13)
-        o.retImm(ci)
+        o.setImm(14, ci)
+        o.jump(epi)
         o.setLab(nexti)
         ci = ci + 1
     ci = 0
@@ -410,7 +460,8 @@ dfn rtChSelectBody(o: SlotOps, nch: Int) -> Unit:
         o.ldField(5, 1 + ci, RT_CH_CLOSED)
         o.jz(5, notall)
         ci = ci + 1
-    o.retImm(0 - 1)
+    o.setImm(14, 0 - 1)
+    o.jump(epi)
     o.setLab(notall)
     o.loadCur(13)
     o.taskStoreImm(13, RTC_TF_STATE, RT_ST_WAIT)
@@ -430,3 +481,9 @@ dfn rtChSelectBody(o: SlotOps, nch: Int) -> Unit:
     o.nwaitAdd(0 - 1)
     o.callYield()
     o.jump(loop)
+    o.setLab(epi)
+    ri = 0
+    while ri < nch:
+        rtChRefDec(o, 1 + ri)
+        ri = ri + 1
+    o.retSlot(14)

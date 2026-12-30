@@ -70,7 +70,7 @@ dfn agTailCall(g: AGCg, f: AGFn, e: Int) -> Int:
     var i = 0
     while i < n:
         var at = agExpr(g, f, argv[i])
-        agAccClearTransfer(g, f, argv[i], at)
+        agAccClearTransferCall(g, f, argv[i], at, g.curFn, i)
         if at == "<error>":
             agPopScope(f)
             return 1
@@ -158,7 +158,7 @@ dfn agAccEligible(g: AGCg, f: AGFn, name: Str, isGlobal: Int) -> Bool:
         if g.accKey[i] == key:
             return g.accVal[i] != 0
         i = i + 1
-    var cx = ReclaimCtx(g.ast, 1, g.threaded, f.vn, f.vt, g.gName, g.gType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNPar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, f.vHashHead, f.vHashIdx, f.vHashNext, g.st, g.en)
+    var cx = ReclaimCtx(g.ast, 1, g.threaded, f.vn, f.vt, g.gName, g.gType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNPar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, f.vHashHead, f.vHashIdx, f.vHashNext, g.st, g.en, g.fnRetAlias, g.fnFlowMut)
     var state = make_array(2, 0)
     state[1] = 1
     var ok = false
@@ -777,6 +777,12 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
                 return
             aMovReg(g.code, 2, 0)
             agRawStoreTop(g, fi4 * 8)
+            // agRawStoreTop reads the box from [sp] without popping;
+            // expression callers pop after their last store, and the
+            // statement form must pop here or every field assignment
+            // leaks 16 bytes of stack (StrBuilder loop: 48 B/iteration
+            // across flush/total updates until the guard panics).
+            aPop16(g.code, 9)
             return
         if tgt == 0 or g.ast.ntag[tgt - 1] != N_ID:
             agErr(g, "codegen: only name, index, and field assignment are supported on linux_arm64", line)
@@ -866,7 +872,7 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
                 sfold = 1
         if len(f.regCp) > 0:
             sfold = 1
-        if sfold == 0 and g.ast.nnode <= 20000:
+        if sfold == 0 and g.ast.nnode <= RC_SUM_CAP:
             if agCpWalkExpr(g, f, se, make_array(0, ""), make_array(0, ""), make_array(0, "")) and agCpAllocExpr(g, f, se):
                 f.maxloc = f.maxloc + 2
                 f.nloc = f.nloc + 2
@@ -915,11 +921,19 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agSet(g, lelse)
         return
     if tag == N_WHILE:
-        var cpOkW = agLoopCpOk(g, f, g.ast.nb[id - 1], "", false)
+        var liveNamesW = make_array(0, "")
+        var liveTysW = make_array(0, "")
+        var cpOkW = agLoopLiveInfo(g, f, g.ast.nb[id - 1], "", false, g.ast.na[id - 1], 1, liveNamesW, liveTysW)
+        var liveSlotsW = agLiveResolve(g, f, liveNamesW)
+        if not agLiveSlotsOk(liveSlotsW):
+            cpOkW = false
+            liveNamesW = make_array(0, "")
+            liveTysW = make_array(0, "")
         var cpSlotW = 0
         if cpOkW:
             cpSlotW = agCpSlot(g, f)
             agCpSave(g, cpSlotW)
+            agLivePush(liveNamesW, liveTysW, liveSlotsW, cpSlotW)
         var ltop = agLab(g)
         var lend2 = agLabSet(g, ltop)
         if agCondShape(g, f, g.ast.na[id - 1]):
@@ -941,7 +955,8 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         pop(f.loopClDepth)
         pop(f.loopCp)
         if cpSlotW > 0:
-            agCpRestore(g, cpSlotW)
+            agLivePop()
+            agLiveRestore(g, f, cpSlotW, liveNamesW, liveTysW, liveSlotsW)
         agEmitB(g, g.code, ltop)
         agSet(g, lend2)
         return
@@ -976,15 +991,25 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agStSlot(g, 0, idxSl)
             agPushScope(f)
             var varSl2 = agDeclare(g, f, g.ast.nx[id - 1], collEt)
-            var cpOkC = agLoopCpOk(g, f, g.ast.nc[id - 1], g.ast.nx[id - 1], agCpIsFresh(g, f, rng, make_array(0, ""), make_array(0, ""), make_array(0, "")))
+            var liveNamesC = make_array(0, "")
+            var liveTysC = make_array(0, "")
+            var cpOkC = agLoopLiveInfo(g, f, g.ast.nc[id - 1], g.ast.nx[id - 1], agCpIsFresh(g, f, rng, make_array(0, ""), make_array(0, ""), make_array(0, "")), rng, 2, liveNamesC, liveTysC)
+            var liveSlotsC = agLiveResolve(g, f, liveNamesC)
+            if not agLiveSlotsOk(liveSlotsC):
+                cpOkC = false
+                liveNamesC = make_array(0, "")
+                liveTysC = make_array(0, "")
             // Str iteration yields Int bytes: no managed value per iteration,
             // so no arena checkpoint is needed (mirror of the x64 backend).
             if isStrIt != 0:
                 cpOkC = false
+                liveNamesC = make_array(0, "")
+                liveTysC = make_array(0, "")
             var cpSlotC = 0
             if cpOkC:
                 cpSlotC = agCpSlot(g, f)
                 agCpSave(g, cpSlotC)
+                agLivePush(liveNamesC, liveTysC, liveSlotsC, cpSlotC)
             var ltopC = agLab(g)
             var lcontC = agLab(g)
             var lendC = agLabSet(g, ltopC)
@@ -1018,7 +1043,8 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             pop(f.loopCp)
             agSet(g, lcontC)
             if cpSlotC > 0:
-                agCpRestore(g, cpSlotC)
+                agLivePop()
+                agLiveRestore(g, f, cpSlotC, liveNamesC, liveTysC, liveSlotsC)
             agLdSlot(g, 0, idxSl)
             aAddImm(g.code, 0, 0, 1)
             agStSlot(g, 0, idxSl)
@@ -1046,11 +1072,19 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         agStSlot(g, 0, hiSlot)
         agPushScope(f)
         var varSlot = agDeclare(g, f, g.ast.nx[id - 1], "Int")
-        var cpOkR = agLoopCpOk(g, f, g.ast.nc[id - 1], g.ast.nx[id - 1], false)
+        var liveNamesR = make_array(0, "")
+        var liveTysR = make_array(0, "")
+        var cpOkR = agLoopLiveInfo(g, f, g.ast.nc[id - 1], g.ast.nx[id - 1], false, rng, 3, liveNamesR, liveTysR)
+        var liveSlotsR = agLiveResolve(g, f, liveNamesR)
+        if not agLiveSlotsOk(liveSlotsR):
+            cpOkR = false
+            liveNamesR = make_array(0, "")
+            liveTysR = make_array(0, "")
         var cpSlotR = 0
         if cpOkR:
             cpSlotR = agCpSlot(g, f)
             agCpSave(g, cpSlotR)
+            agLivePush(liveNamesR, liveTysR, liveSlotsR, cpSlotR)
         var ltop2 = agLab(g)
         var lcont = agLab(g)
         var lend3 = agLabSet(g, ltop2)
@@ -1074,7 +1108,8 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         pop(f.loopCp)
         agSet(g, lcont)
         if cpSlotR > 0:
-            agCpRestore(g, cpSlotR)
+            agLivePop()
+            agLiveRestore(g, f, cpSlotR, liveNamesR, liveTysR, liveSlotsR)
         agLdSlot(g, 0, cntSlot)
         aAddImm(g.code, 0, 0, 1)
         agStSlot(g, 0, cntSlot)
@@ -1109,7 +1144,7 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         agCleanupsFrom(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
         agRegionRestoreTo(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
         if f.loopCp[len(f.loopCp) - 1] > 0:
-            agCpRestore(g, f.loopCp[len(f.loopCp) - 1])
+            agLiveRestoreTop(g, f, f.loopCp[len(f.loopCp) - 1])
         agEmitB(g, g.code, f.loopEnd[len(f.loopEnd) - 1])
         return
     if tag == N_CONTINUE:
@@ -1119,7 +1154,7 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         agCleanupsFrom(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
         agRegionRestoreTo(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
         if f.loopCp[len(f.loopCp) - 1] > 0:
-            agCpRestore(g, f.loopCp[len(f.loopCp) - 1])
+            agLiveRestoreTop(g, f, f.loopCp[len(f.loopCp) - 1])
         agEmitB(g, g.code, f.loopTop[len(f.loopTop) - 1])
         return
     if tag == N_REGION:

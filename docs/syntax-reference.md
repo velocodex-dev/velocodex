@@ -66,3 +66,6 @@ Literals, integer ranges, strings, enum variants with optional payload binding, 
 - `[GUI-APP]` — Windows GUI subsystem on first lines
 - `[unlock-memory-partial]:` — scoped manual-memory block
 - `[unlock-memory]` — module manual-memory opt-in
+
+Manual-memory checking is on by default; ordinary managed code needs no
+memory annotations or cleanup calls.

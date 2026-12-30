@@ -228,7 +228,7 @@ dfn agCompactRecord(g: AGCg, f: AGFn, h: Int, frSlot: Int, fields: [Str], et: St
         aStrImm(g.code, 12, 11, 0)
         agSet(g, lNoOwn)
     if isArray != 0:
-        if agManagedTy(g, et):
+        if agRelocTy(g, et):
             var lenSlot = agTmpSlot(f)
             var idxSlot = agTmpSlot(f)
             agCpLoadWord(g, f, newBoxSlot, 0, 0)
@@ -260,7 +260,7 @@ dfn agCompactRecord(g: AGCg, f: AGFn, h: Int, frSlot: Int, fields: [Str], et: St
     else:
         var fi = 0
         while fi < len(fields):
-            if agManagedTy(g, fields[fi]):
+            if agRelocTy(g, fields[fi]):
                 var off = fi * 8
                 agCpLoadWord(g, f, ndSlot, off, 0)
                 agCompactValue(g, f, fields[fi], frSlot)
@@ -272,7 +272,7 @@ dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int) -> Unit:
     // Relocate x0 when it is an arena handle at or above this frame's
     // checkpoint. Non-fresh handles (parameters, rodata literals, older
     // allocations) pass through untouched.
-    if not agManagedTy(g, ty):
+    if not agRelocTy(g, ty):
         return
     var hSlot = agTmpSlot(f)
     agStSlot(g, 0, hSlot)
@@ -288,6 +288,47 @@ dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int) -> Unit:
     agEmitBcond(g, g.code, 11, lkeep)
     if ty == "Str":
         agCompactStr(g, f, hSlot)
+    elif tyIsClo(ty):
+        // Closure record data [fnptr, cap0, ...]: the code pointer
+        // word is copied verbatim, captures deep-copy.
+        var cfields = make_array(0, "")
+        push(cfields, "Int")
+        var caps = tyCloCaps(ty)
+        var ci = 0
+        while ci < len(caps):
+            push(cfields, caps[ci])
+            ci = ci + 1
+        agCompactRecord(g, f, hSlot, frSlot, cfields, "", 0)
+    elif cgEnFind(g.en, ty) >= 0 and cgEnFat(g.en, cgEnFind(g.en, ty)):
+        // Fat enum data [tag, payload]: copy the record, then
+        // deep-copy the payload word under a runtime tag switch.
+        var eni = cgEnFind(g.en, ty)
+        var efields = make_array(0, "")
+        push(efields, "Int")
+        push(efields, "Int")
+        agCompactRecord(g, f, hSlot, frSlot, efields, "", 0)
+        var boxSlot = agTmpSlot(f)
+        agStSlot(g, 0, boxSlot)
+        var ndSlot2 = agTmpSlot(f)
+        agCpLoadWord(g, f, boxSlot, 16, 0)
+        agStSlot(g, 0, ndSlot2)
+        var lend2 = agLab(g)
+        var vi = 0
+        while vi < g.en.ec[eni]:
+            var pt = cgEnPayTy(g.en, eni, vi)
+            if pt != "" and agRelocTy(g, pt):
+                var lnext = agLab(g)
+                agCpLoadWord(g, f, ndSlot2, 0, 0)
+                aCmpImm(g.code, 0, vi)
+                agEmitBcond(g, g.code, 1, lnext)
+                agCpLoadWord(g, f, ndSlot2, 8, 0)
+                agCompactValue(g, f, pt, frSlot)
+                agCpStoreWord(g, f, ndSlot2, 8, 0)
+                agEmitB(g, g.code, lend2)
+                agSet(g, lnext)
+            vi = vi + 1
+        agSet(g, lend2)
+        agLdSlot(g, 0, boxSlot)
     else:
         if agIsArr(ty):
             agCompactRecord(g, f, hSlot, frSlot, make_array(0, ""), agElemType(ty), 1)
@@ -473,7 +514,7 @@ dfn agEmitFn(g: AGCg, idx: Int) -> Unit:
     var frRetTy = ""
     if agFrameOk(g, idx):
         frSlot = agCpSlot(g, f)
-        if agManagedTy(g, g.fnRet[idx]):
+        if agRelocTy(g, g.fnRet[idx]):
             frRetTy = g.fnRet[idx]
         agCpSave(g, frSlot)
         // Match x64's --mem=region proof: only a scalar-returning frame

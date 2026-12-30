@@ -23,12 +23,20 @@
 //   kind 38 sleep_nb  (rax = ms) -> ()   timer-registering sleep
 //   kind 39 finish     () -> ()          entry stub calls it on return
 //   kind 61..69 chan_*  (Fase E: see emitChanRt below)
+//   kind 87 chan_free (rcx = handle) -> ()
+//   kind 88 task_free (rcx = handle) -> ()
+//   kind 89 hreg      (rcx = ptr, rdx = kind) -> rax handle
+//   kind 90 hresolve  (rcx = handle, rdx = kind) -> rax ptr (panic if freed)
+//   kind 91 hunreg    (rcx = handle, rdx = kind) -> rax ptr (panic if freed)
+// User-visible chan/task handles are generation-tagged registry
+// values (back/common/runtime.velo), never raw block pointers, so
+// chan_free/task_free invalidate every copy of the handle.
 //   kind 60 panic_rt   (ptr/len parts in rcx/rdx, r8/r9, r10/r11) -> ()
 //                        never returns: converts a panicking task to
 //                        state 8 and switches away, or writes the parts
 //                        to stderr and exits 70 outside a task
 //
-// Task struct (216 bytes, system heap / mmap, never freed in v1):
+// Task struct (224 bytes, system heap / mmap; freed by task_free):
 //   +0 rbx +8 rbp +16 r12 +24 r13 +32 r14 +40 r15 +48 rsp
 //   +56 state (0 ready, 1 running, 2 timer, 3 join-wait, 4 done,
 //              5 cancelled, 6/7 io-wait, 8 panicked, 9 chan-wait)
@@ -43,6 +51,8 @@
 //        the reap pass before the arena VA goes back)
 //   +208 checkpoint array-handle list head (rt/arr.velo; reclaim frees
 //        buffers of handles allocated since the checkpoint)
+//   +216 flags (bit 0: panic message at +176 is an owned heap/mmap copy
+//        task_free must hand back; clear on the rodata fallback)
 // rsi/rdi are saved/restored too: codegen promotes locals into
 // callee-saved registers, so a task suspended at io_wait with a
 // live value in rsi would otherwise resume with the switcher's.
@@ -558,14 +568,14 @@ dfn emitTaskSchedRt(g: Cg) -> Unit:
         tkLoadDisp(g, 9, 1, 136)
         iMovRegReg(g.code, 7, 9)
         iMovRegImm64(g.code, 6, TK_STACK_SIZE)
-        iMovRaxImm32(g.code, 215)
+        iMovRaxImm32(g.code, 11)  // munmap (x64; 215 is the ARM64 number, epoll_wait here)
         bbyte(g.code, 15)
         bbyte(g.code, 5)
         iLoadRcx(g.code, 0 - 8)
         tkLoadDisp(g, 9, 1, 88)
         iMovRegReg(g.code, 7, 9)
         iMovRegImm64(g.code, 6, TK_ARENA_ELF)
-        iMovRaxImm32(g.code, 215)
+        iMovRaxImm32(g.code, 11)  // munmap (x64; 215 is the ARM64 number, epoll_wait here)
         bbyte(g.code, 15)
         bbyte(g.code, 5)
     else:
@@ -585,6 +595,13 @@ dfn emitTaskSchedRt(g: Cg) -> Unit:
         iSubRsp(g.code, 32)
         iCallRax(g.code)
         iAddRsp(g.code, 32)
+    // Mark reaped: task_free reads +136 to decide whether the stack,
+    // arena and tracked buffers still need handing back inline.
+    iLoadRcx(g.code, 0 - 8)
+    iXorEaxEax(g.code)
+    tkStoreDisp(g, 0, 1, 136)
+    tkStoreDisp(g, 0, 1, 88)
+    tkStoreDisp(g, 0, 1, TK_HEAP_HEAD)
     // Reload the next reap entry from the task struct instead of trusting
     // r10: the VirtualFree/HeapFree calls above are WinAPI calls and may
     // clobber it (field 144 is untouched until the next unlink).
@@ -760,6 +777,12 @@ dfn emitTaskCancelRt(g: Cg) -> Unit:
     cgFix(g, 41)
     iLoadRax(g.code, 0 - 8)
     cgTestJz(g, failret)
+    // Null keeps the historical false return above; any other handle
+    // must resolve (a freed handle panics instead of reading state).
+    iLoadRcx(g.code, 0 - 8)
+    iMovRegImm64(g.code, 2, RT_HANDLE_TASK)
+    cgFix(g, 90)
+    iStoreRax(g.code, 0 - 8)
     tkLoadDisp(g, 9, 0, 56)
     iMovRegReg(g.code, 0, 9)
     // Done means exactly state 4, 5 or 8 (panicked); io states 6/7
@@ -871,6 +894,10 @@ dfn emitTaskFinishRt(g: Cg) -> Unit:
     tkLoadDisp(g, 9, 0, 72)
     iMovRegReg(g.code, 0, 9)
     cgTestJz(g, nojoin)
+    tkCellLoad(g, TASK_CUR_OFF)
+    iMovRegReg(g.code, 1, 0)
+    iXorEdxEdx(g.code)
+    tkStoreDisp(g, 2, 1, 72)
     iMovRegReg(g.code, 1, 9)
     iXorEdxEdx(g.code)
     tkStoreDisp(g, 2, 1, 56)
@@ -919,6 +946,13 @@ dfn emitTaskJoinRt(g: Cg) -> Unit:
     cgEnterFrame(g, 48)
     iStoreRcxAt(g.code, 0 - 8)
     cgFix(g, 41)
+    // Resolve the generation-tagged handle to the task struct; a
+    // freed (or never-valid) handle panics here instead of reading
+    // state out of freed memory.
+    iLoadRcx(g.code, 0 - 8)
+    iMovRegImm64(g.code, 2, RT_HANDLE_TASK)
+    cgFix(g, 90)
+    iStoreRax(g.code, 0 - 8)
     cgLoadField(g, 0 - 8, 9, 56)
     iMovRegReg(g.code, 0, 9)
     // Done means exactly state 4, 5 or 8 (panicked): io states 6/7
@@ -941,6 +975,18 @@ dfn emitTaskJoinRt(g: Cg) -> Unit:
     tkCellStore(g, TASK_NWAIT_OFF)
     cgFix(g, 40)
     cgSet(g, done)
+    // Clear the joiner slot when it names this task, so task_free can
+    // tell a still-blocked joiner (panic) from a completed join.
+    var jclear = cgLab(g)
+    iLoadRcx(g.code, 0 - 8)
+    tkLoadDisp(g, 9, 1, 72)
+    tkCellLoad(g, TASK_CUR_OFF)
+    iCmpRegReg(g.code, 9, 0)
+    cgPatch(g, iJne(g.code), jclear)
+    iLoadRcx(g.code, 0 - 8)
+    iXorEdxEdx(g.code)
+    tkStoreDisp(g, 2, 1, 72)
+    cgSet(g, jclear)
     // Panicked target (state 8): re-raise its stored message through
     // .panic_rt — exit 70 when the joiner is the main flow, or convert
     // the joiner itself when it is a task, chaining the panic up to
@@ -1060,7 +1106,7 @@ dfn emitTaskSpawnRt(g: Cg) -> Unit:
         iAddRsp(g.code, 32)
         iMovRcxRax(g.code)
         iMovEdxImm(g.code, 8)
-        iMovRegImm64(g.code, 8, 216)
+        iMovRegImm64(g.code, 8, 224)
         iSubRsp(g.code, 32)
         cgCallIat(g, IAT_HEAPALLOC)
         iAddRsp(g.code, 32)
@@ -1102,7 +1148,7 @@ dfn emitTaskSpawnRt(g: Cg) -> Unit:
     iLoadRcx(g.code, 0 - 32)
     iXorEaxEax(g.code)
     var zi = 0
-    while zi <= 208:
+    while zi <= 216:
         tkStoreDisp(g, 0, 1, zi)
         zi = zi + 8
     // Task fields: entry, fabricated first-switch frame, arena geometry.
@@ -1184,9 +1230,15 @@ dfn emitTaskSpawnRt(g: Cg) -> Unit:
     tkCellLoad(g, TASK_CUR_OFF)
     iMovRegReg(g.code, 1, 0)
     tkCellsLoad(g)
+    // Register the struct in the handle table and return the
+    // generation-tagged handle, never the struct pointer itself.
+    iLoadRcx(g.code, 0 - 32)
+    iMovRegImm64(g.code, 2, RT_HANDLE_TASK)
+    cgFix(g, 89)
+    iStoreRax(g.code, 0 - 56)
     iLoadRcx(g.code, 0 - 32)
     tkEnqueue(g)
-    iLoadRax(g.code, 0 - 32)
+    iLoadRax(g.code, 0 - 56)
     iPopReg(g.code, 7)
     iPopReg(g.code, 6)
     cgLeaveFrame(g)
@@ -1463,6 +1515,12 @@ dfn emitPanicRtBody(g: Cg) -> Unit:
         cgPatch(g, iJmp(g.code), allocFail)
         cgSet(g, allocOk)
         iStoreRax(g.code, 0 - 72)
+        // Mark the message copy owned (+216 bit 0) so task_free hands
+        // it back; the allocFail fallback points at rodata and must
+        // never be freed.
+        iLoadRcx(g.code, 0 - 56)
+        iMovRegImm64(g.code, 2, 1)
+        tkStoreDisp(g, 2, 1, 216)
         iMovRegReg(g.code, 7, 0)
         bbyte(g.code, 252)
         iLoadRax(g.code, 0 - 16)
@@ -1519,6 +1577,10 @@ dfn emitPanicRtBody(g: Cg) -> Unit:
         tkLoadDisp(g, 9, 1, 72)
         iMovRegReg(g.code, 0, 9)
         cgTestJz(g, nojoin)
+        tkCellLoad(g, TASK_CUR_OFF)
+        iMovRegReg(g.code, 1, 0)
+        iXorEdxEdx(g.code)
+        tkStoreDisp(g, 2, 1, 72)
         iMovRegReg(g.code, 1, 9)
         iXorEdxEdx(g.code)
         tkStoreDisp(g, 2, 1, 56)
@@ -1775,6 +1837,16 @@ dfn x64ChanEnq(g: Cg, slot: Int) -> Unit:
     iLoadRcx(g.code, 0 - 8 * slot)
     tkEnqueue(g)
 
+// x64ChanResolve replaces the handle in frame slot src with the
+// channel block pointer in slot dst (kind 90); a freed handle panics
+// inside the registry helper.
+dfn x64ChanResolve(g: Cg, dst: Int, src: Int) -> Unit:
+    iLoadRcx(g.code, 0 - 8 * src)
+    iMovRegImm64(g.code, 2, RT_HANDLE_CHAN)
+    cgFix(g, 90)
+    iStoreRax(g.code, 0 - 8 * dst)
+    return
+
 dfn x64ChanOps(g: Cg) -> SlotOps:
     let inArg = dfn(a: Int, b: Int) -> Unit = x64ChanArg(g, a, b)
     let enter = dfn(n: Int) -> Unit = x64ChanEnter(g, n)
@@ -1807,7 +1879,8 @@ dfn x64ChanOps(g: Cg) -> SlotOps:
     let callYield = dfn() -> Unit = cgFix(g, 37)
     let callEnq = dfn(s: Int) -> Unit = x64ChanEnq(g, s)
     let panicClosed = dfn() -> Unit = emitPanicMsg(g, RT_PANIC_SEND_CLOSED)
-    return SlotOps(inArg, enter, leave, retSlot, retImm, newLab, setLab, jump, jz, jnz, jcc, jccImm, setImm, movSlot, addImm, subImm, addSlot, shlImm, ldField, stField, stImm, loadCur, nwaitAdd, taskLoad, taskStore, taskStoreImm, callCurInit, callSched, callYield, callEnq, panicClosed)
+    let resolveCh = dfn(d: Int, s: Int) -> Unit = x64ChanResolve(g, d, s)
+    return SlotOps(inArg, enter, leave, retSlot, retImm, newLab, setLab, jump, jz, jnz, jcc, jccImm, setImm, movSlot, addImm, subImm, addSlot, shlImm, ldField, stField, stImm, loadCur, nwaitAdd, taskLoad, taskStore, taskStoreImm, callCurInit, callSched, callYield, callEnq, panicClosed, resolveCh)
 
 dfn emitChanSendRt(g: Cg) -> Unit:
     if tkNeed(g, 62) == 0:
@@ -1962,6 +2035,7 @@ dfn emitChanNewRt(g: Cg) -> Unit:
     tkStoreDisp(g, 0, 1, 80)
     tkStoreDisp(g, 0, 1, 88)
     tkStoreDisp(g, 0, 1, 96)
+    tkStoreDisp(g, 0, 1, RT_CH_REF)
     iLoadRax(g.code, 0 - 8)
     tkStoreDisp(g, 0, 1, 0)
     iCmpRaxImm(g.code, 1)
@@ -1992,9 +2066,516 @@ dfn emitChanNewRt(g: Cg) -> Unit:
     iLoadRcx(g.code, 0 - 16)
     iLoadRax(g.code, 0 - 24)
     tkStoreDisp(g, 0, 1, 40)
-    iLoadRax(g.code, 0 - 16)
+    // Record the buffer byte count chan_free hands back:
+    // max(cap, 1) * 8, matching the allocation size above.
+    iLoadRax(g.code, 0 - 8)
+    iCmpRaxImm(g.code, 1)
+    var havebytes = cgLab(g)
+    cgPatch(g, iJae(g.code), havebytes)
+    iMovRaxImm32(g.code, 1)
+    cgSet(g, havebytes)
+    iShlRaxImm(g.code, 3)
+    iLoadRcx(g.code, 0 - 16)
+    tkStoreDisp(g, 0, 1, RT_CH_ALLOC_BYTES)
+    // Return the generation-tagged handle, never the block pointer.
+    iLoadRcx(g.code, 0 - 16)
+    iMovRegImm64(g.code, 2, RT_HANDLE_CHAN)
+    cgFix(g, 89)
     x64ChanLeave(g)
     tkPatchAll(g, 61, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// ---- Generation-tagged handle registry (chan_free/task_free) ------
+// One shared table for channel and task handles. A slot is 16 bytes:
+// +0 block pointer (0 = free; while free it holds the next free slot
+// index + 1), +8 kind << 61 | generation. The user-visible handle is
+// generation << 32 | (slot index + 1). Freeing bumps the generation,
+// so every stale copy of the handle — double free, use after free,
+// even after the slot is reused — panics in hresolve/hunreg instead
+// of touching freed memory. A slot whose generation reaches
+// 0xFFFFFFFF is retired (never reused) rather than wrapping.
+
+dfn tkHeapFreeSlot(g: Cg, slot: Int) -> Unit:
+    // HeapFree(GetProcessHeap(), 0, [rbp+slot]) — PE only.
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_GETHEAP)
+    iAddRsp(g.code, 32)
+    iMovRcxRax(g.code)
+    iXorEdxEdx(g.code)
+    iLoadR8(g.code, slot)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_HEAPFREE)
+    iAddRsp(g.code, 32)
+    return
+
+dfn tkMunmapSlots(g: Cg, ptrSlot: Int, lenSlot: Int) -> Unit:
+    // munmap([rbp+ptrSlot], [rbp+lenSlot]) — ELF only.
+    iLoadRcx(g.code, ptrSlot)
+    iMovRegReg(g.code, 7, 1)
+    iLoadRcx(g.code, lenSlot)
+    iMovRegReg(g.code, 6, 1)
+    iMovRaxImm32(g.code, 11)
+    bbyte(g.code, 15)
+    bbyte(g.code, 5)
+    return
+
+dfn tkFreeAllocSlot(g: Cg, ptrSlot: Int, lenSlot: Int) -> Unit:
+    if g.elf == 1:
+        tkMunmapSlots(g, ptrSlot, lenSlot)
+    else:
+        tkHeapFreeSlot(g, ptrSlot)
+    return
+
+// emitHRegRt: kind 89, rcx = block pointer, rdx = kind -> rax handle.
+// Frame: -8 ptr, -16 kind, -24 index, -32 slot, -40 newcap,
+// -48 newbase, -56 oldbase, -64 oldcap.
+dfn emitHRegRt(g: Cg) -> Unit:
+    if tkNeed(g, 89) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var haveFree = cgLab(g)
+    var haveSlot = cgLab(g)
+    var grow = cgLab(g)
+    var allocOk = cgLab(g)
+    var copied = cgLab(g)
+    var noOld = cgLab(g)
+    var fresh = cgLab(g)
+    cgEnterFrame(g, 80)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRdxAt(g.code, 0 - 16)
+    tkCellLoad(g, HTAB_FREE_OFF)
+    cgTestJz(g, grow)
+    // Pop a free slot: index = freeHead, freeHead = slot.next.
+    iStoreRax(g.code, 0 - 24)
+    iSubRaxImm(g.code, 1)
+    iShlRaxImm(g.code, 4)
+    iMovRegReg(g.code, 1, 0)
+    tkCellLoad(g, HTAB_BASE_OFF)
+    iAddRaxReg(g.code, 1)
+    iStoreRax(g.code, 0 - 32)
+    iMovRegReg(g.code, 1, 0)
+    tkLoadDisp(g, 0, 1, 0)
+    tkCellStore(g, HTAB_FREE_OFF)
+    cgPatch(g, iJmp(g.code), haveSlot)
+    cgSet(g, grow)
+    // No free slot: append at used+1, growing the table first when full.
+    tkCellLoad(g, HTAB_USED_OFF)
+    iMovRegReg(g.code, 1, 0)
+    tkCellLoad(g, HTAB_CAP_OFF)
+    iCmpRegReg(g.code, 1, 0)
+    cgPatch(g, iJb(g.code), fresh)
+    iCmpRaxImm(g.code, 0)
+    var dbl = cgLab(g)
+    cgPatch(g, iJne(g.code), dbl)
+    iMovRaxImm32(g.code, 64)
+    cgPatch(g, iJmp(g.code), allocOk)
+    cgSet(g, dbl)
+    iAddRaxReg(g.code, 0)
+    cgSet(g, allocOk)
+    iStoreRax(g.code, 0 - 40)
+    tkCellLoad(g, HTAB_BASE_OFF)
+    iStoreRax(g.code, 0 - 56)
+    tkCellLoad(g, HTAB_CAP_OFF)
+    iStoreRax(g.code, 0 - 64)
+    iLoadRax(g.code, 0 - 40)
+    iShlRaxImm(g.code, 4)
+    if g.elf == 1:
+        iMovRegReg(g.code, 7, 0)
+        tkElfMmap(g)
+        cgTestJns(g, copied)
+    else:
+        iStoreRax(g.code, 0 - 48)
+        iSubRsp(g.code, 32)
+        cgCallIat(g, IAT_GETHEAP)
+        iAddRsp(g.code, 32)
+        iMovRcxRax(g.code)
+        iXorEdxEdx(g.code)
+        iLoadRax(g.code, 0 - 48)
+        iMovRegReg(g.code, 8, 0)
+        iSubRsp(g.code, 32)
+        cgCallIat(g, IAT_HEAPALLOC)
+        iAddRsp(g.code, 32)
+        cgTestJnz(g, copied)
+    emitPanicMsg(g, RT_PANIC_OOM)
+    cgSet(g, copied)
+    iStoreRax(g.code, 0 - 48)
+    // Copy used*16 bytes from the old table (qword loop, no rsi/rdi).
+    tkCellLoad(g, HTAB_USED_OFF)
+    iShlRaxImm(g.code, 1)
+    iStoreRax(g.code, 0 - 72)
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 80)
+    var cpLoop = cgLab(g)
+    var cpDone = cgLab(g)
+    cgSet(g, cpLoop)
+    iLoadRax(g.code, 0 - 80)
+    iLoadRcx(g.code, 0 - 72)
+    iCmpRegReg(g.code, 0, 1)
+    cgPatch(g, iJae(g.code), cpDone)
+    iLoadRcx(g.code, 0 - 56)
+    iShlRaxImm(g.code, 3)
+    iAddRaxReg(g.code, 1)
+    tkLoadDisp(g, 9, 0, 0)
+    iLoadRax(g.code, 0 - 80)
+    iLoadRcx(g.code, 0 - 48)
+    iShlRaxImm(g.code, 3)
+    iAddRaxReg(g.code, 1)
+    tkStoreDisp(g, 9, 0, 0)
+    iLoadRax(g.code, 0 - 80)
+    iAddRegImm(g.code, 0, 1)
+    iStoreRax(g.code, 0 - 80)
+    cgPatch(g, iJmp(g.code), cpLoop)
+    cgSet(g, cpDone)
+    iLoadRax(g.code, 0 - 48)
+    tkCellStore(g, HTAB_BASE_OFF)
+    iLoadRax(g.code, 0 - 40)
+    tkCellStore(g, HTAB_CAP_OFF)
+    iLoadRax(g.code, 0 - 56)
+    cgTestJz(g, noOld)
+    if g.elf == 1:
+        iLoadRax(g.code, 0 - 64)
+        iShlRaxImm(g.code, 4)
+        iStoreRax(g.code, 0 - 72)
+        tkMunmapSlots(g, 0 - 56, 0 - 72)
+    else:
+        tkHeapFreeSlot(g, 0 - 56)
+    cgSet(g, noOld)
+    cgSet(g, fresh)
+    tkCellLoad(g, HTAB_USED_OFF)
+    iAddRegImm(g.code, 0, 1)
+    iStoreRax(g.code, 0 - 24)
+    tkCellStore(g, HTAB_USED_OFF)
+    iSubRaxImm(g.code, 1)
+    iShlRaxImm(g.code, 4)
+    iMovRegReg(g.code, 1, 0)
+    tkCellLoad(g, HTAB_BASE_OFF)
+    iAddRaxReg(g.code, 1)
+    iStoreRax(g.code, 0 - 32)
+    // Fresh slot generation starts at 1 (HeapAlloc memory is garbage).
+    iMovRegImm64(g.code, 0, 1)
+    iMovRegReg(g.code, 1, 0)
+    iLoadRcx(g.code, 0 - 32)
+    tkStoreDisp(g, 0, 1, 8)
+    cgSet(g, haveSlot)
+    iLoadRcx(g.code, 0 - 32)
+    iLoadRax(g.code, 0 - 8)
+    tkStoreDisp(g, 0, 1, 0)
+    // genKind = kind << 61 | generation (generation preserved on reuse).
+    tkLoadDisp(g, 0, 1, 8)
+    bseq2(g.code, 137, 192)
+    iStoreRax(g.code, 0 - 72)
+    iLoadRax(g.code, 0 - 16)
+    iShlRaxImm(g.code, 61)
+    iLoadRcx(g.code, 0 - 72)
+    iAddRaxReg(g.code, 1)
+    iLoadRcx(g.code, 0 - 32)
+    tkStoreDisp(g, 0, 1, 8)
+    // handle = generation << 32 | index.
+    iLoadRax(g.code, 0 - 72)
+    iShlRaxImm(g.code, 32)
+    iLoadRcx(g.code, 0 - 24)
+    iAddRaxReg(g.code, 1)
+    cgLeaveFrame(g)
+    tkPatchAll(g, 89, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// emitHResolveRt: kind 90 (resolve) and kind 91 (unregister) share the
+// validation; unregister additionally clears the slot and bumps the
+// generation (or retires the slot at the generation ceiling).
+// rcx = handle, rdx = kind -> rax block pointer.
+// Frame: -8 handle, -16 kind, -24 slot, -32 ptr.
+dfn emitHResolveRt(g: Cg, kind: Int, unreg: Int) -> Unit:
+    if tkNeed(g, kind) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var bad = cgLab(g)
+    var badTask = cgLab(g)
+    var retire = cgLab(g)
+    var done = cgLab(g)
+    cgEnterFrame(g, 48)
+    iStoreRcxAt(g.code, 0 - 8)
+    iStoreRdxAt(g.code, 0 - 16)
+    iMovRegReg(g.code, 0, 1)
+    bseq2(g.code, 137, 192)
+    cgTestJz(g, bad)
+    iMovRegReg(g.code, 1, 0)
+    tkCellLoad(g, HTAB_USED_OFF)
+    iCmpRegReg(g.code, 1, 0)
+    cgPatch(g, iJa(g.code), bad)
+    iLoadRax(g.code, 0 - 8)
+    bseq2(g.code, 137, 192)
+    iSubRaxImm(g.code, 1)
+    iShlRaxImm(g.code, 4)
+    iMovRegReg(g.code, 1, 0)
+    tkCellLoad(g, HTAB_BASE_OFF)
+    iAddRaxReg(g.code, 1)
+    iStoreRax(g.code, 0 - 24)
+    iMovRegReg(g.code, 1, 0)
+    tkLoadDisp(g, 0, 1, 0)
+    cgTestJz(g, bad)
+    iStoreRax(g.code, 0 - 32)
+    iLoadRcx(g.code, 0 - 24)
+    tkLoadDisp(g, 0, 1, 8)
+    iStoreRax(g.code, 0 - 40)
+    iSarRaxImm(g.code, 61)
+    iLoadRcx(g.code, 0 - 16)
+    iCmpRegReg(g.code, 0, 1)
+    cgPatch(g, iJne(g.code), bad)
+    iLoadRax(g.code, 0 - 40)
+    bseq2(g.code, 137, 192)
+    iMovRegReg(g.code, 1, 0)
+    iLoadRax(g.code, 0 - 8)
+    iShr32(g.code)
+    iCmpRegReg(g.code, 0, 1)
+    cgPatch(g, iJne(g.code), bad)
+    if unreg != 0:
+        iLoadRcx(g.code, 0 - 24)
+        iXorEaxEax(g.code)
+        tkStoreDisp(g, 0, 1, 0)
+        iLoadRax(g.code, 0 - 40)
+        bseq2(g.code, 137, 192)
+        iCmpEaxImm(g.code, 0 - 1)
+        cgPatch(g, iJe(g.code), retire)
+        iLoadRcx(g.code, 0 - 24)
+        tkLoadDisp(g, 0, 1, 8)
+        iAddRegImm(g.code, 0, 1)
+        tkStoreDisp(g, 0, 1, 8)
+        tkCellLoad(g, HTAB_FREE_OFF)
+        iLoadRcx(g.code, 0 - 24)
+        tkStoreDisp(g, 0, 1, 0)
+        iLoadRax(g.code, 0 - 8)
+        bseq2(g.code, 137, 192)
+        tkCellStore(g, HTAB_FREE_OFF)
+        cgSet(g, retire)
+    cgPatch(g, iJmp(g.code), done)
+    cgSet(g, bad)
+    iLoadRax(g.code, 0 - 16)
+    iCmpRaxImm(g.code, RT_HANDLE_TASK)
+    cgPatch(g, iJe(g.code), badTask)
+    emitPanicMsg(g, RT_PANIC_CHAN_FREED)
+    cgSet(g, badTask)
+    emitPanicMsg(g, RT_PANIC_TASK_FREED)
+    cgSet(g, done)
+    iLoadRax(g.code, 0 - 32)
+    cgLeaveFrame(g)
+    tkPatchAll(g, kind, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// emitChanFreeRt: kind 87, rcx = handle. Fails closed while any
+// operation is inside the channel (refcount), then unregisters the
+// handle and hands the buffer and block back to the OS/heap.
+// Frame: -8 handle, -16 block, -24 buf, -32 bufBytes, -40 blockBytes.
+dfn emitChanFreeRt(g: Cg) -> Unit:
+    if tkNeed(g, 87) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var inUse = cgLab(g)
+    cgEnterFrame(g, 48)
+    iStoreRcxAt(g.code, 0 - 8)
+    cgFix(g, 41)
+    iLoadRcx(g.code, 0 - 8)
+    iMovRegImm64(g.code, 2, RT_HANDLE_CHAN)
+    cgFix(g, 90)
+    iStoreRax(g.code, 0 - 16)
+    iMovRegReg(g.code, 1, 0)
+    tkLoadDisp(g, 0, 1, RT_CH_REF)
+    cgTestJnz(g, inUse)
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 0, 1, RT_CH_BUF)
+    iStoreRax(g.code, 0 - 24)
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 0, 1, RT_CH_ALLOC_BYTES)
+    iStoreRax(g.code, 0 - 32)
+    iLoadRcx(g.code, 0 - 8)
+    iMovRegImm64(g.code, 2, RT_HANDLE_CHAN)
+    cgFix(g, 91)
+    tkFreeAllocSlot(g, 0 - 24, 0 - 32)
+    iMovRaxImm32(g.code, RT_CH_BLOCK_BYTES)
+    iStoreRax(g.code, 0 - 40)
+    tkFreeAllocSlot(g, 0 - 16, 0 - 40)
+    cgLeaveFrame(g)
+    cgSet(g, inUse)
+    emitPanicMsg(g, RT_PANIC_CHAN_IN_USE)
+    tkPatchAll(g, 87, off)
+    g.inHelper = savH
+    cgResolve(g, start)
+    return
+
+// emitTaskFreeRt: kind 88, rcx = handle. Fails closed unless the task
+// is terminal (done/cancelled/panicked) with no joiner still blocked
+// on it; then unregisters the handle, hands back stack/arena/tracked
+// buffers inline when the reap pass has not run yet, frees an owned
+// panic message, and frees the struct itself.
+// Frame: -8 handle, -16 struct, -24 prev, -32 cur, -40 len scratch.
+dfn emitTaskFreeRt(g: Cg) -> Unit:
+    if tkNeed(g, 88) == 0:
+        return
+    var start = len(g.pAt)
+    var savH = g.inHelper
+    g.inHelper = 1
+    var off = bcur(g.code)
+    var inUse = cgLab(g)
+    var stateOk = cgLab(g)
+    var joinerOk = cgLab(g)
+    var unlinked = cgLab(g)
+    var walk = cgLab(g)
+    var doFree = cgLab(g)
+    var skipFree = cgLab(g)
+    var noMsg = cgLab(g)
+    cgEnterFrame(g, 64)
+    iStoreRcxAt(g.code, 0 - 8)
+    cgFix(g, 41)
+    iLoadRcx(g.code, 0 - 8)
+    iMovRegImm64(g.code, 2, RT_HANDLE_TASK)
+    cgFix(g, 90)
+    iStoreRax(g.code, 0 - 16)
+    iMovRegReg(g.code, 1, 0)
+    tkLoadDisp(g, 9, 1, 56)
+    iMovRegReg(g.code, 0, 9)
+    iSubRaxImm(g.code, 4)
+    iCmpRaxImm(g.code, 2)
+    cgPatch(g, iJb(g.code), stateOk)
+    iCmpRaxImm(g.code, 4)
+    cgPatch(g, iJne(g.code), inUse)
+    cgSet(g, stateOk)
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 9, 1, 72)
+    iMovRegReg(g.code, 0, 9)
+    cgTestJz(g, joinerOk)
+    tkCellLoad(g, TASK_CUR_OFF)
+    iCmpRegReg(g.code, 9, 0)
+    cgPatch(g, iJne(g.code), inUse)
+    cgSet(g, joinerOk)
+    iLoadRcx(g.code, 0 - 8)
+    iMovRegImm64(g.code, 2, RT_HANDLE_TASK)
+    cgFix(g, 91)
+    // Inline reap when the scheduler pass has not run yet (+136 != 0).
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 0, 1, 136)
+    cgTestJz(g, skipFree)
+    // Unlink from the reap list when present (a task cancelled while
+    // chan-blocked was never linked; its reserves still free below).
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 24)
+    tkCellLoad(g, TASK_REAP_OFF)
+    iStoreRax(g.code, 0 - 32)
+    cgSet(g, walk)
+    iLoadRax(g.code, 0 - 32)
+    cgTestJz(g, doFree)
+    iLoadRcx(g.code, 0 - 16)
+    iCmpRegReg(g.code, 0, 1)
+    cgPatch(g, iJe(g.code), unlinked)
+    iStoreRax(g.code, 0 - 24)
+    iMovRegReg(g.code, 1, 0)
+    tkLoadDisp(g, 0, 1, 144)
+    iStoreRax(g.code, 0 - 32)
+    cgPatch(g, iJmp(g.code), walk)
+    cgSet(g, unlinked)
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 9, 1, 144)
+    iLoadRax(g.code, 0 - 24)
+    var unlinkHead = cgLab(g)
+    cgTestJz(g, unlinkHead)
+    iMovRegReg(g.code, 1, 0)
+    iMovRegReg(g.code, 0, 9)
+    tkStoreDisp(g, 0, 1, 144)
+    cgPatch(g, iJmp(g.code), doFree)
+    cgSet(g, unlinkHead)
+    iMovRegReg(g.code, 0, 9)
+    tkCellStore(g, TASK_REAP_OFF)
+    cgSet(g, doFree)
+    // Tracked array element buffers first (same walk as the reap pass).
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 10, 1, TK_HEAP_HEAD)
+    var hfLoop = cgLab(g)
+    var hfDone = cgLabSet(g, hfLoop)
+    iTestR10(g.code)
+    cgPatch(g, iJz(g.code), hfDone)
+    iStoreR10At(g.code, 0 - 32)
+    tkLoadDisp(g, 0, 10, 0)
+    iStoreRax(g.code, 0 - 40)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_GETHEAP)
+    iAddRsp(g.code, 32)
+    iMovRcxRax(g.code)
+    iXorEdx(g.code)
+    iLoadR8(g.code, 0 - 32)
+    iSubRsp(g.code, 32)
+    cgCallIat(g, IAT_HEAPFREE)
+    iAddRsp(g.code, 32)
+    iLoadR10(g.code, 0 - 40)
+    cgPatch(g, iJmp(g.code), hfLoop)
+    cgSet(g, hfDone)
+    if g.elf == 1:
+        iLoadRcx(g.code, 0 - 16)
+        tkLoadDisp(g, 9, 1, 136)
+        iMovRegReg(g.code, 7, 9)
+        iMovRegImm64(g.code, 6, TK_STACK_SIZE)
+        iMovRaxImm32(g.code, 11)
+        bbyte(g.code, 15)
+        bbyte(g.code, 5)
+        iLoadRcx(g.code, 0 - 16)
+        tkLoadDisp(g, 9, 1, 88)
+        iMovRegReg(g.code, 7, 9)
+        iMovRegImm64(g.code, 6, TK_ARENA_ELF)
+        iMovRaxImm32(g.code, 11)
+        bbyte(g.code, 15)
+        bbyte(g.code, 5)
+    else:
+        iLoadRcx(g.code, 0 - 16)
+        tkLoadDisp(g, 1, 1, 136)
+        iXorEdxEdx(g.code)
+        iMovRegImm64(g.code, 8, 32768)
+        tkCellLoad(g, TASK_VF_OFF)
+        iSubRsp(g.code, 32)
+        iCallRax(g.code)
+        iAddRsp(g.code, 32)
+        iLoadRcx(g.code, 0 - 16)
+        tkLoadDisp(g, 1, 1, 88)
+        iXorEdxEdx(g.code)
+        iMovRegImm64(g.code, 8, 32768)
+        tkCellLoad(g, TASK_VF_OFF)
+        iSubRsp(g.code, 32)
+        iCallRax(g.code)
+        iAddRsp(g.code, 32)
+    cgSet(g, skipFree)
+    // Owned panic message copy (+216 bit 0), then the struct itself.
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 0, 1, 216)
+    iCmpRaxImm(g.code, 0)
+    cgPatch(g, iJe(g.code), noMsg)
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 0, 1, 176)
+    cgTestJz(g, noMsg)
+    iStoreRax(g.code, 0 - 32)
+    iLoadRcx(g.code, 0 - 16)
+    tkLoadDisp(g, 0, 1, 184)
+    iAddRegImm(g.code, 0, 1)
+    iStoreRax(g.code, 0 - 40)
+    tkFreeAllocSlot(g, 0 - 32, 0 - 40)
+    cgSet(g, noMsg)
+    iMovRaxImm32(g.code, 4096)
+    iStoreRax(g.code, 0 - 40)
+    tkFreeAllocSlot(g, 0 - 16, 0 - 40)
+    cgLeaveFrame(g)
+    cgSet(g, inUse)
+    emitPanicMsg(g, RT_PANIC_TASK_IN_USE)
+    tkPatchAll(g, 88, off)
     g.inHelper = savH
     cgResolve(g, start)
     return
@@ -2021,5 +2602,15 @@ dfn emitTaskRt(g: Cg) -> Unit:
     emitTaskFinishRt(g)
     emitTaskSchedRt(g)
     emitTaskSwitchRt(g)
+    // chan_free/task_free record cur_init (41) and registry (90/91)
+    // sites: they emit before cur_init, and the registry helpers emit
+    // last so they patch every resolve/unregister site recorded by
+    // user code and by the chan/task helpers above. Their panic sites
+    // (kind 60) are patched by emitPanicRtLate.
+    emitChanFreeRt(g)
+    emitTaskFreeRt(g)
     emitTaskCurInitRt(g)
+    emitHRegRt(g)
+    emitHResolveRt(g, 90, 0)
+    emitHResolveRt(g, 91, 1)
     return

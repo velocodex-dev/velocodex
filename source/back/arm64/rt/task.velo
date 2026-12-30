@@ -16,8 +16,8 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     // the saved x30 slot holds the scheduler epilogue address, so resuming
     // a task lands in its own rtTkSched epilogue and returns to its block
     // site), timer list for sleeps, reap pass freeing stacks and task
-    // arenas (structs intentionally leaked like x64: join/cancel read state
-    // after termination). Arguments are copied into the task arena at
+    // arenas (structs freed by task_free; handles are generation-
+    // tagged registry values, never raw struct pointers). Arguments are copied into the task arena at
     // spawn (pointer at TK_OFF_ARGP; cap 3808 bytes, spawn fails past that).
     // rtTkCurInit: snapshot the main flow as a task on first use.
     agSet(g, g.rtTkCurInit)
@@ -185,9 +185,19 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     aSubImm(x, 11, 11, 1)
     agEmitB(g, x, lspCopy)
     agSet(g, lspCpyDone)
+    // Register the struct and return the generation-tagged handle.
+    // Struct and handle ride the stack across the calls: helpers use
+    // x19-x27 as scratch and only the GP-promotion wrapper (absent
+    // in programs without promotion) would preserve them.
+    aMovReg(x, 0, 23)
+    aStpPre(x, 23, 30, 31, -16)
+    aMovImm(x, 1, RT_HANDLE_TASK)
+    agEmitBl(g, x, g.rtHReg)
+    aLdpPost(x, 23, 30, 31, 16)
+    aStpPre(x, 0, 30, 31, -16)
     aMovReg(x, 0, 23)
     agEmitBl(g, x, g.rtTkEnq)
-    aMovReg(x, 0, 23)
+    aLdpPost(x, 0, 30, 31, 16)
     agLeaveFrame(g)
     agSet(g, lspFail)
     agEmitBl(g, x, g.rtPanicOom)
@@ -312,6 +322,8 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     // re-raise their stored panic in the joiner (chain to main).
     agSet(g, g.rtTkJoin)
     agPushFrame(g)
+    aMovImm(x, 1, RT_HANDLE_TASK)
+    agEmitBl(g, x, g.rtHResolve)
     aMovReg(x, 19, 0)
     var ljnAgain = agLab(g)
     var ljnRet = agLab(g)
@@ -358,6 +370,13 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     var lcnIoHead = agLab(g)
     var lcnIoFin = agLab(g)
     agEmitCbz(g, x, 19, lcnRet)
+    // Null keeps the historical false return above; any other handle
+    // must resolve (a freed handle panics instead of reading state).
+    aMovReg(x, 0, 19)
+    aMovImm(x, 1, RT_HANDLE_TASK)
+    agEmitBl(g, x, g.rtHResolve)
+    aMovReg(x, 19, 0)
+    aMovImm(x, 20, 0)
     aLdrImm(x, 9, 19, TK_OFF_STATE)
     aCmpImm(x, 9, TK_ST_DONE)
     agEmitBcond(g, x, 0, lcnRet)
@@ -552,6 +571,10 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     aSubReg(x, 1, 1, 0)
     aMovImm(x, 8, 215)
     aSvc(x)
+    // Mark reaped: task_free reads TK_OFF_STACKB to decide whether
+    // the stack/arena still need handing back inline.
+    aMovImm(x, 9, 0)
+    aStrImm(x, 9, 11, TK_OFF_STACKB)
     agEmitB(g, x, lscReap)
     agSet(g, lscReapNext)
     aStUn(x, 11, 29, -32)
@@ -892,3 +915,105 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     agEmitBl(g, x, g.rtExit)
     var lscLoop2 = agMark(g)
     agEmitB(g, x, lscLoop2)
+    agEmitRtTkFree(g)
+    return
+
+// rtTkFree(x0 = handle): fail-closed while the task is not terminal
+// or another task is blocked joining it; then unregister the handle,
+// hand back any reserves the scheduler reap pass has not reached yet
+// (unlinking from the reap list when present), the panic message copy
+// and the struct itself. Live values ride stack slots across helper
+// calls (helpers clobber x19-x27; see rtChFree).
+dfn agEmitRtTkFree(g: AGCg) -> Unit:
+    var x = g.code
+    agSet(g, g.rtTkFree)
+    agPushFrame(g)
+    aSubImm(x, 31, 31, 32)
+    aStrImm(x, 0, 31, 0)
+    agEmitBl(g, x, g.rtTkCurInit)
+    aLdrImm(x, 0, 31, 0)
+    aMovImm(x, 1, RT_HANDLE_TASK)
+    agEmitBl(g, x, g.rtHResolve)
+    aStrImm(x, 0, 31, 8)
+    aMovReg(x, 20, 0)
+    var linUse = agLab(g)
+    var lokState = agLab(g)
+    aLdrImm(x, 9, 20, TK_OFF_STATE)
+    aSubImm(x, 9, 9, 4)
+    aCmpImm(x, 9, 1)
+    agEmitBcond(g, x, 9, lokState)
+    aCmpImm(x, 9, 4)
+    agEmitBcond(g, x, 1, linUse)
+    agSet(g, lokState)
+    agTkCell(g, 9, TKC_CUR)
+    aLdrImm(x, 21, 9, 0)
+    aLdrImm(x, 9, 20, TK_OFF_JOINER)
+    var lokJoin = agLab(g)
+    agEmitCbz(g, x, 9, lokJoin)
+    aCmpReg(x, 9, 21)
+    agEmitBcond(g, x, 1, linUse)
+    agSet(g, lokJoin)
+    aLdrImm(x, 0, 31, 0)
+    aMovImm(x, 1, RT_HANDLE_TASK)
+    agEmitBl(g, x, g.rtHUnreg)
+    aLdrImm(x, 20, 31, 8)
+    // Inline reap when the scheduler pass has not run yet.
+    var lskipFree = agLab(g)
+    aLdrImm(x, 9, 20, TK_OFF_STACKB)
+    agEmitCbz(g, x, 9, lskipFree)
+    var lwalk = agLab(g)
+    var ldoFree = agLab(g)
+    var lunlinked = agLab(g)
+    aMovImm(x, 22, 0)
+    agTkCell(g, 9, TKC_REAP)
+    aLdrImm(x, 23, 9, 0)
+    agSet(g, lwalk)
+    agEmitCbz(g, x, 23, ldoFree)
+    aCmpReg(x, 23, 20)
+    agEmitBcond(g, x, 0, lunlinked)
+    aMovReg(x, 22, 23)
+    aLdrImm(x, 23, 23, TK_OFF_REAPN)
+    agEmitB(g, x, lwalk)
+    agSet(g, lunlinked)
+    aLdrImm(x, 24, 20, TK_OFF_REAPN)
+    var lunlinkHead = agLab(g)
+    agEmitCbz(g, x, 22, lunlinkHead)
+    aStrImm(x, 24, 22, TK_OFF_REAPN)
+    agEmitB(g, x, ldoFree)
+    agSet(g, lunlinkHead)
+    agTkCell(g, 9, TKC_REAP)
+    aStrImm(x, 24, 9, 0)
+    agSet(g, ldoFree)
+    aLdrImm(x, 0, 20, TK_OFF_STACKB)
+    aLdrImm(x, 1, 20, TK_OFF_STACKSZ)
+    aMovImm(x, 8, 215)
+    aSvc(x)
+    aLdrImm(x, 0, 20, TK_OFF_HEAP + 8)
+    var lnoArena = agLab(g)
+    agEmitCbz(g, x, 0, lnoArena)
+    aLdrImm(x, 1, 20, TK_OFF_HEAP + 16)
+    aSubReg(x, 1, 1, 0)
+    aMovImm(x, 8, 215)
+    aSvc(x)
+    agSet(g, lnoArena)
+    agSet(g, lskipFree)
+    aLdrImm(x, 20, 31, 8)
+    aLdrImm(x, 0, 20, TK_OFF_PANMSG)
+    var lnoMsg = agLab(g)
+    agEmitCbz(g, x, 0, lnoMsg)
+    aMovImm(x, 1, 4096)
+    aMovImm(x, 8, 215)
+    aSvc(x)
+    agSet(g, lnoMsg)
+    aLdrImm(x, 0, 31, 8)
+    aMovImm(x, 1, TK_SZ)
+    aMovImm(x, 8, 215)
+    aSvc(x)
+    agLeaveFrame(g)
+    agSet(g, linUse)
+    agAddrRo(g, 0, agStrLit(g, RT_PANIC_TASK_IN_USE))
+    aLdrImm(x, 1, 0, 0)
+    aAddImm(x, 0, 0, 8)
+    agEmitBl(g, x, g.rtPanicRt)
+    aRet(x)
+    return

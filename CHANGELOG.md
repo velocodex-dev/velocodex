@@ -3,6 +3,17 @@
 All notable changes to Velocodex are documented here. Velocodex is in alpha:
 APIs, diagnostics, and file formats may change between releases.
 
+## Unreleased
+
+- Long-running programs keep memory flat in many more everyday patterns,
+  including builders, maps, closures, and values replaced in a loop.
+- Memory mistakes are caught earlier and reported clearly instead of
+  crashing or quietly damaging data, on Windows, Linux, ARM64, and wasm.
+- Manual memory is checked by default. Ordinary code needs no memory
+  annotations or cleanup calls; only explicit manual-memory code opts in.
+- Channels and tasks can now be released cleanly with `chan_free` and
+  `task_free` when a long-running program is done with them.
+
 ## 0.3.1 Alpha — 2026-12-29
 
 What's new since 0.3.0:

@@ -452,6 +452,9 @@ dfn lspPublish(st: LspState, uri: Str) -> Unit:
                 have = true
             else:
                 var k = newChk(p)
+                // LSP stays at warn: manual-memory findings surface as
+                // diagnostics without failing the whole document check.
+                k.manualMode = 1
                 check(k)
                 if k.diag.failed != 0:
                     bad = k.diag

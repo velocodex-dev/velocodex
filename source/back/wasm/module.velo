@@ -8,6 +8,8 @@ import "stmt.velo"
 import "agg.velo"
 import "../../front/ast/tags.velo"
 import "../../front/parse/cursor.velo"
+import "../common/reclaim.velo"
+import "../common/tables.velo"
 
 // wgBodyFx assembles one function body (locals header plus code),
 // rewriting every DFE fixup operand recorded for this owner to the
@@ -42,7 +44,10 @@ dfn wgBodyFx(g: WG, owner: Int, off: Int, ln: Int, nloc: Int, npar: Int, fxStart
         elif kind == 2:
             uleb(arityTypeIdx[tgt], fb)
         else:
-            sleb(rank[tgt / 2] * 2 + tgt % 2, fb)
+            var ffi = tgt & 1099511627775
+            var flam = (tgt >> 40) & 1
+            var farity = (tgt >> 41) & 255
+            sleb((WG_FN_MAGIC << 48) | (farity << 40) | (rank[ffi] << 1) | flam, fb)
         cur = g.fxEnd[i]
         i = i + 1
     while cur < ln:
@@ -221,7 +226,9 @@ dfn wgCompileUser(g: WG, fi: Int) -> Unit:
     push(g.code, 11)
     push(g.code, 11)
     g.ctl = g.ctl - 2
-    if g.fnRestore != 0 and g.fnCp >= 0:
+    if (g.fnRestore != 0 or g.fnManaged != 0) and g.fnCp >= 0:
+        // Fallthrough returns 0, so a managed frame rewinds exactly
+        // like a scalar one; only an explicit return compacts.
         wrCursorRestore(g, g.fnCp)
     wrStackLeave(g)
     wgGuardPatch(g)
@@ -430,6 +437,37 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
         push(g.fnLam, 0)
         hi = hi + 1
     var nfn = len(g.fnName)
+    // Escape summaries for the checkpoint proof (wgEscIn), computed
+    // once over the full function table exactly like the native
+    // backends: the fixpoint is capped at RC_SUM_CAP AST nodes and every
+    // reader fails closed above that (sumOk stays 0), so compile time
+    // on large programs never pays for a verdict it cannot use. The
+    // ReclaimCtx is built here, once; only the four summary arrays
+    // (shared by reference) live on in WG. Helper bodies are empty
+    // and lambda names are uncallable, so their poisoned summaries
+    // are never read; externs poison to -1 and reject.
+    g.sumEsc = make_array(nfn, 0)
+    g.sumFlow = make_array(nfn, 0)
+    g.sumRet = make_array(nfn, 0)
+    g.sumMut = make_array(nfn, 0)
+    g.sumStrMut = make_array(nfn, 0 - 1)
+    g.sumGlob = make_array(nfn, 1)
+    if g.ast.nnode <= RC_SUM_CAP:
+        var sumSt = newStructs()
+        stReg(sumSt, g.ast)
+        var sumEn = newEnums()
+        cgEnReg(sumEn, g.ast)
+        var sumEmpty: [Int] = make_array(0, 0)
+        var sumEmptyS: [Str] = make_array(0, "")
+        // retHs is mutated by the fixpoint (return-field masks), so it
+        // gets its own arrays, never aliased with the empty tables.
+        var sumRetHsKey: [Str] = make_array(0, "")
+        var sumRetHsMask: [Int] = make_array(0, 0)
+        var sumCx = ReclaimCtx(g.ast, 2, 0, sumEmptyS, sumEmptyS, g.glName, g.glType, g.fnName, g.fnRet, g.sumEsc, g.sumFlow, g.fnNpar, g.fnBody, g.fnPar, sumRetHsKey, sumRetHsMask, sumEmpty, sumEmpty, g.glHashHead, g.glHashNext, sumEmpty, sumEmpty, sumEmpty, sumSt, sumEn, g.sumRet, g.sumMut)
+        rcSumLiteCompute(sumCx)
+        g.sumStrMut = rcSumStrMutList()
+        g.sumGlob = rcSumGlobList()
+        g.sumOk = 1
     g.guardGlob = len(g.glName)
     g.stackPanic = wgFnFind(g, "#rt_stackpanic")
     // Pass 2: dead-function elimination by emission closure. Compile
@@ -457,7 +495,7 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
         if fk == 0 or fk == 3:
             var tfi = g.fxTgt[fxScan]
             if fk == 3:
-                tfi = tfi / 2
+                tfi = tfi & 1099511627775
             if alive[tfi] == 0:
                 alive[tfi] = 1
                 if g.fnBody[tfi] == 0:

@@ -310,6 +310,12 @@ dfn parse_float(s: Str) -> Float:
 dfn repeat(s: Str, n: Int) -> Str:
     if n <= 0 or len(s) == 0:
         return ""
+    // Pre-check the total before allocating: binary doubling would
+    // otherwise bump-copy ~2x the result through the arena and only
+    // panic after ~1 GB of RSS (or wrap len(s)*n). A result over
+    // 1 GiB can never be built by doubling inside the arena anyway.
+    if n > 1073741824 / len(s):
+        panic("out of memory")
     var out = ""
     var chunk = s
     var k = n
@@ -327,6 +333,8 @@ dfn repeat(s: Str, n: Int) -> Str:
 dfn pad_left(s: Str, w: Int, fill: Str) -> Str:
     if len(s) >= w or len(fill) == 0:
         return s
+    if w > 1073741824:
+        panic("out of memory")
     var need = w - len(s)
     var copies = (need + len(fill) - 1) / len(fill)
     var out = repeat(fill, copies) + s
@@ -335,6 +343,8 @@ dfn pad_left(s: Str, w: Int, fill: Str) -> Str:
 dfn pad_right(s: Str, w: Int, fill: Str) -> Str:
     if len(s) >= w or len(fill) == 0:
         return s
+    if w > 1073741824:
+        panic("out of memory")
     var need = w - len(s)
     var copies = (need + len(fill) - 1) / len(fill)
     var out = s + repeat(fill, copies)

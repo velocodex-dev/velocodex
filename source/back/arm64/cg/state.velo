@@ -6,6 +6,7 @@ import "../../common/census.velo"
 import "../../common/panloc.velo"
 import "../../common/tables.velo"
 import "../../common/types.velo"
+import "../../common/reclaim.velo"
 import "../isa.velo"
 import "../../../front/ast/arena.velo"
 import "../../../front/ast/tags.velo"
@@ -213,6 +214,22 @@ struct AGCg:
     rtBufGrow: Int
     // Finished ELF image for in-memory AOT (empty on the file path).
     memImage: [Int]
+    // Manual-memory panic stubs (invalid @alloc size, negative
+    // @memcpy/@memset length, null/data @call_ptr callee).
+    rtPanicAllocSize: Int
+    rtPanicNegLen: Int
+    rtPanicNullFn: Int
+    rtPanicCallData: Int
+    fnRetAlias: [Int]
+    fnFlowMut: [Int]
+    // Handle registry/free helper labels (ids allocated beside the
+    // other runtime labels in agBegin; fields live at the end so the
+    // positional constructor only appends).
+    rtChFree: Int
+    rtTkFree: Int
+    rtHReg: Int
+    rtHResolve: Int
+    rtHUnreg: Int
 
 struct AGFn:
     ret: Str
@@ -280,7 +297,7 @@ struct AGFn:
     pnStubLine: [Int]
 
 dfn agBegin(p: Parse) -> AGCg:
-    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0))
+    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0)
     stReg(g.st, p.ast)
     cgEnReg(g.en, p.ast)
     g.rtExit = agLab(g)
@@ -351,6 +368,11 @@ dfn agBegin(p: Parse) -> AGCg:
     g.rtChIsClosed = agLab(g)
     g.rtChSel2 = agLab(g)
     g.rtChSel3 = agLab(g)
+    g.rtChFree = agLab(g)
+    g.rtTkFree = agLab(g)
+    g.rtHReg = agLab(g)
+    g.rtHResolve = agLab(g)
+    g.rtHUnreg = agLab(g)
     g.rtNetListen = agLab(g)
     g.rtNetAccept = agLab(g)
     g.rtNetRead = agLab(g)
@@ -368,8 +390,12 @@ dfn agBegin(p: Parse) -> AGCg:
     g.rtBufFree = agLab(g)
     g.rtBufGrow = agLab(g)
     g.rtPanicLoc = agLab(g)
+    g.rtPanicAllocSize = agLab(g)
+    g.rtPanicNegLen = agLab(g)
+    g.rtPanicNullFn = agLab(g)
+    g.rtPanicCallData = agLab(g)
     g.rtLabLo = g.rtExit
-    g.rtLabHi = g.rtPanicLoc
+    g.rtLabHi = g.rtPanicCallData
     g.startLab = agLab(g)
     return g
 
@@ -402,7 +428,7 @@ dfn agSet(g: AGCg, lab: Int) -> Unit:
     // Panic-path helpers never return, so they need no GP save wrapper;
     // skipping it also keeps the frame chain intact for the panic
     // location walk (the wrapper would hide the caller's return address).
-    var pnLab = lab == g.rtPanicDiv or lab == g.rtPanicIdx or lab == g.rtPanicPop or lab == g.rtPanicOom or lab == g.rtPanicNull or lab == g.rtPanicFree or lab == g.rtPanicStack or lab == g.rtPanicRead or lab == g.rtPanicWrite or lab == g.rtPanicRt or lab == g.rtPanicUser or lab == g.rtPanicLoc
+    var pnLab = lab == g.rtPanicDiv or lab == g.rtPanicIdx or lab == g.rtPanicPop or lab == g.rtPanicOom or lab == g.rtPanicNull or lab == g.rtPanicFree or lab == g.rtPanicStack or lab == g.rtPanicRead or lab == g.rtPanicWrite or lab == g.rtPanicRt or lab == g.rtPanicUser or lab == g.rtPanicLoc or lab == g.rtPanicAllocSize or lab == g.rtPanicNegLen or lab == g.rtPanicNullFn or lab == g.rtPanicCallData
     if g.inHelper != 0 and g.anyGpProm != 0 and lab >= g.rtLabLo and lab <= g.rtLabHi and not pnLab:
         aStpPre(g.code, 27, 30, 31, -16)
         aStpPre(g.code, 25, 26, 31, -16)
@@ -936,6 +962,25 @@ dfn agAccClearTransfer(g: AGCg, f: AGFn, e: Int, ty: Str) -> Unit:
     if agLocalFind(f, name) <= 0 and agGlobFind(g, name) < 0:
         return
     agAccClearX0(g)
+
+// agAccClearTransferCall is agAccClearTransfer at a direct
+// user-function call site: the marker clear is elided when the
+// escape summary proves the callee neither retains, flows,
+// returns, flow-mutates, nor append-mutates that parameter
+// (mirrors x64 cgAccClearTransferCall).
+dfn agAccClearTransferCall(g: AGCg, f: AGFn, e: Int, ty: Str, fi: Int, argIdx: Int) -> Unit:
+    if rcAccElideOk(g.ast.nnode, g.fnEsc, g.fnFlow, g.fnRetAlias, g.fnFlowMut, fi, argIdx):
+        return
+    agAccClearTransfer(g, f, e, ty)
+
+// agRelocTy reports whether a word of this type may hold an arena
+// handle compaction must deep-copy / relocate: managed types, fat
+// enums (tag+payload record), and closure pseudo-types.
+dfn agRelocTy(g: AGCg, t: Str) -> Bool:
+    if agManagedTy(g, t):
+        return true
+    var ei = cgEnFind(g.en, t)
+    return ei >= 0 and cgEnFat(g.en, ei)
 
 dfn agConstFind(g: AGCg, name: Str) -> Int:
     var i = 0

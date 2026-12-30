@@ -1,6 +1,6 @@
 // Velocodex standard library: console and stdin helpers (std:io). The text
 // helpers wrap the @read/@write intrinsics with the standard selectors
-// (0 = stdin, 1 = stdout, as used by the LSP and std:fs). Subset saat ini:
+// (0 = stdin, 1 = stdout, as used by the LSP and std:fs). Current subset:
 // byte and line readers plus a whole-input reader; no seek/tell.
 //
 // Byte buffers are raw Ptr memory from @alloc, never a managed [Int]:

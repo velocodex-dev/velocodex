@@ -15,6 +15,7 @@ import "types.velo"
 var _chkTmReg: Int = 0
 var _chkTmFns: Int = 0
 var _chkTmTop: Int = 0
+var _chkTmManual: Int = 0
 
 dfn chkTmReg() -> Int:
     return _chkTmReg
@@ -24,6 +25,9 @@ dfn chkTmFns() -> Int:
 
 dfn chkTmTop() -> Int:
     return _chkTmTop
+
+dfn chkTmManual() -> Int:
+    return _chkTmManual
 
 dfn checkBlock(k: Chk, id: Int) -> Unit:
     if id == 0:
@@ -540,4 +544,6 @@ dfn check(k: Chk) -> Unit:
     _chkTmTop = @time_ns() - _ct0
     astcChkFinish(k.diag.failed)
     if k.manualMode != 0 and k.diag.failed == 0:
+        var _mt0 = @time_ns()
         manualCheck(k)
+        _chkTmManual = @time_ns() - _mt0

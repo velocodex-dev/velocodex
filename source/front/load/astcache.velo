@@ -67,6 +67,7 @@
 // landing outside the module's own node range, manual mode, a volatile
 // interface digest -- falls back to checking the module in full.
 
+import "../../core/intr.velo"
 import "../ast/arena.velo"
 import "../ast/tags.velo"
 import "../parse/cursor.velo"
@@ -255,6 +256,23 @@ var _acPkHead: [Int] = make_array(0, 0)
 var _acPkNext: [Int] = make_array(0, 0)
 
 var _acTarget: Str = ""
+
+// Bulk-extend helpers written with push only: the committed bootstrap
+// seed predates the arr_extend builtin, and stage-1 CI compiles this
+// source with that seed, so selfhost code must not call arr_extend
+// until the seed refresh lands. Semantics match arr_extend exactly
+// (append count copies of the default, in place, alias preserved).
+dfn astcExtendInt(xs: [Int], count: Int) -> Unit:
+    var i = 0
+    while i < count:
+        push(xs, 0)
+        i = i + 1
+
+dfn astcExtendStr(xs: [Str], count: Int) -> Unit:
+    var i = 0
+    while i < count:
+        push(xs, "")
+        i = i + 1
 
 dfn astcConfigure(dir: Str, target: Str) -> Unit:
     _acDir = dir
@@ -1828,13 +1846,13 @@ dfn astcTryLoad(p: Parse) -> Bool:
     // column are always present and keep the push path (the pub bit
     // rides in the packed column word). A validation failure rolls
     // every column back to base.
-    arr_extend(na, count, 0)
-    arr_extend(nb, count, 0)
-    arr_extend(nc, count, 0)
-    arr_extend(nd, count, 0)
-    arr_extend(nn, count, 0)
-    arr_extend(nx, count, "")
-    arr_extend(nt, count, "")
+    astcExtendInt(na, count)
+    astcExtendInt(nb, count)
+    astcExtendInt(nc, count)
+    astcExtendInt(nd, count)
+    astcExtendInt(nn, count)
+    astcExtendStr(nx, count)
+    astcExtendStr(nt, count)
     var prevLocal = 1
     var ni = 0
     while ni < count and err == 0:
@@ -2556,8 +2574,23 @@ dfn astcChkTryLoad(a: Ast, mi: Int) -> Bool:
 dfn astcChkPrepare(a: Ast, d: Diag, m: Mod, unlockCli: Int, manualMode: Int) -> Bool:
     _acChkReady = 0
     _acCapMod = 0 - 1
-    if _acOn == 0 or _acChkEnabled == 0 or manualMode != 0 or _acChkPoison != 0:
+    if _acOn == 0 or _acChkEnabled == 0 or _acChkPoison != 0:
         return false
+    if manualMode != 0:
+        // The manual checker is the default now, so disabling the
+        // per-module check cache unconditionally would tax every
+        // incremental build. Scan first: only an AST that actually
+        // contains manual constructs needs the full check; anything
+        // else replays exactly as it did with the checker off. The scan
+        // is the same one manualCheck itself starts with.
+        var mi0 = 1
+        while mi0 <= a.nnode:
+            var mt0 = a.ntag[mi0 - 1]
+            if mt0 == N_MANUAL:
+                return false
+            if mt0 == N_INTRINSIC and intrTouchesManual(a.nx[mi0 - 1]):
+                return false
+            mi0 = mi0 + 1
     var nmod = len(_acCmFile)
     if nmod == 0 or _acCmOwn0[0] != 0:
         return false

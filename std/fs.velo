@@ -1,5 +1,5 @@
 // Velocodex standard library: filesystem helpers (spec section 10.3,
-// std:fs). Subset saat ini: the text/byte whole-file helpers wrap the
+// std:fs). Current subset: the text/byte whole-file helpers wrap the
 // compiler builtins, and open/close/read/write wrap the raw descriptor
 // intrinsics.
 

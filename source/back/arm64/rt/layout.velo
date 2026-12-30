@@ -16,6 +16,13 @@ const TKC_MAIN = 6
 const TKC_IOHEAD = 7
 const TKC_IOBUF = 8
 const TKC_INITSP = 9
+// Generation-tagged handle registry cells (rt/chan.velo): table base,
+// slot capacity, free-list head (slot index + 1, 0 = none) and the
+// high-water slot count.
+const TKC_HTAB = 10
+const TKC_HTAB_CAP = 11
+const TKC_HTAB_FREE = 12
+const TKC_HTAB_USED = 13
 
 // Task struct layout (mmap 8192 per task; the switch save area comes
 // first because the inline switch in rtTkSched loads/stores it raw).

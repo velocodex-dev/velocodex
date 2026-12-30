@@ -12,6 +12,7 @@ import "../../front/ast/tags.velo"
 import "../../front/tokens.velo"
 import "../../core/f128.velo"
 import "../common/runtime.velo"
+import "../common/reclaim.velo"
 
 dfn wrI32(g: WG, v: Int) -> Unit:
     append(g.code, i32const(v))
@@ -52,11 +53,29 @@ dfn wgCallInd(g: WG, arity: Int) -> Unit:
     wgFx(g, 2, arity, pos)
     uleb(0, g.code)     // table 0
 
+// Closure record word layout: magic "VE" in bits 48-63, user arity
+// in bits 40-47 (255 = unknown/too large), table rank in bits 1-39,
+// lambda flag in bit 0. The magic lets wrCallIndirect tell a real
+// closure record from a data/freed @alloc block (@call_ptr of either
+// panics "call of data pointer" like native instead of trapping in
+// call_indirect or calling whatever the data word encodes), and the
+// arity turns a wrong-argument-count @call_ptr into the arity panic
+// instead of a signature-mismatch trap. fxTgt packs the unpruned
+// form fi | lam<<40 | arity<<41; assembly rewrites fi to the rank.
+const WG_FN_MAGIC = 22085
+
 dfn wgFnVal(g: WG, fi: Int, lamFlag: Int) -> Unit:
+    var arity = g.fnNpar[fi]
+    if lamFlag != 0:
+        arity = arity - 1
+    if arity < 0:
+        arity = 0
+    if arity > 255:
+        arity = 255
     push(g.code, 66)    // i64.const
     var pos = len(g.code)
-    sleb(fi * 2 + lamFlag, g.code)
-    wgFx(g, 3, fi * 2 + lamFlag, pos)
+    sleb((WG_FN_MAGIC << 48) | (arity << 40) | (fi << 1) | lamFlag, g.code)
+    wgFx(g, 3, fi | (lamFlag << 40) | (arity << 41), pos)
 
 dfn wrLGet(g: WG, slot: Int) -> Unit:
     push(g.code, 32)
@@ -122,10 +141,19 @@ dfn wrStore64(g: WG, off: Int) -> Unit:
 
 dfn wrCursorSave(g: WG) -> Int:
     var cp = wgTmp(g)
+    // The manual-alloc free-list head (address 24) is saved in the
+    // next slot and restored with the cursor: a block freed above the
+    // checkpoint must not stay on the free list after the rewind, or
+    // a later bump allocation would overlap the reused block.
+    var cpf = wgTmp(g)
     wrI32(g, 16)
     wrLoad32(g, 0)
     wrExtend(g)
     wrLSet(g, cp)
+    wrI32(g, 24)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cpf)
     return cp
 
 dfn wrCursorRestore(g: WG, cp: Int) -> Unit:
@@ -167,6 +195,10 @@ dfn wrCursorRestore(g: WG, cp: Int) -> Unit:
             g.ctl = g.ctl - 1
         wrI32(g, 16)
         wrLGet(g, cp)
+        wrWrap(g)
+        wrStore32(g, 0)
+        wrI32(g, 24)
+        wrLGet(g, cp + 1)
         wrWrap(g)
         wrStore32(g, 0)
 
@@ -318,6 +350,18 @@ dfn wrAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
     var aligned = wgTmp(g)
     var old = wgTmp(g)
     var nxt = wgTmp(g)
+    // Reject sizes that would wrap the 32-bit heap pointer (or are
+    // negative): the bump would hand back a small in-range block and
+    // the caller's fill would corrupt neighbouring heap.
+    wrLGet(g, sizeSlot)
+    wrI64(g, 2000000000)
+    push(g.code, 86)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: out of memory\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
     wrLGet(g, sizeSlot)
     wrI64(g, 7)
     push(g.code, 124)   // add
@@ -358,7 +402,16 @@ dfn wrAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
     wrWrap(g)
     push(g.code, 64)
     push(g.code, 0)
-    push(g.code, 26)
+    // memory.grow returns -1 on failure; panic cleanly instead of
+    // handing back a block outside the grown memory (host trap).
+    wrI32(g, 0 - 1)
+    push(g.code, 70)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: out of memory\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
     wrI32(g, 20)
     wrLGet(g, need)
     wrWrap(g)
@@ -719,6 +772,123 @@ dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
     wrLSet(g, cap)
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    // Grow in place when the marked block sits exactly at the arena
+    // cursor end: nothing live is above it, so extending the cursor
+    // and updating the capacity header is sound under the same
+    // uniqueness marker (a marked block is never aliased, and
+    // s = s + s copies adjacent-forward like the in-place path).
+    // This keeps a top-level accumulator from abandoning a geometric
+    // series of dead blocks. bend = p1 + align8(oldCap + 4) is the
+    // block footprint end wrAlloc left the cursor at.
+    var bend = wgTmp(g)
+    var cursor = wgTmp(g)
+    wrLGet(g, hdr)
+    wrI64(g, 32)
+    push(g.code, 135)   // old capacity
+    wrI64(g, 11)
+    push(g.code, 124)
+    wrI64(g, 0 - 8)
+    push(g.code, 131)
+    wrLGet(g, p1)
+    push(g.code, 124)
+    wrLSet(g, bend)
+    wrI32(g, 16)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, cursor)
+    wrLGet(g, hdr)
+    wrI64(g, 4294967295)
+    push(g.code, 131)
+    wrI64(g, RT_STR_GROW_MAGIC)
+    push(g.code, 81)
+    wrLGet(g, bend)
+    wrLGet(g, cursor)
+    push(g.code, 81)    // i64.eq
+    push(g.code, 113)
+    wrLGet(g, cap)
+    wrI64(g, 2000000000)
+    push(g.code, 87)    // cap <= 2e9, else alloc path panics cleanly
+    push(g.code, 113)
+    push(g.code, 4)
+    push(g.code, 126)   // if (result i64): extend in place
+    g.ctl = g.ctl + 1
+    // size = align8(cap + 4), the new footprint from p1
+    wrLGet(g, cap)
+    wrI64(g, 11)
+    push(g.code, 124)
+    wrI64(g, 0 - 8)
+    push(g.code, 131)
+    wrLSet(g, size)
+    var need = wgTmp(g)
+    var curp = wgTmp(g)
+    wrLGet(g, p1)
+    wrLGet(g, size)
+    push(g.code, 124)
+    wrI64(g, 65535)
+    push(g.code, 124)
+    wrI64(g, 16)
+    push(g.code, 136)
+    wrLSet(g, need)
+    wrI32(g, 20)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, curp)
+    wrLGet(g, need)
+    wrLGet(g, curp)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, need)
+    wrLGet(g, curp)
+    push(g.code, 125)
+    wrWrap(g)
+    push(g.code, 64)
+    push(g.code, 0)
+    wrI32(g, 0 - 1)
+    push(g.code, 70)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrPanicRaw(g, "panic: out of memory\n")
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrI32(g, 20)
+    wrLGet(g, need)
+    wrWrap(g)
+    wrStore32(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrI32(g, 16)
+    wrLGet(g, p1)
+    wrLGet(g, size)
+    push(g.code, 124)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, p1)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLGet(g, cap)
+    wrI64(g, 32)
+    push(g.code, 134)
+    wrI64(g, RT_STR_GROW_MAGIC)
+    push(g.code, 132)
+    wrStore64(g, 0)
+    wrLGet(g, p1)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, l1)
+    push(g.code, 124)
+    wrLSet(g, pdst)
+    wrCopy(g, pdst, 0, p2, 4, l2)
+    wrLGet(g, p1)
+    wrWrap(g)
+    wrLGet(g, total)
+    wrWrap(g)
+    wrStore32(g, 0)
+    wrLGet(g, p1)
+    push(g.code, 5)     // else: fresh block
     wrLGet(g, cap)
     wrI64(g, 4)
     push(g.code, 124)
@@ -753,6 +923,8 @@ dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
     wrLGet(g, p)
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
 
 // wrAccClearTransfer emits the marker clear when expression e -- just
 // evaluated onto the operand stack with type ty -- is a plain Str
@@ -771,6 +943,15 @@ dfn wrAccClearTransfer(g: WG, e: Int, ty: Str) -> Unit:
     if wgFind(g, name) < 0 and wgGlobFind(g, name) < 0:
         return
     wrAccClearStack(g)
+
+// wrAccClearTransferCall is wrAccClearTransfer at a direct
+// user-function call site: the marker clear is elided when the
+// escape summary proves the callee neither retains, flows,
+// returns, flow-mutates, nor append-mutates that parameter.
+dfn wrAccClearTransferCall(g: WG, e: Int, ty: Str, fi: Int, argIdx: Int) -> Unit:
+    if g.sumOk != 0 and rcAccElideOk(g.ast.nnode, g.sumEsc, g.sumFlow, g.sumRet, g.sumMut, fi, argIdx):
+        return
+    wrAccClearTransfer(g, e, ty)
 
 // wrAccClearStack clears the marker on the Str value on the operand
 // stack (kept on the stack), for transfer sites whose source is not a

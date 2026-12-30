@@ -1,5 +1,5 @@
 // Velocodex standard library: test assertions (spec section 10.3,
-// std:test). Subset saat ini: the assertions panic with the given message
+// std:test). Current subset: the assertions panic with the given message
 // (exit 70) on failure; there is no test registration/runner yet.
 
 dfn assert_true(cond: Bool, msg: Str) -> Unit:

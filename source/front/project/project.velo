@@ -78,9 +78,13 @@ var _pkgFeatures: Str = ""
 dfn pkgSetFeatures(csv: Str) -> Unit:
     if len(csv) == 0:
         return
+    // Single assignment, not two appends: the committed bootstrap seed
+    // predates the accumulator-proof const fix and panics compiling a
+    // global string accumulator written as conditional append + append.
     if len(_pkgFeatures) > 0:
-        _pkgFeatures = _pkgFeatures + ","
-    _pkgFeatures = _pkgFeatures + csv
+        _pkgFeatures = _pkgFeatures + "," + csv
+    else:
+        _pkgFeatures = csv
     return
 
 dfn pkgRequestedFeatures() -> Str:

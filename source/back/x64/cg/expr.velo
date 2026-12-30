@@ -447,28 +447,118 @@ dfn cgFloatOrdered(g: Cg) -> Unit:
 // and returns blocks <=127 B to their exact-size bin so the next @alloc of
 // that size can reuse the block. Operand values ride frame temporaries,
 // like cgBin, so nested calls cannot clobber them.
-// Manual-mode safety checks run only for intrinsics in an `unlock-memory`
-// module (the checker has already enforced -unlock-safety); locked code
-// pays nothing. The magic words live at [ptr-16] of @alloc blocks (header
-// word 2 of the arena block; user pointer is payload+8): @alloc stamps
-// LIVE, @free stamps DEAD after checking, so double free is caught.
-dfn cgUnlockedNode(g: Cg, id: Int) -> Bool:
-    return id > 0 and id <= g.ast.nnode and (g.ast.ncol[id - 1] & 25769803776) != 0
-
+// The @alloc/@free/@realloc safety checks (magic stamp, range check,
+// bin push/pop) run at every site, matching wasm: gating them on the
+// `unlock-memory` marker made double free outside a partial block a
+// silent no-op and alloc-outside/free-inside a false panic, because
+// the stamp and the check disagreed about which sites were checked.
+// Managed code never emits these intrinsics, so the hot path pays
+// nothing; the raw load/store null check is always on too
+// (cgUnlockPtrCheck, Batch F2). The magic words live at [ptr-16] of
+// @alloc blocks (header word 2 of the arena block; user pointer is
+// payload+8): @alloc stamps LIVE, @free stamps DEAD after checking,
+// so double free is caught.
 // The bump arena only guarantees byte alignment (its base is odd
 // and @alloc user pointers sit at payload+8), so there is no
 // alignment check to make -- x86 tolerates the unaligned accesses.
 dfn cgUnlockPtrCheck(g: Cg, f: Fn, id: Int) -> Unit:
-    if not cgUnlockedNode(g, id):
-        return
+    // Always on (Batch F2): a null load/store outside an unlock block
+    // segfaulted silently while wasm panicked cleanly. The check is
+    // one test+jump at manual load/store sites only; managed code
+    // emits none of these intrinsics and pays nothing.
     var lok = cgLab(g)
     cgTestJnz(g, lok)
     emitPanicMsg(g, RT_PANIC_NULL)
     cgSet(g, lok)
 
-dfn cgUnlockMagicStore(g: Cg, f: Fn, id: Int, magic: Int) -> Unit:
-    if not cgUnlockedNode(g, id):
-        return
+// cgNullCheck panics with msg when rax is null (always on: @memcpy /
+// @memset operands and the @call_ptr callee, like wasm).
+dfn cgNullCheck(g: Cg, msg: Str) -> Unit:
+    var lok = cgLab(g)
+    cgTestJnz(g, lok)
+    emitPanicMsg(g, msg)
+    cgSet(g, lok)
+
+// cgNegCheck panics with msg when rax is negative (@alloc size,
+// @memcpy/@memset length: a negative count would make rep movsb /
+// stosb run for ~2^64 bytes).
+dfn cgNegCheck(g: Cg, msg: Str) -> Unit:
+    var lok = cgLab(g)
+    cgTestJns(g, lok)
+    emitPanicMsg(g, msg)
+    cgSet(g, lok)
+
+// cgNegCheckRcx is cgNegCheck for the rep movsb/stosb count in rcx.
+dfn cgNegCheckRcx(g: Cg, msg: Str) -> Unit:
+    var lok = cgLab(g)
+    iTestRcx(g.code)
+    cgPatch(g, iJns(g.code), lok)
+    emitPanicMsg(g, msg)
+    cgSet(g, lok)
+
+// cgArenaRangeCheck panics with msg unless the pointer in rax lies
+// inside the current arena: base+lo <= ptr <= base+cursor, where
+// base is the ARENA_PTR cell (swapped per task, 0 on PE before the
+// first allocation) and cursor the ARENA_OFF bump offset. The upper
+// bound is inclusive because @alloc(0) returns exactly base+cursor.
+// Callers pass lo=16 before dereferencing [ptr-16] (the magic word
+// must itself lie inside the arena) and lo=0 for @call_ptr, where
+// any arena address is a data pointer, never code. rax is preserved;
+// rcx/rdx are clobbered.
+dfn cgArenaRangeCheck(g: Cg, f: Fn, lo: Int, msg: Str) -> Unit:
+    var base8 = f.tmpd
+    f.tmpd = base8 + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base8))
+    iMovRcxRax(g.code)
+    cgDtFix(g, iRipLoadRax(g.code), ARENA_PTR_OFF)
+    if lo != 0:
+        iAddRegImm(g.code, 0, lo)
+    iCmpRegReg(g.code, 1, 0)
+    var lpanic = cgLab(g)
+    var lok = cgLab(g)
+    cgPatch(g, iJb(g.code), lpanic)
+    if lo != 0:
+        iSubRegImm(g.code, 0, lo)
+    cgDtFix(g, iRipLoadRdx(g.code), ARENA_OFF)
+    iAddRegReg(g.code, 0, 2)
+    iCmpRegReg(g.code, 1, 0)
+    cgPatch(g, iJa(g.code), lpanic)
+    cgJmp(g, lok)
+    cgSet(g, lpanic)
+    emitPanicMsg(g, msg)
+    cgSet(g, lok)
+    iLoadRax(g.code, cgTmp(g, f, base8))
+    f.tmpd = base8
+
+// cgArenaDataCheck is the inverse range test for @call_ptr: a callee
+// inside [base, base+cursor] is arena data (a live or freed @alloc
+// block, an @addr aggregate), never code, so it panics with msg
+// instead of jumping into data. Code addresses (the non-PIE image,
+// dlopen mappings, PE DLLs outside the arena reservation) all lie
+// outside the range. rax is preserved; rcx/rdx are clobbered.
+dfn cgArenaDataCheck(g: Cg, f: Fn, msg: Str) -> Unit:
+    var base8 = f.tmpd
+    f.tmpd = base8 + 1
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
+    iStoreRax(g.code, cgTmp(g, f, base8))
+    iMovRcxRax(g.code)
+    cgDtFix(g, iRipLoadRax(g.code), ARENA_PTR_OFF)
+    iCmpRegReg(g.code, 1, 0)
+    var lok = cgLab(g)
+    cgPatch(g, iJb(g.code), lok)
+    cgDtFix(g, iRipLoadRdx(g.code), ARENA_OFF)
+    iAddRegReg(g.code, 0, 2)
+    iCmpRegReg(g.code, 1, 0)
+    cgPatch(g, iJa(g.code), lok)
+    emitPanicMsg(g, msg)
+    cgSet(g, lok)
+    iLoadRax(g.code, cgTmp(g, f, base8))
+    f.tmpd = base8
+
+dfn cgManualMagicStore(g: Cg, f: Fn, magic: Int) -> Unit:
     var base9 = f.tmpd
     f.tmpd = base9 + 1
     if f.tmpd > f.maxtmp:
@@ -480,9 +570,12 @@ dfn cgUnlockMagicStore(g: Cg, f: Fn, id: Int, magic: Int) -> Unit:
     iLoadRax(g.code, cgTmp(g, f, base9))
     f.tmpd = base9
 
-dfn cgUnlockMagicCheck(g: Cg, f: Fn, id: Int) -> Unit:
-    if not cgUnlockedNode(g, id):
-        return
+// cgManualMagicCheck validates the @free/@realloc pointer in rax:
+// range first (a foreign pointer like @pfrombits(4096) or @addr of
+// the first aggregate must panic, not segfault on the magic load),
+// then the LIVE magic at [ptr-16]. rax is preserved.
+dfn cgManualMagicCheck(g: Cg, f: Fn) -> Unit:
+    cgArenaRangeCheck(g, f, 16, RT_PANIC_INVALID_FREE)
     var base8 = f.tmpd
     f.tmpd = base8 + 1
     if f.tmpd > f.maxtmp:
@@ -630,39 +723,78 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         return "Unit"
     if name == "alloc":
         cgExpr(g, f, argv[0])
+        cgNegCheck(g, RT_PANIC_ALLOC_SIZE)
         iStoreRax(g.code, cgTmp(g, f, base))
-        // Manual mode reuses freed blocks: @free pushes exact-size blocks
-        // (<= 127 B) into the reserved .bss bins and @alloc pops one before
-        // bumping the arena. The push/pop are CAS loops, so threads stay safe.
+        // @free pushes exact-size blocks (<= 127 B) into the reserved
+        // .bss bins and @alloc pops one before bumping the arena. The
+        // push/pop are CAS loops, so threads stay safe. The popped
+        // candidate is validated (inside the current arena, DEAD
+        // magic, exact size) before reuse: a reclaim checkpoint can
+        // rewind the cursor below a binned block and the bump can
+        // then overwrite it with managed data, and a block freed in
+        // a task arena must not be handed out in another arena. A
+        // stale head is dropped by clearing the bin (entries behind
+        // it are forgotten, never followed: their links may already
+        // be overwritten) and the allocation bumps instead. Wasm
+        // solves the same hazard by saving/restoring its single
+        // free-list head at checkpoints (wrCursorSave).
         var nobin = cgLab(g)
         var pretry = cgLab(g)
         var pgot = cgLab(g)
+        var pstale = cgLab(g)
         var adone = cgLab(g)
-        if cgUnlockedNode(g, id):
-            iLoadRbpRax(g.code, cgTmp(g, f, base))
-            iCmpRaxImm(g.code, MAN_BIN_LIMIT)
-            cgPatch(g, iJa(g.code), nobin)
-            iLoadRbpRdx(g.code, cgTmp(g, f, base))
-            cgDtFix(g, iRipLeaR10(g.code), RC_BINS_OFF)
-            // r8 must be the address of THIS size's bin: compute it from the
-            // size (rcx) before rcx is overwritten with the list head.
-            iMovRegReg(g.code, 1, 2)
-            iLeaR8R10Rcx8(g.code)
-            iMovRcxR10Idx(g.code)
-            iTestRcx(g.code)
-            cgPatch(g, iJz(g.code), nobin)
-            cgSet(g, pretry)
-            iMovRaxRcx(g.code)
-            iMovRdxRax(g.code)
-            iLoadRdxRdx0(g.code)
-            iLockCmpxchgR8Rdx(g.code)
-            cgPatch(g, iJe(g.code), pgot)
-            iMovRcxRax(g.code)
-            cgJmp(g, pretry)
-            cgSet(g, pgot)
-            cgUnlockMagicStore(g, f, id, MAN_MAGIC_LIVE)
-            cgJmp(g, adone)
-            cgSet(g, nobin)
+        iLoadRbpRax(g.code, cgTmp(g, f, base))
+        iCmpRaxImm(g.code, MAN_BIN_LIMIT)
+        cgPatch(g, iJa(g.code), nobin)
+        iLoadRbpRdx(g.code, cgTmp(g, f, base))
+        cgDtFix(g, iRipLeaR10(g.code), RC_BINS_OFF)
+        // r8 must be the address of THIS size's bin: compute it from the
+        // size (rcx) before rcx is overwritten with the list head.
+        iMovRegReg(g.code, 1, 2)
+        iLeaR8R10Rcx8(g.code)
+        iMovRcxR10Idx(g.code)
+        iTestRcx(g.code)
+        cgPatch(g, iJz(g.code), nobin)
+        cgSet(g, pretry)
+        cgDtFix(g, iRipLoadRax(g.code), ARENA_PTR_OFF)
+        iAddRegImm(g.code, 0, 16)
+        iCmpRegReg(g.code, 1, 0)
+        cgPatch(g, iJb(g.code), pstale)
+        iSubRegImm(g.code, 0, 16)
+        cgDtFix(g, iRipLoadRdx(g.code), ARENA_OFF)
+        iAddRegReg(g.code, 0, 2)
+        iCmpRegReg(g.code, 1, 0)
+        cgPatch(g, iJa(g.code), pstale)
+        iLoadR10RcxNeg16(g.code)
+        iMovRaxImm64(g.code, MAN_MAGIC_DEAD)
+        iCmpRegReg(g.code, 10, 0)
+        cgPatch(g, iJne(g.code), pstale)
+        iLoadR11RcxNeg8(g.code)
+        iLoadRax(g.code, cgTmp(g, f, base))
+        iCmpRegReg(g.code, 11, 0)
+        cgPatch(g, iJne(g.code), pstale)
+        iMovRaxRcx(g.code)
+        iMovRdxRax(g.code)
+        iLoadRdxRdx0(g.code)
+        iLockCmpxchgR8Rdx(g.code)
+        cgPatch(g, iJe(g.code), pgot)
+        iMovRcxRax(g.code)
+        iTestRcx(g.code)
+        cgPatch(g, iJz(g.code), nobin)
+        cgJmp(g, pretry)
+        cgSet(g, pstale)
+        iMovRaxRcx(g.code)
+        iXorEdxEdx(g.code)
+        iLockCmpxchgR8Rdx(g.code)
+        cgPatch(g, iJe(g.code), nobin)
+        iMovRcxRax(g.code)
+        iTestRcx(g.code)
+        cgPatch(g, iJz(g.code), nobin)
+        cgJmp(g, pretry)
+        cgSet(g, pgot)
+        cgManualMagicStore(g, f, MAN_MAGIC_LIVE)
+        cgJmp(g, adone)
+        cgSet(g, nobin)
         iLoadRbpRax(g.code, cgTmp(g, f, base))
         iAddRaxImm8(g.code, 8)
         iMovRcxRax(g.code)
@@ -672,40 +804,40 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         iStoreRaxRcx0(g.code)
         iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
         iAddRaxImm8(g.code, 8)
-        cgUnlockMagicStore(g, f, id, MAN_MAGIC_LIVE)
+        cgManualMagicStore(g, f, MAN_MAGIC_LIVE)
         cgSet(g, adone)
         f.tmpd = base
         return "Ptr"
     if name == "free":
         cgExpr(g, f, argv[0])
-        if cgUnlockedNode(g, id):
-            var lf9 = cgLab(g)
-            var nobin2 = cgLab(g)
-            var qretry = cgLab(g)
-            cgTestJz(g, lf9)
-            cgUnlockMagicCheck(g, f, id)
-            cgUnlockMagicStore(g, f, id, MAN_MAGIC_DEAD)
-            // Return the block to its exact-size bin so the next @alloc of the
-            // same size reuses it instead of growing the arena forever.
-            iLoadRcxRaxNeg8(g.code)
-            iCmpRcxImm(g.code, MAN_BIN_LIMIT)
-            cgPatch(g, iJa(g.code), nobin2)
-            iMovRegReg(g.code, 2, 0)
-            cgDtFix(g, iRipLeaR10(g.code), RC_BINS_OFF)
-            iLeaR8R10Rcx8(g.code)
-            cgSet(g, qretry)
-            iMovRaxR8(g.code)
-            iLoadRaxRax0(g.code)
-            iStoreRaxRdx0(g.code)
-            iLockCmpxchgR8Rdx(g.code)
-            cgPatch(g, iJne(g.code), qretry)
-            cgSet(g, nobin2)
-            cgSet(g, lf9)
+        var lf9 = cgLab(g)
+        var nobin2 = cgLab(g)
+        var qretry = cgLab(g)
+        cgTestJz(g, lf9)
+        cgManualMagicCheck(g, f)
+        cgManualMagicStore(g, f, MAN_MAGIC_DEAD)
+        // Return the block to its exact-size bin so the next @alloc of the
+        // same size reuses it instead of growing the arena forever.
+        iLoadRcxRaxNeg8(g.code)
+        iCmpRcxImm(g.code, MAN_BIN_LIMIT)
+        cgPatch(g, iJa(g.code), nobin2)
+        iMovRegReg(g.code, 2, 0)
+        cgDtFix(g, iRipLeaR10(g.code), RC_BINS_OFF)
+        iLeaR8R10Rcx8(g.code)
+        cgSet(g, qretry)
+        iMovRaxR8(g.code)
+        iLoadRaxRax0(g.code)
+        iStoreRaxRdx0(g.code)
+        iLockCmpxchgR8Rdx(g.code)
+        cgPatch(g, iJne(g.code), qretry)
+        cgSet(g, nobin2)
+        cgSet(g, lf9)
         iXorEaxEax(g.code)
         f.tmpd = base
         return "Unit"
     if name == "realloc":
         cgExpr(g, f, argv[1])
+        cgNegCheck(g, RT_PANIC_ALLOC_SIZE)
         iStoreRax(g.code, cgTmp(g, f, base))
         cgExpr(g, f, argv[0])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
@@ -716,9 +848,8 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
         iTestRax(g.code)
         cgJz(g, lnull)
-        if cgUnlockedNode(g, id):
-            cgUnlockMagicCheck(g, f, id)
-            cgUnlockMagicStore(g, f, id, MAN_MAGIC_DEAD)
+        cgManualMagicCheck(g, f)
+        cgManualMagicStore(g, f, MAN_MAGIC_DEAD)
         iLoadRcxRaxNeg8(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
         iCmpRcxRdx(g.code)
@@ -755,7 +886,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         iLoadRbpRax(g.code, cgTmp(g, f, base + 3))
         iAddRaxImm8(g.code, 8)
         cgSet(g, ldone)
-        cgUnlockMagicStore(g, f, id, MAN_MAGIC_LIVE)
+        cgManualMagicStore(g, f, MAN_MAGIC_LIVE)
         f.tmpd = base
         return "Ptr"
     if name == "load_u64":
@@ -789,12 +920,13 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         cgExpr(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
         cgExpr(g, f, argv[0])
-        cgUnlockPtrCheck(g, f, id)
+        cgNullCheck(g, RT_PANIC_NULL)
         iMovRdiRax(g.code)
         iLoadRbpRsi(g.code, cgTmp(g, f, base + 1))
         iMovRaxRsi(g.code)
-        cgUnlockPtrCheck(g, f, id)
+        cgNullCheck(g, RT_PANIC_NULL)
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        cgNegCheckRcx(g, RT_PANIC_NEG_LEN)
         iRepMovsb(g.code)
         iXorEaxEax(g.code)
         f.tmpd = base
@@ -805,10 +937,11 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         cgExpr(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
         cgExpr(g, f, argv[0])
-        cgUnlockPtrCheck(g, f, id)
+        cgNullCheck(g, RT_PANIC_NULL)
         iMovRdiRax(g.code)
         iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
+        cgNegCheckRcx(g, RT_PANIC_NEG_LEN)
         iRepStosb(g.code)
         iXorEaxEax(g.code)
         f.tmpd = base
@@ -1288,6 +1421,8 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
             ai = ai + 1
         cgExpr(g, f, argv[0])
         iStoreRax(g.code, cgTmp(g, f, base))
+        cgNullCheck(g, RT_PANIC_NULL_FN)
+        cgArenaDataCheck(g, f, RT_PANIC_CALL_DATA)
         var nstack = nargs - 4
         if g.elf != 0:
             // Internal ELF path stacks only from the seventh argument.
@@ -1490,6 +1625,12 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         cgFix(g, 42)
         f.tmpd = base
         return "Bool"
+    if name == "task_free":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 88)
+        f.tmpd = base
+        return "Unit"
     if name == "chan_new":
         cgExpr(g, f, argv[0])
         iMovRcxRax(g.code)
@@ -1536,6 +1677,12 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         cgFix(g, 69)
         f.tmpd = base
         return "Bool"
+    if name == "chan_free":
+        cgExpr(g, f, argv[0])
+        iMovRcxRax(g.code)
+        cgFix(g, 87)
+        f.tmpd = base
+        return "Unit"
     if name == "chan_select2":
         cgExpr(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
@@ -4209,7 +4356,7 @@ dfn cgUserCall(g: Cg, f: Fn, fi: Int, argv: [Int]) -> Str:
                             cgAccBump(f, aslot2)
         if not deferred:
             at = cgExpr(g, f, argv[i])
-        cgAccClearTransfer(g, f, argv[i], at)
+        cgAccClearTransferCall(g, f, argv[i], at, fi, i)
         if at == "<error>":
             return "<error>"
         var want = g.ast.nt[pr - 1]

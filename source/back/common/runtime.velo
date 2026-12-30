@@ -26,7 +26,12 @@ const RT_TASK_ARENA = 67108864
 
 // Channel block layout (+0 cap +8 count +16 head +24 tail +32 closed +40 buf
 // +48 slotFull +56 slotVal +64 sendQHead +72 sendQTail +80 recvQHead
-// +88 recvQTail +96 nodeBumpOff; +104 waiter pool: 32 x 16 B nodes).
+// +88 recvQTail +96 nodeBumpOff; +104 waiter pool: 32 x 16 B nodes;
+// +616 in-use refcount (operations currently inside the channel, blocked
+// ones included — chan_free fails closed while it is non-zero);
+// +624 allocation bytes to hand back at chan_free: the buffer byte count
+// on x64 (block and buffer are separate allocations), the whole mmap
+// length on ARM64 (one allocation: block page + buffer)).
 const RT_CH_CAP = 0
 const RT_CH_COUNT = 8
 const RT_CH_HEAD = 16
@@ -41,7 +46,19 @@ const RT_CH_NBUMP = 96
 const RT_CH_POOL = 104
 const RT_CH_NODE = 16
 const RT_CH_POOL_BYTES = 512
-const RT_CH_BLOCK_BYTES = 616
+const RT_CH_REF = 616
+const RT_CH_ALLOC_BYTES = 624
+const RT_CH_BLOCK_BYTES = 632
+
+// Generation-tagged handle registry (chan_free/task_free): user-visible
+// channel and task handles are opaque (generation << 32) | (slot + 1)
+// values resolved through a runtime table, never raw block pointers.
+// Freeing bumps the slot generation, so a stale copy of the handle —
+// double free, use after free, even after the slot is reused by a new
+// channel/task — fails closed with a panic instead of touching freed
+// memory. Slot kinds keep a channel handle from resolving as a task.
+const RT_HANDLE_CHAN = 1
+const RT_HANDLE_TASK = 2
 
 // Common runtime panic messages (exact bytes printed to stderr).
 const RT_PANIC_PREFIX = "panic: "
@@ -57,6 +74,15 @@ const RT_PANIC_POP_EMPTY = "panic: pop from empty array\n"
 const RT_PANIC_READ_FILE = "panic: read_file failed\n"
 const RT_PANIC_WRITE_FILE = "panic: write_file failed\n"
 const RT_PANIC_SEND_CLOSED = "panic: send on closed channel\n"
+const RT_PANIC_CHAN_FREED = "panic: channel already freed\n"
+const RT_PANIC_CHAN_IN_USE = "panic: channel still in use\n"
+const RT_PANIC_TASK_FREED = "panic: task already freed\n"
+const RT_PANIC_TASK_IN_USE = "panic: task still in use\n"
 const RT_PANIC_TASK_DEADLOCK = "panic: task deadlock\n"
 const RT_PANIC_TASK_SPAWN = "panic: task spawn failed\n"
 const RT_PANIC_STACK = "panic: stack overflow (recursion too deep)\n"
+const RT_PANIC_ALLOC_SIZE = "panic: invalid allocation size\n"
+const RT_PANIC_NEG_LEN = "panic: negative length\n"
+const RT_PANIC_NULL_FN = "panic: null function pointer\n"
+const RT_PANIC_CALL_DATA = "panic: call of data pointer\n"
+const RT_PANIC_ARITY = "panic: call_ptr arity mismatch\n"

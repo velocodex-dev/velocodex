@@ -7,6 +7,7 @@ import "../isa.velo"
 import "../isa/arr.velo"
 import "../isa/str.velo"
 import "../../common/runtime.velo"
+import "../../common/reclaim.velo"
 import "../../common/panloc.velo"
 import "../../common/census.velo"
 import "../../../core/diag.velo"
@@ -191,6 +192,8 @@ struct Cg:
     pn: PnTab
     curLine: Int
     pnFnLine: Int
+    fnRetAlias: [Int]
+    fnFlowMut: [Int]
 
 struct Fn:
     maxloc: Int
@@ -271,7 +274,7 @@ struct Fn:
 // element, so a 64K floor cost ~0.4ms of zeroing/page faults on every
 // hello-sized build. Overflow past the hint falls back to push.
 dfn newCg(p: Parse) -> Cg:
-    return Cg(make_array(1, newFn()), 0, p.ast, p.diag, newBytesCap(p.ast.nnode * 6 + 2048), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 4096, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), newBytesCap(p.ast.nnode / 2 + 512), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, newStructs(), newEnums(), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, 0)), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 1, "", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, p.mod, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 4096, 8192, make_array(0, ""), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, make_array(0, 0), 0, newPnTab(), 0, 0)
+    return Cg(make_array(1, newFn()), 0, p.ast, p.diag, newBytesCap(p.ast.nnode * 6 + 2048), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 4096, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), newBytesCap(p.ast.nnode / 2 + 512), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, newStructs(), newEnums(), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, 0)), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 1, "", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, p.mod, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 4096, 8192, make_array(0, ""), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, make_array(0, 0), 0, newPnTab(), 0, 0, make_array(0, 0), make_array(0, 0))
 
 
 
@@ -561,6 +564,19 @@ dfn cgAccClearTransfer(g: Cg, f: Fn, e: Int, ty: Str) -> Unit:
     if cgFind(f, name) == 0 and cgGlobFind(g, name) < 0:
         return
     cgAccClearRax(g)
+
+// cgAccClearTransferCall is the direct-user-call form: when the
+// callee summary proves argument argIdx is neither retained,
+// returned, stored into, nor appended into in place
+// (rcAccElideOk), the marker clear is elided and an accumulator
+// argument keeps growing in place across the call -- the
+// s = s + chunk; peek(s) loop stays linear instead of copying the
+// whole string on every append. Every other transfer keeps the
+// clear above.
+dfn cgAccClearTransferCall(g: Cg, f: Fn, e: Int, ty: Str, fi: Int, argIdx: Int) -> Unit:
+    if rcAccElideOk(g.ast.nnode, g.fnEsc, g.fnFlow, g.fnRetAlias, g.fnFlowMut, fi, argIdx):
+        return
+    cgAccClearTransfer(g, f, e, ty)
 
 dfn tkStoreDisp(g: Cg, reg: Int, base: Int, d: Int) -> Unit:
     // mov [base+d], reg (disp32; base must not be rsp, which needs SIB)

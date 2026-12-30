@@ -74,7 +74,9 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int) -> A
     // then the least fixpoint. Threaded programs never checkpoint.
     g.fnEsc = make_array(len(g.fnName), 0)
     g.fnFlow = make_array(len(g.fnName), 0)
-    if g.threaded == 0 and g.ast.nnode <= 20000:
+    g.fnRetAlias = make_array(len(g.fnName), 0)
+    g.fnFlowMut = make_array(len(g.fnName), 0)
+    if g.threaded == 0 and g.ast.nnode <= RC_SUM_CAP:
         agSumLiteCompute(g)
     var i = 0
     while i < len(g.fnName):

@@ -8,6 +8,20 @@
 import "../../front/ast/arena.velo"
 import "../../front/ast/tags.velo"
 import "tables.velo"
+import "types.velo"
+
+// Escape-summary cap, in AST nodes. The summary fixpoint walks every
+// function body at least once; measured on synthetic programs it costs
+// ~0.44 ms per 1,000 nodes (6.0 ms at 21,757 nodes, 27.2 ms at 62,057,
+// 54.3 ms at 124,057) and ~0.76 ms per 1,000 nodes on the self-host
+// compiler itself (386.9 ms at 508,057 nodes, which is why the compiler
+// stays above the cap and its own velocity never pays for summaries it
+// cannot use: self-host loops keep the no-checkpoint codegen). 150,000
+// covers large user programs with a worst-case summary bill around
+// 65-115 ms; above it every summary reader fails closed exactly as
+// before (no loop/frame/statement checkpoint through a user call, no
+// marker elision), which is retention, never unsoundness.
+const RC_SUM_CAP = 150000
 
 // One context for a proof run. Backends fill it from their own state; the
 // shared walkers never call a backend function.
@@ -40,6 +54,17 @@ struct ReclaimCtx:
     locHashNext: [Int]
     st: Structs
     en: Enums
+    // Return-alias summary per function: bit j means the returned
+    // handle may alias parameter j (or a container reachable from
+    // it), -1 means it may alias a global/unknown root, 0 means the
+    // result is fresh in the callee frame. fnFlowMut is the store
+    // counterpart: bit j means a parameter/global-derived container
+    // may be stored into parameter j's graph, -1 an unknown root.
+    // Both are least-fixpoint summaries beside fnEsc/fnFlow and are
+    // only valid when rcSumLiteCompute ran (<= RC_SUM_CAP AST nodes);
+    // empty tables mean "no summary" and every reader fails closed.
+    fnRetAlias: [Int]
+    fnFlowMut: [Int]
 
 // Per-function walker state for the escape summaries. Both backends carried
 // this struct field for field; one definition keeps their proofs comparable.
@@ -58,6 +83,128 @@ struct FrCx:
     fhs: [Str]
     retFn: Int
     retChg: Int
+    ptype: [Str]
+    retAlias: Int
+    flowMut: Int
+    pdName: [Str]
+    pdVal: [Int]
+    // strMut: bit j means parameter j's Str block may be appended to
+    // in place (a concat whose left operand may alias parameter j, or
+    // a call whose own strMut bit maps onto it); -1 is unknown. The
+    // growable-marker clear at a call site may only be elided when
+    // this bit is clear, or the callee could grow the caller's block
+    // under it. globTouch: the function may reach a managed global
+    // (read/write it, call a globTouch or poisoned-summary callee, or
+    // an indirect/extern call), so a loop whose live-out candidate is
+    // a global cannot trust the call to leave the candidate alone.
+    strMut: Int
+    globTouch: Int
+
+// Walker state for the two Batch E extensions, kept in module globals
+// because the checkpoint walkers' signatures are shared by every proof
+// entry (loop, region, statement) and threading two more arrays through
+// each recursive call would churn every backend wrapper. The compiler is
+// single-threaded and proofs never nest (a proof walk never starts
+// another proof), so one state slot is exact; every proof entry resets
+// it (rcLamReset for region/statement, rcLoopLiveOut for loops).
+//
+// _rcLamName/_rcLamNode track inner bindings whose value is a known
+// lambda literal: name -> lambda node id, newest entry wins, node 0 is
+// an invalidation marker (reassigned to something untracked, shadowed
+// by a binder, or reassigned inside a nested block/loop where the new
+// value may not dominate a later call). Only a tracked binding may be
+// called under a checkpoint, and then only under the lambda's own
+// escape summary, mapped like a user call.
+//
+// _rcLiveOn/_rcLiveName/_rcLiveTy collect loop live-out candidates
+// during a loop proof: outer variables assigned a fresh value of a
+// compactable type (or mutated through push/field/index stores of
+// fresh values) inside the body. The loop end compacts each candidate
+// down to the checkpoint watermark instead of rejecting the loop.
+// Candidates are validated after the walk by rcLiveScanBody
+// (uniqueness: no alias of the candidate may exist outside its own
+// slot), so recording one here is never by itself a proof.
+var _rcLamName: [Str] = make_array(0, "")
+var _rcLamNode: [Int] = make_array(0, 0)
+var _rcLiveOn: Int = 0
+var _rcLiveName: [Str] = make_array(0, "")
+var _rcLiveTy: [Str] = make_array(0, "")
+// Lambda literal nodes assigned to each closure candidate (parallel
+// to _rcLiveName, empty for other candidates): calling the candidate
+// is only trusted when every recorded lambda's summary is clean.
+// _rcLiveScanCandCall gates the uniqueness scan's candidate-call
+// allowance to the loop body (the condition runs before the body's
+// assignment on the first iteration, so it may not call it).
+var _rcLiveCloNodes: [[Int]] = make_array(0, make_array(0, 0))
+// Alias candidates (t = s at the top level of the body, t otherwise
+// only read): parallel source name, "" for ordinary candidates.
+// The backend restore points the alias root at the source's
+// compacted root, preserving same(s, t) identity; the candidate
+// type passed to the backend is "#alias<source index>".
+var _rcLiveAliasOf: [Str] = make_array(0, "")
+var _rcLiveScanCandCall: Int = 0
+// Binders aliasing the candidate graph (match payload, for-in
+// element) during the uniqueness scan: reads are fine, retaining
+// the binder is retaining the candidate.
+var _rcLiveScanAlias: [Str] = make_array(0, "")
+
+// The strMut/globTouch summary dimensions live in module globals
+// beside the four arrays in ReclaimCtx: they are written once by
+// rcSumLiteCompute before any emission and read by the proof walkers
+// and the backends' marker-elision sites, and threading two more
+// arrays through every ReclaimCtx construction (seven sites across
+// three backends) would churn signatures for no gain. The compiler is
+// single-threaded and computes summaries once per program, so one
+// slot is exact. Empty means "no summary" and readers fail closed.
+var _rcSumStrMut: [Int] = make_array(0, 0)
+var _rcSumGlob: [Int] = make_array(0, 0)
+
+dfn rcSumStrMutAt(fi: Int) -> Int:
+    if fi < 0 or fi >= len(_rcSumStrMut):
+        return 0 - 1
+    return _rcSumStrMut[fi]
+
+dfn rcSumGlobAt(fi: Int) -> Int:
+    if fi < 0 or fi >= len(_rcSumGlob):
+        return 1
+    return _rcSumGlob[fi]
+
+dfn rcSumStrMutList() -> [Int]:
+    return _rcSumStrMut
+
+dfn rcSumGlobList() -> [Int]:
+    return _rcSumGlob
+
+// rcAccElideOk decides whether the growable-marker clear for a Str
+// argument at a direct user call may be elided: the callee summary
+// must prove the parameter is neither retained (esc/flow bit clear),
+// returned into a sink (retAlias bit clear), stored into (flowMut
+// bit clear), nor appended into in place (strMut bit clear). Any -1
+// summary, a missing summary (over the cap), or an argument index the
+// bitmasks cannot name fails closed and the clear is emitted.
+dfn rcAccElideOk(nnode: Int, esc: [Int], flow: [Int], ret: [Int], mut: [Int], fi: Int, argIdx: Int) -> Bool:
+    if nnode > RC_SUM_CAP or fi < 0 or argIdx < 0 or argIdx >= 62:
+        return false
+    if fi >= len(esc) or fi >= len(flow) or fi >= len(ret) or fi >= len(mut):
+        return false
+    if esc[fi] < 0 or flow[fi] < 0 or ret[fi] < 0 or mut[fi] < 0:
+        return false
+    var sm = rcSumStrMutAt(fi)
+    if sm < 0:
+        return false
+    var bit = rcBitPow(argIdx)
+    return (esc[fi] & bit) == 0 and (flow[fi] & bit) == 0 and (ret[fi] & bit) == 0 and (mut[fi] & bit) == 0 and (sm & bit) == 0
+
+dfn rcLamReset() -> Unit:
+    _rcLamName = make_array(0, "")
+    _rcLamNode = make_array(0, 0)
+    _rcLiveOn = 0
+    _rcLiveName = make_array(0, "")
+    _rcLiveTy = make_array(0, "")
+    _rcLiveCloNodes = make_array(0, make_array(0, 0))
+    _rcLiveAliasOf = make_array(0, "")
+    _rcLiveScanCandCall = 0
+    _rcLiveScanAlias = make_array(0, "")
 
 dfn rcNameHash(s: Str) -> Int:
     var h = 5381
@@ -175,6 +322,31 @@ dfn rcCpBinType(bop: Int, lt: Str, rt: Str) -> Str:
         return "Int"
     return "Int"
 
+// rcCpFieldTy is one field-read step from a known base type: a tuple
+// index or a struct field's declared type, "" when unknown.
+dfn rcCpFieldTy(cx: ReclaimCtx, bt: Str, fname: Str) -> Str:
+    if isTuple(bt):
+        var fidx = 0
+        var digits = len(fname) > 0
+        var di = 0
+        while di < len(fname):
+            if fname[di] < 48 or fname[di] > 57:
+                digits = false
+            else:
+                fidx = fidx * 10 + fname[di] - 48
+            di = di + 1
+        if digits:
+            var parts = tupleTyParts(bt)
+            if fidx < len(parts):
+                return parts[fidx]
+        return ""
+    var fsx = stFind(cx.st, bt)
+    if fsx >= 0:
+        var ffi = stField(cx.st, fsx, fname)
+        if ffi >= 0:
+            return stFieldTy(cx.st, fsx, ffi)
+    return ""
+
 // rcCpTypeOf is the shallow type guess used by the checkpoint proofs. It
 // never drives emission, only eligibility.
 dfn rcCpTypeOf(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str]) -> Str:
@@ -193,22 +365,25 @@ dfn rcCpTypeOf(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str]) -> Str:
             lt = rcCpBinType(cx.ast.nd[spine[i] - 1], lt, rt)
             i = i - 1
         return lt
-    if cx.ast.ntag[e - 1] == N_INDEX and rcPostSpineDeep(cx.ast, e):
+    if (cx.ast.ntag[e - 1] == N_INDEX or cx.ast.ntag[e - 1] == N_FIELD) and rcPostSpineDeep(cx.ast, e):
         var spine2: [Int] = make_array(0, 0)
         var cur2 = e
-        while cur2 != 0 and cx.ast.ntag[cur2 - 1] == N_INDEX:
+        while cur2 != 0 and (cx.ast.ntag[cur2 - 1] == N_INDEX or cx.ast.ntag[cur2 - 1] == N_FIELD):
             push(spine2, cur2)
             cur2 = cx.ast.na[cur2 - 1]
         var bt = rcCpTypeOf(cx, cur2, inner, itype)
         var i2 = len(spine2) - 1
         while i2 >= 0:
-            if bt == "Str":
-                bt = "Int"
+            if cx.ast.ntag[spine2[i2] - 1] == N_FIELD:
+                bt = rcCpFieldTy(cx, bt, cx.ast.nx[spine2[i2] - 1])
             else:
-                if tyIsArr(bt):
-                    bt = tyElem(bt)
+                if bt == "Str":
+                    bt = "Int"
                 else:
-                    bt = ""
+                    if tyIsArr(bt):
+                        bt = tyElem(bt)
+                    else:
+                        bt = ""
             i2 = i2 - 1
         return bt
     var t = cx.ast.ntag[e - 1]
@@ -241,25 +416,105 @@ dfn rcCpTypeOf(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str]) -> Str:
         return ""
     if t == N_UNARY:
         var ot = rcCpTypeOf(cx, cx.ast.na[e - 1], inner, itype)
-        if ot == "Int" or ot == "Float":
+        if ot == "Int" or ot == "Float" or ot == "Bool":
             return ot
         return ""
+    if t == N_FIELD:
+        // A field read has the field's declared type. Without this the
+        // proof could not tell `sum = sum + c.r` (a scalar copy out of a
+        // loop-local struct, safe under a checkpoint) from storing the
+        // struct itself outside the loop, so every struct/array literal
+        // built per iteration leaked until the arena exhausted.
+        var fb = cx.ast.na[e - 1]
+        if fb != 0 and cx.ast.ntag[fb - 1] == N_ID:
+            var fbn = cx.ast.nx[fb - 1]
+            var isInner = false
+            var ii = 0
+            while ii < len(inner):
+                if inner[ii] == fbn:
+                    isInner = true
+                ii = ii + 1
+            if not isInner and rcGlobalFind(cx, fbn) < 0 and cgEnFind(cx.en, fbn) >= 0:
+                return fbn
+        var fbt = rcCpTypeOf(cx, fb, inner, itype)
+        return rcCpFieldTy(cx, fbt, cx.ast.nx[e - 1])
+    if t == N_ARRAY:
+        var ahead = cx.ast.na[e - 1]
+        if ahead == 0:
+            return "[]"
+        var aet = rcCpTypeOf(cx, cx.ast.na[ahead - 1], inner, itype)
+        if aet == "":
+            return ""
+        return "[" + aet + "]"
+    if t == N_TUPLE:
+        var thead = cx.ast.na[e - 1]
+        if thead == 0:
+            return "Unit"
+        var tts = "("
+        var tw = thead
+        var tfirst = true
+        while tw != 0:
+            var tet = rcCpTypeOf(cx, cx.ast.na[tw - 1], inner, itype)
+            if tet == "":
+                return ""
+            if not tfirst:
+                tts = tts + ", "
+            tts = tts + tet
+            tfirst = false
+            tw = cx.ast.nb[tw - 1]
+        return tts + ")"
     if t == N_CALL:
         var callee = cx.ast.na[e - 1]
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_FN and cx.ast.nx[callee - 1] == "":
+            var lfi2 = rcLamFnIdx(cx, callee)
+            if lfi2 >= 0:
+                return cx.fnRet[lfi2]
+            return ""
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_FIELD:
+            // Enum.Variant(payload): the value has the enum's type.
+            var eb = cx.ast.na[callee - 1]
+            if eb != 0 and cx.ast.ntag[eb - 1] == N_ID and cgEnFind(cx.en, cx.ast.nx[eb - 1]) >= 0:
+                return cx.ast.nx[eb - 1]
+            return ""
         if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
             var nmc = cx.ast.nx[callee - 1]
             if nmc == "str" or nmc == "int_to_str" or nmc == "float_to_str" or nmc == "ptr_to_str" or nmc == "bytes_to_str":
                 return "Str"
-            if nmc == "len" or nmc == "str_len":
+            if nmc == "len" or nmc == "str_len" or nmc == "int":
                 return "Int"
+            if nmc == "float":
+                return "Float"
+            if nmc == "bool":
+                return "Bool"
             if nmc == "slice" or nmc == "push" or nmc == "arr_extend":
                 var ac = rcList(cx.ast, cx.ast.nc[e - 1])
                 if len(ac) > 0:
                     return rcCpTypeOf(cx, ac[0], inner, itype)
                 return ""
+            if nmc == "make_array":
+                var ac2 = rcList(cx.ast, cx.ast.nc[e - 1])
+                if len(ac2) > 1:
+                    var met = rcCpTypeOf(cx, ac2[1], inner, itype)
+                    if met != "":
+                        return "[" + met + "]"
+                return ""
+            if nmc == "show":
+                var ac3 = rcList(cx.ast, cx.ast.nc[e - 1])
+                if len(ac3) > 0:
+                    return rcCpTypeOf(cx, ac3[0], inner, itype)
+                return ""
+            var lamNode2 = rcLamLookup(nmc)
+            if lamNode2 > 0:
+                var lfi = rcLamFnIdx(cx, lamNode2)
+                if lfi >= 0:
+                    return cx.fnRet[lfi]
+                return ""
             var cfi = rcFnFind(cx, nmc)
             if cfi >= 0:
                 return cx.fnRet[cfi]
+            // A struct constructor call builds a value of that struct type.
+            if stFind(cx.st, nmc) >= 0:
+                return nmc
         return ""
     if t == N_INTRINSIC:
         var nm = cx.ast.nx[e - 1]
@@ -287,6 +542,13 @@ dfn rcList(ast: Ast, head: Int) -> [Int]:
 // may have been allocated inside the loop body (above the saved checkpoint).
 dfn rcCpIsFresh(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
     if e == 0:
+        return false
+    // A scalar result is a value copy: it cannot keep an arena block
+    // alive or dangle after a checkpoint restore, however fresh its
+    // operands were. This is what lets a loop read fields/elements out
+    // of a per-iteration struct/array into an outer accumulator.
+    var sty = rcCpTypeOf(cx, e, inner, itype)
+    if sty == "Int" or sty == "Float" or sty == "Bool":
         return false
     if rcBinSpineDeep(cx.ast, e):
         var spine: [Int] = make_array(0, 0)
@@ -427,6 +689,9 @@ dfn rcFlowBit(cx: FrCx, root: Str) -> Unit:
     var i = 0
     while i < len(cx.params):
         if cx.params[i] == root:
+            if i >= 62:
+                cx.flow = 0 - 1
+                return
             var b = rcBitPow(i)
             if (cx.flow / b) % 2 == 0:
                 cx.flow = cx.flow + b
@@ -440,12 +705,120 @@ dfn rcEscBit(cx: FrCx, root: Str) -> Unit:
     var i = 0
     while i < len(cx.params):
         if cx.params[i] == root:
+            if i >= 62:
+                cx.esc = 0 - 1
+                return
             var b = rcBitPow(i)
             if (cx.esc / b) % 2 == 0:
                 cx.esc = cx.esc + b
             return
         i = i + 1
     cx.esc = 0 - 1
+
+dfn rcFlowMutBit(cx: FrCx, root: Str) -> Unit:
+    if cx.flowMut < 0:
+        return
+    var i = 0
+    while i < len(cx.params):
+        if cx.params[i] == root:
+            if i >= 62:
+                cx.flowMut = 0 - 1
+                return
+            var b = rcBitPow(i)
+            if (cx.flowMut / b) % 2 == 0:
+                cx.flowMut = cx.flowMut + b
+            return
+        i = i + 1
+    cx.flowMut = 0 - 1
+
+// Per-local provenance masks (pdName/pdVal): which parameters a
+// frame local's graph may alias, in fnRetAlias form. The boolean
+// pder set alone made every store through an inlined callee's
+// parameter local (__inl_b = b; push(__inl_b.parts, fresh)) an
+// unknown-root leak, so wrapper summaries collapsed to esc=-1 and
+// no loop using sb_append/put could checkpoint. With the mask the
+// store records the originating parameter's escape bit instead.
+dfn rcPdMaskGet(cx: FrCx, name: Str) -> Int:
+    var i = len(cx.pdName) - 1
+    while i >= 0:
+        if cx.pdName[i] == name:
+            return cx.pdVal[i]
+        i = i - 1
+    return 0 - 2
+
+dfn rcPdMaskSet(cx: FrCx, name: Str, mask: Int) -> Unit:
+    var i = len(cx.pdName) - 1
+    while i >= 0:
+        if cx.pdName[i] == name:
+            cx.pdVal[i] = mask
+            return
+        i = i - 1
+    push(cx.pdName, name)
+    push(cx.pdVal, mask)
+
+dfn rcPdMaskMergeInto(cx: FrCx, name: Str, mask: Int) -> Unit:
+    var cur = rcPdMaskGet(cx, name)
+    if cur == 0 - 2:
+        rcPdMaskSet(cx, name, mask)
+        return
+    rcPdMaskSet(cx, name, rcEscMerge(cur, mask))
+
+dfn rcCopyInts(a: [Int]) -> [Int]:
+    var out = make_array(0, 0)
+    var i = 0
+    while i < len(a):
+        push(out, a[i])
+        i = i + 1
+    return out
+
+// Block-exit merge for provenance masks: entries that existed at
+// block entry union with their entry mask (a shadowed declared name
+// reverts to it), and entries appended inside the block drop with
+// the block scope. A pre-existing local first recorded inside the
+// block also drops, which only loses precision (later readers fail
+// closed on the missing mask).
+dfn rcMergePd(cx: FrCx, eLen: Int, eVal: [Int], declared: [Str]) -> Unit:
+    var i = 0
+    while i < eLen and i < len(cx.pdName):
+        if rcHas(declared, cx.pdName[i]):
+            cx.pdVal[i] = eVal[i]
+        else:
+            cx.pdVal[i] = rcEscMerge(cx.pdVal[i], eVal[i])
+        i = i + 1
+    while len(cx.pdName) > eLen:
+        pop(cx.pdName)
+        pop(cx.pdVal)
+
+dfn rcEscBitMask(cx: FrCx, mask: Int) -> Unit:
+    if mask < 0:
+        cx.esc = 0 - 1
+        return
+    if cx.esc >= 0:
+        cx.esc = cx.esc | mask
+
+dfn rcFlowBitMask(cx: FrCx, mask: Int) -> Unit:
+    if mask < 0:
+        cx.flow = 0 - 1
+        return
+    if cx.flow >= 0:
+        cx.flow = cx.flow | mask
+
+// rcFrStoreMut records a parameter/global-derived container being
+// stored into the graph rooted at cont: a parameter root gains the
+// flowMut bit (its graph may now alias an outer container, so a loop
+// checkpoint must not trust it as inner), a frame-local root becomes
+// param-derived with the stored value's provenance mask (returning
+// it is a return-alias, not fresh), and any other root is unknown.
+dfn rcFrStoreMut(cx: FrCx, cont: Int, valMask: Int) -> Unit:
+    var root = rcRootName(cx.rc.ast, cont)
+    if root != "" and rcHas(cx.params, root):
+        rcFlowMutBit(cx, root)
+        return
+    if root != "" and rcHas(cx.inner, root):
+        rcSetFresh(cx.pder, root, true)
+        rcPdMaskMergeInto(cx, root, valMask)
+        return
+    cx.flowMut = 0 - 1
 
 // rcFrIsDerived reports whether e may yield a value fresh in this frame or
 // derived from a parameter/fresh value. Anything less certain is derived.
@@ -524,18 +897,25 @@ dfn rcFrPdOf(ast: Ast, init: Int, cx: FrCx) -> Bool:
     var fk0 = rcFieldKeyOf(ast, cx.params, cx.fprec, init)
     if fk0 != "":
         return rcHas(cx.fhs, fk0)
-    var r = rcRootName(ast, init)
-    if r != "" and (rcHas(cx.params, r) or rcHas(cx.pder, r)):
+    // Param-derived or global-rooted: any mutable handle the value may
+    // alias, including one wrapped in a fresh struct/tuple/array
+    // (Box(param), (param, 0), [param]) or extracted from a container
+    // (pop(holder), holder.items). Storing fresh through it escapes
+    // this frame even though the wrapper itself is frame-local.
+    return rcAliasScan(cx.rc, init, cx.inner, cx.itype, cx.params, cx.pder)
+
+// rcFrDerivedFlow: a derived (parameter-rooted) value whose type can
+// dangle -- mutable handle or Str/closure -- flowing into a container
+// or global must be recorded in the flow summary.
+dfn rcFrDerivedFlow(cx: FrCx, e: Int) -> Bool:
+    if not rcFrIsDerived(cx.rc.ast, e, cx):
+        return false
+    var ty = rcFrTypeOf(cx, e)
+    if ty == "Int" or ty == "Float" or ty == "Bool" or ty == "Unit":
+        return false
+    if rcFrPdOf(cx.rc.ast, e, cx):
         return true
-    if init != 0 and ast.ntag[init - 1] == N_CALL:
-        var args = rcList(ast, ast.nc[init - 1])
-        var i = 0
-        while i < len(args):
-            var ar = rcRootName(ast, args[i])
-            if ar != "" and (rcHas(cx.params, ar) or rcHas(cx.pder, ar)):
-                return true
-            i = i + 1
-    return false
+    return ty == "Str" or rcMutTy(cx.rc, ty)
 
 dfn rcWhyText(code: Int) -> Str:
     if code == 1:
@@ -615,14 +995,25 @@ dfn rcFrStoreFlow(cx: FrCx, cont: Int) -> Bool:
         cx.esc = 0 - 1
         return true
     if rcHas(cx.pder, root):
+        // A param-derived frame local (an inlined callee's parameter
+        // binding) escapes through its originating parameters, not
+        // to an unknown root, when its provenance mask is known.
+        var pdv = rcPdMaskGet(cx, root)
+        if rcHas(cx.inner, root) and pdv > 0:
+            if cx.why == 0:
+                cx.why = 1
+            rcEscBitMask(cx, pdv)
+            return false
         cx.esc = 0 - 1
         return true
-    if rcHas(cx.fresh, root):
+    if rcHas(cx.fresh, root) and not rcHas(cx.pder, root):
         return false
-    if rcFrIsDerived(cx.rc.ast, cont, cx):
-        cx.esc = 0 - 1
-        return true
-    return false
+    // Global root, param/global-derived root, or an untracked root:
+    // the container outlives this frame, so a fresh store into it
+    // dangles after the frame checkpoint rewinds. (Previously a
+    // global container root fell through to "safe" here.)
+    cx.esc = 0 - 1
+    return true
 
 dfn rcFrFlowStore(cx: FrCx, cont: Int) -> Unit:
     var fk = rcFieldKeyOf(cx.rc.ast, cx.params, cx.fprec, cont)
@@ -638,6 +1029,10 @@ dfn rcFrFlowStore(cx: FrCx, cont: Int) -> Unit:
         cx.flow = 0 - 1
         return
     if rcHas(cx.pder, root):
+        var pdv = rcPdMaskGet(cx, root)
+        if rcHas(cx.inner, root) and pdv > 0:
+            rcFlowBitMask(cx, pdv)
+            return
         cx.flow = 0 - 1
         return
     if rcHas(cx.fresh, root):
@@ -645,20 +1040,36 @@ dfn rcFrFlowStore(cx: FrCx, cont: Int) -> Unit:
     cx.flow = 0 - 1
 
 dfn rcFrCxFor(cx: ReclaimCtx, idx: Int) -> FrCx:
-    var fr = FrCx(cx, make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), 0, 0, 0, make_array(0, ""), make_array(0, ""), 0 - 1, 0)
+    var fr = FrCx(cx, make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, ""), 0, 0, 0, make_array(0, ""), make_array(0, ""), 0 - 1, 0, make_array(0, ""), 0, 0, make_array(0, ""), make_array(0, 0), 0, 0)
     var pr = cx.fnPar[idx]
     while pr != 0:
         var nm = cx.ast.nx[pr - 1]
+        push(fr.ptype, cx.ast.nt[pr - 1])
         push(fr.params, nm)
         push(fr.derived, nm)
         push(fr.pder, nm)
+        push(fr.pdName, nm)
+        if len(fr.params) - 1 >= 62:
+            push(fr.pdVal, 0 - 1)
+        else:
+            push(fr.pdVal, rcBitPow(len(fr.params) - 1))
         pr = cx.ast.nn[pr - 1]
     return fr
 
 dfn rcSumCaptures(cx: ReclaimCtx, idx: Int, fr: FrCx) -> Int:
     fr.retFn = idx
     var leak = rcFrWalkTopBlock(fr, cx.fnBody[idx])
+    // An extern (body is not a block) or a body with an indirect/
+    // escaping call may return or store a global-rooted container
+    // through paths the walker cannot see: poison both new
+    // summaries instead of trusting the partial walk.
+    if cx.fnBody[idx] == 0 or cx.ast.ntag[cx.fnBody[idx] - 1] != N_BLOCK:
+        leak = true
     if leak:
+        fr.retAlias = 0 - 1
+        fr.flowMut = 0 - 1
+        fr.strMut = 0 - 1
+        fr.globTouch = 1
         return 0 - 1
     return fr.esc
 
@@ -742,6 +1153,14 @@ dfn rcSumWalkCalls(cx: ReclaimCtx, id: Int, selfIdx: Int, revHead: [Int], revPai
 
 dfn rcSumLiteCompute(cx: ReclaimCtx) -> Unit:
     var nfn = len(cx.fnName)
+    _rcSumStrMut = make_array(nfn, 0)
+    _rcSumGlob = make_array(nfn, 0)
+    var pi = 0
+    while pi < nfn:
+        if cx.fnEsc[pi] < 0:
+            _rcSumStrMut[pi] = 0 - 1
+            _rcSumGlob[pi] = 1
+        pi = pi + 1
     var revHead = make_array(nfn, 0)
     var hi = 0
     while hi < nfn:
@@ -772,9 +1191,19 @@ dfn rcSumLiteCompute(cx: ReclaimCtx) -> Unit:
         var m2 = rcSumCaptures(cx, idx, cx2)
         var merged = rcEscMerge(cx.fnEsc[idx], m2)
         var mergedF = rcEscMerge(cx.fnFlow[idx], cx2.flow)
-        if merged != cx.fnEsc[idx] or mergedF != cx.fnFlow[idx] or cx2.retChg != 0:
+        var mergedR = rcEscMerge(cx.fnRetAlias[idx], cx2.retAlias)
+        var mergedM = rcEscMerge(cx.fnFlowMut[idx], cx2.flowMut)
+        var mergedS = rcEscMerge(_rcSumStrMut[idx], cx2.strMut)
+        var mergedG = _rcSumGlob[idx]
+        if cx2.globTouch != 0:
+            mergedG = 1
+        if merged != cx.fnEsc[idx] or mergedF != cx.fnFlow[idx] or mergedR != cx.fnRetAlias[idx] or mergedM != cx.fnFlowMut[idx] or mergedS != _rcSumStrMut[idx] or mergedG != _rcSumGlob[idx] or cx2.retChg != 0:
             cx.fnEsc[idx] = merged
             cx.fnFlow[idx] = mergedF
+            cx.fnRetAlias[idx] = mergedR
+            cx.fnFlowMut[idx] = mergedM
+            _rcSumStrMut[idx] = mergedS
+            _rcSumGlob[idx] = mergedG
             if cx2.retChg != 0 and inq[idx] == 0:
                 push(queue, idx)
                 inq[idx] = 1
@@ -823,29 +1252,47 @@ dfn rcArenaPtrTy(st: Structs, en: Enums, t: Str, depth: Int) -> Bool:
         return false
     return true
 
+// rcCompactableLite is the frame-return counterpart of rcLiveTyOk:
+// the backend compaction walks relocate Str leaves, array handles and
+// compactable elements, struct/tuple records and managed fields, and
+// fat-enum [tag, payload] records by runtime tag. A thin enum is a
+// scalar ordinal. Nested closures and Ptr are not compactable (the
+// capture layout / pointee is unknown), so a return carrying one
+// keeps its frame retained.
 dfn rcCompactableLite(st: Structs, en: Enums, ty: Str, depth: Int) -> Bool:
     if depth > 8:
         return false
-    if ty == "Str":
+    if ty == "Str" or ty == "Int" or ty == "Bool" or ty == "Float" or ty == "Unit":
         return true
-    if cgEnIsEnum(en, ty):
-        return false
     if isArr(ty):
-        var et = elemOf(ty)
-        if et == "Int" or et == "Bool" or et == "Float" or et == "Str":
-            return true
-        if isArr(et):
-            return rcCompactableLite(st, en, et, depth + 1)
-        return false
+        return rcCompactableLite(st, en, elemOf(ty), depth + 1)
+    if isTuple(ty):
+        var parts = tupleTyParts(ty)
+        var ti = 0
+        while ti < len(parts):
+            if not rcCompactableLite(st, en, parts[ti], depth + 1):
+                return false
+            ti = ti + 1
+        return len(parts) > 0
     var sx = stFind(st, ty)
     if sx >= 0:
         var i = 0
         var cnt = st.sc[sx]
         while i < cnt:
-            var ft = stFieldTy(st, sx, i)
-            if rcArenaPtrTy(st, en, ft, depth + 1) and not rcCompactableLite(st, en, ft, depth + 1):
+            if not rcCompactableLite(st, en, stFieldTy(st, sx, i), depth + 1):
                 return false
             i = i + 1
+        return true
+    var ei = cgEnFind(en, ty)
+    if ei >= 0:
+        if not cgEnFat(en, ei):
+            return true
+        var vi = 0
+        while vi < en.ec[ei]:
+            var pt = cgEnPayTy(en, ei, vi)
+            if pt != "" and not rcCompactableLite(st, en, pt, depth + 1):
+                return false
+            vi = vi + 1
         return true
     return false
 
@@ -924,7 +1371,7 @@ dfn rcIsSplitWrapper(cx: ReclaimCtx, idx: Int) -> Bool:
 dfn rcFrameOk(cx: ReclaimCtx, idx: Int) -> Bool:
     if cx.threaded != 0:
         return false
-    if cx.ast.nnode > 20000:
+    if cx.ast.nnode > RC_SUM_CAP:
         return false
     if rcNoCheckpointFn(cx.fnName[idx]):
         return false
@@ -934,12 +1381,11 @@ dfn rcFrameOk(cx: ReclaimCtx, idx: Int) -> Bool:
     if ret == "Ptr":
         return false
     if rcArenaPtrTy(cx.st, cx.en, ret, 0):
-        // Any arena pointer on the return path needs both a managed type and
-        // a fully compactable shape. Fat enums are not in tyManaged(), so
-        // they fall here too: without inline compaction a frame rewind would
-        // alias the returned payload (F1).
-        if not tyManaged(ret, cx.st):
-            return false
+        // Any arena pointer on the return path needs a fully
+        // compactable shape; the compaction walks relocate fat-enum
+        // records by runtime tag as well, so an enum return compacts
+        // like a struct return. A closure return is not compactable
+        // (capture layout unknown) and stays retained.
         if not rcCompactableLite(cx.st, cx.en, ret, 0):
             return false
     return cx.fnEsc[idx] == 0
@@ -948,8 +1394,8 @@ dfn rcExplainFn(cx: ReclaimCtx, idx: Int) -> Str:
     var ret = cx.fnRet[idx]
     if ret == "Ptr":
         return "retained (Ptr return cannot be compacted)"
-    var managed = tyManaged(ret, cx.st)
-    if rcArenaPtrTy(cx.st, cx.en, ret, 0) and managed and not rcCompactableLite(cx.st, cx.en, ret, 0):
+    var managed = tyManaged(ret, cx.st) or rcArenaPtrTy(cx.st, cx.en, ret, 0)
+    if rcArenaPtrTy(cx.st, cx.en, ret, 0) and not rcCompactableLite(cx.st, cx.en, ret, 0):
         return "retained (returns " + ret + ", no inline compaction)"
     if rcFrameOk(cx, idx):
         if managed:
@@ -1086,19 +1532,14 @@ dfn rcBitPow(j: Int) -> Int:
 dfn rcEscMerge(a: Int, b: Int) -> Int:
     if a < 0 or b < 0:
         return 0 - 1
-    var r = a
-    var j = 0
-    while j < 31:
-        var p = rcBitPow(j)
-        if (b / p) % 2 == 1 and (r / p) % 2 == 0:
-            r = r + p
-        j = j + 1
-    return r
+    return a | b
 
 dfn rcParamBit(params: [Str], root: Str) -> Int:
     var i = 0
     while i < len(params):
         if params[i] == root:
+            if i >= 62:
+                return 0 - 1
             return rcBitPow(i)
         i = i + 1
     return 0 - 1
@@ -1144,26 +1585,916 @@ dfn rcRootName(ast: Ast, e: Int) -> Str:
             return ""
     return ""
 
-dfn rcPatNames(ast: Ast, pat: Int, inner: [Str], itype: [Str], fresh: [Str], subjFresh: Bool) -> Unit:
+// rcPatNames registers a case's payload binder. The binder declaration
+// lives in the case node's nd field (parser: ppat returns [pattern,
+// binder], pmatch stores binder in nd), NOT in the pattern's na --
+// reading na here left every enum payload binder untracked, so a fresh
+// payload stored outside the loop/frame escaped the proof entirely.
+dfn rcPatNames(cx: ReclaimCtx, caseNode: Int, inner: [Str], itype: [Str], fresh: [Str], subjFresh: Bool) -> Unit:
+    if caseNode == 0:
+        return
+    var pat = cx.ast.na[caseNode - 1]
     if pat == 0:
         return
-    var t = ast.ntag[pat - 1]
+    var t = cx.ast.ntag[pat - 1]
     if t == PAT_NAME:
-        push(inner, ast.nx[pat - 1])
-        push(itype, "")
-        if subjFresh:
-            push(fresh, ast.nx[pat - 1])
-        return
-    if t == PAT_QUAL:
-        var bn = ast.na[pat - 1]
-        if bn != 0 and ast.ntag[bn - 1] == N_VAR:
-            push(inner, ast.nx[bn - 1])
+        if cx.ast.nx[pat - 1] != "_":
+            push(inner, cx.ast.nx[pat - 1])
             push(itype, "")
             if subjFresh:
-                push(fresh, ast.nx[bn - 1])
+                push(fresh, cx.ast.nx[pat - 1])
+        return
+    if t == PAT_QUAL:
+        var bn = cx.ast.nd[caseNode - 1]
+        if bn != 0 and cx.ast.ntag[bn - 1] == N_VAR:
+            var pty = ""
+            var ei = cgEnFind(cx.en, cx.ast.nx[pat - 1])
+            if ei >= 0:
+                var ord = cgEnOrd(cx.en, ei, cx.ast.nt[pat - 1])
+                if ord >= 0:
+                    pty = cgEnPayTy(cx.en, ei, ord)
+            push(inner, cx.ast.nx[bn - 1])
+            push(itype, pty)
+            if subjFresh:
+                push(fresh, cx.ast.nx[bn - 1])
         return
     return
 
+// rcBuiltinCall names the callables that are neither user functions nor
+// struct/enum constructors nor closures/externs: the language builtins
+// plus the intrinsic-shaped helpers the proofs already special-case.
+// Any other callee name is indirect (closure variable) or foreign
+// (extern) and must stay fail-closed: it may retain its arguments.
+// The str_* helpers are pure: checker pins their argument/result types
+// (front/check/expr.velo, nd == 0) and every native runtime copies into
+// one fresh allocation (str_join/str_split/str_upper/str_lower) or
+// materialises a fresh Str copy of the packed buffer (str_buf_str);
+// none stores an argument handle anywhere.
+dfn rcBuiltinCall(nm: Str) -> Bool:
+    return nm == "len" or nm == "push" or nm == "pop" or nm == "println" or nm == "show" or nm == "eprintln" or nm == "print" or nm == "eprint" or nm == "str" or nm == "int" or nm == "float" or nm == "bool" or nm == "slice" or nm == "make_array" or nm == "read_file" or nm == "write_file" or nm == "write_bytes" or nm == "str_from_bytes" or nm == "args" or nm == "exit" or nm == "panic" or nm == "assert" or nm == "equal" or nm == "same" or nm == "ticks" or nm == "env" or nm == "cwd" or nm == "list_dir" or nm == "file_exists" or nm == "remove_file" or nm == "rename_file" or nm == "run_wait" or nm == "run_wait_max" or nm == "arr_extend" or nm == "str_buf_append" or nm == "str_buf_append_byte" or nm == "str_buf_str" or nm == "str_join" or nm == "str_split" or nm == "str_upper" or nm == "str_lower" or nm == "str_len" or nm == "addr" or nm == "str_ptr"
+
+// rcMutTy reports whether a value of this type may alias a mutable
+// arena container/record (array, tuple, struct, enum, closure, Ptr),
+// or the type is unknown. Scalars and Str are value copies / immutable
+// handles: storing them cannot mutate an outer container, and a fresh
+// scalar/Str binding is safe to track as inner.
+dfn rcMutTy(cx: ReclaimCtx, ty: Str) -> Bool:
+    if ty == "Int" or ty == "Float" or ty == "Bool" or ty == "Unit" or ty == "Str":
+        return false
+    if ty == "" or ty == "<error>":
+        return true
+    return true
+
+
+
+// rcFrTypeOf is rcCpTypeOf with parameter types resolved: the
+// checkpoint type guess cannot see parameter types (inner/itype
+// hold only frame locals), so m.head[b] and b.total typed as
+// unknown and scalar stores through them looked like container
+// flow. Only the shapes the summaries need are resolved here.
+dfn rcFrTypeOf(cx: FrCx, e: Int) -> Str:
+    if e == 0:
+        return ""
+    var t = cx.rc.ast.ntag[e - 1]
+    if t == N_ID:
+        var nm = cx.rc.ast.nx[e - 1]
+        var pi = 0
+        while pi < len(cx.params):
+            if cx.params[pi] == nm:
+                if pi < len(cx.ptype):
+                    return cx.ptype[pi]
+                return ""
+            pi = pi + 1
+        var ii = len(cx.inner) - 1
+        while ii >= 0:
+            if cx.inner[ii] == nm:
+                return cx.itype[ii]
+            ii = ii - 1
+        var gi = rcGlobalFind(cx.rc, nm)
+        if gi >= 0:
+            return cx.rc.gTypes[gi]
+        return ""
+    if t == N_FIELD:
+        var base = cx.rc.ast.na[e - 1]
+        if base != 0 and cx.rc.ast.ntag[base - 1] == N_ID and cgEnFind(cx.rc.en, cx.rc.ast.nx[base - 1]) >= 0:
+            return cx.rc.ast.nx[base - 1]
+        return rcCpFieldTy(cx.rc, rcFrTypeOf(cx, base), cx.rc.ast.nx[e - 1])
+    if t == N_INDEX:
+        var bt = rcFrTypeOf(cx, cx.rc.ast.na[e - 1])
+        if bt == "Str":
+            return "Int"
+        if tyIsArr(bt):
+            return tyElem(bt)
+        return ""
+    if t == N_BIN:
+        return rcCpBinType(cx.rc.ast.nd[e - 1], rcFrTypeOf(cx, cx.rc.ast.nb[e - 1]), rcFrTypeOf(cx, cx.rc.ast.nc[e - 1]))
+    if t == N_UNARY:
+        var ot = rcFrTypeOf(cx, cx.rc.ast.na[e - 1])
+        if ot == "Int" or ot == "Float" or ot == "Bool":
+            return ot
+        return ""
+    if t == N_CALL:
+        var callee = cx.rc.ast.na[e - 1]
+        if callee != 0 and cx.rc.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.rc.ast.nx[callee - 1]
+            var args = rcList(cx.rc.ast, cx.rc.ast.nc[e - 1])
+            if cn == "len" or cn == "str_len" or cn == "int":
+                return "Int"
+            if cn == "str" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "str_from_bytes":
+                return "Str"
+            if cn == "str_split" or cn == "list_dir" or cn == "args":
+                return "[Str]"
+            if cn == "push" or cn == "slice" or cn == "show" or cn == "arr_extend":
+                if len(args) > 0:
+                    return rcFrTypeOf(cx, args[0])
+                return ""
+            if cn == "pop":
+                if len(args) > 0:
+                    var pt = rcFrTypeOf(cx, args[0])
+                    if tyIsArr(pt):
+                        return tyElem(pt)
+                return ""
+            if cn == "make_array":
+                if len(args) > 1:
+                    var ft = rcFrTypeOf(cx, args[1])
+                    if ft != "":
+                        return "[" + ft + "]"
+                return ""
+            var fi = rcFnFind(cx.rc, cn)
+            if fi >= 0:
+                return cx.rc.fnRet[fi]
+            if stFind(cx.rc.st, cn) >= 0:
+                return cn
+        return ""
+    return rcCpTypeOf(cx.rc, e, cx.inner, cx.itype)
+
+// A store only taints the destination graph when the stored value
+// may itself alias a container: scalar and Str values are copies /
+// immutable handles however param-derived they are.
+dfn rcFrMutStoreVal(cx: FrCx, e: Int) -> Bool:
+    var ty = rcFrTypeOf(cx, e)
+    if ty == "Int" or ty == "Float" or ty == "Bool" or ty == "Unit" or ty == "Str":
+        return false
+    return rcFrPdOf(cx.rc.ast, e, cx)
+
+// rcFrRetAliasMask is the provenance of one return expression in the
+// walked frame, in fnRetAlias form: bit j for parameter j, -1 for a
+// global/unknown root, 0 for a value fresh in this frame (or a
+// scalar). Direct parameter returns and wrappers through a callee
+// summary keep their bit; a frame local is fresh only while nothing
+// param/global-derived was stored into its graph (pder/fhs track
+// exactly those stores, including callee flowMut stores); every
+// unrecognised shape is -1. Str results keep their bit too -- the
+// alias scan never taints on Str, but a wrapper returning one stays
+// honest for container-typed callers of the same summary shape.
+dfn rcFrRetAliasMask(cx: FrCx, e: Int) -> Int:
+    if e == 0:
+        return 0
+    var t = cx.rc.ast.ntag[e - 1]
+    if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT:
+        return 0
+    if t == N_BIN or t == N_UNARY:
+        // Arithmetic/comparison scalars and fresh string concat:
+        // no binary or unary result aliases an operand block.
+        return 0
+    if t == N_ID:
+        var nm = cx.rc.ast.nx[e - 1]
+        var pi = 0
+        while pi < len(cx.params):
+            if cx.params[pi] == nm:
+                if pi < len(cx.ptype):
+                    var pt = cx.ptype[pi]
+                    if pt == "Int" or pt == "Float" or pt == "Bool" or pt == "Unit":
+                        return 0
+                if pi >= 62:
+                    return 0 - 1
+                return rcBitPow(pi)
+            pi = pi + 1
+        if rcHas(cx.inner, nm):
+            var ity = rcFrTypeOf(cx, e)
+            if ity == "Int" or ity == "Float" or ity == "Bool" or ity == "Unit":
+                return 0
+            if rcHas(cx.pder, nm):
+                var pdv = rcPdMaskGet(cx, nm)
+                if pdv != 0 - 2 and pdv != 0:
+                    return pdv
+                return 0 - 1
+            if rcHas(cx.fprec, nm):
+                var pre = nm + "."
+                var hi = 0
+                while hi < len(cx.fhs):
+                    if rcHasPrefix(cx.fhs[hi], pre):
+                        return 0 - 1
+                    hi = hi + 1
+            return 0
+        if stFind(cx.rc.st, nm) >= 0 or cgEnFind(cx.rc.en, nm) >= 0 or rcFnFind(cx.rc, nm) >= 0:
+            return 0
+        var gi = rcGlobalFind(cx.rc, nm)
+        if gi >= 0:
+            var gt = cx.rc.gTypes[gi]
+            if gt == "Int" or gt == "Float" or gt == "Bool" or gt == "Unit":
+                return 0
+        return 0 - 1
+    if t == N_FIELD or t == N_INDEX or t == N_AEL:
+        var fk = rcFieldKeyOf(cx.rc.ast, cx.params, cx.fprec, e)
+        if fk != "":
+            if rcHas(cx.fhs, fk):
+                return 0 - 1
+            return 0
+        var base = cx.rc.ast.na[e - 1]
+        if base != 0 and cx.rc.ast.ntag[base - 1] == N_ID and cgEnFind(cx.rc.en, cx.rc.ast.nx[base - 1]) >= 0:
+            return 0
+        var ty = rcFrTypeOf(cx, e)
+        if ty == "Int" or ty == "Float" or ty == "Bool" or ty == "Unit":
+            return 0
+        return rcFrRetAliasMask(cx, base)
+    if t == N_ARRAY or t == N_TUPLE:
+        var res = 0
+        var el = cx.rc.ast.na[e - 1]
+        while el != 0:
+            res = rcEscMerge(res, rcFrRetAliasMask(cx, cx.rc.ast.na[el - 1]))
+            el = cx.rc.ast.nb[el - 1]
+        return res
+    if t == N_CALL:
+        var callee = cx.rc.ast.na[e - 1]
+        var args = rcList(cx.rc.ast, cx.rc.ast.nc[e - 1])
+        if callee != 0 and cx.rc.ast.ntag[callee - 1] == N_FIELD:
+            if not rcIsEnumCtor(cx.rc, callee):
+                return 0 - 1
+            var res2 = 0
+            var ai = 0
+            while ai < len(args):
+                res2 = rcEscMerge(res2, rcFrRetAliasMask(cx, args[ai]))
+                ai = ai + 1
+            return res2
+        if callee == 0 or cx.rc.ast.ntag[callee - 1] != N_ID:
+            return 0 - 1
+        var cn = cx.rc.ast.nx[callee - 1]
+        if stFind(cx.rc.st, cn) >= 0:
+            var res3 = 0
+            var aj = 0
+            while aj < len(args):
+                res3 = rcEscMerge(res3, rcFrRetAliasMask(cx, args[aj]))
+                aj = aj + 1
+            return res3
+        var fi = rcFnFind(cx.rc, cn)
+        if fi >= 0:
+            if cx.rc.ast.nnode > RC_SUM_CAP or fi >= len(cx.rc.fnRetAlias):
+                return 0 - 1
+            var ra = cx.rc.fnRetAlias[fi]
+            if ra < 0:
+                return 0 - 1
+            var res4 = 0
+            var j = 0
+            var pw = 1
+            while j < 62 and pw <= ra:
+                if (ra & pw) != 0:
+                    if j >= len(args):
+                        return 0 - 1
+                    res4 = rcEscMerge(res4, rcFrRetAliasMask(cx, args[j]))
+                pw = pw * 2
+                j = j + 1
+            return res4
+        if rcBuiltinCall(cn):
+            if cn == "push" or cn == "pop" or cn == "show" or cn == "arr_extend" or cn == "slice" or cn == "addr" or cn == "str_ptr":
+                if len(args) > 0:
+                    return rcFrRetAliasMask(cx, args[0])
+                return 0 - 1
+            if cn == "make_array":
+                if len(args) > 1:
+                    return rcFrRetAliasMask(cx, args[1])
+                return 0 - 1
+            return 0
+        return 0 - 1
+    if t == N_INTRINSIC:
+        var inm = cx.rc.ast.nx[e - 1]
+        if inm == "alloc" or inm == "len" or inm == "str_len":
+            return 0
+        if inm == "slice" or inm == "push" or inm == "pop":
+            var iargs = rcList(cx.rc.ast, cx.rc.ast.na[e - 1])
+            if len(iargs) > 0:
+                return rcFrRetAliasMask(cx, iargs[0])
+        return 0 - 1
+    return 0 - 1
+
+// rcAliasScan reports whether evaluating e may produce (or, for a
+// closure, capture) a handle rooted outside the tracked region: a
+// non-inner name of mutable/unknown type, a parameter or param-derived
+// name (frame mode: params/pder non-empty), or a global. This is the
+// taint that stops `var b = Box(out); push(b.items, fresh)` from
+// looking like a store into a loop-local container: b is fresh, but
+// b.items aliases the outer array. Scalar/Str results never alias.
+dfn rcAliasScan(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], params: [Str], pder: [Str]) -> Bool:
+    if e == 0:
+        return false
+    var t = cx.ast.ntag[e - 1]
+    if t == N_ID:
+        var nm = cx.ast.nx[e - 1]
+        if rcHas(inner, nm) and not rcHas(params, nm) and not rcHas(pder, nm):
+            return false
+        if stFind(cx.st, nm) >= 0 or cgEnFind(cx.en, nm) >= 0 or rcFnFind(cx, nm) >= 0:
+            return false
+        var ty = rcCpTypeOf(cx, e, inner, itype)
+        if rcHas(params, nm) or rcHas(pder, nm):
+            return rcMutTy(cx, ty)
+        if rcHas(inner, nm):
+            return false
+        return rcMutTy(cx, ty)
+    if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT:
+        return false
+    var ety = rcCpTypeOf(cx, e, inner, itype)
+    if t != N_FN and not rcMutTy(cx, ety):
+        // Scalar/Str result: still scan for nested stores/calls that
+        // could escape on their own (handled by the walkers), but the
+        // value itself cannot alias an outer container.
+        if t == N_BIN:
+            return rcAliasScan(cx, cx.ast.nb[e - 1], inner, itype, params, pder) and false
+        return false
+    if t == N_BIN:
+        if rcAliasScan(cx, cx.ast.nb[e - 1], inner, itype, params, pder):
+            return true
+        return rcAliasScan(cx, cx.ast.nc[e - 1], inner, itype, params, pder)
+    if t == N_UNARY or t == N_FIELD or t == N_AEL:
+        return rcAliasScan(cx, cx.ast.na[e - 1], inner, itype, params, pder)
+    if t == N_INDEX:
+        return rcAliasScan(cx, cx.ast.na[e - 1], inner, itype, params, pder)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[e - 1]
+        while el != 0:
+            if rcAliasScan(cx, cx.ast.na[el - 1], inner, itype, params, pder):
+                return true
+            el = cx.ast.nb[el - 1]
+        return false
+    if t == N_CALL:
+        var callee = cx.ast.na[e - 1]
+        var args = rcList(cx.ast, cx.ast.nc[e - 1])
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.ast.nx[callee - 1]
+            var fi = rcFnFind(cx, cn)
+            if fi >= 0:
+                // Return-alias summary: the result aliases an outer
+                // root only through a parameter whose bit is set
+                // (that actual argument must itself alias outer) or
+                // through a global/unknown root (-1, which is also
+                // what a zero-argument helper returning a global
+                // singleton records). A 0 summary is a fresh result
+                // (map.new(), sb_new()), so the binding is inner.
+                // No summary (large program, empty table) fails
+                // closed exactly like the old zero-argument rule.
+                if cx.ast.nnode > RC_SUM_CAP or fi >= len(cx.fnRetAlias):
+                    return true
+                var ra = cx.fnRetAlias[fi]
+                if ra < 0:
+                    return true
+                var j = 0
+                var pw = 1
+                while j < 62 and pw <= ra:
+                    if (ra & pw) != 0:
+                        if j >= len(args):
+                            return true
+                        if rcAliasScan(cx, args[j], inner, itype, params, pder):
+                            return true
+                    pw = pw * 2
+                    j = j + 1
+                return false
+        var i = 0
+        while i < len(args):
+            if rcAliasScan(cx, args[i], inner, itype, params, pder):
+                return true
+            i = i + 1
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn2 = cx.ast.nx[callee - 1]
+            if stFind(cx.st, cn2) >= 0 or rcBuiltinCall(cn2):
+                return false
+            // Closure/extern call returning a mutable value.
+            return true
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_FIELD and rcIsEnumCtor(cx, callee):
+            return false
+        return true
+    if t == N_INTRINSIC:
+        var args2 = rcList(cx.ast, cx.ast.na[e - 1])
+        var i2 = 0
+        while i2 < len(args2):
+            if rcAliasScan(cx, args2[i2], inner, itype, params, pder):
+                return true
+            i2 = i2 + 1
+        return false
+    if t == N_FN:
+        // Closure captures: scan the body for outer mutable names.
+        return rcAliasScanBlock(cx, cx.ast.nc[e - 1], inner, itype, params, pder)
+    if t == N_MATCH:
+        if rcAliasScan(cx, cx.ast.na[e - 1], inner, itype, params, pder):
+            return true
+        var c = cx.ast.nb[e - 1]
+        while c != 0:
+            if rcAliasScanBlock(cx, cx.ast.nb[c - 1], inner, itype, params, pder):
+                return true
+            c = cx.ast.nn[c - 1]
+        return false
+    return false
+
+dfn rcAliasScanBlock(cx: ReclaimCtx, bid: Int, inner: [Str], itype: [Str], params: [Str], pder: [Str]) -> Bool:
+    if bid == 0:
+        return false
+    if cx.ast.ntag[bid - 1] != N_BLOCK:
+        return rcAliasScanStmt(cx, bid, inner, itype, params, pder)
+    var s = cx.ast.na[bid - 1]
+    while s != 0:
+        if rcAliasScanStmt(cx, s, inner, itype, params, pder):
+            return true
+        s = cx.ast.nn[s - 1]
+    return false
+
+dfn rcAliasScanStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], params: [Str], pder: [Str]) -> Bool:
+    if id == 0:
+        return false
+    var t = cx.ast.ntag[id - 1]
+    if t == N_LET or t == N_VAR:
+        return rcAliasScan(cx, cx.ast.nb[id - 1], inner, itype, params, pder)
+    if t == N_ASSIGN:
+        if rcAliasScan(cx, cx.ast.na[id - 1], inner, itype, params, pder):
+            return true
+        return rcAliasScan(cx, cx.ast.nb[id - 1], inner, itype, params, pder)
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP:
+        return rcAliasScan(cx, cx.ast.na[id - 1], inner, itype, params, pder)
+    if t == N_IF:
+        if rcAliasScan(cx, cx.ast.na[id - 1], inner, itype, params, pder):
+            return true
+        if rcAliasScanBlock(cx, cx.ast.nb[id - 1], inner, itype, params, pder):
+            return true
+        var e = cx.ast.nc[id - 1]
+        if e == 0:
+            return false
+        if cx.ast.ntag[e - 1] == N_IF:
+            return rcAliasScanStmt(cx, e, inner, itype, params, pder)
+        return rcAliasScanBlock(cx, e, inner, itype, params, pder)
+    if t == N_WHILE:
+        if rcAliasScan(cx, cx.ast.na[id - 1], inner, itype, params, pder):
+            return true
+        return rcAliasScanBlock(cx, cx.ast.nb[id - 1], inner, itype, params, pder)
+    if t == N_FOR:
+        if rcAliasScan(cx, cx.ast.nb[id - 1], inner, itype, params, pder):
+            return true
+        return rcAliasScanBlock(cx, cx.ast.nc[id - 1], inner, itype, params, pder)
+    if t == N_MATCH:
+        return rcAliasScan(cx, id, inner, itype, params, pder)
+    if t == N_BLOCK or t == N_MANUAL or t == N_REGION:
+        return rcAliasScanBlock(cx, id, inner, itype, params, pder)
+    return false
+
+
+// ---------------------------------------------------------------------------
+// Inner closure calls and loop live-out compaction (Batch E).
+//
+// A closure variable declared inside the checkpointed region whose
+// initializer is a lambda literal (or a copy of a tracked binding) may
+// be called under the checkpoint when the lambda's escape summary maps
+// safely onto the actual arguments, exactly like a user call. The
+// summary already poisons the patterns that must stay rejected: a body
+// that stores a fresh value into a captured container, assigns a
+// captured variable, or returns/stores through a global records
+// esc/flow -1, and a body that hands a fresh value to a helper that
+// retains it records the corresponding bit. Capturing an outer mutable
+// container read-only records no escape and is allowed; capturing it
+// and mutating it is esc -1 and rejects. A closure that leaves the
+// region (stored into an outer root or container, returned) is still
+// rejected by the ordinary fresh-store rules, and a closure received
+// from outside (parameter, global, helper result) is never tracked.
+//
+// A loop live-out is an outer variable the body reassigns a fresh
+// compactable value (Str, [scalar], [Str], nested arrays of those,
+// structs over those fields, scalar tuples), or mutates with fresh
+// values through push/field/index stores. Instead of rejecting the
+// checkpoint, the loop end up-copies each live-out graph above the
+// high-water mark, relocates the whole copied range down to the
+// checkpoint watermark with typed pointer fixup, updates the variable
+// slot/global, and only then rolls back array buffers, poisons
+// (--check-mem) and resets the cursor just past the live region.
+// Break/continue run the same compaction. Return inside the loop
+// still rejects the checkpoint (the return value and the live-outs
+// would both need compaction on that path; fail closed).
+// ---------------------------------------------------------------------------
+
+dfn rcLamLookup(name: Str) -> Int:
+    var i = len(_rcLamName) - 1
+    while i >= 0:
+        if _rcLamName[i] == name:
+            return _rcLamNode[i]
+        i = i - 1
+    return 0
+
+dfn rcLamPush(name: Str, node: Int) -> Unit:
+    push(_rcLamName, name)
+    push(_rcLamNode, node)
+
+// rcLamTrack records what a declaration/assignment of name now holds:
+// a lambda literal, a copy of a tracked binding, or an invalidation.
+dfn rcLamTrack(cx: ReclaimCtx, name: Str, rhs: Int) -> Unit:
+    if rhs != 0 and cx.ast.ntag[rhs - 1] == N_FN and cx.ast.nx[rhs - 1] == "":
+        rcLamPush(name, rhs)
+        return
+    if rhs != 0 and cx.ast.ntag[rhs - 1] == N_ID:
+        rcLamPush(name, rcLamLookup(cx.ast.nx[rhs - 1]))
+        return
+    rcLamPush(name, 0)
+
+dfn rcLamFnIdx(cx: ReclaimCtx, node: Int) -> Int:
+    if cx.target == 2:
+        return rcFnFind(cx, "#lam" + str(node))
+    return rcFnFind(cx, "<closure#" + str(node) + ">")
+
+// rcSummaryCallOk maps one callee summary (user function or lambda)
+// onto the actual arguments: a -1 esc/flow or any flowMut store
+// rejects, and an esc/flow bit only passes when that argument is a
+// plain inner+fresh untainted name (escape into a container that dies
+// with the region). No summary (over the node cap) fails closed.
+dfn rcSummaryCallOk(cx: ReclaimCtx, ufi: Int, args: [Int], inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
+    if cx.ast.nnode > RC_SUM_CAP or ufi >= len(cx.fnFlowMut):
+        return false
+    if cx.fnEsc[ufi] < 0 or cx.fnFlow[ufi] < 0 or cx.fnFlowMut[ufi] != 0:
+        return false
+    var bits = rcEscMerge(cx.fnEsc[ufi], cx.fnFlow[ufi])
+    if bits != 0:
+        var empty = make_array(0, "")
+        var bj = 0
+        var bpw = 1
+        while bj < 62 and bpw <= bits:
+            if (bits & bpw) != 0:
+                if bj >= len(args):
+                    return false
+                var barg = args[bj]
+                if cx.ast.ntag[barg - 1] != N_ID:
+                    return false
+                var broot = cx.ast.nx[barg - 1]
+                if not rcHas(inner, broot) or not rcHas(fresh, broot):
+                    return false
+                if rcAliasScan(cx, barg, inner, itype, empty, empty):
+                    return false
+            bpw = bpw * 2
+            bj = bj + 1
+    return true
+
+// rcCollectAssigns collects plain assignment target names in a
+// statement tree without descending into lambda bodies (a lambda
+// assignment to a captured name is a summary matter, not a rebind of
+// the tracked binding). Used to invalidate tracked closures a nested
+// loop may carry across iterations.
+dfn rcCollectAssigns(cx: ReclaimCtx, id: Int, names: [Str]) -> Unit:
+    if id == 0:
+        return
+    var t = cx.ast.ntag[id - 1]
+    if t == N_FN:
+        return
+    if t == N_ASSIGN:
+        var tgt = cx.ast.na[id - 1]
+        if tgt != 0 and cx.ast.ntag[tgt - 1] == N_ID:
+            if not rcHas(names, cx.ast.nx[tgt - 1]):
+                push(names, cx.ast.nx[tgt - 1])
+        rcCollectAssigns(cx, cx.ast.nb[id - 1], names)
+        return
+    if t == N_BLOCK:
+        var s = cx.ast.na[id - 1]
+        while s != 0:
+            rcCollectAssigns(cx, s, names)
+            s = cx.ast.nn[s - 1]
+        return
+    if t == N_LET or t == N_VAR:
+        rcCollectAssigns(cx, cx.ast.nb[id - 1], names)
+        return
+    if t == N_IF:
+        rcCollectAssigns(cx, cx.ast.na[id - 1], names)
+        rcCollectAssigns(cx, cx.ast.nb[id - 1], names)
+        rcCollectAssigns(cx, cx.ast.nc[id - 1], names)
+        return
+    if t == N_WHILE:
+        rcCollectAssigns(cx, cx.ast.na[id - 1], names)
+        rcCollectAssigns(cx, cx.ast.nb[id - 1], names)
+        return
+    if t == N_FOR:
+        rcCollectAssigns(cx, cx.ast.nb[id - 1], names)
+        rcCollectAssigns(cx, cx.ast.nc[id - 1], names)
+        return
+    if t == N_MATCH:
+        rcCollectAssigns(cx, cx.ast.na[id - 1], names)
+        var c = cx.ast.nb[id - 1]
+        while c != 0:
+            rcCollectAssigns(cx, cx.ast.nb[c - 1], names)
+            c = cx.ast.nn[c - 1]
+        return
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP or t == N_REGION or t == N_MANUAL:
+        rcCollectAssigns(cx, cx.ast.na[id - 1], names)
+        return
+    if t == N_CALL:
+        var args = rcList(cx.ast, cx.ast.nc[id - 1])
+        var i = 0
+        while i < len(args):
+            rcCollectAssigns(cx, args[i], names)
+            i = i + 1
+        return
+    if t == N_BIN:
+        rcCollectAssigns(cx, cx.ast.nb[id - 1], names)
+        rcCollectAssigns(cx, cx.ast.nc[id - 1], names)
+        return
+    if t == N_FIELD or t == N_INDEX or t == N_UNARY or t == N_AEL:
+        rcCollectAssigns(cx, cx.ast.na[id - 1], names)
+        if t == N_INDEX:
+            rcCollectAssigns(cx, cx.ast.nb[id - 1], names)
+        return
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[id - 1]
+        while el != 0:
+            rcCollectAssigns(cx, cx.ast.na[el - 1], names)
+            el = cx.ast.nb[el - 1]
+        return
+    return
+
+// rcLamInvalidateLoop drops tracking for every name a loop body
+// reassigns: the value a call sees on a later iteration may be the
+// reassigned one even when the call textually precedes the assignment.
+// A binding declared inside the body each iteration is unaffected in
+// practice because its declaration re-tracks it before the call.
+dfn rcLamInvalidateLoop(cx: ReclaimCtx, bodyId: Int) -> Unit:
+    var names = make_array(0, "")
+    rcCollectAssigns(cx, bodyId, names)
+    var i = 0
+    while i < len(names):
+        if rcLamLookup(names[i]) > 0:
+            rcLamPush(names[i], 0)
+        i = i + 1
+
+dfn rcScalarTy(ty: Str) -> Bool:
+    return ty == "Int" or ty == "Bool" or ty == "Float" or ty == "Unit"
+
+// rcLiveTyOk is the live-out type gate: every arena pointer in the
+// value must be relocatable by the backends' typed compaction +
+// relocate fixup. Str is a leaf; arrays relocate their handle and
+// each compactable element ([Str], [struct], nested arrays, tuples
+// and fat enums of compactable parts); structs and tuples relocate
+// the record and each managed field/element; a fat enum relocates
+// its [tag, payload] record with a runtime tag switch for the
+// payload. A thin enum is a scalar ordinal and never a candidate.
+// Ptr and nested closures stay rejected: a closure's capture layout
+// is not in its dfn type, so only a top-level closure candidate
+// (recorded with the #clo pseudo-type from a lambda literal, see
+// rcLiveRecord) is compactable, never one nested in a container.
+dfn rcLiveTyOk(cx: ReclaimCtx, ty: Str, depth: Int) -> Bool:
+    if depth > 8:
+        return false
+    if ty == "Str":
+        return true
+    if isArr(ty):
+        var et = elemOf(ty)
+        return rcScalarTy(et) or rcLiveTyOk(cx, et, depth + 1)
+    if isTuple(ty):
+        var parts = tupleTyParts(ty)
+        var i = 0
+        while i < len(parts):
+            if not rcScalarTy(parts[i]) and not rcLiveTyOk(cx, parts[i], depth + 1):
+                return false
+            i = i + 1
+        return len(parts) > 0
+    var sx = stFind(cx.st, ty)
+    if sx >= 0:
+        var j = 0
+        while j < cx.st.sc[sx]:
+            var ft = stFieldTy(cx.st, sx, j)
+            if not rcScalarTy(ft) and not rcLiveTyOk(cx, ft, depth + 1):
+                return false
+            j = j + 1
+        return true
+    var ei = cgEnFind(cx.en, ty)
+    if ei >= 0:
+        if not cgEnFat(cx.en, ei):
+            return false
+        var vi = 0
+        while vi < cx.en.ec[ei]:
+            var pt = cgEnPayTy(cx.en, ei, vi)
+            if pt != "" and not rcScalarTy(pt) and not rcLiveTyOk(cx, pt, depth + 1):
+                return false
+            vi = vi + 1
+        return true
+    return false
+
+// rcLiveVarTy resolves an outer variable's type the way codegen
+// resolves the name (local first, then global), failing closed when
+// the tables disagree: the x64 locals array keeps stale entries past
+// the visible count, so a name with two different recorded local
+// types (or a global of a different type) cannot be trusted here.
+dfn rcLiveVarTy(cx: ReclaimCtx, name: Str) -> Str:
+    var ty = ""
+    var i = 0
+    while i < len(cx.locals):
+        if cx.locals[i] == name:
+            if ty != "" and ty != cx.localTys[i]:
+                return ""
+            ty = cx.localTys[i]
+        i = i + 1
+    var gi = rcGlobalFind(cx, name)
+    if gi >= 0:
+        if ty != "" and ty != cx.gTypes[gi]:
+            return ""
+        if ty == "":
+            ty = cx.gTypes[gi]
+    return ty
+
+dfn rcLiveIsGlobal(cx: ReclaimCtx, name: Str) -> Bool:
+    return rcGlobalFind(cx, name) >= 0
+
+// rcLiveCloTy derives the #clo pseudo-type of a lambda literal from
+// its capture list, or "" when a capture type is not compactable
+// (a nested closure capture, Ptr, or a container of those).
+dfn rcLiveCloTy(cx: ReclaimCtx, rhs: Int) -> Str:
+    var caps = make_array(0, "")
+    var capE = cx.ast.nd[rhs - 1]
+    while capE != 0:
+        var ct = cx.ast.capTy[capE - 1]
+        if not rcScalarTy(ct) and not rcLiveTyOk(cx, ct, 0):
+            return ""
+        push(caps, ct)
+        capE = cx.ast.capNext[capE - 1]
+    return tyCloBuild(caps)
+
+// rcLiveCloCaptureOk gates the captures of a lambda assigned whole
+// to closure candidate name: a scalar capture is a snapshot copy; a
+// managed capture must be an inner, fresh, iteration-owned value
+// (compaction deep-copies it into the closure graph, so an outer
+// managed capture would diverge from its alias), and the candidate
+// may not capture itself.
+dfn rcLiveCloCaptureOk(cx: ReclaimCtx, name: Str, rhs: Int, inner: [Str], fresh: [Str]) -> Bool:
+    var capE = cx.ast.nd[rhs - 1]
+    while capE != 0:
+        var cn = cx.ast.capName[capE - 1]
+        var ct = cx.ast.capTy[capE - 1]
+        if cn == name:
+            return false
+        if not rcScalarTy(ct):
+            if not rcHas(inner, cn) or not rcHas(fresh, cn):
+                return false
+        capE = cx.ast.capNext[capE - 1]
+    return true
+
+dfn rcLiveCandTy(name: Str) -> Str:
+    var i = 0
+    while i < len(_rcLiveName):
+        if _rcLiveName[i] == name:
+            return _rcLiveTy[i]
+        i = i + 1
+    return ""
+
+// rcLiveRecord registers name as a live-out candidate when the loop
+// proof is running and the variable's type is compactable. Returns
+// whether the store that prompted the record may proceed. A closure
+// variable only records from a whole assignment of a lambda literal
+// (rhs), under the #clo pseudo-type of that literal's captures;
+// every assignment in the loop must agree on the capture layout, and
+// a closure value from any other source (a copy, a helper return, a
+// push into it) fails closed because its layout is unknown.
+dfn rcLiveRecord(cx: ReclaimCtx, name: Str, inner: [Str], rhs: Int) -> Bool:
+    if _rcLiveOn == 0:
+        return false
+    if name == "" or rcHas(inner, name):
+        return false
+    var ty = rcLiveVarTy(cx, name)
+    if ty == "":
+        return false
+    var cloNode = 0
+    if isFnTy(ty):
+        if rhs == 0 or cx.ast.ntag[rhs - 1] != N_FN or cx.ast.nx[rhs - 1] != "":
+            return false
+        ty = rcLiveCloTy(cx, rhs)
+        if ty == "":
+            return false
+        cloNode = rhs
+    elif not rcLiveTyOk(cx, ty, 0):
+        return false
+    var i = 0
+    while i < len(_rcLiveName):
+        if _rcLiveName[i] == name:
+            if _rcLiveTy[i] != ty:
+                return false
+            if cloNode != 0 and not rcHasInt(_rcLiveCloNodes[i], cloNode):
+                push(_rcLiveCloNodes[i], cloNode)
+            return true
+        i = i + 1
+    push(_rcLiveName, name)
+    push(_rcLiveTy, ty)
+    var nodes = make_array(0, 0)
+    if cloNode != 0:
+        push(nodes, cloNode)
+    push(_rcLiveCloNodes, nodes)
+    push(_rcLiveAliasOf, "")
+    return true
+
+dfn rcHasInt(a: [Int], v: Int) -> Bool:
+    var i = 0
+    while i < len(a):
+        if a[i] == v:
+            return true
+        i = i + 1
+    return false
+
+// rcLiveValueOk gates a value stored into a live-out graph (whole
+// assignment, field/index store, push element): it must be a fresh
+// value whose graph contains no handle the compaction would move
+// away from another alias. A tainted value (may alias an outer
+// container) stored into a mutable slot would leave the outer alias
+// pointing at the pre-compaction graph; a Str value is immutable and
+// a below-watermark handle is kept in place by compaction, so Str
+// stores only reject the identity shapes (show/str/extraction/call
+// returning an argument) where compaction copying would change an
+// observable same() result. The post-walk scan re-checks every
+// candidate occurrence, including stores the walker allowed before
+// the candidate was recorded.
+dfn rcLiveValueOk(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
+    if e == 0:
+        return false
+    var ty = rcCpTypeOf(cx, e, inner, itype)
+    if rcScalarTy(ty):
+        return true
+    var t = cx.ast.ntag[e - 1]
+    if t == N_STR or t == N_INT or t == N_BOOL or t == N_FLOAT:
+        return true
+    if t == N_ID:
+        var nm = cx.ast.nx[e - 1]
+        if rcHas(inner, nm):
+            // An inner binding dies with the iteration; its graph may
+            // only move into the live-out when it is fresh and
+            // untainted (a tainted inner graph aliases outer).
+            return rcHas(fresh, nm) and not rcCpTaintedInit(cx, e, inner, itype)
+        // Outer read: storing a retained outer value (even an
+        // immutable Str) into the live-out graph would make the two
+        // diverge at compaction -- same() observes the identity --
+        // and a mutable outer value would alias its slot. Fresh
+        // values derived from outer reads (concat, slice) are new
+        // blocks and pass through their own branches.
+        return false
+    if t == N_BIN:
+        // String concat builds a fresh leaf; other binops are scalar.
+        return true
+    if t == N_FIELD or t == N_INDEX:
+        if t == N_FIELD and rcIsEnumCtor(cx, e):
+            return true
+        var root = rcRootName(cx.ast, e)
+        if root != "" and rcHas(inner, root) and rcHas(fresh, root):
+            return not rcCpTaintedInit(cx, e, inner, itype)
+        return false
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[e - 1]
+        while el != 0:
+            if not rcLiveValueOk(cx, cx.ast.na[el - 1], inner, itype, fresh):
+                return false
+            el = cx.ast.nb[el - 1]
+        return true
+    if t == N_CALL:
+        var callee = cx.ast.na[e - 1]
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.ast.nx[callee - 1]
+            var args = rcList(cx.ast, cx.ast.nc[e - 1])
+            if stFind(cx.st, cn) >= 0 and not rcHas(inner, cn):
+                var i = 0
+                while i < len(args):
+                    if not rcLiveValueOk(cx, args[i], inner, itype, fresh):
+                        return false
+                    i = i + 1
+                return true
+            if cn == "slice" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "args" or cn == "str_from_bytes":
+                return true
+            if cn == "make_array":
+                if len(args) > 1:
+                    return rcLiveValueOk(cx, args[1], inner, itype, fresh)
+                return false
+            if cn == "push" or cn == "arr_extend":
+                // Identity of the container argument: only the
+                // candidate itself may be stored back into itself,
+                // which the scan verifies by name.
+                return len(args) > 0 and cx.ast.ntag[args[0] - 1] == N_ID
+            var ufi = rcFnFind(cx, cn)
+            if ufi >= 0 and not rcHas(inner, cn):
+                // A result that may alias an argument/global would
+                // diverge from that alias when compacted.
+                if cx.ast.nnode > RC_SUM_CAP or ufi >= len(cx.fnRetAlias):
+                    return false
+                return cx.fnRetAlias[ufi] == 0
+            var lamNode = rcLamLookup(cn)
+            if lamNode > 0:
+                var lfi = rcLamFnIdx(cx, lamNode)
+                if lfi < 0 or cx.ast.nnode > RC_SUM_CAP or lfi >= len(cx.fnRetAlias):
+                    return false
+                return cx.fnRetAlias[lfi] == 0
+            return false
+        if callee != 0 and rcIsEnumCtor(cx, callee):
+            var eargs = rcList(cx.ast, cx.ast.nc[e - 1])
+            var ei2 = 0
+            while ei2 < len(eargs):
+                if not rcLiveValueOk(cx, eargs[ei2], inner, itype, fresh):
+                    return false
+                ei2 = ei2 + 1
+            return true
+        return false
+    if t == N_INTRINSIC:
+        var inm = cx.ast.nx[e - 1]
+        return inm == "slice"
+    return false
 
 dfn rcCpWalkExpr(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
     if e == 0:
@@ -1202,26 +2533,53 @@ dfn rcCpWalkExpr(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str
         return true
     if t == N_FN:
         // A closure record is a fresh arena block. Its safety is decided by
-        // the assignment/store rules (fresh values may not escape the loop);
-        // calling it is handled by the indirect-call rejection below.
+        // the assignment/store rules (fresh values may not escape the
+        // region); calling a tracked inner binding or the literal itself
+        // is decided by the lambda summary below.
         return true
     if t == N_CALL:
         var callee = cx.ast.na[e - 1]
         var ufi = 0 - 1
+        var isLamCall = false
         if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
             var cname = cx.ast.nx[callee - 1]
-            ufi = rcFnFind(cx, cname)
-            if ufi < 0 and rcLocalIsFn(cx, cname):
+            var lamNode = rcLamLookup(cname)
+            if lamNode > 0:
+                // Tracked inner closure binding: the lambda's own
+                // summary decides, mapped like a user call below. A
+                // body that stores fresh into a captured container or
+                // assigns a capture records esc -1 and rejects here.
+                ufi = rcLamFnIdx(cx, lamNode)
+                isLamCall = true
+                if ufi < 0:
+                    return false
+            elif rcHas(inner, cname):
+                // An inner variable shadowing a function/builtin name
+                // whose value is not a tracked lambda literal: an
+                // indirect call through unknown code.
                 return false
+            else:
+                ufi = rcFnFind(cx, cname)
+                if ufi < 0 and not rcBuiltinCall(cname) and stFind(cx.st, cname) < 0:
+                    // Closure variable (outer local, global, parameter,
+                    // or captured) or extern: may retain fresh
+                    // arguments beyond the region.
+                    return false
         else:
             if callee != 0:
                 if rcIsEnumCtor(cx, callee):
                     // Direct enum constructor, not a closure call.
                     ufi = 0 - 1
+                elif cx.ast.ntag[callee - 1] == N_FN and cx.ast.nx[callee - 1] == "":
+                    // Direct lambda literal call, summary-decided.
+                    ufi = rcLamFnIdx(cx, callee)
+                    isLamCall = true
+                    if ufi < 0:
+                        return false
                 else:
                     if not rcCpWalkExpr(cx, callee, inner, itype, fresh):
                         return false
-                    // Any other computed callee is an indirect/closure call.
+                    // Any other computed callee is an indirect call.
                     return false
         var args = rcList(cx.ast, cx.ast.nc[e - 1])
         var i = 0
@@ -1230,7 +2588,7 @@ dfn rcCpWalkExpr(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str
                 return false
             i = i + 1
         // The escape summaries are only computed for programs up to
-        // 20,000 AST nodes (both backends skip rcSumLiteCompute above
+        // RC_SUM_CAP AST nodes (both backends skip rcSumLiteCompute above
         // that, leaving fnEsc/fnFlow zeroed). Reading a zeroed summary
         // as "does not escape" would grant loop/region checkpoints
         // whose restore rewinds over blocks the callee stored into
@@ -1238,15 +2596,52 @@ dfn rcCpWalkExpr(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str
         // on ARM64 this way (inlCollect storing into inl.params from
         // inside inlRun's loop). Fail closed: with no summaries, any
         // user call rejects the checkpoint.
-        if ufi >= 0 and (cx.ast.nnode > 20000 or cx.fnEsc[ufi] != 0 or cx.fnFlow[ufi] != 0):
-            return false
-        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID and cx.ast.nx[callee - 1] == "push" and len(args) > 1:
-            var proot = rcRootName(cx.ast, args[0])
-            if (proot == "" or not rcHas(inner, proot)) and rcCpIsFresh(cx, args[1], inner, itype, fresh):
+        //
+        // With summaries, fnEsc/fnFlow bits map to actual arguments:
+        // a bit only rejects when that argument may alias a root
+        // outside the loop. Escape into a plain inner+fresh container
+        // (put(m, fresh), sb_append(b, fresh)) dies with the
+        // iteration, while put(outerMap, fresh), sb_append(outer, ..)
+        // and any computed container (Box(out).items) reject. A -1
+        // summary (fresh/derived value reaches a global or unknown
+        // root, e.g. a callee storing its container parameter into a
+        // global) always rejects, and so does any fnFlowMut store:
+        // a derived container entering a parameter graph may make an
+        // inner container alias outer through a path the bit map
+        // cannot see (swapGlobal(m)), so that pattern fails closed.
+        if ufi >= 0:
+            if not rcSummaryCallOk(cx, ufi, args, inner, itype, fresh):
                 return false
-        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID and cx.ast.nx[callee - 1] == "arr_extend" and len(args) > 2:
+        if not isLamCall and callee != 0 and cx.ast.ntag[callee - 1] == N_ID and cx.ast.nx[callee - 1] == "push" and len(args) > 1 and not rcHas(inner, "push"):
+            var proot = rcRootName(cx.ast, args[0])
+            if proot != "" and rcHas(inner, proot) and rcHas(fresh, proot):
+                if rcCpTaintedInit(cx, args[1], inner, itype):
+                    // Storing an outer-rooted container into an inner
+                    // graph would make the inner root alias outer for
+                    // every later store through it.
+                    return false
+            elif rcCpFreshBlock(cx, args[1], inner, itype, fresh) and rcLiveRecord(cx, proot, inner, 0):
+                // Growing a live-out array (or an array field of a
+                // live-out struct): the graph is compacted at the
+                // iteration end, so a fresh element may be stored
+                // when it carries no outside alias.
+                if not rcLiveValueOk(cx, args[1], inner, itype, fresh):
+                    return false
+            elif rcCpIsFresh(cx, args[1], inner, itype, fresh):
+                return false
+            elif proot != "" and rcHas(inner, proot) and rcCpTaintedInit(cx, args[1], inner, itype):
+                return false
+        if not isLamCall and callee != 0 and cx.ast.ntag[callee - 1] == N_ID and cx.ast.nx[callee - 1] == "arr_extend" and len(args) > 2 and not rcHas(inner, "arr_extend"):
             var eroot = rcRootName(cx.ast, args[0])
-            if (eroot == "" or not rcHas(inner, eroot)) and rcCpIsFresh(cx, args[2], inner, itype, fresh):
+            if eroot != "" and rcHas(inner, eroot) and rcHas(fresh, eroot):
+                if rcCpTaintedInit(cx, args[2], inner, itype):
+                    return false
+            elif rcCpFreshBlock(cx, args[2], inner, itype, fresh) and rcLiveRecord(cx, eroot, inner, 0):
+                if not rcLiveValueOk(cx, args[2], inner, itype, fresh):
+                    return false
+            elif rcCpIsFresh(cx, args[2], inner, itype, fresh):
+                return false
+            elif eroot != "" and rcHas(inner, eroot) and rcCpTaintedInit(cx, args[2], inner, itype):
                 return false
         return true
     if t == N_INTRINSIC:
@@ -1267,7 +2662,15 @@ dfn rcCpWalkExpr(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str
                 return false
         if nm == "push" and len(args2) > 1:
             var proot2 = rcRootName(cx.ast, args2[0])
-            if (proot2 == "" or not rcHas(inner, proot2)) and rcCpIsFresh(cx, args2[1], inner, itype, fresh):
+            if proot2 != "" and rcHas(inner, proot2) and rcHas(fresh, proot2):
+                if rcCpTaintedInit(cx, args2[1], inner, itype):
+                    return false
+            elif rcCpFreshBlock(cx, args2[1], inner, itype, fresh) and rcLiveRecord(cx, proot2, inner, 0):
+                if not rcLiveValueOk(cx, args2[1], inner, itype, fresh):
+                    return false
+            elif rcCpIsFresh(cx, args2[1], inner, itype, fresh):
+                return false
+            elif proot2 != "" and rcHas(inner, proot2) and rcCpTaintedInit(cx, args2[1], inner, itype):
                 return false
         return true
     if t == N_MATCH:
@@ -1293,7 +2696,12 @@ dfn rcCpWalkExpr(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [Str
     return true
 
 // rcCpWalkBlock walks one block's statements with block scoping: names
-// declared inside stop counting as inner once the block ends.
+// declared inside stop counting as inner once the block ends. Closure
+// tracking follows the same scoping, with one strengthening: a name
+// that already had a tracked binding before the block and was
+// reassigned or shadowed inside it is invalidated on exit, because
+// the block may not have executed (if/while/match arm) and a later
+// call cannot be proven to see either value.
 dfn rcCpWalkBlock(cx: ReclaimCtx, bid: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
     if bid == 0:
         return true
@@ -1301,6 +2709,7 @@ dfn rcCpWalkBlock(cx: ReclaimCtx, bid: Int, inner: [Str], itype: [Str], fresh: [
     var mt = len(itype)
     var eInner = rcCopySet(inner)
     var eFresh = rcCopySet(fresh)
+    var lamMark = len(_rcLamName)
     var r = true
     var s = cx.ast.na[bid - 1]
     while s != 0:
@@ -1313,6 +2722,30 @@ dfn rcCpWalkBlock(cx: ReclaimCtx, bid: Int, inner: [Str], itype: [Str], fresh: [
     while len(itype) > mt:
         pop(itype)
     rcMergeUnion(fresh, eFresh, declared)
+    var touched = make_array(0, "")
+    var li = lamMark
+    while li < len(_rcLamName):
+        var nm = _rcLamName[li]
+        var wasTracked = false
+        var lj = 0
+        while lj < lamMark:
+            if _rcLamName[lj] == nm and _rcLamNode[lj] > 0:
+                wasTracked = true
+            lj = lj + 1
+        // A closure live-out candidate assigned inside the block is
+        // invalidated on exit too: it was not tracked before the
+        // block, but the block may not have executed, so a later call
+        // cannot be proven to see the recorded lambda.
+        if (wasTracked or tyIsClo(rcLiveCandTy(nm))) and not rcHas(touched, nm):
+            push(touched, nm)
+        li = li + 1
+    while len(_rcLamName) > lamMark:
+        pop(_rcLamName)
+        pop(_rcLamNode)
+    var ti = 0
+    while ti < len(touched):
+        rcLamPush(touched[ti], 0)
+        ti = ti + 1
     return r
 
 // rcCpFreshBlock refines cgCpIsFresh for the checkpoint assign rule:
@@ -1364,21 +2797,15 @@ dfn rcCpFreshBlock(cx: ReclaimCtx, e: Int, inner: [Str], itype: [Str], fresh: [S
 // hold a handle rooted outside the loop body: a user-function call
 // (its result may be a parameter container passed through) or any
 // expression rooted at a name the walker does not track as inner.
-dfn rcCpTaintedInit(cx: ReclaimCtx, init: Int, inner: [Str]) -> Bool:
-    var rn = rcRootName(cx.ast, init)
-    if rn != "" and not rcHas(inner, rn):
-        return true
-    if init != 0 and cx.ast.ntag[init - 1] == N_CALL:
-        var callee = cx.ast.na[init - 1]
-        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
-            if rcFnFind(cx, cx.ast.nx[callee - 1]) >= 0:
-                return true
-    return false
+dfn rcCpTaintedInit(cx: ReclaimCtx, init: Int, inner: [Str], itype: [Str]) -> Bool:
+    var empty = make_array(0, "")
+    return rcAliasScan(cx, init, inner, itype, empty, empty)
 
 // rcCpWalkStmt applies the checkpoint eligibility proof to one
-// statement. The proof is deliberately summary-free: no user calls at
-// all, no returns, no fresh value stored into anything declared outside
-// the loop body, and no escaping intrinsics.
+// statement: no returns, no fresh value stored into anything declared
+// outside the region except a recorded live-out candidate (validated
+// after the walk), user/closure calls only under their escape
+// summaries, and no escaping intrinsics.
 dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [Str]) -> Bool:
     var t = cx.ast.ntag[id - 1]
     if t == N_LET or t == N_VAR:
@@ -1386,7 +2813,16 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
         if not rcCpWalkExpr(cx, init, inner, itype, fresh):
             return false
         var fr = rcCpIsFresh(cx, init, inner, itype, fresh)
-        var tnt = rcCpTaintedInit(cx, init, inner)
+        var tnt = rcCpTaintedInit(cx, init, inner, itype)
+        if init != 0 and cx.ast.ntag[init - 1] == N_FN and cx.ast.nx[init - 1] == "":
+            // A lambda literal is a fresh record declared here; its
+            // captures do not make the binding alias an outer graph
+            // (the alias scan cannot type the lambda's parameters and
+            // would taint every capture). What calling it may do to
+            // captured state is decided by its escape summary at the
+            // call site, and storing it outside the region is still
+            // rejected by the fresh-store rules.
+            tnt = false
         if cx.ast.na[id - 1] == 1:
             var names = splitComma(cx.ast.nx[id - 1])
             var i = 0
@@ -1396,6 +2832,7 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
                     push(itype, "")
                 if fr:
                     push(fresh, names[i])
+                rcLamPush(names[i], 0)
                 i = i + 1
             return true
         var ty = cx.ast.nt[id - 1]
@@ -1406,6 +2843,10 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
             push(itype, ty)
         if fr:
             push(fresh, cx.ast.nx[id - 1])
+        if tnt:
+            rcLamPush(cx.ast.nx[id - 1], 0)
+        else:
+            rcLamTrack(cx, cx.ast.nx[id - 1], init)
         return true
     if t == N_ASSIGN:
         var tgt = cx.ast.na[id - 1]
@@ -1419,10 +2860,48 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
         if root != "" and rcHas(inner, root):
             if cx.ast.ntag[tgt - 1] == N_ID:
                 rcSetFresh(fresh, root, rfr)
-                if rcCpTaintedInit(cx, rhs, inner):
+                if rhs != 0 and cx.ast.ntag[rhs - 1] == N_FN and cx.ast.nx[rhs - 1] == "":
+                    rcLamTrack(cx, root, rhs)
+                elif rcCpTaintedInit(cx, rhs, inner, itype):
                     rcRemovePair(inner, itype, root)
+                    rcLamPush(root, 0)
+                else:
+                    rcLamTrack(cx, root, rhs)
+                return true
+            // Field/index store through an inner root: an outer-
+            // rooted container on the right would make the inner
+            // graph alias outer (holder.m = outerMap, then
+            // put(holder.m, fresh)), and a fresh block stored
+            // through a non-fresh root (a for-element of an outer
+            // array) would dangle at the restore. Both reject.
+            if rcCpTaintedInit(cx, rhs, inner, itype):
+                return false
+            if rcCpFreshBlock(cx, rhs, inner, itype, fresh) and not rcHas(fresh, root):
+                return false
             return true
-        return not rcCpFreshBlock(cx, rhs, inner, itype, fresh)
+        if cx.ast.ntag[tgt - 1] == N_ID:
+            rcLamPush(root, 0)
+        if not rcCpFreshBlock(cx, rhs, inner, itype, fresh):
+            return true
+        // Fresh value into an outer root: only a live-out candidate
+        // (whole assignment, or a field/index store into its graph)
+        // may proceed, and only with a value carrying no outside
+        // alias. The candidate is validated after the walk.
+        if cx.ast.ntag[tgt - 1] == N_ID and rcLiveRecord(cx, root, inner, rhs):
+            if tyIsClo(rcLiveCandTy(root)):
+                if not rcLiveCloCaptureOk(cx, root, rhs, inner, fresh):
+                    return false
+                // Track the candidate as a known lambda so a call
+                // later in this iteration is summary-decided; block
+                // exit invalidates it again (rcCpWalkBlock), because
+                // the assignment may not dominate a call after the
+                // block.
+                rcLamTrack(cx, root, rhs)
+                return true
+            return rcLiveValueOk(cx, rhs, inner, itype, fresh)
+        if rcLiveRecord(cx, root, inner, 0):
+            return rcLiveValueOk(cx, rhs, inner, itype, fresh)
+        return false
     if t == N_EXPR or t == N_DISCARD:
         return rcCpWalkExpr(cx, cx.ast.na[id - 1], inner, itype, fresh)
     if t == N_IF:
@@ -1437,6 +2916,7 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
             return rcCpWalkStmt(cx, e, inner, itype, fresh)
         return rcCpWalkBlock(cx, e, inner, itype, fresh)
     if t == N_WHILE:
+        rcLamInvalidateLoop(cx, cx.ast.nb[id - 1])
         if not rcCpWalkExpr(cx, cx.ast.na[id - 1], inner, itype, fresh):
             return false
         return rcCpWalkBlock(cx, cx.ast.nb[id - 1], inner, itype, fresh)
@@ -1446,7 +2926,7 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
             return false
         var sfr = rcCpIsFresh(cx, subj, inner, itype, fresh)
         var vn = cx.ast.nx[id - 1]
-        var tnt3 = rcCpTaintedInit(cx, subj, inner)
+        var tnt3 = rcCpTaintedInit(cx, subj, inner, itype)
         var eInner3 = rcCopySet(inner)
         var eFresh3 = rcCopySet(fresh)
         if not tnt3:
@@ -1454,6 +2934,8 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
             push(itype, "")
         if sfr:
             push(fresh, vn)
+        rcLamPush(vn, 0)
+        rcLamInvalidateLoop(cx, cx.ast.nc[id - 1])
         var r2 = rcCpWalkBlock(cx, cx.ast.nc[id - 1], inner, itype, fresh)
         var decl3 = rcDeclaredNames(eInner3, inner)
         if not tnt3:
@@ -1475,8 +2957,12 @@ dfn rcCpWalkStmt(cx: ReclaimCtx, id: Int, inner: [Str], itype: [Str], fresh: [St
             var mt = len(itype)
             var eInner4 = rcCopySet(inner)
             var eFresh4 = rcCopySet(fresh)
-            rcPatNames(cx.ast, pat, inner, itype, fresh, sfr2)
-            if rcCpTaintedInit(cx, subj2, inner):
+            rcPatNames(cx, c, inner, itype, fresh, sfr2)
+            var lamBi = mi
+            while lamBi < len(inner):
+                rcLamPush(inner[lamBi], 0)
+                lamBi = lamBi + 1
+            if rcCpTaintedInit(cx, subj2, inner, itype):
                 var newNames = make_array(0, "")
                 var bi3 = mi
                 while bi3 < len(inner):
@@ -1679,22 +3165,1100 @@ dfn rcCpAnyAllocBlock(cx: ReclaimCtx, bid: Int) -> Bool:
         s = cx.ast.nn[s - 1]
     return false
 
-// rcLoopReclaimOk decides whether a loop body may run under a bump
-// checkpoint. varName, when set, is the loop variable (declared by the
-// loop itself); varFresh marks its subject as allocated in-loop.
-dfn rcLoopReclaimOk(cx: ReclaimCtx, bodyId: Int, varName: Str, varFresh: Bool) -> Bool:
+// ---------------------------------------------------------------------------
+// Live-out uniqueness scan. Compaction moves the candidate's graph, so
+// no other slot, container, closure capture, or helper may hold a
+// handle into it (or into a subvalue of it) across the iteration end:
+// that alias would keep pointing at the pre-compaction blocks, which
+// the cursor reset then reuses. Even a Str alias is rejected because
+// same() observes handle identity. The scan walks the loop body (and
+// the condition/bounds/subject expression) once per candidate and
+// classifies every occurrence of the candidate name:
+//
+//   - reads are fine: len/println/slice/equal/same, arithmetic and
+//     concat operands, field/index reads yielding scalars, passing to
+//     a helper whose summary proves it neither retains the argument
+//     (esc/flow bit clear) nor returns it into a sink (retAlias bit);
+//   - the candidate's own whole assignment and stores into its graph
+//     (field/index/push) are fine when the stored value carries no
+//     outside alias (rcLiveValueOk shapes, re-checked syntactically);
+//   - everything else rejects: storing the candidate or a managed
+//     subvalue into another variable/container/closure capture,
+//     passing it to a closure/extern/intrinsic, extracting a managed
+//     subvalue into a sink, shadowing binders over it, @addr-style
+//     intrinsic mentions, and any mention inside a lambda literal.
+//
+// Names declared inside the body shadow the candidate from their
+// declaration to the end of their block; occurrences there denote the
+// inner variable. A global candidate additionally rejects any
+// user/closure call in the loop, because the callee could reach the
+// global by name through paths the argument summaries do not model.
+// ---------------------------------------------------------------------------
+
+// rcLiveRhsShapeOk is the scan-side value gate for a whole assignment
+// to the candidate: the same shapes rcLiveValueOk admits, judged with
+// the scan's declared-inside set instead of the walker's fresh set.
+// An inner-declared root is iteration-local; an outer root other than
+// the candidate may only contribute a Str read or a fresh-producing
+// expression, never a mutable alias.
+dfn rcLiveRhsShapeOk(cx: ReclaimCtx, e: Int, cand: Str, decl: [Str], dty: [Str]) -> Bool:
+    if e == 0:
+        return false
+    var ty = rcCpTypeOf(cx, e, decl, dty)
+    if rcScalarTy(ty):
+        return true
+    var t = cx.ast.ntag[e - 1]
+    if t == N_STR or t == N_INT or t == N_BOOL or t == N_FLOAT:
+        return true
+    if t == N_ID:
+        var nm = cx.ast.nx[e - 1]
+        if nm == cand:
+            return true
+        if nm != "" and nm == rcLiveAliasSource(cand):
+            // Alias candidate whole assignment alias = source; the
+            // restore re-points the alias root at the source root.
+            return true
+        if rcHas(decl, nm):
+            return true
+        // A retained outer value assigned whole would diverge from
+        // its slot at compaction (same() observes the identity).
+        return false
+    if t == N_BIN:
+        return true
+    if t == N_FIELD or t == N_INDEX:
+        if t == N_FIELD and rcIsEnumCtor(cx, e):
+            // Unit variant of a fat enum: a fresh [tag, 0] record.
+            return true
+        var root = rcRootName(cx.ast, e)
+        return root != "" and root != cand and rcHas(decl, root)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[e - 1]
+        while el != 0:
+            if not rcLiveRhsShapeOk(cx, cx.ast.na[el - 1], cand, decl, dty):
+                return false
+            el = cx.ast.nb[el - 1]
+        return true
+    if t == N_CALL:
+        var callee = cx.ast.na[e - 1]
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.ast.nx[callee - 1]
+            var args = rcList(cx.ast, cx.ast.nc[e - 1])
+            if stFind(cx.st, cn) >= 0 and not rcHas(decl, cn):
+                var i = 0
+                while i < len(args):
+                    if not rcLiveRhsShapeOk(cx, args[i], cand, decl, dty):
+                        return false
+                    i = i + 1
+                return true
+            if cn == "slice" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "args" or cn == "str_from_bytes":
+                return true
+            if cn == "make_array":
+                if len(args) > 1:
+                    return rcLiveRhsShapeOk(cx, args[1], cand, decl, dty)
+                return false
+            if cn == "push" or cn == "arr_extend":
+                return len(args) > 0 and cx.ast.ntag[args[0] - 1] == N_ID and cx.ast.nx[args[0] - 1] == cand
+            var ufi = rcFnFind(cx, cn)
+            if ufi >= 0 and not rcHas(decl, cn):
+                if cx.ast.nnode > RC_SUM_CAP or ufi >= len(cx.fnRetAlias):
+                    return false
+                return cx.fnRetAlias[ufi] == 0
+            return false
+        if callee != 0 and rcIsEnumCtor(cx, callee):
+            var eargs = rcList(cx.ast, cx.ast.nc[e - 1])
+            var ei2 = 0
+            while ei2 < len(eargs):
+                if not rcLiveRhsShapeOk(cx, eargs[ei2], cand, decl, dty):
+                    return false
+                ei2 = ei2 + 1
+            return true
+        return false
+    if t == N_FN:
+        // Whole assignment to a closure candidate: the literal's
+        // capture layout must match the recorded pseudo-type, a
+        // managed capture must be declared inside the loop (the
+        // walker additionally proved it fresh), and the candidate
+        // may not capture itself.
+        var cty = rcLiveCandTy(cand)
+        if not tyIsClo(cty) or rcLiveCloTy(cx, e) != cty:
+            return false
+        var capE = cx.ast.nd[e - 1]
+        while capE != 0:
+            var capNm = cx.ast.capName[capE - 1]
+            if capNm == cand:
+                return false
+            if not rcScalarTy(cx.ast.capTy[capE - 1]) and not rcHas(decl, capNm):
+                return false
+            capE = cx.ast.capNext[capE - 1]
+        return true
+    if t == N_INTRINSIC:
+        return cx.ast.nx[e - 1] == "slice"
+    return false
+
+// rcLiveScanExpr: sink=1 means the value of e is retained by the
+// surrounding context (stored, captured, returned); shadow=1 means an
+// inner declaration currently shadows the candidate name.
+dfn rcLiveScanExpr(cx: ReclaimCtx, e: Int, cand: Str, decl: [Str], dty: [Str], sink: Int, shadow: Int) -> Bool:
+    if e == 0:
+        return true
+    if rcBinSpineDeep(cx.ast, e):
+        var spine: [Int] = make_array(0, 0)
+        var cur = e
+        while cur != 0 and cx.ast.ntag[cur - 1] == N_BIN:
+            push(spine, cur)
+            cur = cx.ast.nb[cur - 1]
+        if not rcLiveScanExpr(cx, cur, cand, decl, dty, 0, shadow):
+            return false
+        var i = len(spine) - 1
+        while i >= 0:
+            if not rcLiveScanExpr(cx, cx.ast.nc[spine[i] - 1], cand, decl, dty, 0, shadow):
+                return false
+            i = i - 1
+        return true
+    if rcPostSpineDeep(cx.ast, e):
+        var spine2: [Int] = make_array(0, 0)
+        var cur2 = e
+        while cur2 != 0 and (cx.ast.ntag[cur2 - 1] == N_FIELD or cx.ast.ntag[cur2 - 1] == N_INDEX or cx.ast.ntag[cur2 - 1] == N_UNARY or cx.ast.ntag[cur2 - 1] == N_AEL):
+            push(spine2, cur2)
+            cur2 = cx.ast.na[cur2 - 1]
+        if sink != 0 and shadow == 0 and (rcRootName(cx.ast, e) == cand or rcHas(_rcLiveScanAlias, rcRootName(cx.ast, e))):
+            var ety = rcCpTypeOf(cx, e, decl, dty)
+            if not rcScalarTy(ety):
+                return false
+        if not rcLiveScanExpr(cx, cur2, cand, decl, dty, 0, shadow):
+            return false
+        var i2 = len(spine2) - 1
+        while i2 >= 0:
+            if cx.ast.ntag[spine2[i2] - 1] == N_INDEX:
+                if not rcLiveScanExpr(cx, cx.ast.nb[spine2[i2] - 1], cand, decl, dty, 0, shadow):
+                    return false
+            i2 = i2 - 1
+        return true
+    var t = cx.ast.ntag[e - 1]
+    if t == N_ID:
+        if cx.ast.nx[e - 1] == cand and shadow == 0:
+            return sink == 0
+        if sink != 0 and rcHas(_rcLiveScanAlias, cx.ast.nx[e - 1]):
+            return false
+        return true
+    if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT:
+        return true
+    if t == N_FN:
+        // Any mention inside a lambda is a capture (or a shadow the
+        // scan does not model): the closure record would hold the
+        // pre-compaction handle.
+        if rcAccContains(cx, e, cand):
+            return false
+        var fai = 0
+        while fai < len(_rcLiveScanAlias):
+            if rcAccContains(cx, e, _rcLiveScanAlias[fai]):
+                return false
+            fai = fai + 1
+        return true
+    if t == N_BIN:
+        if not rcLiveScanExpr(cx, cx.ast.nb[e - 1], cand, decl, dty, 0, shadow):
+            return false
+        return rcLiveScanExpr(cx, cx.ast.nc[e - 1], cand, decl, dty, 0, shadow)
+    if t == N_UNARY or t == N_AEL:
+        return rcLiveScanExpr(cx, cx.ast.na[e - 1], cand, decl, dty, sink, shadow)
+    if t == N_FIELD:
+        if sink != 0 and shadow == 0 and (rcRootName(cx.ast, e) == cand or rcHas(_rcLiveScanAlias, rcRootName(cx.ast, e))):
+            var fty = rcCpTypeOf(cx, e, decl, dty)
+            if not rcScalarTy(fty):
+                return false
+        if not rcLiveScanExpr(cx, cx.ast.na[e - 1], cand, decl, dty, 0, shadow):
+            return false
+        var pay = cx.ast.nc[e - 1]
+        while pay != 0:
+            var pv = pay
+            if cx.ast.ntag[pay - 1] == N_AEL:
+                pv = cx.ast.na[pay - 1]
+            if not rcLiveScanExpr(cx, pv, cand, decl, dty, 1, shadow):
+                return false
+            pay = cx.ast.nn[pay - 1]
+        return true
+    if t == N_INDEX:
+        if sink != 0 and shadow == 0 and (rcRootName(cx.ast, e) == cand or rcHas(_rcLiveScanAlias, rcRootName(cx.ast, e))):
+            var ity = rcCpTypeOf(cx, e, decl, dty)
+            if not rcScalarTy(ity):
+                return false
+        if not rcLiveScanExpr(cx, cx.ast.na[e - 1], cand, decl, dty, 0, shadow):
+            return false
+        return rcLiveScanExpr(cx, cx.ast.nb[e - 1], cand, decl, dty, 0, shadow)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[e - 1]
+        while el != 0:
+            if not rcLiveScanExpr(cx, cx.ast.na[el - 1], cand, decl, dty, 1, shadow):
+                return false
+            el = cx.ast.nb[el - 1]
+        return true
+    if t == N_MATCH:
+        return rcLiveScanMatch(cx, e, cand, decl, dty, sink, shadow)
+    if t == N_INTRINSIC:
+        var inm = cx.ast.nx[e - 1]
+        var iargs = rcList(cx.ast, cx.ast.na[e - 1])
+        if inm == "len" or inm == "str_len" or inm == "slice":
+            var ii = 0
+            while ii < len(iargs):
+                if not rcLiveScanExpr(cx, iargs[ii], cand, decl, dty, 0, shadow):
+                    return false
+                ii = ii + 1
+            return true
+        if inm == "push" and len(iargs) > 1:
+            if not rcLiveScanExpr(cx, iargs[0], cand, decl, dty, 0, shadow):
+                return false
+            return rcLiveScanExpr(cx, iargs[1], cand, decl, dty, 1, shadow)
+        var ij = 0
+        while ij < len(iargs):
+            if shadow == 0 and rcAccContains(cx, iargs[ij], cand):
+                return false
+            var ij2 = 0
+            while ij2 < len(_rcLiveScanAlias):
+                if rcAccContains(cx, iargs[ij], _rcLiveScanAlias[ij2]):
+                    return false
+                ij2 = ij2 + 1
+            ij = ij + 1
+        return true
+    if t == N_CALL:
+        var callee = cx.ast.na[e - 1]
+        var args = rcList(cx.ast, cx.ast.nc[e - 1])
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.ast.nx[callee - 1]
+            if cn == cand and shadow == 0:
+                // Calling a closure candidate in the loop body is a
+                // read of the candidate: the walker proved the
+                // assignment dominates the call and the lambda
+                // summary is clean, and compaction only moves the
+                // record between iterations. Arguments are scanned
+                // as sinks (the candidate may not be handed to
+                // itself), and a retained managed result rejects:
+                // which lambda produced it is not tracked here.
+                if _rcLiveScanCandCall == 0 or not tyIsClo(rcLiveCandTy(cand)):
+                    return false
+                if sink != 0 and not rcScalarTy(rcCpTypeOf(cx, e, decl, dty)):
+                    return false
+                var cai = 0
+                while cai < len(args):
+                    if not rcLiveScanExpr(cx, args[cai], cand, decl, dty, 1, shadow):
+                        return false
+                    cai = cai + 1
+                return true
+            if not rcHas(decl, cn):
+                if cn == "len" or cn == "str_len" or cn == "println" or cn == "print" or cn == "eprintln" or cn == "eprint" or cn == "slice" or cn == "equal" or cn == "same" or cn == "assert" or cn == "panic" or cn == "exit" or cn == "int" or cn == "float" or cn == "bool" or cn == "str_join" or cn == "str_upper" or cn == "str_lower" or cn == "str_split" or cn == "str_buf_str" or cn == "read_file" or cn == "env" or cn == "cwd" or cn == "list_dir" or cn == "file_exists" or cn == "remove_file" or cn == "rename_file" or cn == "write_file" or cn == "write_bytes" or cn == "run_wait" or cn == "run_wait_max":
+                    var bi = 0
+                    while bi < len(args):
+                        if not rcLiveScanExpr(cx, args[bi], cand, decl, dty, 0, shadow):
+                            return false
+                        bi = bi + 1
+                    return true
+                if cn == "show" or cn == "str":
+                    // Identity: the result aliases the argument.
+                    var si = 0
+                    while si < len(args):
+                        if not rcLiveScanExpr(cx, args[si], cand, decl, dty, sink, shadow):
+                            return false
+                        si = si + 1
+                    return true
+                if cn == "pop":
+                    if len(args) > 0:
+                        return rcLiveScanExpr(cx, args[0], cand, decl, dty, sink, shadow)
+                    return true
+                if cn == "push" or cn == "str_buf_append" or cn == "str_buf_append_byte":
+                    if len(args) > 0 and not rcLiveScanExpr(cx, args[0], cand, decl, dty, 0, shadow):
+                        return false
+                    if len(args) > 1:
+                        return rcLiveScanExpr(cx, args[1], cand, decl, dty, 1, shadow)
+                    return true
+                if cn == "arr_extend":
+                    if len(args) > 0 and not rcLiveScanExpr(cx, args[0], cand, decl, dty, 0, shadow):
+                        return false
+                    if len(args) > 2:
+                        return rcLiveScanExpr(cx, args[2], cand, decl, dty, 1, shadow)
+                    return true
+                if cn == "make_array":
+                    if len(args) > 1:
+                        return rcLiveScanExpr(cx, args[1], cand, decl, dty, 1, shadow)
+                    return true
+                if stFind(cx.st, cn) >= 0:
+                    var ci = 0
+                    while ci < len(args):
+                        if not rcLiveScanExpr(cx, args[ci], cand, decl, dty, 1, shadow):
+                            return false
+                        ci = ci + 1
+                    return true
+                var ufi = rcFnFind(cx, cn)
+                if ufi >= 0:
+                    // Helper call: the walker already rejected any
+                    // esc/flow bit on a non-inner argument; here the
+                    // return-alias bit matters when the result is
+                    // retained, and nested sinks inside arguments
+                    // are scanned as reads at this level.
+                    if sink != 0 and shadow == 0:
+                        if cx.ast.nnode > RC_SUM_CAP or ufi >= len(cx.fnRetAlias):
+                            return false
+                        var ra = cx.fnRetAlias[ufi]
+                        if ra < 0:
+                            var hi = 0
+                            while hi < len(args):
+                                if rcAccContains(cx, args[hi], cand):
+                                    return false
+                                hi = hi + 1
+                        else:
+                            var hj = 0
+                            var hpw = 1
+                            while hj < 62 and hpw <= ra:
+                                if (ra & hpw) != 0 and hj < len(args) and rcAccContains(cx, args[hj], cand):
+                                    return false
+                                hpw = hpw * 2
+                                hj = hj + 1
+                    var ui = 0
+                    while ui < len(args):
+                        if not rcLiveScanExpr(cx, args[ui], cand, decl, dty, 0, shadow):
+                            return false
+                        ui = ui + 1
+                    return true
+            // Closure/extern/shadowed call: arguments may be retained
+            // or captured through paths the scan cannot see.
+            var xi = 0
+            while xi < len(args):
+                if shadow == 0 and rcAccContains(cx, args[xi], cand):
+                    return false
+                if not rcLiveScanExpr(cx, args[xi], cand, decl, dty, 1, shadow):
+                    return false
+                xi = xi + 1
+            return true
+        if callee != 0:
+            if not rcLiveScanExpr(cx, callee, cand, decl, dty, 0, shadow):
+                return false
+        var yi = 0
+        while yi < len(args):
+            if not rcLiveScanExpr(cx, args[yi], cand, decl, dty, 1, shadow):
+                return false
+            yi = yi + 1
+        return true
+    return false
+
+dfn rcLiveScanMatch(cx: ReclaimCtx, e: Int, cand: Str, decl: [Str], dty: [Str], sink: Int, shadow: Int) -> Bool:
+    var subj = cx.ast.na[e - 1]
+    if not rcLiveScanExpr(cx, subj, cand, decl, dty, 0, shadow):
+        return false
+    var subjRootCand = shadow == 0 and rcRootName(cx.ast, subj) == cand
+    var c = cx.ast.nb[e - 1]
+    while c != 0:
+        var inner = make_array(0, "")
+        var itype = make_array(0, "")
+        var fresh = make_array(0, "")
+        rcPatNames(cx, c, inner, itype, fresh, false)
+        var aliasMark = len(_rcLiveScanAlias)
+        if subjRootCand:
+            // A binder over the candidate (or a managed subvalue of
+            // it) aliases the graph: reads (len, compare, field
+            // reads) are fine, retaining it is not. Track managed
+            // binders as candidate aliases for the case body.
+            var sty = rcCpTypeOf(cx, subj, decl, dty)
+            var ai3 = 0
+            while ai3 < len(inner):
+                var bty = itype[ai3]
+                if bty == "":
+                    bty = sty
+                if not rcScalarTy(bty):
+                    push(_rcLiveScanAlias, inner[ai3])
+                ai3 = ai3 + 1
+        var mark = len(decl)
+        var bi = 0
+        var bshadow = shadow
+        while bi < len(inner):
+            push(decl, inner[bi])
+            push(dty, itype[bi])
+            if inner[bi] == cand:
+                bshadow = 1
+            bi = bi + 1
+        var ok = rcLiveScanBlock(cx, cx.ast.nb[c - 1], cand, decl, dty, bshadow)
+        while len(_rcLiveScanAlias) > aliasMark:
+            pop(_rcLiveScanAlias)
+        while len(decl) > mark:
+            pop(decl)
+            pop(dty)
+        if not ok:
+            return false
+        if sink != 0 and shadow == 0 and rcAccMayAlias(cx, e, cand):
+            return false
+        c = cx.ast.nn[c - 1]
+    return true
+
+dfn rcLiveScanBlock(cx: ReclaimCtx, bid: Int, cand: Str, decl: [Str], dty: [Str], shadow: Int) -> Bool:
+    if bid == 0:
+        return true
+    if cx.ast.ntag[bid - 1] != N_BLOCK:
+        return rcLiveScanStmt(cx, bid, cand, decl, dty, shadow)
+    var mark = len(decl)
+    var curShadow = shadow
+    var s = cx.ast.na[bid - 1]
+    var ok = true
+    while s != 0:
+        if not rcLiveScanStmt(cx, s, cand, decl, dty, curShadow):
+            ok = false
+        // A declaration of the candidate name shadows it for the
+        // rest of this block (the initializer still read the outer).
+        if cx.ast.ntag[s - 1] == N_LET or cx.ast.ntag[s - 1] == N_VAR:
+            if cx.ast.na[s - 1] == 1:
+                var names = splitComma(cx.ast.nx[s - 1])
+                var ni = 0
+                while ni < len(names):
+                    if names[ni] == cand:
+                        curShadow = 1
+                    ni = ni + 1
+            elif cx.ast.nx[s - 1] == cand:
+                curShadow = 1
+        s = cx.ast.nn[s - 1]
+    while len(decl) > mark:
+        pop(decl)
+        pop(dty)
+    return ok
+
+dfn rcLiveScanStmt(cx: ReclaimCtx, id: Int, cand: Str, decl: [Str], dty: [Str], shadow: Int) -> Bool:
+    var t = cx.ast.ntag[id - 1]
+    if t == N_LET or t == N_VAR:
+        var init = cx.ast.nb[id - 1]
+        if cx.ast.na[id - 1] == 1:
+            if not rcLiveScanExpr(cx, init, cand, decl, dty, 1, shadow):
+                return false
+            var names = splitComma(cx.ast.nx[id - 1])
+            var i = 0
+            while i < len(names):
+                push(decl, names[i])
+                push(dty, "")
+                i = i + 1
+            return true
+        var isCandDecl = cx.ast.nx[id - 1] == cand and shadow == 0
+        var initSink = 1
+        if isCandDecl:
+            initSink = 0
+        if not rcLiveScanExpr(cx, init, cand, decl, dty, initSink, shadow):
+            return false
+        var ty = cx.ast.nt[id - 1]
+        if ty == "":
+            ty = rcCpTypeOf(cx, init, decl, dty)
+        push(decl, cx.ast.nx[id - 1])
+        push(dty, ty)
+        return true
+    if t == N_ASSIGN:
+        var tgt = cx.ast.na[id - 1]
+        var rhs = cx.ast.nb[id - 1]
+        if tgt != 0 and cx.ast.ntag[tgt - 1] == N_ID and cx.ast.nx[tgt - 1] == cand and shadow == 0:
+            if not rcLiveRhsShapeOk(cx, rhs, cand, decl, dty):
+                return false
+            return rcLiveScanExpr(cx, rhs, cand, decl, dty, 0, shadow)
+        if tgt != 0 and cx.ast.ntag[tgt - 1] == N_ID:
+            if shadow == 0 and rcLiveIsAliasOf(cx.ast.nx[tgt - 1], cand) and rhs != 0 and cx.ast.ntag[rhs - 1] == N_ID and cx.ast.nx[rhs - 1] == cand:
+                return true
+            return rcLiveScanExpr(cx, rhs, cand, decl, dty, 1, shadow)
+        if tgt != 0 and (cx.ast.ntag[tgt - 1] == N_FIELD or cx.ast.ntag[tgt - 1] == N_INDEX):
+            if not rcLiveScanExpr(cx, cx.ast.na[tgt - 1], cand, decl, dty, 0, shadow):
+                return false
+            if cx.ast.ntag[tgt - 1] == N_INDEX and not rcLiveScanExpr(cx, cx.ast.nb[tgt - 1], cand, decl, dty, 0, shadow):
+                return false
+            return rcLiveScanExpr(cx, rhs, cand, decl, dty, 1, shadow)
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP:
+        return rcLiveScanExpr(cx, cx.ast.na[id - 1], cand, decl, dty, 0, shadow)
+    if t == N_RETURN:
+        if cx.ast.na[id - 1] == 0:
+            return true
+        return rcLiveScanExpr(cx, cx.ast.na[id - 1], cand, decl, dty, 1, shadow)
+    if t == N_IF:
+        if not rcLiveScanExpr(cx, cx.ast.na[id - 1], cand, decl, dty, 0, shadow):
+            return false
+        if not rcLiveScanBlock(cx, cx.ast.nb[id - 1], cand, decl, dty, shadow):
+            return false
+        var e2 = cx.ast.nc[id - 1]
+        if e2 == 0:
+            return true
+        if cx.ast.ntag[e2 - 1] == N_IF:
+            return rcLiveScanStmt(cx, e2, cand, decl, dty, shadow)
+        return rcLiveScanBlock(cx, e2, cand, decl, dty, shadow)
+    if t == N_WHILE:
+        if not rcLiveScanExpr(cx, cx.ast.na[id - 1], cand, decl, dty, 0, shadow):
+            return false
+        return rcLiveScanBlock(cx, cx.ast.nb[id - 1], cand, decl, dty, shadow)
+    if t == N_FOR:
+        if not rcLiveScanExpr(cx, cx.ast.nb[id - 1], cand, decl, dty, 0, shadow):
+            return false
+        var mark = len(decl)
+        push(decl, cx.ast.nx[id - 1])
+        push(dty, "")
+        var fshadow = shadow
+        if cx.ast.nx[id - 1] == cand:
+            fshadow = 1
+        var aliasMark = len(_rcLiveScanAlias)
+        if shadow == 0 and rcRootName(cx.ast, cx.ast.nb[id - 1]) == cand:
+            var sty = rcCpTypeOf(cx, cx.ast.nb[id - 1], decl, dty)
+            var ety = ""
+            if isArr(sty):
+                ety = elemOf(sty)
+            if not rcScalarTy(ety):
+                push(_rcLiveScanAlias, cx.ast.nx[id - 1])
+        var ok = rcLiveScanBlock(cx, cx.ast.nc[id - 1], cand, decl, dty, fshadow)
+        while len(_rcLiveScanAlias) > aliasMark:
+            pop(_rcLiveScanAlias)
+        while len(decl) > mark:
+            pop(decl)
+            pop(dty)
+        return ok
+    if t == N_MATCH:
+        return rcLiveScanMatch(cx, id, cand, decl, dty, 0, shadow)
+    if t == N_BLOCK:
+        return rcLiveScanBlock(cx, id, cand, decl, dty, shadow)
+    if t == N_REGION or t == N_MANUAL:
+        return rcLiveScanBlock(cx, cx.ast.na[id - 1], cand, decl, dty, shadow)
+    if t == N_BREAK or t == N_CONTINUE:
+        return true
+    return false
+
+
+// rcLiveHasMutation reports whether the body stores into the
+// candidate's graph (field/index assignment, push/arr_extend)
+// anywhere, including nested blocks. Such a mutation is only sound
+// when the candidate root itself is fresh at the iteration end:
+// compaction copies a root at/above the watermark and keeps a root
+// below it in place (preserving identity for conditional whole
+// assignments), so a fresh field stored into a pre-checkpoint root
+// would dangle at the cursor reset. rcLiveMutationOk therefore
+// requires the body's first top-level statement to be a whole
+// assignment to the candidate, which also dominates every
+// break/continue path.
+dfn rcLiveHasMutation(cx: ReclaimCtx, id: Int, cand: Str) -> Bool:
+    if id == 0:
+        return false
+    var t = cx.ast.ntag[id - 1]
+    if t == N_FN:
+        return false
+    if t == N_ASSIGN:
+        var tgt = cx.ast.na[id - 1]
+        if tgt != 0 and (cx.ast.ntag[tgt - 1] == N_FIELD or cx.ast.ntag[tgt - 1] == N_INDEX):
+            if rcRootName(cx.ast, tgt) == cand:
+                return true
+        return rcLiveHasMutation(cx, cx.ast.nb[id - 1], cand)
+    if t == N_CALL:
+        var callee = cx.ast.na[id - 1]
+        var args = rcList(cx.ast, cx.ast.nc[id - 1])
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.ast.nx[callee - 1]
+            if (cn == "push" or cn == "arr_extend") and len(args) > 0:
+                if rcRootName(cx.ast, args[0]) == cand:
+                    return true
+        var i = 0
+        while i < len(args):
+            if rcLiveHasMutation(cx, args[i], cand):
+                return true
+            i = i + 1
+        return false
+    if t == N_INTRINSIC:
+        var iargs = rcList(cx.ast, cx.ast.na[id - 1])
+        if cx.ast.nx[id - 1] == "push" and len(iargs) > 0:
+            if rcRootName(cx.ast, iargs[0]) == cand:
+                return true
+        var j = 0
+        while j < len(iargs):
+            if rcLiveHasMutation(cx, iargs[j], cand):
+                return true
+            j = j + 1
+        return false
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var st = cx.ast.na[id - 1]
+        while st != 0:
+            if rcLiveHasMutation(cx, st, cand):
+                return true
+            st = cx.ast.nn[st - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return rcLiveHasMutation(cx, cx.ast.nb[id - 1], cand)
+    if t == N_IF:
+        return rcLiveHasMutation(cx, cx.ast.na[id - 1], cand) or rcLiveHasMutation(cx, cx.ast.nb[id - 1], cand) or rcLiveHasMutation(cx, cx.ast.nc[id - 1], cand)
+    if t == N_WHILE:
+        return rcLiveHasMutation(cx, cx.ast.na[id - 1], cand) or rcLiveHasMutation(cx, cx.ast.nb[id - 1], cand)
+    if t == N_FOR:
+        return rcLiveHasMutation(cx, cx.ast.nb[id - 1], cand) or rcLiveHasMutation(cx, cx.ast.nc[id - 1], cand)
+    if t == N_MATCH:
+        if rcLiveHasMutation(cx, cx.ast.na[id - 1], cand):
+            return true
+        var c = cx.ast.nb[id - 1]
+        while c != 0:
+            if rcLiveHasMutation(cx, cx.ast.nb[c - 1], cand):
+                return true
+            c = cx.ast.nn[c - 1]
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP:
+        return rcLiveHasMutation(cx, cx.ast.na[id - 1], cand)
+    if t == N_BIN:
+        return rcLiveHasMutation(cx, cx.ast.nb[id - 1], cand) or rcLiveHasMutation(cx, cx.ast.nc[id - 1], cand)
+    if t == N_UNARY or t == N_FIELD or t == N_AEL:
+        return rcLiveHasMutation(cx, cx.ast.na[id - 1], cand)
+    if t == N_INDEX:
+        return rcLiveHasMutation(cx, cx.ast.na[id - 1], cand) or rcLiveHasMutation(cx, cx.ast.nb[id - 1], cand)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[id - 1]
+        while el != 0:
+            if rcLiveHasMutation(cx, cx.ast.na[el - 1], cand):
+                return true
+            el = cx.ast.nb[el - 1]
+        return false
+    return false
+
+dfn rcLiveMutationOk(cx: ReclaimCtx, bodyId: Int, cand: Str) -> Bool:
+    if not rcLiveHasMutation(cx, bodyId, cand):
+        return true
+    if bodyId == 0 or cx.ast.ntag[bodyId - 1] != N_BLOCK:
+        return false
+    var first = cx.ast.na[bodyId - 1]
+    if first == 0 or cx.ast.ntag[first - 1] != N_ASSIGN:
+        return false
+    var tgt = cx.ast.na[first - 1]
+    return tgt != 0 and cx.ast.ntag[tgt - 1] == N_ID and cx.ast.nx[tgt - 1] == cand
+
+// rcLiveSummaryClean reports whether function fi's summary proves it
+// cannot reach a global candidate: no escape/flow/store/append
+// effect at all and no managed-global touch. A missing summary (over
+// the cap) is not clean.
+dfn rcLiveSummaryClean(cx: ReclaimCtx, fi: Int) -> Bool:
+    if cx.ast.nnode > RC_SUM_CAP or fi < 0:
+        return false
+    if fi >= len(cx.fnEsc) or fi >= len(cx.fnFlow) or fi >= len(cx.fnFlowMut):
+        return false
+    return cx.fnEsc[fi] == 0 and cx.fnFlow[fi] == 0 and cx.fnFlowMut[fi] == 0 and rcSumStrMutAt(fi) == 0 and rcSumGlobAt(fi) == 0
+
+// rcLiveCloCallClean: every lambda literal assigned to the closure
+// candidate has a clean summary, so calling the candidate cannot
+// reach a global graph either.
+dfn rcLiveCloCallClean(cx: ReclaimCtx, cand: Str) -> Bool:
+    var i = 0
+    while i < len(_rcLiveName):
+        if _rcLiveName[i] == cand:
+            if len(_rcLiveCloNodes[i]) == 0:
+                return false
+            var j = 0
+            while j < len(_rcLiveCloNodes[i]):
+                var lfi = rcLamFnIdx(cx, _rcLiveCloNodes[i][j])
+                if not rcLiveSummaryClean(cx, lfi):
+                    return false
+                j = j + 1
+            return true
+        i = i + 1
+    return false
+
+// rcLiveHasUserCall reports whether a statement tree contains a call
+// that could reach global candidate cand by name. Builtins and
+// struct/enum constructors are safe. A direct user call is safe only
+// under a clean summary (rcLiveSummaryClean) with no candidate
+// mention in its arguments -- passing the candidate itself keeps
+// the old rejection, which is also what keeps an accumulator loop
+// (s = s + chunk; peek(s)) off the checkpoint so marker elision can
+// grow it in place instead of compaction copying it every iteration.
+// Calling a closure candidate is safe under the same clean-summary
+// rule for every lambda assigned to it, in the body only
+// (allowCand=1); the condition/bounds run before the assignment.
+// A lambda literal is safe only as the candidate's own whole
+// assignment; any other closure creation could capture the global.
+dfn rcLiveHasUserCall(cx: ReclaimCtx, id: Int, cand: Str, allowCand: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = cx.ast.ntag[id - 1]
+    if t == N_CALL:
+        var callee = cx.ast.na[id - 1]
+        var args = rcList(cx.ast, cx.ast.nc[id - 1])
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.ast.nx[callee - 1]
+            if cn == cand:
+                if allowCand == 0 or not tyIsClo(rcLiveCandTy(cand)) or not rcLiveCloCallClean(cx, cand):
+                    return true
+            elif not rcBuiltinCall(cn) and stFind(cx.st, cn) < 0:
+                var fi = rcFnFind(cx, cn)
+                if fi < 0 or not rcLiveSummaryClean(cx, fi):
+                    return true
+                var ai = 0
+                while ai < len(args):
+                    if rcAccContains(cx, args[ai], cand):
+                        return true
+                    ai = ai + 1
+        elif callee != 0 and not rcIsEnumCtor(cx, callee):
+            return true
+        var i = 0
+        while i < len(args):
+            if rcLiveHasUserCall(cx, args[i], cand, allowCand):
+                return true
+            i = i + 1
+        return false
+    if t == N_FN:
+        return true
+    if t == N_BLOCK:
+        var s = cx.ast.na[id - 1]
+        while s != 0:
+            if rcLiveHasUserCall(cx, s, cand, allowCand):
+                return true
+            s = cx.ast.nn[s - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return rcLiveHasUserCall(cx, cx.ast.nb[id - 1], cand, allowCand)
+    if t == N_ASSIGN:
+        var tgt = cx.ast.na[id - 1]
+        var rhs = cx.ast.nb[id - 1]
+        if tgt != 0 and cx.ast.ntag[tgt - 1] == N_ID and cx.ast.nx[tgt - 1] == cand and rhs != 0 and cx.ast.ntag[rhs - 1] == N_FN and tyIsClo(rcLiveCandTy(cand)):
+            return false
+        return rcLiveHasUserCall(cx, tgt, cand, allowCand) or rcLiveHasUserCall(cx, rhs, cand, allowCand)
+    if t == N_IF:
+        return rcLiveHasUserCall(cx, cx.ast.na[id - 1], cand, allowCand) or rcLiveHasUserCall(cx, cx.ast.nb[id - 1], cand, allowCand) or rcLiveHasUserCall(cx, cx.ast.nc[id - 1], cand, allowCand)
+    if t == N_WHILE:
+        return rcLiveHasUserCall(cx, cx.ast.na[id - 1], cand, allowCand) or rcLiveHasUserCall(cx, cx.ast.nb[id - 1], cand, allowCand)
+    if t == N_FOR:
+        return rcLiveHasUserCall(cx, cx.ast.nb[id - 1], cand, allowCand) or rcLiveHasUserCall(cx, cx.ast.nc[id - 1], cand, allowCand)
+    if t == N_MATCH:
+        if rcLiveHasUserCall(cx, cx.ast.na[id - 1], cand, allowCand):
+            return true
+        var c = cx.ast.nb[id - 1]
+        while c != 0:
+            if rcLiveHasUserCall(cx, cx.ast.nb[c - 1], cand, allowCand):
+                return true
+            c = cx.ast.nn[c - 1]
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP or t == N_REGION or t == N_MANUAL:
+        return rcLiveHasUserCall(cx, cx.ast.na[id - 1], cand, allowCand)
+    if t == N_BIN:
+        return rcLiveHasUserCall(cx, cx.ast.nb[id - 1], cand, allowCand) or rcLiveHasUserCall(cx, cx.ast.nc[id - 1], cand, allowCand)
+    if t == N_FIELD or t == N_INDEX or t == N_UNARY or t == N_AEL:
+        return rcLiveHasUserCall(cx, cx.ast.na[id - 1], cand, allowCand)
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[id - 1]
+        while el != 0:
+            if rcLiveHasUserCall(cx, cx.ast.na[el - 1], cand, allowCand):
+                return true
+            el = cx.ast.nb[el - 1]
+        return false
+    if t == N_INTRINSIC:
+        var inm = cx.ast.nx[id - 1]
+        if inm == "thread_spawn" or inm == "task_spawn" or inm == "call_ptr":
+            return true
+        var iargs = rcList(cx.ast, cx.ast.na[id - 1])
+        var j = 0
+        while j < len(iargs):
+            if rcLiveHasUserCall(cx, iargs[j], cand, allowCand):
+                return true
+            j = j + 1
+        return false
+    return false
+
+// rcLoopLiveOut decides whether a loop body may run under a bump
+// checkpoint, collecting live-out candidates into outNames/outTys.
+// varName, when set, is the loop variable (declared by the loop
+// itself); varFresh marks its subject as allocated in-loop.
+// extraId/extraKind describe the loop's other expression: 1 = while
+// condition, 2 = for-in subject (a candidate mention rejects, the
+// iterator snapshot would dangle across compaction), 3 = for-range
+// bounds node. The condition/bounds are only walked when candidates
+// exist, so loops without live-outs keep their previous verdict and
+// codegen exactly.
+// rcLiveIsAliasOf reports whether name is an alias candidate of cand.
+dfn rcLiveIsAliasOf(name: Str, cand: Str) -> Bool:
+    var i = 0
+    while i < len(_rcLiveName):
+        if _rcLiveName[i] == name:
+            return _rcLiveAliasOf[i] == cand and cand != ""
+        i = i + 1
+    return false
+
+dfn rcLiveAliasSource(name: Str) -> Str:
+    var i = 0
+    while i < len(_rcLiveName):
+        if _rcLiveName[i] == name:
+            return _rcLiveAliasOf[i]
+        i = i + 1
+    return ""
+
+dfn rcLiveHasBreak(cx: ReclaimCtx, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = cx.ast.ntag[id - 1]
+    if t == N_BREAK or t == N_CONTINUE or t == N_RETURN:
+        return true
+    if t == N_FN:
+        return false
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var s = cx.ast.na[id - 1]
+        while s != 0:
+            if rcLiveHasBreak(cx, s):
+                return true
+            s = cx.ast.nn[s - 1]
+        return false
+    if t == N_LET or t == N_VAR:
+        return rcLiveHasBreak(cx, cx.ast.nb[id - 1])
+    if t == N_ASSIGN:
+        return rcLiveHasBreak(cx, cx.ast.nb[id - 1])
+    if t == N_IF:
+        return rcLiveHasBreak(cx, cx.ast.na[id - 1]) or rcLiveHasBreak(cx, cx.ast.nb[id - 1]) or rcLiveHasBreak(cx, cx.ast.nc[id - 1])
+    if t == N_WHILE:
+        return rcLiveHasBreak(cx, cx.ast.na[id - 1]) or rcLiveHasBreak(cx, cx.ast.nb[id - 1])
+    if t == N_FOR:
+        return rcLiveHasBreak(cx, cx.ast.nb[id - 1]) or rcLiveHasBreak(cx, cx.ast.nc[id - 1])
+    if t == N_MATCH:
+        if rcLiveHasBreak(cx, cx.ast.na[id - 1]):
+            return true
+        var c = cx.ast.nb[id - 1]
+        while c != 0:
+            if rcLiveHasBreak(cx, cx.ast.nb[c - 1]):
+                return true
+            c = cx.ast.nn[c - 1]
+        return false
+    if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP:
+        return rcLiveHasBreak(cx, cx.ast.na[id - 1])
+    if t == N_CALL:
+        var args = rcList(cx.ast, cx.ast.nc[id - 1])
+        var i = 0
+        while i < len(args):
+            if rcLiveHasBreak(cx, args[i]):
+                return true
+            i = i + 1
+        return false
+    if t == N_BIN:
+        return rcLiveHasBreak(cx, cx.ast.nb[id - 1]) or rcLiveHasBreak(cx, cx.ast.nc[id - 1])
+    if t == N_FIELD or t == N_INDEX or t == N_UNARY or t == N_AEL:
+        return rcLiveHasBreak(cx, cx.ast.na[id - 1]) or (t == N_INDEX and rcLiveHasBreak(cx, cx.ast.nb[id - 1]))
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[id - 1]
+        while el != 0:
+            if rcLiveHasBreak(cx, cx.ast.na[el - 1]):
+                return true
+            el = cx.ast.nb[el - 1]
+        return false
+    return false
+
+// rcLiveAliasValid: every assignment to alias in the body is the
+// plain alias assignment alias = cand, alias is never declared,
+// bound, mutated through, pushed into, or captured.
+dfn rcLiveAliasValid(cx: ReclaimCtx, id: Int, alias: Str, cand: Str) -> Bool:
+    if id == 0:
+        return true
+    var t = cx.ast.ntag[id - 1]
+    if t == N_FN:
+        return not rcAccContains(cx, id, alias)
+    if t == N_ASSIGN:
+        var tgt = cx.ast.na[id - 1]
+        var rhs = cx.ast.nb[id - 1]
+        if tgt != 0 and rcRootName(cx.ast, tgt) == alias:
+            if cx.ast.ntag[tgt - 1] != N_ID:
+                return false
+            if rhs == 0 or cx.ast.ntag[rhs - 1] != N_ID or cx.ast.nx[rhs - 1] != cand:
+                return false
+            return true
+        return rcLiveAliasValid(cx, rhs, alias, cand)
+    if t == N_LET or t == N_VAR:
+        if cx.ast.na[id - 1] == 1:
+            if rcHas(splitComma(cx.ast.nx[id - 1]), alias):
+                return false
+        elif cx.ast.nx[id - 1] == alias:
+            return false
+        return rcLiveAliasValid(cx, cx.ast.nb[id - 1], alias, cand)
+    if t == N_CALL:
+        var callee = cx.ast.na[id - 1]
+        var args = rcList(cx.ast, cx.ast.nc[id - 1])
+        if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+            var cn = cx.ast.nx[callee - 1]
+            if (cn == "push" or cn == "arr_extend" or cn == "pop") and len(args) > 0 and rcRootName(cx.ast, args[0]) == alias:
+                return false
+        var i = 0
+        while i < len(args):
+            if not rcLiveAliasValid(cx, args[i], alias, cand):
+                return false
+            i = i + 1
+        return true
+    if t == N_BLOCK or t == N_REGION or t == N_MANUAL:
+        var s = cx.ast.na[id - 1]
+        while s != 0:
+            if not rcLiveAliasValid(cx, s, alias, cand):
+                return false
+            s = cx.ast.nn[s - 1]
+        return true
+    if t == N_IF:
+        return rcLiveAliasValid(cx, cx.ast.na[id - 1], alias, cand) and rcLiveAliasValid(cx, cx.ast.nb[id - 1], alias, cand) and rcLiveAliasValid(cx, cx.ast.nc[id - 1], alias, cand)
+    if t == N_WHILE:
+        return rcLiveAliasValid(cx, cx.ast.na[id - 1], alias, cand) and rcLiveAliasValid(cx, cx.ast.nb[id - 1], alias, cand)
+    if t == N_FOR:
+        if cx.ast.nx[id - 1] == alias:
+            return false
+        return rcLiveAliasValid(cx, cx.ast.nb[id - 1], alias, cand) and rcLiveAliasValid(cx, cx.ast.nc[id - 1], alias, cand)
+    if t == N_MATCH:
+        if not rcLiveAliasValid(cx, cx.ast.na[id - 1], alias, cand):
+            return false
+        var c = cx.ast.nb[id - 1]
+        while c != 0:
+            var inner = make_array(0, "")
+            var itype = make_array(0, "")
+            var fresh = make_array(0, "")
+            rcPatNames(cx, c, inner, itype, fresh, false)
+            if rcHas(inner, alias):
+                return false
+            if not rcLiveAliasValid(cx, cx.ast.nb[c - 1], alias, cand):
+                return false
+            c = cx.ast.nn[c - 1]
+        return true
+    if t == N_EXPR or t == N_DISCARD or t == N_RETURN or t == N_CLEANUP:
+        return rcLiveAliasValid(cx, cx.ast.na[id - 1], alias, cand)
+    if t == N_BIN:
+        return rcLiveAliasValid(cx, cx.ast.nb[id - 1], alias, cand) and rcLiveAliasValid(cx, cx.ast.nc[id - 1], alias, cand)
+    if t == N_FIELD or t == N_INDEX or t == N_UNARY or t == N_AEL:
+        return rcLiveAliasValid(cx, cx.ast.na[id - 1], alias, cand) and (t != N_INDEX or rcLiveAliasValid(cx, cx.ast.nb[id - 1], alias, cand))
+    if t == N_ARRAY or t == N_TUPLE:
+        var el = cx.ast.na[id - 1]
+        while el != 0:
+            if not rcLiveAliasValid(cx, cx.ast.na[el - 1], alias, cand):
+                return false
+            el = cx.ast.nb[el - 1]
+        return true
+    if t == N_INTRINSIC:
+        var iargs = rcList(cx.ast, cx.ast.na[id - 1])
+        var j = 0
+        while j < len(iargs):
+            if not rcLiveAliasValid(cx, iargs[j], alias, cand):
+                return false
+            j = j + 1
+        return true
+    return true
+
+// rcLiveCollectAliases appends alias candidates for cand: outer
+// variables of the same type assigned plain cand at the top level
+// of the body (so the assignment dominates the iteration end; any
+// break/continue/return anywhere disqualifies, since the restore on
+// that path would otherwise invent the alias assignment).
+dfn rcLiveCollectAliases(cx: ReclaimCtx, bodyId: Int, cand: Str, srcIdx: Int) -> Unit:
+    if bodyId == 0 or cx.ast.ntag[bodyId - 1] != N_BLOCK:
+        return
+    if tyIsClo(rcLiveCandTy(cand)):
+        return
+    if rcLiveHasBreak(cx, bodyId):
+        return
+    var s = cx.ast.na[bodyId - 1]
+    while s != 0:
+        if cx.ast.ntag[s - 1] == N_ASSIGN:
+            var tgt = cx.ast.na[s - 1]
+            var rhs = cx.ast.nb[s - 1]
+            if tgt != 0 and rhs != 0 and cx.ast.ntag[tgt - 1] == N_ID and cx.ast.ntag[rhs - 1] == N_ID and cx.ast.nx[rhs - 1] == cand:
+                var alias = cx.ast.nx[tgt - 1]
+                if alias != cand and rcLiveCandTy(alias) == "" and rcLiveVarTy(cx, alias) == rcLiveVarTy(cx, cand) and rcLiveAliasValid(cx, bodyId, alias, cand):
+                    push(_rcLiveName, alias)
+                    push(_rcLiveTy, "#alias" + str(srcIdx))
+                    push(_rcLiveCloNodes, make_array(0, 0))
+                    push(_rcLiveAliasOf, cand)
+        s = cx.ast.nn[s - 1]
+
+dfn rcLoopLiveOut(cx: ReclaimCtx, bodyId: Int, varName: Str, varFresh: Bool, extraId: Int, extraKind: Int, outNames: [Str], outTys: [Str]) -> Bool:
+    rcLamReset()
+    _rcLiveOn = 1
     var inner = make_array(0, "")
     var itype = make_array(0, "")
     var fresh = make_array(0, "")
     if varName != "":
         push(inner, varName)
         push(itype, "")
+        rcLamPush(varName, 0)
         if varFresh:
             push(fresh, varName)
-    if not rcCpWalkBlock(cx, bodyId, inner, itype, fresh):
-        return false
-    return rcCpAnyAllocBlock(cx, bodyId)
+    var ok = rcCpWalkBlock(cx, bodyId, inner, itype, fresh)
+    if ok and not rcCpAnyAllocBlock(cx, bodyId):
+        ok = false
+    if ok and len(_rcLiveName) > 0:
+        var einner = make_array(0, "")
+        var eitype = make_array(0, "")
+        var efresh = make_array(0, "")
+        if extraKind == 1 and extraId != 0:
+            if not rcCpWalkExpr(cx, extraId, einner, eitype, efresh):
+                ok = false
+        if extraKind == 3 and extraId != 0:
+            if not rcCpWalkExpr(cx, cx.ast.nb[extraId - 1], einner, eitype, efresh):
+                ok = false
+            if not rcCpWalkExpr(cx, cx.ast.nc[extraId - 1], einner, eitype, efresh):
+                ok = false
+        var origCount = len(_rcLiveName)
+        var ai = 0
+        while ai < origCount:
+            rcLiveCollectAliases(cx, bodyId, _rcLiveName[ai], ai)
+            ai = ai + 1
+        var ci = 0
+        while ok and ci < len(_rcLiveName):
+            var cand = _rcLiveName[ci]
+            var decl = make_array(0, "")
+            var dty = make_array(0, "")
+            if varName != "":
+                push(decl, varName)
+                push(dty, "")
+            var cshadow = 0
+            if varName == cand:
+                cshadow = 1
+            if not rcLiveMutationOk(cx, bodyId, cand):
+                ok = false
+            _rcLiveScanCandCall = 1
+            if ok and not rcLiveScanBlock(cx, bodyId, cand, decl, dty, cshadow):
+                ok = false
+            _rcLiveScanCandCall = 0
+            if ok and extraId != 0:
+                var edecl = make_array(0, "")
+                var edty = make_array(0, "")
+                if extraKind == 2:
+                    if rcAccContains(cx, extraId, cand):
+                        ok = false
+                elif extraKind == 1:
+                    if not rcLiveScanExpr(cx, extraId, cand, edecl, edty, 0, 0):
+                        ok = false
+                elif extraKind == 3:
+                    if not rcLiveScanExpr(cx, cx.ast.nb[extraId - 1], cand, edecl, edty, 0, 0):
+                        ok = false
+                    if not rcLiveScanExpr(cx, cx.ast.nc[extraId - 1], cand, edecl, edty, 0, 0):
+                        ok = false
+            if ok and rcLiveIsGlobal(cx, cand):
+                if rcLiveHasUserCall(cx, bodyId, cand, 1):
+                    ok = false
+                if extraId != 0 and rcLiveHasUserCall(cx, extraId, cand, 0):
+                    ok = false
+            ci = ci + 1
+    if ok:
+        var oi = 0
+        while oi < len(_rcLiveName):
+            push(outNames, _rcLiveName[oi])
+            push(outTys, _rcLiveTy[oi])
+            oi = oi + 1
+    rcLamReset()
+    return ok
 
+
+
+// rcFrStrMutMerge folds a parameter-provenance mask into strMut.
+dfn rcFrStrMutMerge(cx: FrCx, mask: Int) -> Unit:
+    if mask != 0:
+        cx.strMut = rcEscMerge(cx.strMut, mask)
+
+// rcFrNoteId records a managed-global mention: any read or write of a
+// global Str/container/closure/enum value may retain or mutate the
+// very graph a caller's loop is compacting, through paths the
+// argument summaries do not model.
+dfn rcFrNoteId(cx: FrCx, e: Int) -> Unit:
+    var nm = cx.rc.ast.nx[e - 1]
+    if rcHas(cx.params, nm) or rcHas(cx.inner, nm):
+        return
+    if stFind(cx.rc.st, nm) >= 0 or cgEnFind(cx.rc.en, nm) >= 0 or rcFnFind(cx.rc, nm) >= 0:
+        return
+    var gi = rcGlobalFind(cx.rc, nm)
+    if gi >= 0 and rcArenaPtrTy(cx.rc.st, cx.rc.en, cx.rc.gTypes[gi], 0):
+        cx.globTouch = 1
+
+// rcFrNoteConcat records an in-place-append hazard: a Str concat
+// whose left operand may alias a parameter block appends into that
+// block when it carries the growable marker, mutating the caller's
+// string under it (q = q + "x", but equally t = q + "x" or a bare
+// return q + "x"). Only the left operand can be appended into; the
+// right operand is only read.
+dfn rcFrNoteConcat(cx: FrCx, e: Int, left: Int) -> Unit:
+    if cx.rc.ast.nd[e - 1] != T_PLUS:
+        return
+    if rcFrTypeOf(cx, e) != "Str":
+        return
+    rcFrStrMutMerge(cx, rcFrRetAliasMask(cx, left))
 
 dfn rcFrWalkExpr(cx: FrCx, e: Int) -> Bool:
     if e == 0:
@@ -1707,6 +4271,10 @@ dfn rcFrWalkExpr(cx: FrCx, e: Int) -> Bool:
             cur = cx.rc.ast.nb[cur - 1]
         if rcFrWalkExpr(cx, cur):
             return true
+        if len(spine) > 0:
+            // Only the innermost concat can append into a parameter
+            // block; outer concats append into its fresh result.
+            rcFrNoteConcat(cx, spine[len(spine) - 1], cur)
         var i = len(spine) - 1
         while i >= 0:
             if rcFrWalkExpr(cx, cx.rc.ast.nc[spine[i] - 1]):
@@ -1729,12 +4297,36 @@ dfn rcFrWalkExpr(cx: FrCx, e: Int) -> Bool:
             i2 = i2 - 1
         return false
     var t = cx.rc.ast.ntag[e - 1]
-    if t == N_ID or t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT or t == N_FN:
+    if t == N_ID:
+        rcFrNoteId(cx, e)
+        return false
+    if t == N_FN:
+        // Capturing a managed global or a Str parameter hands the
+        // closure a handle it may retain or append into when called.
+        var capE = cx.rc.ast.nd[e - 1]
+        while capE != 0:
+            var capNm = cx.rc.ast.capName[capE - 1]
+            var capTy = cx.rc.ast.capTy[capE - 1]
+            if capTy == "Str":
+                var cpi = 0
+                while cpi < len(cx.params):
+                    if cx.params[cpi] == capNm and cpi < 62:
+                        rcFrStrMutMerge(cx, rcBitPow(cpi))
+                    cpi = cpi + 1
+            if not rcHas(cx.params, capNm) and not rcHas(cx.inner, capNm):
+                var cgi = rcGlobalFind(cx.rc, capNm)
+                if cgi >= 0 and rcArenaPtrTy(cx.rc.st, cx.rc.en, cx.rc.gTypes[cgi], 0):
+                    cx.globTouch = 1
+            capE = cx.rc.ast.capNext[capE - 1]
+        return false
+    if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT:
         return false
     if t == N_CALL:
         var callee = cx.rc.ast.na[e - 1]
         var capMask = 0
         var flowMask = 0
+        var mutMask = 0
+        var strMask = 0
         var isPush = false
         var pushVal = 1
         var indirect = false
@@ -1750,8 +4342,15 @@ dfn rcFrWalkExpr(cx: FrCx, e: Int) -> Bool:
                 if fi >= 0:
                     capMask = cx.rc.fnEsc[fi]
                     flowMask = cx.rc.fnFlow[fi]
+                    if fi < len(cx.rc.fnFlowMut):
+                        mutMask = cx.rc.fnFlowMut[fi]
+                    strMask = rcSumStrMutAt(fi)
+                    if rcSumGlobAt(fi) != 0 or capMask < 0 or flowMask < 0 or mutMask < 0 or strMask < 0:
+                        cx.globTouch = 1
                 else:
-                    if rcLocalIsFn(cx.rc, nm):
+                    if not rcBuiltinCall(nm) and stFind(cx.rc.st, nm) < 0:
+                        // Closure parameter/local/global or extern: the
+                        // callee may retain anything it is handed.
                         indirect = true
         else:
             if callee != 0:
@@ -1775,16 +4374,47 @@ dfn rcFrWalkExpr(cx: FrCx, e: Int) -> Bool:
         if capMask != 0 or flowMask != 0:
             var j = 0
             while j < len(args):
-                var et = capMask < 0 or (capMask / rcBitPow(j)) % 2 == 1
+                var et = capMask < 0 or j >= 62 or (capMask / rcBitPow(j)) % 2 == 1
                 if et or flowMask != 0:
                     if rcFrArgFlow(cx, args[j], et) == 1:
                         return true
                 j = j + 1
+        if mutMask < 0:
+            cx.flowMut = 0 - 1
+        else if mutMask != 0:
+            var mj = 0
+            var mpw = 1
+            while mj < 62 and mpw <= mutMask:
+                if (mutMask & mpw) != 0:
+                    if mj >= len(args):
+                        cx.flowMut = 0 - 1
+                    else:
+                        rcFrStoreMut(cx, args[mj], 0 - 1)
+                mpw = mpw * 2
+                mj = mj + 1
+        if strMask < 0:
+            var sj = 0
+            while sj < len(args):
+                rcFrStrMutMerge(cx, rcFrRetAliasMask(cx, args[sj]))
+                sj = sj + 1
+        else if strMask != 0:
+            var sj2 = 0
+            var spw = 1
+            while sj2 < 62 and spw <= strMask:
+                if (strMask & spw) != 0:
+                    if sj2 >= len(args):
+                        cx.strMut = 0 - 1
+                    else:
+                        rcFrStrMutMerge(cx, rcFrRetAliasMask(cx, args[sj2]))
+                spw = spw * 2
+                sj2 = sj2 + 1
         if isPush and len(args) > pushVal:
+            if rcFrMutStoreVal(cx, args[pushVal]):
+                rcFrStoreMut(cx, args[0], rcFrRetAliasMask(cx, args[pushVal]))
             if rcCpIsFresh(cx.rc, args[pushVal], cx.inner, cx.itype, cx.fresh):
                 if rcFrStoreFlow(cx, args[0]):
                     return true
-            else if rcFrIsDerived(cx.rc.ast, args[pushVal], cx) and rcFrPdOf(cx.rc.ast, args[pushVal], cx):
+            else if rcFrDerivedFlow(cx, args[pushVal]):
                 rcFrFlowStore(cx, args[0])
         return false
     if t == N_INTRINSIC:
@@ -1799,17 +4429,29 @@ dfn rcFrWalkExpr(cx: FrCx, e: Int) -> Bool:
             if rcFrWalkExpr(cx, args2[i2]):
                 return true
             i2 = i2 + 1
+        if nm3 != "len" and nm3 != "str_len" and nm3 != "slice" and nm3 != "addr" and nm3 != "str_ptr" and not (len(nm3) >= 5 and slice(nm3, 0, 5) == "load_"):
+            // Any other intrinsic handed a parameter-derived Str may
+            // write through it (store/memcpy/free/realloc shapes).
+            var ij = 0
+            while ij < len(args2):
+                if rcFrTypeOf(cx, args2[ij]) == "Str":
+                    rcFrStrMutMerge(cx, rcFrRetAliasMask(cx, args2[ij]))
+                ij = ij + 1
         if len(nm3) >= 6 and slice(nm3, 0, 6) == "store_" and len(args2) > 1:
+            if rcFrMutStoreVal(cx, args2[1]):
+                rcFrStoreMut(cx, args2[0], rcFrRetAliasMask(cx, args2[1]))
             if rcCpIsFresh(cx.rc, args2[1], cx.inner, cx.itype, cx.fresh):
                 if rcFrStoreFlow(cx, args2[0]):
                     return true
-            else if rcFrIsDerived(cx.rc.ast, args2[1], cx) and rcFrPdOf(cx.rc.ast, args2[1], cx):
+            else if rcFrDerivedFlow(cx, args2[1]):
                 rcFrFlowStore(cx, args2[0])
         if nm3 == "push" and len(args2) > 1:
+            if rcFrMutStoreVal(cx, args2[1]):
+                rcFrStoreMut(cx, args2[0], rcFrRetAliasMask(cx, args2[1]))
             if rcCpIsFresh(cx.rc, args2[1], cx.inner, cx.itype, cx.fresh):
                 if rcFrStoreFlow(cx, args2[0]):
                     return true
-            else if rcFrIsDerived(cx.rc.ast, args2[1], cx) and rcFrPdOf(cx.rc.ast, args2[1], cx):
+            else if rcFrDerivedFlow(cx, args2[1]):
                 rcFrFlowStore(cx, args2[0])
         return false
     if t == N_MATCH:
@@ -1817,6 +4459,7 @@ dfn rcFrWalkExpr(cx: FrCx, e: Int) -> Bool:
     if t == N_BIN:
         if rcFrWalkExpr(cx, cx.rc.ast.nb[e - 1]):
             return true
+        rcFrNoteConcat(cx, e, cx.rc.ast.nb[e - 1])
         return rcFrWalkExpr(cx, cx.rc.ast.nc[e - 1])
     if t == N_UNARY or t == N_FIELD or t == N_AEL:
         return rcFrWalkExpr(cx, cx.rc.ast.na[e - 1])
@@ -1945,7 +4588,7 @@ dfn rcFrMapMask(cx: FrCx, mask: Int, args: [Int]) -> Int:
         var hit = false
         if mask < 0:
             hit = true
-        else if (mask / rcBitPow(j)) % 2 == 1:
+        else if j >= 62 or (mask / rcBitPow(j)) % 2 == 1:
             hit = true
         if hit:
             result = rcEscMerge(result, rcFrPdMaskOf(cx, args[j]))
@@ -2051,6 +4694,8 @@ dfn rcFrWalkBlock(cx: FrCx, bid: Int) -> Bool:
     var ePder = rcCopySet(cx.pder)
     var eFprec = rcCopySet(cx.fprec)
     var eFhs = rcCopySet(cx.fhs)
+    var ePdLen = len(cx.pdName)
+    var ePdVal = rcCopyInts(cx.pdVal)
     var cap = false
     var s = cx.rc.ast.na[bid - 1]
     while s != 0:
@@ -2072,6 +4717,7 @@ dfn rcFrWalkBlock(cx: FrCx, bid: Int) -> Bool:
     rcMergeUnion(cx.pder, ePder, declared)
     rcMergeFields(cx.fhs, eFhs, declared)
     rcMergeIntersect(cx.fprec, eFprec, declared)
+    rcMergePd(cx, ePdLen, ePdVal, declared)
     return cap
 
 // rcFrWalkStmt returns true when the statement may capture (see
@@ -2086,6 +4732,7 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
             return true
         var fr = rcCpIsFresh(cx.rc, init, cx.inner, cx.itype, cx.fresh)
         var dv = fr or rcFrIsDerived(cx.rc.ast, init, cx)
+        var imask = rcFrRetAliasMask(cx, init)
         if cx.rc.ast.na[id - 1] == 1:
             var names = splitComma(cx.rc.ast.nx[id - 1])
             var i = 0
@@ -2098,13 +4745,14 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
                     push(cx.derived, names[i])
                 if rcFrPdOf(cx.rc.ast, init, cx):
                     push(cx.pder, names[i])
+                rcPdMaskSet(cx, names[i], imask)
                 rcClearFields(cx.fhs, names[i])
                 rcSetFresh(cx.fprec, names[i], false)
                 i = i + 1
             return false
         var ty = cx.rc.ast.nt[id - 1]
         if ty == "":
-            ty = rcCpTypeOf(cx.rc, init, cx.inner, cx.itype)
+            ty = rcFrTypeOf(cx, init)
         push(cx.inner, cx.rc.ast.nx[id - 1])
         push(cx.itype, ty)
         if fr:
@@ -2113,6 +4761,7 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
             push(cx.derived, cx.rc.ast.nx[id - 1])
         if rcFrPdOf(cx.rc.ast, init, cx):
             push(cx.pder, cx.rc.ast.nx[id - 1])
+        rcPdMaskSet(cx, cx.rc.ast.nx[id - 1], imask)
         rcFrRebindPrecise(cx, cx.rc.ast.nx[id - 1], init)
         return false
     if t == N_ASSIGN:
@@ -2130,27 +4779,49 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
                     cx.why = 7
                 cx.esc = 0 - 1
                 return true
+            if not rcHas(cx.params, nm) and not rcHas(cx.inner, nm) and rcFrIsDerived(cx.rc.ast, rhs, cx):
+                // Parameter-derived value stored into a global: the
+                // caller's block now outlives the caller's checkpoint,
+                // so record flow (caller loops must not rewind it).
+                cx.flow = 0 - 1
+            var rmask = rcFrRetAliasMask(cx, rhs)
             rcSetFresh(cx.fresh, nm, rfr)
             rcSetFresh(cx.derived, nm, rfr or rcFrIsDerived(cx.rc.ast, rhs, cx))
             rcSetFresh(cx.pder, nm, rcFrPdOf(cx.rc.ast, rhs, cx))
+            if not rcHas(cx.params, nm):
+                rcPdMaskSet(cx, nm, rmask)
             rcFrRebindPrecise(cx, nm, rhs)
             return false
         var trot = rcRootName(cx.rc.ast, tgt)
         var tkey = rcFieldKeyOf(cx.rc.ast, cx.params, cx.fprec, tgt)
         if tkey != "":
-            if rcFrPdOf(cx.rc.ast, rhs, cx) and not rcHas(cx.fhs, tkey):
-                push(cx.fhs, tkey)
-        else if trot != "" and not rcHas(cx.params, trot) and rcFrPdOf(cx.rc.ast, rhs, cx):
-            rcSetFresh(cx.pder, trot, true)
+            if rcFrMutStoreVal(cx, rhs):
+                if rcHas(cx.fhs, tkey):
+                    // The field itself aliases a parameter/global
+                    // container; storing a derived container there
+                    // is a flowMut store to an unknown root.
+                    cx.flowMut = 0 - 1
+                else:
+                    push(cx.fhs, tkey)
+        else if rcFrMutStoreVal(cx, rhs):
+            rcFrStoreMut(cx, tgt, rcFrRetAliasMask(cx, rhs))
         if rfr and rcFrStoreFlow(cx, tgt):
             return true
-        if not rfr and rcFrIsDerived(cx.rc.ast, rhs, cx) and rcFrPdOf(cx.rc.ast, rhs, cx):
+        if not rfr and rcFrDerivedFlow(cx, rhs):
             rcFrFlowStore(cx, tgt)
         return false
     if t == N_RETURN:
         var lk3 = rcFrWalkExpr(cx, cx.rc.ast.na[id - 1])
+        var rex = cx.rc.ast.na[id - 1]
+        var rexMask = rcFrRetAliasMask(cx, rex)
         if cx.retFn >= 0:
-            rcFrRecordRet(cx, cx.rc.ast.na[id - 1])
+            rcFrRecordRet(cx, rex)
+            cx.retAlias = rcEscMerge(cx.retAlias, rexMask)
+        if rex != 0:
+            // Returning a parameter/global-rooted handle (possibly
+            // wrapped): the return-alias mask names exactly which
+            // parameters flow out, -1 for a global/unknown root.
+            rcFlowBitMask(cx, rexMask)
         return lk3
     if t == N_EXPR or t == N_DISCARD:
         return rcFrWalkExpr(cx, cx.rc.ast.na[id - 1])
@@ -2182,6 +4853,9 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
         var ePderF = rcCopySet(cx.pder)
         var eFprecF = rcCopySet(cx.fprec)
         var eFhsF = rcCopySet(cx.fhs)
+        var ePdLenF = len(cx.pdName)
+        var ePdValF = rcCopyInts(cx.pdVal)
+        var smask = rcFrRetAliasMask(cx, subj)
         rcClearFields(cx.fhs, vn)
         rcSetFresh(cx.fprec, vn, false)
         push(cx.inner, vn)
@@ -2193,6 +4867,7 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
         var pdv2 = rcFrPdOf(cx.rc.ast, subj, cx)
         if pdv2:
             push(cx.pder, vn)
+        rcPdMaskSet(cx, vn, smask)
         var r2 = rcFrWalkBlock(cx, cx.rc.ast.nc[id - 1])
         var declF = make_array(0, "")
         var diF = miF
@@ -2206,6 +4881,7 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
         rcMergeUnion(cx.pder, ePderF, declF)
         rcMergeFields(cx.fhs, eFhsF, declF)
         rcMergeIntersect(cx.fprec, eFprecF, declF)
+        rcMergePd(cx, ePdLenF, ePdValF, declF)
         return r2
     if t == N_MATCH:
         var subj2 = cx.rc.ast.na[id - 1]
@@ -2226,11 +4902,15 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
             var ePderM = rcCopySet(cx.pder)
             var eFprecM = rcCopySet(cx.fprec)
             var eFhsM = rcCopySet(cx.fhs)
-            rcPatNames(cx.rc.ast, pat, cx.inner, cx.itype, cx.fresh, sfr2)
+            var ePdLenM = len(cx.pdName)
+            var ePdValM = rcCopyInts(cx.pdVal)
+            var smask2 = rcFrRetAliasMask(cx, subj2)
+            rcPatNames(cx.rc, c, cx.inner, cx.itype, cx.fresh, sfr2)
             var bi6 = mi
             while bi6 < len(cx.inner):
                 rcClearFields(cx.fhs, cx.inner[bi6])
                 rcSetFresh(cx.fprec, cx.inner[bi6], false)
+                rcPdMaskSet(cx, cx.inner[bi6], smask2)
                 bi6 = bi6 + 1
             if rcFrPdOf(cx.rc.ast, subj2, cx):
                 var bi2 = mi
@@ -2260,6 +4940,7 @@ dfn rcFrWalkStmt(cx: FrCx, id: Int) -> Bool:
             rcMergeUnion(cx.pder, ePderM, declM)
             rcMergeFields(cx.fhs, eFhsM, declM)
             rcMergeIntersect(cx.fprec, eFprecM, declM)
+            rcMergePd(cx, ePdLenM, ePdValM, declM)
             c = cx.rc.ast.nn[c - 1]
         return cap2
     if t == N_BLOCK:
@@ -2619,7 +5300,7 @@ dfn rcAccMatch(cx: ReclaimCtx, e: Int, name: Str, isGlobal: Int, state: [Int], c
             var inner0 = make_array(0, "")
             var itype0 = make_array(0, "")
             var fresh0 = make_array(0, "")
-            rcPatNames(cx.ast, cx.ast.na[c0 - 1], inner0, itype0, fresh0, false)
+            rcPatNames(cx, c0, inner0, itype0, fresh0, false)
             if len(inner0) > 0:
                 return false
             c0 = cx.ast.nn[c0 - 1]
@@ -2632,7 +5313,7 @@ dfn rcAccMatch(cx: ReclaimCtx, e: Int, name: Str, isGlobal: Int, state: [Int], c
         var inner = make_array(0, "")
         var itype = make_array(0, "")
         var fresh = make_array(0, "")
-        rcPatNames(cx.ast, pat, inner, itype, fresh, false)
+        rcPatNames(cx, c, inner, itype, fresh, false)
         if rcHas(inner, name):
             return false
         if not rcAccBlock(cx, cx.ast.nb[c - 1], name, isGlobal, state, cap):

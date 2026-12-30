@@ -123,6 +123,12 @@ dfn emitArrNew(g: Cg) -> Unit:
     var nonzero = cgLab(g)
     var untracked = cgLab(g)
     var linked = cgLab(g)
+    // Reject capacities whose byte size (cap*8+48) would wrap: the heap
+    // allocation would succeed small and the fill/write would run off
+    // the block. No real array approaches 2^60 elements.
+    iMovRaxImm64(g.code, 1152921504606846975)
+    iCmpRegReg(g.code, 1, 0)
+    cgPatch(g, iJa(g.code), oom)
     cgEnterFrame(g, 112)
     iStoreRbpRcx(g.code, 0 - 8)
     iStoreRbpRdx(g.code, 0 - 16)

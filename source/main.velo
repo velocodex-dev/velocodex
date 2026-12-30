@@ -227,7 +227,8 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
     if k.diag.failed != 0:
         die(k.diag)
     if bo.statsTime != 0:
-        println("check-detail: reg=" + msText(chkTmReg()) + " fns=" + msText(chkTmFns()) + " top=" + msText(chkTmTop()) + " (ms)")
+        println("check-detail: reg=" + msText(chkTmReg()) + " fns=" + msText(chkTmFns()) + " top=" + msText(chkTmTop()) + " manual=" + msText(chkTmManual()) + " (ms)")
+        println("manual-detail: collect=" + msText(manTmCollect()) + " scan=" + msText(manTmScan()) + " summary=" + msText(manTmSummary()) + " final=" + msText(manTmFinal()) + " (ms)")
         println(astcChkStatsText())
     var t4 = @time_ns()
     buildBackend(p, bo, t0, t1, t2, t3, t4)
@@ -331,7 +332,9 @@ dfn cmdCheck(av: [Str]) -> Unit:
             exit(1)
         path = av[1]
     var json = 0
-    var manualMode = 1
+    // Manual-memory safety errors are the default (mode 2); leaks stay
+    // warnings. --check-manual=off|warn is the explicit escape hatch.
+    var manualMode = 2
     var checkTarget = targetSpec(targetHostDefault()).name
     var i = starti
     while i < len(av):
@@ -1516,9 +1519,10 @@ dfn cmdRun(avIn: [Str]) -> Unit:
                 exit(1)
             budgetMs = parsed
             argStart = argStart + 1
+    var runManual = 2
     var runExpTag = ""
     if exp != 0:
-        runExpTag = "inc8|run|" + str(unlockSafety)
+        runExpTag = "inc8|run|" + str(unlockSafety) + "|" + str(runManual)
         var cbase = incCacheBase(path)
         var leaf = "run-" + graphHex8(graphFnv1a(path + "|" + runExpTag))
         if hostElfDefault() == 0:
@@ -1528,6 +1532,7 @@ dfn cmdRun(avIn: [Str]) -> Unit:
         remove_file(exe)
     var bo = buildOutNew(exe)
     bo.unlockSafety = unlockSafety
+    bo.manualMode = runManual
     if exp != 0:
         bo.incMode = 1
         bo.incTag = runExpTag
@@ -1914,6 +1919,7 @@ dfn cmdExtension(av: [Str]) -> Bool:
         // terminates the compiler with its exit code.
         var mbo = buildOutNew("")
         mbo.runMem = 1
+        mbo.manualMode = 2
         if hostElfDefault() != 0:
             mbo.runMemBase = elfMemReserve()
             if mbo.runMemBase == 0:
@@ -1936,9 +1942,10 @@ dfn cmdExtension(av: [Str]) -> Bool:
     if hostElfDefault() == 0:
         exe = exe + ".exe"
     var bo = buildOutNew(exe)
+    bo.manualMode = 2
     if len(env("VELOCODEX_NO_CACHE")) == 0:
         bo.incMode = 1
-        bo.incTag = "inc8|extension|" + av[0] + "|" + entry
+        bo.incTag = "inc8|extension|" + av[0] + "|" + entry + "|" + str(bo.manualMode)
         bo.incManifest = exe + ".veloinc"
         bo.unitCacheDir = incCacheBase(entry) + "/units"
     buildFileOut(entry, bo)
@@ -1973,6 +1980,7 @@ dfn cmdRunMem(av: [Str]) -> Unit:
         exit(66)
     var bo = buildOutNew("")
     bo.runMem = 1
+    bo.manualMode = 2
     if hostElfDefault() != 0:
         bo.runMemBase = elfMemReserve()
         if bo.runMemBase == 0:
@@ -2200,9 +2208,13 @@ if av[0] == "build":
             var proot = pst.dir
             if len(proot) == 0:
                 proot = "."
-            projOut = modJoin(modJoin(modJoin(proot, ".velo"), "extensions"), projCommand)
+            // Suffix folded into the assignment: the committed bootstrap
+            // seed panics compiling projOut = projOut + ".exe" here
+            // (accumulator proof predates the const-literal fix).
+            var projExt = ""
             if hostElfDefault() == 0:
-                projOut = projOut + ".exe"
+                projExt = ".exe"
+            projOut = modJoin(modJoin(modJoin(proot, ".velo"), "extensions"), projCommand) + projExt
     else:
         if len(av) < 3:
             eprintln("usage: velocodex build <file.velo> <out.exe> [--check] [--json] [--emit-map <out.velomap>] [--emit-src <out.velosrc>] [--emit-bytes <out.velobytes>] [--emit-asm <out.asm>]")
@@ -2234,7 +2246,7 @@ if av[0] == "build":
         ci = ci + 1
     if checkOnly != 0:
         if checkManual < 0:
-            checkManual = 1
+            checkManual = 2
         checkFileMode(srcFile, jsonCheck, checkManual, checkTargetName)
         exit(0)
     if projType == "library" or (projType == "extension" and projExecution == "inmemory-aot"):
@@ -2257,7 +2269,7 @@ if av[0] == "build":
                 exit(1)
             bi = bi + 1
         if checkManual < 0:
-            checkManual = 1
+            checkManual = 2
         checkFileMode(srcFile, jsonCheck, checkManual, targetSpec(targetHostDefault()).name)
         if projType == "extension":
             println("extension " + projName + " checked: " + srcFile + " (inmemory-aot command \"" + projCommand + "\"; compiled in-process when it runs)")
@@ -2281,7 +2293,7 @@ if av[0] == "build":
     var explainJson = 0
     var stats = 0
     var quiet = 0
-    var manualMode = 0
+    var manualMode = 2
     var i = argStart
     while i < len(av):
         if av[i] == "--quiet" or av[i] == "-q":

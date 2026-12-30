@@ -49,7 +49,7 @@ dfn cgAccEligible(g: Cg, f: Fn, name: Str, isGlobal: Int) -> Bool:
             return g.accVal[i] != 0
         i = i + 1
     var tmp = @time_ns()
-    var cx = ReclaimCtx(g.ast, 0, g.threaded, f.vn, f.vt, g.glName, g.glType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNpar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, f.vHashHead, f.vHashIdx, f.vHashNext, g.st, g.en)
+    var cx = ReclaimCtx(g.ast, 0, g.threaded, f.vn, f.vt, g.glName, g.glType, g.fnName, g.fnRet, g.fnEsc, g.fnFlow, g.fnNpar, g.fnBody, g.fnPar, g.retHsKey, g.retHsMask, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, f.vHashHead, f.vHashIdx, f.vHashNext, g.st, g.en, g.fnRetAlias, g.fnFlowMut)
     var state = make_array(2, 0)
     state[1] = 1
     var ok = false

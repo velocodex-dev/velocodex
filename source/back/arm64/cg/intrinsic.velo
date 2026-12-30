@@ -22,33 +22,57 @@ dfn agIntrArg(g: AGCg, f: AGFn, id: Int) -> Str:
 
 // Raw-memory intrinsics (@load_u8 and friends) on linux_arm64. Value
 // convention matches agExpr: the result lands in x0, Floats as bit
-// patterns. Manual-mode safety checks run only for intrinsics in an
-// `unlock-memory` module (checker already enforced -unlock-safety);
-// locked code pays nothing. @alloc blocks carry the LIVE magic at
-// [ptr-16] and the size at [ptr-8] (user ptr = block+16); @free stamps
-// DEAD after checking, so a double free is caught. Blocks <= 127 B are
-// reused through exact-size bins (H_SLOT_BIN_BASE..+127), like the x64
-// free-list; @free pushes with an LL/SC loop and @alloc pops with one.
-dfn agUnlockedNode(g: AGCg, id: Int) -> Bool:
-    return id > 0 and id <= g.ast.nnode and (g.ast.ncol[id - 1] & 25769803776) != 0
-
+// patterns. The @alloc/@free/@realloc safety checks (magic stamp,
+// range check, bin push/pop) run at every site, matching wasm and
+// x64: gating them on the `unlock-memory` marker made double free
+// outside a partial block a silent no-op and alloc-outside/
+// free-inside a false panic. Managed code never emits these
+// intrinsics, so the hot path pays nothing; the raw load/store
+// null check is always on too (agUnlockPtrCheck, Batch F2). @alloc
+// blocks carry the LIVE magic at [ptr-16] and the size at [ptr-8]
+// (user ptr = block+16); @free stamps DEAD after checking, so a
+// double free is caught. Blocks <= 127 B are reused through
+// exact-size bins (H_SLOT_BIN_BASE..+127), like the x64 free-list;
+// @free pushes with an LL/SC loop and @alloc pops with one.
 dfn agUnlockPtrCheck(g: AGCg, f: AGFn, id: Int) -> Unit:
-    if not agUnlockedNode(g, id):
-        return
+    // Always on (Batch F2, x64/wasm parity): one cbz at manual
+    // load/store sites only; managed code emits none of them.
     agEmitCbz(g, g.code, 0, agPnBranch(g, f, g.rtPanicNull))
 
-dfn agUnlockMagicCheck(g: AGCg, f: AGFn, id: Int) -> Unit:
-    if not agUnlockedNode(g, id):
-        return
+// agNullCheck panics (rtPanicNull) when register reg is null, always
+// on: @memcpy/@memset operands, like wasm and x64.
+dfn agNullCheck(g: AGCg, f: AGFn, reg: Int) -> Unit:
+    agEmitCbz(g, g.code, reg, agPnBranch(g, f, g.rtPanicNull))
+
+// agNegCheck panics to stub lab when register reg is negative
+// (@alloc size, @memcpy/@memset length).
+dfn agNegCheck(g: AGCg, f: AGFn, reg: Int, lab: Int) -> Unit:
+    aCmpImm(g.code, reg, 0)
+    agEmitBcond(g, g.code, 11, agPnBranch(g, f, lab))
+
+// agManualMagicCheck validates the @free/@realloc pointer in x0:
+// range first (base+16 <= ptr <= committed, heap cells heapIdx+2 /
+// heapIdx+4, swapped per task; a foreign pointer like
+// @pfrombits(4096) or @addr of the first aggregate must panic, not
+// segfault on the magic load), then the LIVE magic at [ptr-16].
+// Clobbers x2/x3; x0/x1 are preserved.
+dfn agManualMagicCheck(g: AGCg, f: AGFn) -> Unit:
+    agAddrGlob(g, 2, g.heapIdx + 2)
+    aLdrImm(g.code, 2, 2, 0)
+    aAddImm(g.code, 2, 2, 16)
+    aCmpReg(g.code, 0, 2)
+    agEmitBcond(g, g.code, 3, agPnBranch(g, f, g.rtPanicFree))
+    agAddrGlob(g, 2, g.heapIdx + 4)
+    aLdrImm(g.code, 2, 2, 0)
+    aCmpReg(g.code, 0, 2)
+    agEmitBcond(g, g.code, 8, agPnBranch(g, f, g.rtPanicFree))
     aSubImm(g.code, 2, 0, 16)
     aLdrImm(g.code, 2, 2, 0)
     aMovImm(g.code, 3, MAN_MAGIC_LIVE)
     aCmpReg(g.code, 2, 3)
     agEmitBcond(g, g.code, 1, agPnBranch(g, f, g.rtPanicFree))
 
-dfn agUnlockMagicStore(g: AGCg, id: Int, magic: Int) -> Unit:
-    if not agUnlockedNode(g, id):
-        return
+dfn agManualMagicStore(g: AGCg, magic: Int) -> Unit:
     aMovImm(g.code, 3, magic)
     aSubImm(g.code, 2, 0, 16)
     aStrImm(g.code, 3, 2, 0)
@@ -70,33 +94,58 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if tn == "<error>":
             return "<error>"
         agSite(g, f, 5)
+        agNegCheck(g, f, 0, g.rtPanicAllocSize)
         var lDone = agLab(g)
-        if agUnlockedNode(g, id):
-            var lNoBin = agLab(g)
-            var lPopRetry = agLab(g)
-            aCmpImm(g.code, 0, MAN_BIN_LIMIT)
-            agEmitBcond(g, g.code, 8, lNoBin)
-            agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
-            aLslImm(g.code, 12, 0, 3)
-            aAddReg(g.code, 11, 11, 12)
-            agSet(g, lPopRetry)
-            aLdaxr(g.code, 12, 11)
-            agEmitCbz(g, g.code, 12, lNoBin)
-            aLdrImm(g.code, 13, 12, 8)
-            aStlxr(g.code, 14, 11, 13)
-            agEmitCbnz(g, g.code, 14, lPopRetry)
-            aMovImm(g.code, 13, MAN_MAGIC_LIVE)
-            aStrImm(g.code, 13, 12, 0)
-            aStrImm(g.code, 0, 12, 8)
-            aAddImm(g.code, 0, 12, 16)
-            aPop16(g.code, 1)
-            agEmitB(g, g.code, lDone)
-            agSet(g, lNoBin)
+        var lNoBin = agLab(g)
+        var lPopRetry = agLab(g)
+        var lStale = agLab(g)
+        aCmpImm(g.code, 0, MAN_BIN_LIMIT)
+        agEmitBcond(g, g.code, 8, lNoBin)
+        agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
+        aLslImm(g.code, 12, 0, 3)
+        aAddReg(g.code, 11, 11, 12)
+        agSet(g, lPopRetry)
+        aLdaxr(g.code, 12, 11)
+        agEmitCbz(g, g.code, 12, lNoBin)
+        // Validate the candidate block before reuse (mirrors x64): a
+        // reclaim checkpoint can rewind the cursor below a binned
+        // block and the bump can then overwrite it with managed
+        // data, and a block freed in a task arena must not be handed
+        // out in another arena. A stale head is dropped by clearing
+        // the bin (entries behind it are forgotten, never followed:
+        // their links may already be overwritten) and the allocation
+        // bumps instead. The size word cannot be checked here: the
+        // bin link overwrites it on @free.
+        agAddrGlob(g, 13, g.heapIdx + 2)
+        aLdrImm(g.code, 13, 13, 0)
+        aCmpReg(g.code, 12, 13)
+        agEmitBcond(g, g.code, 3, lStale)
+        agAddrGlob(g, 13, g.heapIdx)
+        aLdrImm(g.code, 13, 13, 0)
+        aCmpReg(g.code, 12, 13)
+        agEmitBcond(g, g.code, 2, lStale)
+        aLdrImm(g.code, 13, 12, 0)
+        aMovImm(g.code, 14, MAN_MAGIC_DEAD)
+        aCmpReg(g.code, 13, 14)
+        agEmitBcond(g, g.code, 1, lStale)
+        aLdrImm(g.code, 13, 12, 8)
+        aStlxr(g.code, 14, 11, 13)
+        agEmitCbnz(g, g.code, 14, lPopRetry)
+        aMovImm(g.code, 13, MAN_MAGIC_LIVE)
+        aStrImm(g.code, 13, 12, 0)
+        aStrImm(g.code, 0, 12, 8)
+        aAddImm(g.code, 0, 12, 16)
+        aPop16(g.code, 1)
+        agEmitB(g, g.code, lDone)
+        agSet(g, lStale)
+        aMovImm(g.code, 13, 0)
+        aStlxr(g.code, 14, 11, 13)
+        agEmitCbnz(g, g.code, 14, lPopRetry)
+        agSet(g, lNoBin)
         aAddImm(g.code, 0, 0, 16)
         agEmitBl(g, g.code, g.rtBump)
-        if agUnlockedNode(g, id):
-            aMovImm(g.code, 2, MAN_MAGIC_LIVE)
-            aStrImm(g.code, 2, 0, 0)
+        aMovImm(g.code, 2, MAN_MAGIC_LIVE)
+        aStrImm(g.code, 2, 0, 0)
         aPop16(g.code, 1)
         aStrImm(g.code, 1, 0, 8)
         aAddImm(g.code, 0, 0, 16)
@@ -109,27 +158,26 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tf = agExpr(g, f, argv[0])
         if tf == "<error>":
             return "<error>"
-        if agUnlockedNode(g, id):
-            var ldone = agLab(g)
-            var lNoBin = agLab(g)
-            var lRetry = agLab(g)
-            agEmitCbz(g, g.code, 0, ldone)
-            agUnlockMagicCheck(g, f, id)
-            agUnlockMagicStore(g, id, MAN_MAGIC_DEAD)
-            aSubImm(g.code, 10, 0, 16)
-            aLdrImm(g.code, 9, 10, 8)
-            aCmpImm(g.code, 9, MAN_BIN_LIMIT)
-            agEmitBcond(g, g.code, 8, lNoBin)
-            agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
-            aLslImm(g.code, 12, 9, 3)
-            aAddReg(g.code, 11, 11, 12)
-            agSet(g, lRetry)
-            aLdaxr(g.code, 12, 11)
-            aStrImm(g.code, 12, 10, 8)
-            aStlxr(g.code, 13, 11, 10)
-            agEmitCbnz(g, g.code, 13, lRetry)
-            agSet(g, lNoBin)
-            agSet(g, ldone)
+        var ldone = agLab(g)
+        var lNoBin = agLab(g)
+        var lRetry = agLab(g)
+        agEmitCbz(g, g.code, 0, ldone)
+        agManualMagicCheck(g, f)
+        agManualMagicStore(g, MAN_MAGIC_DEAD)
+        aSubImm(g.code, 10, 0, 16)
+        aLdrImm(g.code, 9, 10, 8)
+        aCmpImm(g.code, 9, MAN_BIN_LIMIT)
+        agEmitBcond(g, g.code, 8, lNoBin)
+        agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
+        aLslImm(g.code, 12, 9, 3)
+        aAddReg(g.code, 11, 11, 12)
+        agSet(g, lRetry)
+        aLdaxr(g.code, 12, 11)
+        aStrImm(g.code, 12, 10, 8)
+        aStlxr(g.code, 13, 11, 10)
+        agEmitCbnz(g, g.code, 13, lRetry)
+        agSet(g, lNoBin)
+        agSet(g, ldone)
         aMovImm(g.code, 0, 0)
         return "Unit"
     if name == "realloc":
@@ -143,18 +191,19 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if tp2 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
+        agNegCheck(g, f, 1, g.rtPanicAllocSize)
         var lnew = agLab(g)
         var lhave = agLab(g)
+        var lshrink = agLab(g)
         var lset = agLab(g)
         var ltop = agLab(g)
         var lcopy = agLab(g)
         agEmitCbz(g, g.code, 0, lnew)
-        if agUnlockedNode(g, id):
-            agUnlockMagicCheck(g, f, id)
-            agUnlockMagicStore(g, id, MAN_MAGIC_DEAD)
+        agManualMagicCheck(g, f)
+        agManualMagicStore(g, MAN_MAGIC_DEAD)
         aLdUn(g.code, 2, 0, 0 - 8)
         aCmpReg(g.code, 1, 2)
-        agEmitBcond(g, g.code, 9, lhave)
+        agEmitBcond(g, g.code, 9, lshrink)
         agSet(g, lnew)
         aPush16(g.code, 0)
         aPush16(g.code, 1)
@@ -164,9 +213,8 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         aMovReg(g.code, 3, 0)
         aPop16(g.code, 1)
         aPop16(g.code, 0)
-        if agUnlockedNode(g, id):
-            aMovImm(g.code, 4, MAN_MAGIC_LIVE)
-            aStrImm(g.code, 4, 3, 0)
+        aMovImm(g.code, 4, MAN_MAGIC_LIVE)
+        aStrImm(g.code, 4, 3, 0)
         aStrImm(g.code, 1, 3, 8)
         aAddImm(g.code, 3, 3, 16)
         agEmitCbz(g, g.code, 0, lset)
@@ -185,6 +233,14 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         agEmitB(g, g.code, ltop)
         agSet(g, lset)
         aMovReg(g.code, 0, 3)
+        agEmitB(g, g.code, lhave)
+        // Shrink in place: the block stays live, so restamp LIVE
+        // (the DEAD stamp above only guards the grow path) and
+        // record the new size for the bin choice at @free.
+        agSet(g, lshrink)
+        agManualMagicStore(g, MAN_MAGIC_LIVE)
+        aSubImm(g.code, 2, 0, 8)
+        aStrImm(g.code, 1, 2, 0)
         agSet(g, lhave)
         return "Ptr"
     if name == "load_u64" or name == "load_f64":
@@ -344,6 +400,9 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
             return "<error>"
         aPop16(g.code, 1)
         aPop16(g.code, 2)
+        agNullCheck(g, f, 0)
+        agNullCheck(g, f, 1)
+        agNegCheck(g, f, 2, g.rtPanicNegLen)
         aMovImm(g.code, 3, 0)
         var lmTop = agLab(g)
         var lmDone = agLabSet(g, lmTop)
@@ -371,6 +430,8 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
             return "<error>"
         aPop16(g.code, 1)
         aPop16(g.code, 2)
+        agNullCheck(g, f, 0)
+        agNegCheck(g, f, 2, g.rtPanicNegLen)
         aMovImm(g.code, 3, 0)
         var lsTop = agLab(g)
         var lsDone = agLabSet(g, lsTop)
@@ -1098,6 +1159,24 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
             return "<error>"
         agEmitBl(g, g.code, g.rtTkCancel)
         return "Bool"
+    if name == "task_free":
+        if len(argv) != 1:
+            agErr(g, "codegen: @task_free expects 1 argument", line)
+            return "<error>"
+        var tkf = agExpr(g, f, argv[0])
+        if tkf == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtTkFree)
+        return "Unit"
+    if name == "chan_free":
+        if len(argv) != 1:
+            agErr(g, "codegen: @chan_free expects 1 argument", line)
+            return "<error>"
+        var tcf = agExpr(g, f, argv[0])
+        if tcf == "<error>":
+            return "<error>"
+        agEmitBl(g, g.code, g.rtChFree)
+        return "Unit"
     if name == "chan_new":
         if len(argv) != 1:
             agErr(g, "codegen: @chan_new expects 1 argument", line)
@@ -1444,6 +1523,25 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         // pointer expects AAPCS64 above. The image is a non-PIE EXEC
         // at 0x400000 with code below 2^31; dlopen mappings live far
         // above, so the pointer value selects the convention.
+        agLdSlot(g, 9, sfp)
+        agEmitCbz(g, g.code, 9, agPnBranch(g, f, g.rtPanicNullFn))
+        // A callee inside [heap base, cursor] is arena data (a live
+        // or freed @alloc block, an @addr aggregate), never code:
+        // panic instead of branching into data (mirrors x64). The
+        // upper bound is inclusive because @alloc(0) returns exactly
+        // the cursor. Before the first allocation base/cursor are 0
+        // and every code address passes.
+        var lCallOk = agLab(g)
+        agAddrGlob(g, 10, g.heapIdx + 2)
+        aLdrImm(g.code, 10, 10, 0)
+        aCmpReg(g.code, 9, 10)
+        agEmitBcond(g, g.code, 3, lCallOk)
+        agAddrGlob(g, 10, g.heapIdx)
+        aLdrImm(g.code, 10, 10, 0)
+        aCmpReg(g.code, 9, 10)
+        agEmitBcond(g, g.code, 8, lCallOk)
+        agEmitB(g, g.code, agPnBranch(g, f, g.rtPanicCallData))
+        agSet(g, lCallOk)
         agLdSlot(g, 9, sfp)
         aLsrImm(g.code, 10, 9, 31)
         var natLab = agLab(g)

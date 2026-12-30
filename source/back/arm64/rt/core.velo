@@ -164,5 +164,9 @@ dfn agEmitRtCore(g: AGCg) -> Unit:
     agPanicStub(g, g.rtPanicOom, RT_PANIC_ARENA)
     agPanicStub(g, g.rtPanicNull, RT_PANIC_NULL)
     agPanicStub(g, g.rtPanicFree, RT_PANIC_INVALID_FREE)
+    agPanicStub(g, g.rtPanicAllocSize, RT_PANIC_ALLOC_SIZE)
+    agPanicStub(g, g.rtPanicNegLen, RT_PANIC_NEG_LEN)
+    agPanicStub(g, g.rtPanicNullFn, RT_PANIC_NULL_FN)
+    agPanicStub(g, g.rtPanicCallData, RT_PANIC_CALL_DATA)
 
     agPanicStub(g, g.rtPanicStack, RT_PANIC_STACK)

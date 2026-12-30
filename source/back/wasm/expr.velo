@@ -146,7 +146,7 @@ dfn wgTypeOf(g: WG, id: Int) -> Str:
             return "Str"
         if inm == "load_f64":
             return "Float"
-        if inm == "store_u8" or inm == "store_i8" or inm == "store_u16" or inm == "store_i16" or inm == "store_u32" or inm == "store_i32" or inm == "store_u64" or inm == "store_f64" or inm == "free" or inm == "memset" or inm == "memcpy" or inm == "exit" or inm == "panic" or inm == "fence" or inm == "thread_join" or inm == "task_join" or inm == "task_yield" or inm == "chan_send" or inm == "chan_close" or inm == "io_wait" or inm == "simd_add_f64" or inm == "simd_mul_f64" or inm == "sse_add_f64" or inm == "sse_mul_f64":
+        if inm == "store_u8" or inm == "store_i8" or inm == "store_u16" or inm == "store_i16" or inm == "store_u32" or inm == "store_i32" or inm == "store_u64" or inm == "store_f64" or inm == "free" or inm == "memset" or inm == "memcpy" or inm == "exit" or inm == "panic" or inm == "fence" or inm == "thread_join" or inm == "task_join" or inm == "task_yield" or inm == "chan_send" or inm == "chan_close" or inm == "chan_free" or inm == "task_free" or inm == "io_wait" or inm == "simd_add_f64" or inm == "simd_mul_f64" or inm == "sse_add_f64" or inm == "sse_mul_f64":
             return "Unit"
         if inm == "alloc" or inm == "realloc" or inm == "addr" or inm == "str_ptr" or inm == "pfrombits" or inm == "dlopen" or inm == "dlsym" or inm == "thread_spawn" or inm == "task_spawn" or inm == "chan_new":
             return "Ptr"
@@ -932,7 +932,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
         var a = g.ast.nc[id - 1]
         while a != 0:
             wgExpr(g, a)
-            wrAccClearTransfer(g, a, wgTypeOf(g, a))
+            wrAccClearTransferCall(g, a, wgTypeOf(g, a), fi, ac)
             ac = ac + 1
             a = g.ast.nn[a - 1]
         if ac != g.fnNpar[fi]:

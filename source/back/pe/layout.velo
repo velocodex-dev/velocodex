@@ -281,11 +281,26 @@ const MAIN_ARR_HEAD_OFF = 2451
 
 const ARR_SEQ_OFF = 2459
 
+// Generation-tagged handle registry cells (rt/task.velo): table base,
+// slot capacity, free-list head (slot index + 1, 0 = none) and the
+// high-water slot count. Channel/task handles resolve through this
+// table so chan_free/task_free can invalidate every copy of a handle.
+// They sit after the full 224-byte main-task struct: fields +192
+// (selwake), +200/+208 (tracked-buffer heads) and +216 (flags) of
+// main are live, so the cells must not alias them.
+const HTAB_BASE_OFF = 2499
+
+const HTAB_CAP_OFF = 2507
+
+const HTAB_FREE_OFF = 2515
+
+const HTAB_USED_OFF = 2523
+
 // Resolved extern function pointers: 8 bytes per extern declaration,
 // indexed by extern ordinal (see cgDecls). The startup resolver fills
 // each slot with LoadLibrary/GetProcAddress (PE) or dlopen/dlsym (ELF
 // dynamic mode); extern calls indirect through the slot.
-const EXT_SLOT_OFF = 2467
+const EXT_SLOT_OFF = 2531
 
 // Module globals (top-level let/var) start at GLOB_OFF in .bss: slot i
 // sits at glOff + 8 * i, where glOff is GLOB_OFF unless the extern slots
@@ -316,8 +331,10 @@ dfn layoutValidate() -> Str:
         return "TASK_MAIN slots overlap MAIN_ARR_HEAD_OFF"
     if MAIN_ARR_HEAD_OFF + 8 > ARR_SEQ_OFF:
         return "MAIN_ARR_HEAD_OFF overlaps ARR_SEQ_OFF"
-    if ARR_SEQ_OFF + 8 > EXT_SLOT_OFF:
-        return "ARR_SEQ_OFF overlaps EXT_SLOT_OFF"
+    if ARR_SEQ_OFF + 8 > HTAB_BASE_OFF:
+        return "ARR_SEQ_OFF overlaps HTAB_BASE_OFF"
+    if HTAB_USED_OFF + 8 > EXT_SLOT_OFF:
+        return "HTAB cells overlap EXT_SLOT_OFF"
     if GLOB_OFF < EXT_SLOT_OFF or GLOB_OFF >= ARENA_BASE:
         return "GLOB_OFF outside the pre-arena .bss range"
     return ""

@@ -101,11 +101,11 @@ import "pkg:http" as h
 Every `.velo` file is a module. Imports come first. Use aliases for readable qualified names. Declarations are public by default; a leading underscore marks a private helper.
 
 ## Memory
-Ordinary code is managed automatically. Values are reclaimed safely with predictable performance. Low-level control is explicit and scoped with `[unlock-memory-partial]:`.
+Ordinary code is managed automatically. Values are reclaimed safely with predictable performance, and you never write memory annotations or cleanup calls. Low-level control is explicit and scoped with `[unlock-memory-partial]:`; manual-memory mistakes are checked by default and reported clearly.
 
 ## Concurrency
-- `std:task` — cooperative tasks: `task.spawn(fn, arg)`, `task_join`, `task_yield`, `task_cancel`
-- `std:chan` — blocking `Int` channels and select
+- `std:task` — cooperative tasks: `task.spawn(fn, arg)`, `task_join`, `task_yield`, `task_cancel`, `task_free`
+- `std:chan` — blocking `Int` channels, select, and `chan_free`
 - `std:thread` and `std:sync` — threads, atomics, mutexes, wait groups, once, read-write locks
 
 ## Standard library

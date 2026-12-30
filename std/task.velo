@@ -4,6 +4,16 @@
 // of blocking the OS thread, and task_join/task_yield suspend the
 // current task the same way. No async/await anywhere.
 //
+// task_free(handle) releases a finished task's memory back to the
+// OS/heap. Call it after task_join when the handle will not be used
+// again: a task that is never freed keeps its task struct until the
+// program ends (fine for a few long-lived tasks, a leak in a
+// spawn-per-request loop). Freeing is fail-closed: freeing twice, or
+// joining/cancelling any copy of the handle after task_free, panics
+// ("task already freed") instead of touching freed memory, and
+// task_free itself panics ("task still in use") when the task has
+// not finished yet or another task is still blocked joining it.
+//
 // Safe spawning: `spawn(fn, arg)` takes a top-level dfn(Ptr) -> Unit and a
 // flat struct/scalar value; the compiler passes @addr/size and unlock
 // internally. Raw `task_spawn(entry, arg, bytes)` remains below for
@@ -53,6 +63,11 @@ dfn task_spawn(entry: Ptr, arg: Ptr, bytes: Int) -> Ptr:
 dfn task_join(handle: Ptr) -> Unit:
     [unlock-memory-partial]:
         @task_join(handle)
+    return
+
+dfn task_free(handle: Ptr) -> Unit:
+    [unlock-memory-partial]:
+        @task_free(handle)
     return
 
 dfn task_yield() -> Unit:

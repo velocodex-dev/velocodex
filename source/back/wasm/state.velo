@@ -127,9 +127,24 @@ struct WG:
     fxEnd: [Int]
     fxKind: [Int]
     fxTgt: [Int]
+    // Escape summaries from back/common/reclaim.velo (rcSumLiteCompute),
+    // parallel to fnName: sumEsc/sumFlow bit j = a fresh/derived value
+    // may be stored into parameter j's graph, sumRet bit j = the result
+    // graph may alias parameter j, sumMut bit j = a derived container
+    // may be stored into parameter j's graph; -1 = global/unknown root.
+    // Only valid when sumOk != 0 (computed once in wgProgram for
+    // programs up to RC_SUM_CAP AST nodes, like the native backends);
+    // otherwise every reader fails closed.
+    sumEsc: [Int]
+    sumFlow: [Int]
+    sumRet: [Int]
+    sumMut: [Int]
+    sumStrMut: [Int]
+    sumGlob: [Int]
+    sumOk: Int
 
 dfn wgNew(p: Parse) -> WG:
-    return WG(p.ast, p.diag, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0, "", 0, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), -1, -1, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0))
+    return WG(p.ast, p.diag, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0, "", 0, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), -1, -1, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0)
 
 dfn wgErr(g: WG, msg: Str, line: Int) -> Unit:
     if g.fail == 0:
