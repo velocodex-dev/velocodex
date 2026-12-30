@@ -146,8 +146,13 @@ dfn agLiveStore(g: AGCg, slot: Int) -> Unit:
         aStrImm(g.code, 0, 9, 0)
 
 // agRelocAdjust subtracts delta from the slot word when it points
-// into [hi, end), the up-copied range being relocated.
-dfn agRelocAdjust(g: AGCg, f: AGFn, valSlot: Int, hiSlot: Int, endSlot: Int, deltaSlot: Int) -> Unit:
+// into [hi, end), the up-copied range being relocated. With
+// promoted set the word is an array buffer owner
+// (handle|promoted): bit 0 is set again after the subtraction,
+// because an odd delta would otherwise clear it and array rollback
+// would free a buffer the mutated root still holds
+// (loop_store_outer_addr). Plain handles keep their exact parity.
+dfn agRelocAdjust(g: AGCg, f: AGFn, valSlot: Int, hiSlot: Int, endSlot: Int, deltaSlot: Int, promoted: Int) -> Unit:
     var skip = agLab(g)
     agLdSlot(g, 0, valSlot)
     agLdSlot(g, 9, hiSlot)
@@ -158,6 +163,9 @@ dfn agRelocAdjust(g: AGCg, f: AGFn, valSlot: Int, hiSlot: Int, endSlot: Int, del
     agEmitBcond(g, g.code, 10, skip)
     agLdSlot(g, 9, deltaSlot)
     aSubReg(g.code, 0, 0, 9)
+    if promoted != 0:
+        aMovImm(g.code, 10, 1)
+        aOrrReg(g.code, 0, 0, 10)
     agStSlot(g, 0, valSlot)
     agSet(g, skip)
 
@@ -180,7 +188,7 @@ dfn agRelocFix(g: AGCg, f: AGFn, ty: Str, ptrSlot: Int, hiSlot: Int, endSlot: In
     agLdSlot(g, 9, ptrSlot)
     aLdrImm(g.code, 0, 9, 16)
     agStSlot(g, 0, dataSlot)
-    agRelocAdjust(g, f, dataSlot, hiSlot, endSlot, deltaSlot)
+    agRelocAdjust(g, f, dataSlot, hiSlot, endSlot, deltaSlot, 0)
     agLdSlot(g, 0, dataSlot)
     agLdSlot(g, 9, ptrSlot)
     aStrImm(g.code, 0, 9, 16)
@@ -192,7 +200,7 @@ dfn agRelocFix(g: AGCg, f: AGFn, ty: Str, ptrSlot: Int, hiSlot: Int, endSlot: In
         aSubImm(g.code, 9, 0, 24)
         aLdrImm(g.code, 0, 9, 0)
         agStSlot(g, 0, elemSlot)
-        agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot)
+        agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot, 1)
         agLdSlot(g, 0, elemSlot)
         agLdSlot(g, 10, dataSlot)
         aSubImm(g.code, 9, 10, 24)
@@ -218,7 +226,7 @@ dfn agRelocFix(g: AGCg, f: AGFn, ty: Str, ptrSlot: Int, hiSlot: Int, endSlot: In
             aAddReg(g.code, 9, 9, 10)
             aLdrImm(g.code, 0, 9, 0)
             agStSlot(g, 0, elemSlot)
-            agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot)
+            agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot, 0)
             agLdSlot(g, 10, idxSlot)
             aLslImm(g.code, 10, 10, 3)
             agLdSlot(g, 0, elemSlot)
@@ -243,7 +251,7 @@ dfn agRelocFix(g: AGCg, f: AGFn, ty: Str, ptrSlot: Int, hiSlot: Int, endSlot: In
                 agLdSlot(g, 9, dataSlot)
                 aLdrImm(g.code, 0, 9, (ci + 1) * 8)
                 agStSlot(g, 0, elemSlot)
-                agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot)
+                agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot, 0)
                 agLdSlot(g, 0, elemSlot)
                 agLdSlot(g, 9, dataSlot)
                 aStrImm(g.code, 0, 9, (ci + 1) * 8)
@@ -266,7 +274,7 @@ dfn agRelocFix(g: AGCg, f: AGFn, ty: Str, ptrSlot: Int, hiSlot: Int, endSlot: In
                 agLdSlot(g, 9, dataSlot)
                 aLdrImm(g.code, 0, 9, 8)
                 agStSlot(g, 0, elemSlot)
-                agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot)
+                agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot, 0)
                 agLdSlot(g, 0, elemSlot)
                 agLdSlot(g, 9, dataSlot)
                 aStrImm(g.code, 0, 9, 8)
@@ -296,7 +304,7 @@ dfn agRelocFix(g: AGCg, f: AGFn, ty: Str, ptrSlot: Int, hiSlot: Int, endSlot: In
             agLdSlot(g, 9, dataSlot)
             aLdrImm(g.code, 0, 9, fi * 8)
             agStSlot(g, 0, elemSlot)
-            agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot)
+            agRelocAdjust(g, f, elemSlot, hiSlot, endSlot, deltaSlot, 0)
             agLdSlot(g, 0, elemSlot)
             agLdSlot(g, 9, dataSlot)
             aStrImm(g.code, 0, 9, fi * 8)
@@ -397,7 +405,7 @@ dfn agLiveRestore(g: AGCg, f: AGFn, cpSlot: Int, names: [Str], tys: [Str], slots
             agLdSlot(g, 0, roots[srcIdx2])
             agStSlot(g, 0, roots[j])
         else:
-            agRelocAdjust(g, f, roots[j], hiSlot, endSlot, deltaSlot)
+            agRelocAdjust(g, f, roots[j], hiSlot, endSlot, deltaSlot, 0)
             var rty = tys[j]
             if len(rty) > 5 and slice(rty, 0, 5) == "#mut:":
                 rty = slice(rty, 5, len(rty))
