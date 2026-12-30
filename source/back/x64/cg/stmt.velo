@@ -3162,7 +3162,13 @@ dfn cgLiveStore(g: Cg, f: Fn, slot: Int) -> Unit:
 
 // cgRelocAdjust subtracts delta from the tmp word when it points into
 // [hi, end), the up-copied range being relocated to the watermark.
-dfn cgRelocAdjust(g: Cg, f: Fn, valTmp: Int, hiTmp: Int, endTmp: Int, deltaTmp: Int) -> Unit:
+// With promoted set the word is an array buffer owner
+// (handle|promoted): bit 0 is set again after the subtraction,
+// because an odd delta (a string temp in the iteration makes
+// hi-watermark odd) would otherwise clear it and array rollback
+// would free a buffer the mutated root still holds
+// (loop_store_outer_addr). Plain handles keep their exact parity.
+dfn cgRelocAdjust(g: Cg, f: Fn, valTmp: Int, hiTmp: Int, endTmp: Int, deltaTmp: Int, promoted: Int) -> Unit:
     var skip = cgLab(g)
     iLoadRax(g.code, cgTmp(g, f, valTmp))
     iLoadRcx(g.code, cgTmp(g, f, hiTmp))
@@ -3173,6 +3179,8 @@ dfn cgRelocAdjust(g: Cg, f: Fn, valTmp: Int, hiTmp: Int, endTmp: Int, deltaTmp: 
     cgPatch(g, iJae(g.code), skip)
     iLoadRcx(g.code, cgTmp(g, f, deltaTmp))
     iSubRegReg(g.code, 0, 1)
+    if promoted != 0:
+        iOrRaxImm(g.code, 1)
     iStoreRax(g.code, cgTmp(g, f, valTmp))
     cgSet(g, skip)
 
@@ -3192,7 +3200,7 @@ dfn cgRelocWord(g: Cg, f: Fn, ty: Str, ptrTmp: Int, idx: Int, base: Int, hiTmp: 
     iMovRcx(g.code, idx)
     iArrElemRaxRcx(g.code)
     iStoreRax(g.code, cgTmp(g, f, base))
-    cgRelocAdjust(g, f, base, hiTmp, endTmp, deltaTmp)
+    cgRelocAdjust(g, f, base, hiTmp, endTmp, deltaTmp, 0)
     iLoadRdx(g.code, cgTmp(g, f, ptrTmp))
     iMovRcx(g.code, idx)
     iLoadRax(g.code, cgTmp(g, f, base))
@@ -3259,7 +3267,7 @@ dfn cgRelocFix(g: Cg, f: Fn, ty: Str, ptrTmp: Int, hiTmp: Int, endTmp: Int, delt
         iStoreRax(g.code, cgTmp(g, f, base))
         iLoadRaxRax0(g.code)
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgRelocAdjust(g, f, base + 1, hiTmp, endTmp, deltaTmp)
+        cgRelocAdjust(g, f, base + 1, hiTmp, endTmp, deltaTmp, 1)
         iLoadRcx(g.code, cgTmp(g, f, base))
         iLoadRax(g.code, cgTmp(g, f, base + 1))
         iStoreRcxRax0(g.code)
@@ -3282,7 +3290,7 @@ dfn cgRelocFix(g: Cg, f: Fn, ty: Str, ptrTmp: Int, hiTmp: Int, endTmp: Int, delt
             iLoadRcx(g.code, cgTmp(g, f, base + 2))
             iArrElemRaxRcx(g.code)
             iStoreRax(g.code, cgTmp(g, f, base + 1))
-            cgRelocAdjust(g, f, base + 1, hiTmp, endTmp, deltaTmp)
+            cgRelocAdjust(g, f, base + 1, hiTmp, endTmp, deltaTmp, 0)
             iLoadRdx(g.code, cgTmp(g, f, base + 3))
             iLoadRcx(g.code, cgTmp(g, f, base + 2))
             iLoadRax(g.code, cgTmp(g, f, base + 1))
@@ -3306,7 +3314,7 @@ dfn cgRelocFix(g: Cg, f: Fn, ty: Str, ptrTmp: Int, hiTmp: Int, endTmp: Int, delt
                 iMovRcx(g.code, fi)
                 iArrElemRaxRcx(g.code)
                 iStoreRax(g.code, cgTmp(g, f, base))
-                cgRelocAdjust(g, f, base, hiTmp, endTmp, deltaTmp)
+                cgRelocAdjust(g, f, base, hiTmp, endTmp, deltaTmp, 0)
                 iLoadRdx(g.code, cgTmp(g, f, ptrTmp))
                 iMovRcx(g.code, fi)
                 iLoadRax(g.code, cgTmp(g, f, base))
@@ -3325,7 +3333,7 @@ dfn cgRelocFix(g: Cg, f: Fn, ty: Str, ptrTmp: Int, hiTmp: Int, endTmp: Int, delt
                 iMovRcx(g.code, ti)
                 iArrElemRaxRcx(g.code)
                 iStoreRax(g.code, cgTmp(g, f, base))
-                cgRelocAdjust(g, f, base, hiTmp, endTmp, deltaTmp)
+                cgRelocAdjust(g, f, base, hiTmp, endTmp, deltaTmp, 0)
                 iLoadRdx(g.code, cgTmp(g, f, ptrTmp))
                 iMovRcx(g.code, ti)
                 iLoadRax(g.code, cgTmp(g, f, base))
@@ -3424,7 +3432,7 @@ dfn cgLiveRestore(g: Cg, f: Fn, cpSlot: Int, names: [Str], tys: [Str], slots: [I
             iLoadRax(g.code, cgTmp(g, f, base + 6 + srcIdx2))
             iStoreRax(g.code, cgTmp(g, f, base + 6 + j))
         else:
-            cgRelocAdjust(g, f, base + 6 + j, base + 3, base + 4, base + 2)
+            cgRelocAdjust(g, f, base + 6 + j, base + 3, base + 4, base + 2, 0)
             var rty = tys[j]
             if len(rty) > 5 and slice(rty, 0, 5) == "#mut:":
                 rty = slice(rty, 5, len(rty))
