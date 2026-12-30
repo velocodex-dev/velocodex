@@ -107,16 +107,26 @@ dfn round(x: Float) -> Float:
         return @ceil(x - 0.5)
     return @floor(x + 0.5)
 
-// fmod is the C fmod remainder: x - trunc(x / y) * y, with a zero divisor or
-// infinite x yielding NaN.
+// fmod is the C fmod remainder (truncated, sign of x), the same value
+// the % operator computes: exact scaling by powers of two, so extreme
+// exponent ranges stay exact where x - trunc(x / y) * y overflows.
 dfn fmod(x: Float, y: Float) -> Float:
     if is_nan(x) or is_nan(y):
         return nan()
     if is_inf(x) or y == 0.0:
         return nan()
-    if is_inf(y):
+    if is_inf(y) or x == 0.0:
         return x
-    return x - @trunc(x / y) * y
+    var ax = fabs(x)
+    var ay = fabs(y)
+    var sc = ay
+    while sc + sc <= ax:
+        sc = sc + sc
+    while sc >= ay:
+        if ax >= sc:
+            ax = ax - sc
+        sc = sc * 0.5
+    return copysign(ax, x)
 
 dfn clamp(x: Int, lo: Int, hi: Int) -> Int:
     if x < lo:
