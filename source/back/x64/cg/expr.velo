@@ -1408,6 +1408,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "call_ptr":
+        f.ffi = 1
         var nargs = len(argv) - 1
         f.tmpd = base + 4 + len(argv)
         if f.tmpd > f.maxtmp:
@@ -1511,6 +1512,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Ptr"
     if name == "dlopen":
+        f.ffi = 1
         cgExpr(g, f, argv[0])
         iMovRcxRax(g.code)
         iMovRdiRax(g.code)
@@ -1535,6 +1537,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Ptr"
     if name == "dlsym":
+        f.ffi = 1
         cgExpr(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
         cgExpr(g, f, argv[0])
@@ -2943,6 +2946,7 @@ dfn cgArgs(g: Cg, id: Int) -> [Int]:
 // moved into place, exactly like the @call_ptr path; alignment is
 // anchored through rbx so Win64 shadow space and SysV SSE both hold.
 dfn cgExternCall(g: Cg, f: Fn, fi: Int, argv: [Int]) -> Str:
+    f.ffi = 1
     var line = 1
     if len(argv) > 0:
         line = g.ast.nl[argv[0] - 1]
