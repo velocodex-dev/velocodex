@@ -280,9 +280,14 @@ dfn regConsts(k: Chk) -> Unit:
                     push(k.sym.cni, k.ast.nb[it - 1])
                     push(k.sym.cns, "")
                 else:
-                    push(k.sym.cnt, "Str")
-                    push(k.sym.cni, 0)
-                    push(k.sym.cns, k.ast.nt[it - 1])
+                    if k.ast.nd[it - 1] == T_FLOAT:
+                        push(k.sym.cnt, "Float")
+                        push(k.sym.cni, k.ast.nb[it - 1])
+                        push(k.sym.cns, "")
+                    else:
+                        push(k.sym.cnt, "Str")
+                        push(k.sym.cni, 0)
+                        push(k.sym.cns, k.ast.nt[it - 1])
                 k.sym.ncn = k.sym.ncn + 1
         it = k.ast.nn[it - 1]
 
