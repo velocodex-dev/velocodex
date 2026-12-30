@@ -1232,9 +1232,14 @@ dfn agCollect(g: AGCg) -> Unit:
                 push(g.cIsStr, 0)
                 push(g.cStr, "")
             else:
-                push(g.cVal, 0)
-                push(g.cIsStr, 1)
-                push(g.cStr, g.ast.nt[id - 1])
+                if g.ast.nd[id - 1] == T_FLOAT:
+                    push(g.cVal, g.ast.nb[id - 1])
+                    push(g.cIsStr, 2)
+                    push(g.cStr, "")
+                else:
+                    push(g.cVal, 0)
+                    push(g.cIsStr, 1)
+                    push(g.cStr, g.ast.nt[id - 1])
         if tag == N_LET or tag == N_VAR:
             var gt = g.ast.nt[id - 1]
             if gt == "" and g.ast.na[id - 1] != 1:
