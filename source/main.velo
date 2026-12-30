@@ -94,6 +94,24 @@ dfn hasGuiHeader(src: Str) -> Bool:
         i = i + 1
     return false
 
+
+// uniqTag distinguishes concurrent compiler processes sharing one
+// project/cache: wall clock plus the cycle counter make a collision
+// between two processes starting in the same nanosecond practically
+// impossible, without a new pid intrinsic.
+dfn uniqTag() -> Str:
+    return str(@wall_ns()) + "-" + str(@rdtsc())
+
+// writeAtomic publishes a shared cache file by writing a per-process
+// temp and renaming over the target, so a concurrent reader always
+// sees the old complete file or the new complete file, never a torn
+// truncate-in-progress (and never ETXTBSY/sharing-violation panics
+// from writing a file another process is executing or reading).
+dfn writeAtomic(path: Str, content: Str) -> Unit:
+    var tmp = path + ".tmp-" + uniqTag()
+    write_file(tmp, content)
+    rename_file(tmp, path)
+
 dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
     // Incremental phase clocks for --stats=time (ns): manifest hash
     // check, graph/manifest construction, and the closing cache write.
@@ -120,10 +138,20 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
             bo.incMode = 0
             bo.unitCacheDir = ""
     var manHit = false
-    if bo.incMode != 0 and file_exists(bo.exe) and (len(bo.map) == 0 or file_exists(bo.map)) and (len(bo.src) == 0 or file_exists(bo.src)):
+    if bo.incMode != 0 and (len(bo.map) == 0 or file_exists(bo.map)) and (len(bo.src) == 0 or file_exists(bo.src)):
         var tmh0 = @time_ns()
         manHit = incManifestHit(bo.incManifest, bo.incTag)
         tmManifest = @time_ns() - tmh0
+    if manHit and not file_exists(bo.exe):
+        // The run image name is per-process unique (parallel runs must
+        // not share an exe another process is executing), so a hit
+        // restores the image from the content-addressed exe cache.
+        var hitCache = dirOf(bo.incManifest) + "/exe-" + graphHex8(graphFnv1a(read_file(bo.incManifest))) + ".exe"
+        if file_exists(hitCache):
+            ensureOutDir(bo.exe)
+            writeAtomic(bo.exe, read_file(hitCache))
+        else:
+            manHit = false
     if manHit:
         // A previous exe-cache hit may have left the image without +x
         // (write_file honours umask); a hit must still hand back a
@@ -183,7 +211,7 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
         // through the backend instead, where unchanged modules are
         // still reused from their units.
         if len(bo.map) == 0 and len(bo.src) == 0 and file_exists(incExeCache):
-            write_file(bo.exe, read_file(incExeCache))
+            writeAtomic(bo.exe, read_file(incExeCache))
             // write_file honours umask, so under a plain 022 umask the
             // restored ELF lands 0644 and cannot be executed -- the
             // bootstrap gate then fails starting gen3 with no diagnostic
@@ -199,7 +227,7 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
             // left a hit with an empty units/ behind).
             astcFlushPending()
             ensureOutDir(bo.incManifest)
-            write_file(bo.incManifest, incMan)
+            writeAtomic(bo.incManifest, incMan)
             if bo.statsTime != 0:
                 println("inc-detail: manifest=" + msText(tmManifest) + " graph=" + msText(@time_ns() - tmg0) + " cachewrite=0.0 hit=exe (ms)")
                 println(astcStatsText())
@@ -238,9 +266,9 @@ dfn buildFileOut(path: Str, bo: BuildOut) -> Unit:
         // if the flush fails, no manifest claims this build.
         astcFlushPending()
         ensureOutDir(bo.incManifest)
-        write_file(bo.incManifest, incMan)
+        writeAtomic(bo.incManifest, incMan)
         if len(incExeCache) > 0:
-            write_file(incExeCache, read_file(bo.exe))
+            writeAtomic(incExeCache, read_file(bo.exe))
         tmCacheWrite = @time_ns() - tcw0
     if bo.statsTime != 0 and bo.incMode != 0:
         println("inc-detail: manifest=" + msText(tmManifest) + " graph=" + msText(tmGraph) + " cachewrite=" + msText(tmCacheWrite) + " hit=0 (ms)")
@@ -489,7 +517,7 @@ dfn cmdNew(av: [Str]) -> Unit:
     var entry = "src/main.velo"
     if pkgType != "app":
         entry = "src/" + name + ".velo"
-    var manifest = "[package]\nname = \"" + name + "\"\ntype = \"" + pkgType + "\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"MIT OR Apache-2.0\"\nentry = \"" + entry + "\"\nvelocodex = \">=0.3.1\"\n"
+    var manifest = "[package]\nname = \"" + name + "\"\ntype = \"" + pkgType + "\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"MIT OR Apache-2.0\"\nentry = \"" + entry + "\"\nvelocodex = \">=0.3.2\"\n"
     if pkgType == "extension":
         manifest = manifest + "\n[extension]\ncommand = \"" + name + "\"\nexecution = \"native\"\n"
     manifest = manifest + "\n[dependencies]\n\n[dev-dependencies]\n\n[features]\ndefault = []\n"
@@ -1521,22 +1549,28 @@ dfn cmdRun(avIn: [Str]) -> Unit:
             argStart = argStart + 1
     var runManual = 2
     var runExpTag = ""
+    var runManifest = ""
     if exp != 0:
         runExpTag = "inc8|run|" + str(unlockSafety) + "|" + str(runManual)
         var cbase = incCacheBase(path)
         var leaf = "run-" + graphHex8(graphFnv1a(path + "|" + runExpTag))
+        // Per-process unique image: parallel runs of one project used
+        // to share this path, so one process truncating it while
+        // another executed it panicked (ETXTBSY on ELF, sharing
+        // violation on PE). The manifest stays shared below.
+        runManifest = cbase + "/" + leaf + ".veloinc"
+        exe = cbase + "/" + leaf + "-" + uniqTag()
         if hostElfDefault() == 0:
-            leaf = leaf + ".exe"
-        exe = cbase + "/" + leaf
+            exe = exe + ".exe"
     else:
-        remove_file(exe)
+        exe = path + ".run-" + uniqTag() + ".exe"
     var bo = buildOutNew(exe)
     bo.unlockSafety = unlockSafety
     bo.manualMode = runManual
     if exp != 0:
         bo.incMode = 1
         bo.incTag = runExpTag
-        bo.incManifest = exe + ".veloinc"
+        bo.incManifest = runManifest
         bo.unitCacheDir = incCacheBase(path) + "/units"
     buildFileOut(path, bo)
     if exp != 0 and bo.incMode == 0:
@@ -1554,8 +1588,7 @@ dfn cmdRun(avIn: [Str]) -> Unit:
     // all detection. Either way `velocodex run` behaves like the built
     // binary unless the program is demonstrably not progressing.
     let code = run_wait_max(line, budgetMs)
-    if exp == 0:
-        remove_file(exe)
+    remove_file(exe)
     if code == 0 - 2:
         if budgetMs < 0:
             eprintln("velocodex: run: " + path + " produced no output while using the CPU for 10s and was killed (likely an infinite loop; --timeout-ms 0 disables hang detection)")
@@ -2054,7 +2087,7 @@ if av[0] == "--help" or av[0] == "-h" or av[0] == "help":
     printUsage(0)
     exit(0)
 if av[0] == "--version" or av[0] == "-version" or av[0] == "version":
-    println("velocodex 0.3.1 (Alpha)")
+    println("velocodex 0.3.2 (Alpha)")
     exit(0)
 if av[0] == "--emit-stub":
     if len(av) < 2:
