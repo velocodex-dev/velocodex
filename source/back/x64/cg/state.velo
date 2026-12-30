@@ -194,6 +194,10 @@ struct Cg:
     pnFnLine: Int
     fnRetAlias: [Int]
     fnFlowMut: [Int]
+    // Constant kind per cnn entry: 1 Int, 2 Str, 3 Float (cni holds the
+    // IEEE-754 bits). Explicit because len(cns)>0 misread an empty Str
+    // constant as Int and would misread a Float constant as Str.
+    cnk: [Int]
 
 struct Fn:
     maxloc: Int
@@ -280,7 +284,7 @@ struct Fn:
 // element, so a 64K floor cost ~0.4ms of zeroing/page faults on every
 // hello-sized build. Overflow past the hint falls back to push.
 dfn newCg(p: Parse) -> Cg:
-    return Cg(make_array(1, newFn()), 0, p.ast, p.diag, newBytesCap(p.ast.nnode * 6 + 2048), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 4096, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), newBytesCap(p.ast.nnode / 2 + 512), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, newStructs(), newEnums(), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, 0)), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 1, "", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, p.mod, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 4096, 8192, make_array(0, ""), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, make_array(0, 0), 0, newPnTab(), 0, 0, make_array(0, 0), make_array(0, 0))
+    return Cg(make_array(1, newFn()), 0, p.ast, p.diag, newBytesCap(p.ast.nnode * 6 + 2048), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 4096, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), newBytesCap(p.ast.nnode / 2 + 512), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, newStructs(), newEnums(), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, 0)), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 1, "", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, p.mod, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 4096, 8192, make_array(0, ""), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, make_array(0, 0), 0, newPnTab(), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0))
 
 
 
