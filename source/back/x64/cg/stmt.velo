@@ -1763,7 +1763,7 @@ dfn cgEmitFnInner(g: Cg, f: Fn, idx: Int) -> Unit:
             if downOk != 0:
                 iLoadRdx(g.code, cgSlot(frSlot))
                 cgDtFix(g, iRipStoreRdx(g.code), ARENA_OFF)
-            cgCompactValue(g, f, frRetTy, frSlot)
+            cgCompactValue(g, f, frRetTy, frSlot, 0)
             cgDtFix(g, iRipLoadRdx(g.code), ARENA_OFF)
             iStoreRdxAt(g.code, cgSlot(frSlot))
         cgCpRestore(g, frSlot)
@@ -3361,8 +3361,13 @@ dfn cgLiveRestore(g: Cg, f: Fn, cpSlot: Int, names: [Str], tys: [Str], slots: [I
             iLoadRax(g.code, cgTmp(g, f, base + 6 + srcIdx))
             iStoreRax(g.code, cgTmp(g, f, base + 6 + i))
         else:
+            var deep = 0
+            var cty = tys[i]
+            if len(cty) > 5 and slice(cty, 0, 5) == "#mut:":
+                deep = base + 1
+                cty = slice(cty, 5, len(cty))
             cgLiveLoad(g, f, slots[i])
-            cgCompactValue(g, f, tys[i], cpSlot)
+            cgCompactValue(g, f, cty, cpSlot, deep)
             iStoreRax(g.code, cgTmp(g, f, base + 6 + i))
         i = i + 1
     cgDtFix(g, iRipLoadRax(g.code), ARENA_OFF)
@@ -3420,7 +3425,10 @@ dfn cgLiveRestore(g: Cg, f: Fn, cpSlot: Int, names: [Str], tys: [Str], slots: [I
             iStoreRax(g.code, cgTmp(g, f, base + 6 + j))
         else:
             cgRelocAdjust(g, f, base + 6 + j, base + 3, base + 4, base + 2)
-            cgRelocFix(g, f, tys[j], base + 6 + j, base + 3, base + 4, base + 2)
+            var rty = tys[j]
+            if len(rty) > 5 and slice(rty, 0, 5) == "#mut:":
+                rty = slice(rty, 5, len(rty))
+            cgRelocFix(g, f, rty, base + 6 + j, base + 3, base + 4, base + 2)
         j = j + 1
     cgSet(g, lskip)
     var k = 0
@@ -3697,26 +3705,27 @@ dfn cgCompactRecordCopy(g: Cg, f: Fn, base: Int, wsz: Int) -> Unit:
 
 // cgCompactWord deep-copies the handle word at index idx of the
 // record in tmp base when its type is relocatable.
-dfn cgCompactWord(g: Cg, f: Fn, base: Int, idx: Int, ty: Str, frSlot: Int) -> Unit:
+dfn cgCompactWord(g: Cg, f: Fn, base: Int, idx: Int, ty: Str, frSlot: Int, deep: Int) -> Unit:
     if not cgRelocTy(g, ty):
         return
     iLoadRax(g.code, cgTmp(g, f, base))
     iMovRcx(g.code, idx)
     iArrElemRaxRcx(g.code)
-    cgCompactValue(g, f, ty, frSlot)
+    cgCompactValue(g, f, ty, frSlot, deep)
     iStoreRax(g.code, cgTmp(g, f, base + 1))
     iLoadRdx(g.code, cgTmp(g, f, base))
     iMovRcx(g.code, idx)
     iLoadRax(g.code, cgTmp(g, f, base + 1))
     iArrStoreRdxRcxRax(g.code)
 
-dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int) -> Unit:
+dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int, deep: Int) -> Unit:
     var base = f.tmpd
     f.tmpd = base + 6
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
     iStoreRax(g.code, cgTmp(g, f, base))
     var ldone = cgLab(g)
+    var lload = cgLab(g)
     cgTestJz(g, ldone)
     iMovRegReg(g.code, 8, 0)
     iSubRegImm(g.code, 8, 24)
@@ -3724,6 +3733,17 @@ dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int) -> Unit:
         cgArenaBaseLoad(g)
         iStoreRax(g.code, cgTmp(g, f, base + 5))
     cgArenaBaseReload(g, f, base)
+    if deep != 0:
+        // Deep mode: deep-1 is the tmp slot holding hi, the cursor at
+        // restore start. A handle at/above hi is already a compaction
+        // copy (shared old node visited again): keep it, do not copy
+        // the copy or re-traverse it.
+        iMovRegReg(g.code, 9, 0)
+        iLoadRax(g.code, cgTmp(g, f, deep - 1))
+        iAddRegReg(g.code, 9, 0)
+        iCmpRegReg(g.code, 8, 9)
+        cgPatch(g, iJae(g.code), lload)
+        cgArenaBaseReload(g, f, base)
     iMovRegReg(g.code, 9, 0)
     iLoadRax(g.code, cgSlot(frSlot))
     iAddRegReg(g.code, 9, 0)
@@ -3761,14 +3781,14 @@ dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int) -> Unit:
         cgCompactRecordCopy(g, f, base, 24 + 8 * (1 + len(caps)))
         var ci = 0
         while ci < len(caps):
-            cgCompactWord(g, f, base, ci + 1, caps[ci], frSlot)
+            cgCompactWord(g, f, base, ci + 1, caps[ci], frSlot, 0)
             ci = ci + 1
     elif isTuple(ty):
         var parts = tupleTyParts(ty)
         cgCompactRecordCopy(g, f, base, 24 + 8 * len(parts))
         var ti = 0
         while ti < len(parts):
-            cgCompactWord(g, f, base, ti, parts[ti], frSlot)
+            cgCompactWord(g, f, base, ti, parts[ti], frSlot, 0)
             ti = ti + 1
     elif cgEnFind(g.en, ty) >= 0 and cgEnFat(g.en, cgEnFind(g.en, ty)):
         // Fat enum record [tag, payload]: copy, then deep-copy the
@@ -3785,7 +3805,7 @@ dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int) -> Unit:
                 iLoadRaxRax0(g.code)
                 iCmpRaxImm(g.code, vi)
                 cgPatch(g, iJne(g.code), lnext)
-                cgCompactWord(g, f, base, 1, pt, frSlot)
+                cgCompactWord(g, f, base, 1, pt, frSlot, 0)
                 cgJmp(g, lend2)
                 cgSet(g, lnext)
             vi = vi + 1
@@ -3815,7 +3835,7 @@ dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int) -> Unit:
                     iLoadRax(g.code, cgTmp(g, f, base))
                     iMovRcx(g.code, fi2)
                     iArrElemRaxRcx(g.code)
-                    cgCompactValue(g, f, ft2, frSlot)
+                    cgCompactValue(g, f, ft2, frSlot, 0)
                     iStoreRax(g.code, cgTmp(g, f, base + 1))
                     iLoadRdx(g.code, cgTmp(g, f, base))
                     iMovRcx(g.code, fi2)
@@ -3858,7 +3878,7 @@ dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int) -> Unit:
                 iLoadRax(g.code, cgTmp(g, f, base + 2))
                 iLoadRcx(g.code, cgTmp(g, f, base + 1))
                 iArrElemRaxRcx(g.code)
-                cgCompactValue(g, f, et, frSlot)
+                cgCompactValue(g, f, et, frSlot, 0)
                 iStoreRax(g.code, cgTmp(g, f, base + 4))
                 iLoadRdx(g.code, cgTmp(g, f, base + 2))
                 iLoadRcx(g.code, cgTmp(g, f, base + 1))
@@ -3881,7 +3901,83 @@ dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int) -> Unit:
                 iMovRegReg(g.code, 0, 1)
                 iOrRaxImm(g.code, 1)
                 arrStoreDisp(g, 0, 10, 32)
+    cgJmp(g, lload)
     cgSet(g, lkeep)
+    if deep != 0:
+        // Mutated root below the watermark: keep the record (identity
+        // and aliases preserved) but deep-compact its managed words
+        // in place, so fresh field/element handles stored during the
+        // iteration are copied above the high-water mark and the
+        // word in the old record is rewritten to the copy. Nested
+        // below-watermark records recurse the same way; the type
+        // graph is acyclic (rcLiveTyOk depth cap), so this ends.
+        if tyIsClo(ty):
+            var dcaps = tyCloCaps(ty)
+            var dci = 0
+            while dci < len(dcaps):
+                cgCompactWord(g, f, base, dci + 1, dcaps[dci], frSlot, deep)
+                dci = dci + 1
+        elif isTuple(ty):
+            var dparts = tupleTyParts(ty)
+            var dti = 0
+            while dti < len(dparts):
+                cgCompactWord(g, f, base, dti, dparts[dti], frSlot, deep)
+                dti = dti + 1
+        elif cgEnFind(g.en, ty) >= 0 and cgEnFat(g.en, cgEnFind(g.en, ty)):
+            var deni = cgEnFind(g.en, ty)
+            var dlend = cgLab(g)
+            var dvi = 0
+            while dvi < g.en.ec[deni]:
+                var dpt = cgEnPayTy(g.en, deni, dvi)
+                if dpt != "" and cgRelocTy(g, dpt):
+                    var dlnext = cgLab(g)
+                    iLoadRax(g.code, cgTmp(g, f, base))
+                    iLoadRaxRax0(g.code)
+                    iCmpRaxImm(g.code, dvi)
+                    cgPatch(g, iJne(g.code), dlnext)
+                    cgCompactWord(g, f, base, 1, dpt, frSlot, deep)
+                    cgJmp(g, dlend)
+                    cgSet(g, dlnext)
+                dvi = dvi + 1
+            cgSet(g, dlend)
+        elif stFind(g.st, ty) >= 0:
+            var dsx = stFind(g.st, ty)
+            var dfi = 0
+            while dfi < g.st.sc[dsx]:
+                cgCompactWord(g, f, base, dfi, stFieldTy(g.st, dsx, dfi), frSlot, deep)
+                dfi = dfi + 1
+        elif cgIsArr(ty):
+            var det = cgElemOf(ty)
+            if cgRelocTy(g, det):
+                iXorEaxEax(g.code)
+                iStoreRax(g.code, cgTmp(g, f, base + 1))
+                iLoadRax(g.code, cgTmp(g, f, base))
+                iLoadRaxRax0(g.code)
+                iStoreRax(g.code, cgTmp(g, f, base + 2))
+                iLoadRax(g.code, cgTmp(g, f, base))
+                iLoadRaxRaxNeg16(g.code)
+                iStoreRax(g.code, cgTmp(g, f, base + 3))
+                var dltop = cgLab(g)
+                var dlend2 = cgLabSet(g, dltop)
+                iLoadRax(g.code, cgTmp(g, f, base + 1))
+                iLoadRcx(g.code, cgTmp(g, f, base + 3))
+                iCmpRegReg(g.code, 0, 1)
+                cgPatch(g, iJae(g.code), dlend2)
+                iLoadRax(g.code, cgTmp(g, f, base + 2))
+                iLoadRcx(g.code, cgTmp(g, f, base + 1))
+                iArrElemRaxRcx(g.code)
+                cgCompactValue(g, f, det, frSlot, deep)
+                iStoreRax(g.code, cgTmp(g, f, base + 4))
+                iLoadRdx(g.code, cgTmp(g, f, base + 2))
+                iLoadRcx(g.code, cgTmp(g, f, base + 1))
+                iLoadRax(g.code, cgTmp(g, f, base + 4))
+                iArrStoreRdxRcxRax(g.code)
+                iLoadRax(g.code, cgTmp(g, f, base + 1))
+                iAddRegImm(g.code, 0, 1)
+                iStoreRax(g.code, cgTmp(g, f, base + 1))
+                cgJmp(g, dltop)
+                cgSet(g, dlend2)
+    cgSet(g, lload)
     iLoadRax(g.code, cgTmp(g, f, base))
     cgSet(g, ldone)
     f.tmpd = base
