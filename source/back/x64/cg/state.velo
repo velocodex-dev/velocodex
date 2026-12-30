@@ -266,6 +266,12 @@ struct Fn:
     memoIdx: Int
     memoGen: Int
     vnGen: Int
+    // 1 when this function directly crosses to native code
+    // (extern/@call_ptr/@dlopen/@dlsym). On ELF the native callee may
+    // clobber every xmm register, including promoted Float locals of
+    // the *caller* that this function itself never promoted, so the
+    // prologue saves all of xmm8-xmm15 (see cgFpromSave).
+    ffi: Int
 
 // cgBegin starts a codegen with an empty state; build commands fill the parse
 // tree and diagnostics in once the front end has accepted the program.
@@ -279,7 +285,7 @@ dfn newCg(p: Parse) -> Cg:
 
 
 dfn newFn() -> Fn:
-    var f = Fn(0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, "Unit", 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0 - 1, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, "", 0 - 1, 0 - 1, 0)
+    var f = Fn(0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, "Unit", 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0 - 1, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, "", 0 - 1, 0 - 1, 0, 0)
     return f
 
 // Code reaches the working function through g.fnAt[g.fi], so no stage has to
@@ -848,9 +854,12 @@ dfn cgPromReg(f: Fn, slot: Int) -> Int:
 // satisfies Win64, where xmm6-xmm15 are callee-saved), and runtime
 // helpers never touch xmm8+ (their SSE work stays in xmm0-xmm7), so a
 // promoted value survives Velocodex calls, closure calls, and helper
-// calls with no spill. The two exits from that ABI spill explicitly:
-// extern/@call_ptr calls on ELF (SysV xmm are all caller-saved) and
-// task-switch helpers (the fiber context saves only GP registers).
+// calls with no spill. The exits from that ABI are explicit: a
+// function that itself crosses to native code on ELF (extern/
+// @call_ptr/@dlopen/@dlsym, where SysV xmm are all caller-saved)
+// saves every xmm8-xmm15 in its prologue, because the native callee
+// may clobber registers holding the caller's promoted Floats too;
+// task-switch helpers spill (the fiber context saves only GP).
 // OS threads need nothing: registers are per-thread.
 dfn cgFpromReg(f: Fn, slot: Int) -> Int:
     if slot <= 0:
