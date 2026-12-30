@@ -755,6 +755,8 @@ dfn cgCensusExpr(g: Cg, f: Fn, id: Int) -> Unit:
             e = g.ast.nb[e - 1]
         return
     if t == N_INTRINSIC:
+        if g.ast.nx[id - 1] == "call_ptr" or g.ast.nx[id - 1] == "dlopen" or g.ast.nx[id - 1] == "dlsym":
+            f.ffi = 1
         var ia = g.ast.na[id - 1]
         while ia != 0:
             cgCensusExpr(g, f, ia)
@@ -782,6 +784,8 @@ dfn cgCensusExpr(g: Cg, f: Fn, id: Int) -> Unit:
             if (cslot != 0 or (g.ast.nd[callee - 1] == 0 and cgGlobFind(g, cname) >= 0)):
                 if cslot != 0 and cslot < len(f.acc):
                     cgAccBump(f, cslot)
+            elif cgFnFind(g, cname) >= 0 and g.fnExt[cgFnFind(g, cname)] > 0:
+                f.ffi = 1
             elif cname == "spawn":
                 var sa = g.ast.nc[id - 1]
                 if sa != 0:
@@ -1199,6 +1203,7 @@ dfn cgEmitFn(g: Cg, idx: Int) -> Unit:
     f2.npar = g.fnNpar[idx]
     f2.prom = prom
     f2.fprom = f1.fprom
+    f2.ffi = f1.ffi
     g.inHelper = 0
     g.curFnName = g.fnName[idx]
     tmf = @time_ns()
@@ -1209,21 +1214,23 @@ dfn cgEmitFn(g: Cg, idx: Int) -> Unit:
 // Save/restore the promoted-Float registers xmm8-xmm15 in a 64-byte
 // stack area below the GP saves. 64 keeps call alignment parity.
 dfn cgFpromSave(g: Cg, f: Fn) -> Unit:
-    if not cgFpromAny(f):
+    var all = f.ffi != 0 and g.elf != 0
+    if not all and not cgFpromAny(f):
         return
     iSubRsp(g.code, 64)
     var r = 8
     while r <= 15:
-        if cgFpromUsed(f, r):
+        if all or cgFpromUsed(f, r):
             iMovsdRspXmm(g.code, (r - 8) * 8, r)
         r = r + 1
 
 dfn cgFpromRestore(g: Cg, f: Fn) -> Unit:
-    if not cgFpromAny(f):
+    var all = f.ffi != 0 and g.elf != 0
+    if not all and not cgFpromAny(f):
         return
     var r = 8
     while r <= 15:
-        if cgFpromUsed(f, r):
+        if all or cgFpromUsed(f, r):
             iMovsdXmmRsp(g.code, r, (r - 8) * 8)
         r = r + 1
     iAddRsp(g.code, 64)
@@ -1785,7 +1792,7 @@ dfn cgEmitFnInner(g: Cg, f: Fn, idx: Int) -> Unit:
     patch(g.code, fpat, cgFrame(f) + pad)
     if spat >= 0:
         var fpromB = 0
-        if cgFpromAny(f):
+        if cgFpromAny(f) or (f.ffi != 0 and g.elf != 0):
             fpromB = 64
         patch(g.code, spat, 0 - (8 + cgFrame(f) + pad + 8 * f.npush + fpromB + 1024))
     if ppat >= 0:
@@ -1833,6 +1840,7 @@ dfn cgEmitEntry(g: Cg) -> Int:
     f2.maxloc = f1.maxloc
     f2.prom = prom
     f2.fprom = f1.fprom
+    f2.ffi = f1.ffi
     return cgEmitEntryInner(g, f2)
 
 // cgExtResolve emits the startup resolver for every extern declaration:
@@ -1993,7 +2001,7 @@ dfn cgEmitEntryInner(g: Cg, f: Fn) -> Int:
         pad = 8
     patch(g.code, fpat, cgFrame(f) + pad)
     var fpromB = 0
-    if cgFpromAny(f):
+    if cgFpromAny(f) or (f.ffi != 0 and g.elf != 0):
         fpromB = 64
     if spat >= 0:
         patch(g.code, spat, 0 - (8 + cgFrame(f) + pad + 8 * f.npush + fpromB + 1024))
@@ -4070,12 +4078,18 @@ dfn cgWhile(g: Cg, f: Fn, id: Int) -> Unit:
     cgGuardPop(g)
     f.nloop = slot
     g.curLoop = g.curLoop - 1
-    if fast:
-        f.tmpd = gbase
     if cpSlot > 0:
         cgLivePop()
+        // The hoisted bound lives in tmp gbase across iterations, so
+        // tmpd must stay above it until the restore sequence (which
+        // allocates its own tmps from f.tmpd) has been emitted;
+        // resetting first lets the restore overwrite the bound with
+        // its high-water mark and the loop runs past the array end
+        // (out = out + xs[i] segfaulted on the second iteration).
         cgLiveRestore(g, f, cpSlot, liveNames, liveTys, liveSlots)
         g.cpDepth = g.cpDepth - 1
+    if fast:
+        f.tmpd = gbase
     cgJmp(g, ltop)
     cgSet(g, lend)
 
