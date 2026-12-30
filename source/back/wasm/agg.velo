@@ -3010,6 +3010,166 @@ dfn wgEscRoot(g: WG, e: Int) -> Str:
 dfn wgEscScalarTy(ty: Str) -> Bool:
     return ty == "Int" or ty == "Float" or ty == "Bool" or ty == "Unit"
 
+// Declaration types recorded by the proof walk itself, innermost
+// last; wgEscListIn truncates them at block exit like inner.
+var _wgDeclName: [Str] = make_array(0, "")
+var _wgDeclTy: [Str] = make_array(0, "")
+
+dfn wgDeclPush(name: Str, ty: Str) -> Unit:
+    push(_wgDeclName, name)
+    push(_wgDeclTy, ty)
+
+dfn wgDeclLookup(name: Str) -> Str:
+    var i = len(_wgDeclName) - 1
+    while i >= 0:
+        if _wgDeclName[i] == name:
+            return _wgDeclTy[i]
+        i = i - 1
+    return ""
+
+// wgEscTy is the checkpoint proof's type oracle. Unlike wgTypeOf,
+// which defaults an unknown name to Int for codegen (where every
+// local is already declared), the proof runs before the body's
+// locals exist in the codegen tables, so an undeclared local's type
+// is unknown here and must read as "" -- never as a scalar. Treating
+// it as Int let a fresh aggregate local stored into an outer root
+// pass as a scalar store (the lexer grow path in emit), so the
+// frame rewind freed arrays the caller still owned.
+dfn wgEscTy(g: WG, e: Int) -> Str:
+    if e == 0:
+        return ""
+    if wgBinSpineDeep(g, e):
+        var bop = g.ast.nd[e - 1]
+        if bop == T_EQ or bop == T_NE or bop == T_LT or bop == T_GT or bop == T_LE or bop == T_GE or bop == T_AND or bop == T_OR:
+            return "Bool"
+        return ""
+    if wgPostSpineDeep(g, e):
+        return ""
+    var t = g.ast.ntag[e - 1]
+    if t == N_INT:
+        return "Int"
+    if t == N_BOOL:
+        return "Bool"
+    if t == N_FLOAT:
+        return "Float"
+    if t == N_STR:
+        return "Str"
+    if t == N_ID:
+        var idn = g.ast.nx[e - 1]
+        var dt = wgDeclLookup(idn)
+        if len(dt) > 0:
+            return dt
+        var lt = wgLocalType(g, idn)
+        if len(lt) > 0:
+            return lt
+        var cid = wgConstFind(g, idn)
+        if cid >= 0:
+            if g.constKind[cid] == 2:
+                return "Str"
+            return "Int"
+        var gid = wgGlobFind(g, idn)
+        if gid >= 0:
+            return g.glType[gid]
+        return ""
+    if t == N_INDEX:
+        var abt = wgEscTy(g, g.ast.na[e - 1])
+        if abt == "Str":
+            return "Int"
+        if wgIsArrTy(abt):
+            return wgArrElemTy(abt)
+        return ""
+    if t == N_FIELD:
+        var fb0 = g.ast.na[e - 1]
+        if fb0 != 0 and g.ast.ntag[fb0 - 1] == N_ID and wgEnFind(g, g.ast.nx[fb0 - 1]) >= 0:
+            return g.ast.nx[fb0 - 1]
+        var fbt = wgEscTy(g, fb0)
+        if wgIsTupleTy(fbt):
+            return wgTupleElemTy(fbt, wgParseDigits(g.ast.nx[e - 1]))
+        var fsi = wgStFind(g, fbt)
+        if fsi >= 0:
+            return wgFieldType(g, fsi, g.ast.nx[e - 1])
+        return ""
+    if t == N_UNARY:
+        if g.ast.nd[e - 1] == T_NOT:
+            return "Bool"
+        return wgEscTy(g, g.ast.na[e - 1])
+    if t == N_BIN:
+        var bo = g.ast.nd[e - 1]
+        if bo == T_EQ or bo == T_NE or bo == T_LT or bo == T_GT or bo == T_LE or bo == T_GE or bo == T_AND or bo == T_OR:
+            return "Bool"
+        var lt2 = wgEscTy(g, g.ast.nb[e - 1])
+        var rt2 = wgEscTy(g, g.ast.nc[e - 1])
+        if bo == T_PLUS and (lt2 == "Str" or rt2 == "Str"):
+            return "Str"
+        if lt2 == "" or rt2 == "":
+            return ""
+        if lt2 == "Float" or rt2 == "Float":
+            return "Float"
+        if wgEscScalarTy(lt2) and wgEscScalarTy(rt2):
+            return "Int"
+        return ""
+    if t == N_ARRAY:
+        var ae = g.ast.na[e - 1]
+        if ae == 0:
+            return "[]"
+        return "[" + wgEscTy(g, g.ast.na[ae - 1]) + "]"
+    if t == N_TUPLE:
+        if g.ast.nb[e - 1] == 0:
+            return "Unit"
+        return "(...)"
+    if t == N_FN:
+        return "Fn"
+    if t == N_CALL:
+        var callee = g.ast.na[e - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_FIELD:
+            var eb0 = g.ast.na[callee - 1]
+            if eb0 != 0 and g.ast.ntag[eb0 - 1] == N_ID and wgEnFind(g, g.ast.nx[eb0 - 1]) >= 0:
+                return g.ast.nx[eb0 - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var nm = g.ast.nx[callee - 1]
+            var sti = wgStFind(g, nm)
+            if sti >= 0:
+                return g.stName[sti]
+            if nm == "read_file" or nm == "cwd" or nm == "env" or nm == "str_from_bytes" or nm == "str_join" or nm == "str_upper" or nm == "str_lower" or nm == "str_buf_str" or nm == "str":
+                return "Str"
+            if nm == "write_file" or nm == "write_bytes" or nm == "arr_extend" or nm == "print" or nm == "println" or nm == "eprint" or nm == "eprintln" or nm == "exit" or nm == "panic" or nm == "assert":
+                return "Unit"
+            if nm == "file_exists" or nm == "remove_file" or nm == "rename_file" or nm == "equal" or nm == "same":
+                return "Bool"
+            if nm == "args" or nm == "list_dir" or nm == "str_split":
+                return "[Str]"
+            if nm == "int" or nm == "len" or nm == "run_wait" or nm == "run_wait_max":
+                return "Int"
+            if nm == "float":
+                return "Float"
+            if nm == "make_array":
+                var ac0 = g.ast.nc[e - 1]
+                if ac0 != 0 and g.ast.nn[ac0 - 1] != 0:
+                    return "[" + wgEscTy(g, g.ast.nn[ac0 - 1]) + "]"
+                return "[]"
+            if nm == "slice" or nm == "show":
+                var ac1 = g.ast.nc[e - 1]
+                if ac1 != 0:
+                    return wgEscTy(g, ac1)
+                return ""
+            if nm == "pop":
+                var ac2 = g.ast.nc[e - 1]
+                if ac2 != 0:
+                    var aty = wgEscTy(g, ac2)
+                    if wgIsArrTy(aty):
+                        return wgArrElemTy(aty)
+                return ""
+            var fi = wgFnFind(g, nm)
+            if fi >= 0:
+                return g.fnRet[fi]
+            var lamNode = wgLamLookup(nm)
+            if lamNode > 0:
+                var lfi = wgLamFnIdx(g, lamNode)
+                if lfi >= 0:
+                    return g.fnRet[lfi]
+        return ""
+    return ""
+
 // wgEscShadowed: name currently resolves to a variable, not to the
 // function/struct/builtin of the same name. Declarations the walk has
 // passed but codegen has not reached leave a "#sh:" marker in inner;
@@ -3038,11 +3198,11 @@ dfn wgEscMayAlias(g: WG, e: Int, inner: [Str]) -> Bool:
             return false
         if wgStFind(g, nm) >= 0 or wgEnFind(g, nm) >= 0 or wgFnFind(g, nm) >= 0:
             return false
-        var ty = wgTypeOf(g, e)
+        var ty = wgEscTy(g, e)
         return not wgEscScalarTy(ty) and ty != "Str"
     if t == N_INT or t == N_STR or t == N_BOOL or t == N_FLOAT:
         return false
-    var ety = wgTypeOf(g, e)
+    var ety = wgEscTy(g, e)
     if t != N_FN and (wgEscScalarTy(ety) or ety == "Str"):
         return false
     if t == N_BIN:
@@ -3171,6 +3331,8 @@ dfn wgLamReset() -> Unit:
     _wgLiveScanCandCall = 0
     _wgLiveScanAlias = make_array(0, "")
     _wgLiveAliasOf = make_array(0, "")
+    _wgDeclName = make_array(0, "")
+    _wgDeclTy = make_array(0, "")
 
 dfn wgLamLookup(name: Str) -> Int:
     var i = len(_wgLamName) - 1
@@ -3551,7 +3713,7 @@ dfn wgLiveTypeOf(g: WG, e: Int, decl: [Str], dty: [Str]) -> Str:
         var rt = wgLiveTypeOf(g, g.ast.nc[e - 1], decl, dty)
         if g.ast.nd[e - 1] == T_PLUS and (lt == "Str" or rt == "Str"):
             return "Str"
-        return wgTypeOf(g, e)
+        return wgEscTy(g, e)
     if t == N_INDEX:
         var bt = wgLiveTypeOf(g, g.ast.na[e - 1], decl, dty)
         if bt == "Str":
@@ -3564,7 +3726,7 @@ dfn wgLiveTypeOf(g: WG, e: Int, decl: [Str], dty: [Str]) -> Str:
         var si = wgStFind(g, bt2)
         if si >= 0:
             return wgFieldType(g, si, g.ast.nx[e - 1])
-        return wgTypeOf(g, e)
+        return wgEscTy(g, e)
     if t == N_ARRAY:
         var ae = g.ast.na[e - 1]
         if ae == 0:
@@ -3608,13 +3770,13 @@ dfn wgLiveTypeOf(g: WG, e: Int, decl: [Str], dty: [Str]) -> Str:
                 if a1 != 0 and g.ast.nn[a1 - 1] != 0:
                     return "[" + wgLiveTypeOf(g, g.ast.nn[a1 - 1], decl, dty) + "]"
                 return ""
-        return wgTypeOf(g, e)
-    return wgTypeOf(g, e)
+        return wgEscTy(g, e)
+    return wgEscTy(g, e)
 
 dfn wgLiveFreshBlock(g: WG, e: Int, inner: [Str]) -> Bool:
     if e == 0:
         return false
-    var ty = wgTypeOf(g, e)
+    var ty = wgEscTy(g, e)
     if wgLiveScalarTy(ty):
         return false
     var t = g.ast.ntag[e - 1]
@@ -3623,7 +3785,8 @@ dfn wgLiveFreshBlock(g: WG, e: Int, inner: [Str]) -> Bool:
     if t == N_ID:
         return wgEscHas(inner, g.ast.nx[e - 1])
     if t == N_BIN:
-        return ty == "Str"
+        // An unknown-typed plus may be a Str concat of inner locals.
+        return ty == "Str" or ty == ""
     if t == N_FIELD or t == N_INDEX:
         var root = wgEscRoot(g, e)
         return root != "" and wgEscHas(inner, root)
@@ -3653,12 +3816,14 @@ dfn wgLiveFreshBlock(g: WG, e: Int, inner: [Str]) -> Bool:
         return true
     if t == N_INTRINSIC:
         return g.ast.nx[e - 1] == "slice"
-    return false
+    // Match/if/other compound forms with a non-scalar or unknown
+    // type may yield a fresh block; fail closed.
+    return ty != "Str"
 
 dfn wgLiveValueOk(g: WG, e: Int, inner: [Str]) -> Bool:
     if e == 0:
         return false
-    var ty = wgTypeOf(g, e)
+    var ty = wgEscTy(g, e)
     if wgLiveScalarTy(ty):
         return true
     var t = g.ast.ntag[e - 1]
@@ -4077,7 +4242,7 @@ dfn wgLiveScanExpr(g: WG, e: Int, cand: Str, decl: [Str], dty: [Str], sink: Int,
             if cn == cand and shadow == 0:
                 if _wgLiveScanCandCall == 0 or not wgIsClo(wgLiveCandTy(cand)):
                     return false
-                if sink != 0 and not wgLiveScalarTy(wgTypeOf(g, e)):
+                if sink != 0 and not wgLiveScalarTy(wgEscTy(g, e)):
                     return false
                 var cci = 0
                 while cci < len(args):
@@ -4856,6 +5021,7 @@ dfn wgLoopEsc(g: WG, bodyId: Int, varName: Str, varInner: Bool, extraId: Int, ex
 
 dfn wgEscListIn(g: WG, head: Int, inner: [Str]) -> Bool:
     var mark = len(inner)
+    var dmark = len(_wgDeclName)
     var esc = false
     var x = head
     while x != 0:
@@ -4864,6 +5030,9 @@ dfn wgEscListIn(g: WG, head: Int, inner: [Str]) -> Bool:
         x = g.ast.nn[x - 1]
     while len(inner) > mark:
         pop(inner)
+    while len(_wgDeclName) > dmark:
+        pop(_wgDeclName)
+        pop(_wgDeclTy)
     return esc
 
 dfn wgEscNode(g: WG, id: Int) -> Bool:
@@ -4926,7 +5095,7 @@ dfn wgEscIn(g: WG, id: Int, inner: [Str]) -> Bool:
                 else:
                     wgLamTrack(g, root, rhs)
                 return false
-            if wgEscScalarTy(wgTypeOf(g, rhs)):
+            if wgEscScalarTy(wgEscTy(g, rhs)):
                 if tt == N_ID and root != "":
                     wgLamPush(root, 0)
                 return false
@@ -5012,7 +5181,7 @@ dfn wgEscIn(g: WG, id: Int, inner: [Str]) -> Bool:
                     // (whole-assigned fresh first, per the mutation
                     // rule) may grow here; its graph is compacted
                     // at the iteration end.
-                    if (nm == "push" or nm == "arr_extend") and pval != 0 and wgLiveScalarTy(wgTypeOf(g, pval)) and wgEscHas(_wgLiveName, proot):
+                    if (nm == "push" or nm == "arr_extend") and pval != 0 and wgLiveScalarTy(wgEscTy(g, pval)) and wgEscHas(_wgLiveName, proot):
                         return wgEscListIn(g, g.ast.nc[id - 1], inner)
                     // Growing a live-out array (or an array field of
                     // a live-out struct): the graph is compacted at
@@ -5133,8 +5302,17 @@ dfn wgEscIn(g: WG, id: Int, inner: [Str]) -> Bool:
         else:
             push(inner, fname)
         wgLamPush(fname, 0)
+        var fty = wgEscTy(g, g.ast.nb[id - 1])
+        if wgIsArrTy(fty):
+            wgDeclPush(fname, wgArrElemTy(fty))
+        elif fty == "Str":
+            wgDeclPush(fname, "Int")
+        else:
+            wgDeclPush(fname, "?")
         wgLamInvalidateLoop(g, g.ast.nc[id - 1])
         var fr = wgEscIn(g, g.ast.nc[id - 1], inner)
+        pop(_wgDeclName)
+        pop(_wgDeclTy)
         wgEscRemove(inner, fname)
         wgEscRemove(inner, "#sh:" + fname)
         if fwas:
@@ -5152,6 +5330,7 @@ dfn wgEscIn(g: WG, id: Int, inner: [Str]) -> Bool:
                 else:
                     push(inner, names[ni])
                 wgLamPush(names[ni], 0)
+                wgDeclPush(names[ni], "?")
                 ni = ni + 1
         elif g.ast.nb[id - 1] != 0 and g.ast.ntag[g.ast.nb[id - 1] - 1] == N_FN and g.ast.nx[g.ast.nb[id - 1] - 1] == "":
             // Lambda literal: a fresh record declared here; captures
@@ -5171,6 +5350,13 @@ dfn wgEscIn(g: WG, id: Int, inner: [Str]) -> Bool:
         else:
             push(inner, g.ast.nx[id - 1])
             wgLamTrack(g, g.ast.nx[id - 1], g.ast.nb[id - 1])
+        if g.ast.na[id - 1] != 1:
+            var dty2 = g.ast.nt[id - 1]
+            if dty2 == "":
+                dty2 = wgEscTy(g, g.ast.nb[id - 1])
+            if dty2 == "":
+                dty2 = "?"
+            wgDeclPush(g.ast.nx[id - 1], dty2)
         return esc0
     if t == N_EXPR or t == N_DISCARD or t == N_CLEANUP or t == N_RETURN:
         return wgEscIn(g, g.ast.na[id - 1], inner)
@@ -5194,15 +5380,29 @@ dfn wgEscIn(g: WG, id: Int, inner: [Str]) -> Bool:
             elif g.ast.nd[mc - 1] != 0 and g.ast.ntag[g.ast.nd[mc - 1] - 1] == N_VAR:
                 bname = g.ast.nx[g.ast.nd[mc - 1] - 1]
             var bwas = false
+            var bdmark = len(_wgDeclName)
             if len(bname) > 0 and bname != "_":
                 bwas = wgEscHas(inner, bname)
                 wgEscRemove(inner, bname)
                 push(inner, "#sh:" + bname)
                 wgLamPush(bname, 0)
+                var bty = "?"
+                if pat != 0 and g.ast.ntag[pat - 1] == PAT_QUAL:
+                    var bei = wgEnFind(g, g.ast.nx[pat - 1])
+                    if bei >= 0:
+                        var btag = wgVariantTag(g, bei, g.ast.nt[pat - 1])
+                        if btag >= 0:
+                            var bpay = wgVariantPayload(g, bei, btag)
+                            if bpay != "":
+                                bty = bpay
+                wgDeclPush(bname, bty)
             if wgEscIn(g, g.ast.nb[mc - 1], inner):
                 mesc = true
             while len(inner) > mark:
                 pop(inner)
+            while len(_wgDeclName) > bdmark:
+                pop(_wgDeclName)
+                pop(_wgDeclTy)
             if bwas:
                 push(inner, bname)
             mc = g.ast.nn[mc - 1]
