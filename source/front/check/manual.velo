@@ -899,7 +899,7 @@ dfn manFree(m: Man, pv: ManPtr, line: Int) -> Unit:
     if pv.kind == 2:
         manReport(m, "VLE5003", "free of managed memory pointer (@addr/@str_ptr), not an @alloc block", line)
         return
-    if pv.kind != 1 or pv.aid <= 0:
+    if pv.kind != 1 or pv.aid <= 0 or pv.aid >= len(m.astate):
         return
     if pv.off != 0 and pv.off != manUnknownOff():
         manReport(m, "VLE5004", "free of interior pointer; only the base pointer from @alloc/@realloc is valid", line)
@@ -3026,10 +3026,10 @@ dfn manualCheck(k: Chk) -> Unit:
                 nontrivial[nti] = 1
             nti = nti + 1
         var ei = 0
-        while ei < len(sums.edgeCaller):
+        while ei < len(sums.edgeCaller) and ei < len(sums.edgeCallee):
             var callee = sums.edgeCallee[ei]
-            if callee >= 0 and nontrivial[callee] != 0:
-                if sums.edgeCaller[ei] >= 0:
+            if callee >= 0 and callee < len(nontrivial) and nontrivial[callee] != 0:
+                if sums.edgeCaller[ei] >= 0 and sums.edgeCaller[ei] < len(fnFinal):
                     fnFinal[sums.edgeCaller[ei]] = 1
                 else:
                     topFinal = 1
