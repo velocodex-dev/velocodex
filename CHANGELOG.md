@@ -3,8 +3,14 @@
 All notable changes to Velocodex are documented here. Velocodex is in alpha:
 APIs, diagnostics, and file formats may change between releases.
 
-## Unreleased
+## 0.3.2 Alpha — 2026-12-31
 
+- Float constants work now, and `%` works on Float values too, with the
+  same remainder rules as whole numbers, on every target.
+- Running the same project in parallel no longer fails by stepping on
+  the same output file.
+- Correctness fixes for returning structs, Float division, and the
+  manual-memory checker.
 - Long-running programs keep memory flat in many more everyday patterns,
   including builders, maps, closures, and values replaced in a loop.
 - Memory mistakes are caught earlier and reported clearly instead of
