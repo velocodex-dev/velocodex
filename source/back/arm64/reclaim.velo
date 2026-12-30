@@ -337,8 +337,13 @@ dfn agLiveRestore(g: AGCg, f: AGFn, cpSlot: Int, names: [Str], tys: [Str], slots
             agLdSlot(g, 0, roots[srcIdx])
             agStSlot(g, 0, roots[i])
         else:
+            var deep = 0
+            var cty = tys[i]
+            if len(cty) > 5 and slice(cty, 0, 5) == "#mut:":
+                deep = hiSlot + 1
+                cty = slice(cty, 5, len(cty))
             agLiveLoad(g, slots[i])
-            agCompactValue(g, f, tys[i], cpSlot)
+            agCompactValue(g, f, cty, cpSlot, deep)
             agStSlot(g, 0, roots[i])
         i = i + 1
     agAddrGlob(g, 9, g.heapIdx)
@@ -393,7 +398,10 @@ dfn agLiveRestore(g: AGCg, f: AGFn, cpSlot: Int, names: [Str], tys: [Str], slots
             agStSlot(g, 0, roots[j])
         else:
             agRelocAdjust(g, f, roots[j], hiSlot, endSlot, deltaSlot)
-            agRelocFix(g, f, tys[j], roots[j], hiSlot, endSlot, deltaSlot)
+            var rty = tys[j]
+            if len(rty) > 5 and slice(rty, 0, 5) == "#mut:":
+                rty = slice(rty, 5, len(rty))
+            agRelocFix(g, f, rty, roots[j], hiSlot, endSlot, deltaSlot)
         j = j + 1
     agSet(g, lskip)
     var k = 0
@@ -512,7 +520,9 @@ dfn agLoopLiveInfo(g: AGCg, f: AGFn, bodyId: Int, varName: Str, varFresh: Bool, 
         return cached == 1
     var names = make_array(0, "")
     var tys = make_array(0, "")
-    var ok = rcLoopLiveOut(agCtx(g, f), bodyId, varName, varFresh, extraId, extraKind, names, tys)
+    var ok = false
+    if not agSelfHostBody(g, bodyId):
+        ok = rcLoopLiveOut(agCtx(g, f), bodyId, varName, varFresh, extraId, extraKind, names, tys)
     if ok:
         g.cpOkCache[bodyId - 1] = 1
     else:
@@ -528,6 +538,34 @@ dfn agLoopLiveInfo(g: AGCg, f: AGFn, bodyId: Int, varName: Str, varFresh: Bool, 
         push(outTys, tys[oi])
         oi = oi + 1
     return ok
+
+// agSelfHostBody mirrors x64 cgSelfHostFn: the compiler's own
+// modules keep the fast no-loop-checkpoint codegen. Without it,
+// mutated-root candidates in compiler code (AST columns mutated
+// per iteration) deep-traverse huge arrays at every restore and
+// ARM64 self-compile under qemu times out.
+dfn agSelfHostBody(g: AGCg, bid: Int) -> Bool:
+    if bid < 1 or bid > g.ast.nnode:
+        return false
+    var fi = diagFileIdx(g.diag, g.ast.nl[bid - 1])
+    if fi < 0 or fi >= len(g.diag.paths):
+        return false
+    var p = g.diag.paths[fi]
+    var i = 0
+    while i + 9 <= len(p):
+        if slice(p, i, i + 8) == "selfhost" and (p[i + 8] == 47 or p[i + 8] == 92):
+            if i == 0 or p[i - 1] == 47 or p[i - 1] == 92:
+                var rest = slice(p, i + 9, len(p))
+                if slice(rest, 0, 5) == "back/" or slice(rest, 0, 5) == "back\\":
+                    return true
+                if slice(rest, 0, 5) == "core/" or slice(rest, 0, 5) == "core\\":
+                    return true
+                if slice(rest, 0, 6) == "front/" or slice(rest, 0, 6) == "front\\":
+                    return true
+                if rest == "main.velo":
+                    return true
+        i = i + 1
+    return false
 
 dfn agLoopCpOk(g: AGCg, f: AGFn, bodyId: Int, varName: Str, varFresh: Bool) -> Bool:
     var names = make_array(0, "")
