@@ -106,13 +106,13 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     aCmpImm(x, 0, 0)
     agEmitBcond(g, x, 11, lspFail)
     aMovReg(x, 23, 0)
-    // Per-task 64 MiB PROT_NONE arena reservation; pages commit lazily via
-    // the task's own heap slots when rtBump/rtBumpBuf runs after switch-in.
-    // MAP_NORESERVE: untouched reservation pages stay out of commit
-    // accounting (same reason as the program heap in rt/heap.velo).
+    // Per-task 64 MiB RW MAP_NORESERVE arena reservation; pages fault in
+    // on first touch via the task's own heap slots after switch-in.
+    // Same reason as the program heap in rt/heap.velo: no PROT_NONE +
+    // mprotect commit step that memory pressure can refuse silently.
     aMovImm(x, 0, 0)
     aMovImm(x, 1, TK_ARENA_SZ)
-    aMovImm(x, 2, 0)
+    aMovImm(x, 2, 3)
     aMovImm(x, 3, 16418)  // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
     aMovImm(x, 4, -1)
     aMovImm(x, 5, 0)
