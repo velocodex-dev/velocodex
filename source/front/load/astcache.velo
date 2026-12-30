@@ -684,7 +684,7 @@ dfn astcSpRebuild(pdName: [Str], pdBytes: [Str]) -> Unit:
     var body = astcJoinParts(parts)
     var h = astcChecksum(body, len(body))
     var tail = str_from_bytes([h & 255, (h >> 8) & 255, (h >> 16) & 255, (h >> 24) & 255])
-    var tmp = astcSpPath() + ".tmp"
+    var tmp = astcSpPath() + ".tmp-" + str(@wall_ns()) + "-" + str(@rdtsc())
     write_file(tmp, body + tail)
     rename_file(tmp, astcSpPath())
     _acStWritten = _acStWritten + len(body) + 4
@@ -710,7 +710,9 @@ dfn astcFlushPending() -> Unit:
     var i = 0
     while i < len(_acPdPath):
         if _acPdForce[i] != 0 or not file_exists(_acPdPath[i]):
-            write_file(_acPdPath[i], _acPdBytes[i])
+            var utmp = _acPdPath[i] + ".tmp-" + str(@wall_ns()) + "-" + str(@rdtsc())
+            write_file(utmp, _acPdBytes[i])
+            rename_file(utmp, _acPdPath[i])
             _acStWritten = _acStWritten + len(_acPdBytes[i])
         // Collect slice records (not the check pack) for a pack rebuild.
         var base = _acPdPath[i]
