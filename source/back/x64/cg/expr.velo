@@ -99,10 +99,12 @@ dfn cgIdent(g: Cg, f: Fn, id: Int) -> Str:
         return cgType(f, name)
     var ci = cgConstFind(g, name)
     if ci >= 0:
-        if len(g.cns[ci]) > 0:
+        if g.cnk[ci] == 2:
             cgLeaRax(g, cgLit(g, g.cns[ci]))
             return "Str"
         iMovRax(g.code, g.cni[ci])
+        if g.cnk[ci] == 3:
+            return "Float"
         return "Int"
     var gj = cgGlobFind(g, name)
     if gj >= 0:
@@ -1877,8 +1879,10 @@ dfn cgBinRightType(g: Cg, f: Fn, rn: Int) -> Str:
             return cgType(f, name)
         var ci = cgConstFind(g, name)
         if ci >= 0:
-            if len(g.cns[ci]) > 0:
+            if g.cnk[ci] == 2:
                 return "Str"
+            if g.cnk[ci] == 3:
+                return "Float"
             return "Int"
         return ""
     if t == N_INT:
@@ -1914,7 +1918,7 @@ dfn cgEmitRightSimple(g: Cg, f: Fn, rn: Int) -> Unit:
             return
         var ci = cgConstFind(g, name)
         if ci >= 0:
-            if len(g.cns[ci]) > 0:
+            if g.cnk[ci] == 2:
                 cgLeaRcx(g, cgLit(g, g.cns[ci]))
             else:
                 iMovRcxImm64(g.code, g.cni[ci])
@@ -1952,7 +1956,7 @@ dfn cgPow2Divisor(g: Cg, f: Fn, rn: Int) -> Int:
         if cgFind(f, name) != 0:
             return 0
         var ci = cgConstFind(g, name)
-        if ci < 0 or len(g.cns[ci]) > 0:
+        if ci < 0 or g.cnk[ci] != 1:
             return 0
         v = g.cni[ci]
     if v > 0 and (v & (v - 1)) == 0:
@@ -2060,7 +2064,13 @@ dfn cgFloatShape(g: Cg, f: Fn, id: Int) -> Bool:
     return false
 
 // Pure Float shapes evaluate without calls, so a parked left operand
-// can live in xmm2/xmm3 (alternating by park depth) instead of memory.
+// can live in xmm3/xmm4 (alternating by park depth) instead of memory.
+// Register partition: xmm0 result/left, xmm1 right operand, xmm2 the
+// literal/sign scratch of cgFloatRightDirectTo and unary minus, xmm3/xmm4
+// park depth 0/1, xmm8-xmm15 promoted Floats. The park must stay out of
+// xmm2: a pure right subtree still writes that scratch for its literals,
+// which used to clobber the parked left operand (8.0/(1.0+(2.0+3.0))
+// computed 3.0/6.0).
 dfn cgFloatPure(g: Cg, f: Fn, id: Int) -> Bool:
     if id == 0:
         return false
@@ -2076,7 +2086,7 @@ dfn cgFloatPure(g: Cg, f: Fn, id: Int) -> Bool:
     if t == N_INDEX:
         // a[i] over identifier base/index evaluates with no calls (the
         // bounds trap never returns), so a parked left operand may stay
-        // in xmm2/xmm3 across it exactly as across a pure shape.
+        // in xmm3/xmm4 across it exactly as across a pure shape.
         var base = g.ast.na[id - 1]
         var idx = g.ast.nb[id - 1]
         if base != 0 and idx != 0 and g.ast.ntag[base - 1] == N_ID and g.ast.ntag[idx - 1] == N_ID and cgFind(f, g.ast.nx[base - 1]) != 0 and cgFind(f, g.ast.nx[idx - 1]) != 0:
@@ -2354,7 +2364,7 @@ dfn cgFloatExpr(g: Cg, f: Fn, id: Int) -> Str:
             f.maxtmp = f.tmpd
         var parkReg = 0
         if base < 2 and cgFloatPure(g, f, rn):
-            parkReg = 2 + base
+            parkReg = 3 + base
             iMovsdXmmXmm(g.code, parkReg, 0)
         else:
             iMovsdMemXmm(g.code, cgTmp(g, f, base), 0)
@@ -2437,7 +2447,7 @@ dfn cgBin(g: Cg, f: Fn, id: Int) -> Str:
                 iSetcc(g.code, cgCcU(op))
                 cgFloatOrdered(g)
             return "Bool"
-    if op == T_PCT:
+    if op == T_PCT and cgBinRightType(g, f, rn) != "Float" and not cgFloatShape(g, f, g.ast.nb[id - 1]):
         var pd = cgPow2Divisor(g, f, rn)
         if pd != 0:
             return cgBinModPow2(g, f, id, pd)
@@ -2472,6 +2482,75 @@ dfn cgBin(g: Cg, f: Fn, id: Int) -> Str:
         iMovRcxRax(g.code)
         iLoadRax(g.code, cgTmp(g, f, base))
     return cgBinApply(g, f, id, op, lt, rt)
+
+
+// cgFloatMod emits Float % (truncated remainder, sign of the dividend)
+// with rax = x bits, rcx = y bits, result bits in rax. Exact scaling
+// algorithm mirrored by pfmodBits (const fold) and the ARM64/wasm
+// lowerings: s doubles from |y| while 2s <= |x|, then halves back
+// subtracting s whenever it fits. Every step is exact, so the result
+// is bit-identical on all backends, including subnormals and the
+// extreme exponent range where x - trunc(x/y)*y overflows. NaN results
+// canonicalize to the quiet NaN std:math nan() returns.
+dfn cgFloatMod(g: Cg) -> Unit:
+    var lnan = cgLab(g)
+    var lretx = cgLab(g)
+    var lloop1 = cgLab(g)
+    var ldone1 = cgLab(g)
+    var lloop2 = cgLab(g)
+    var lskip = cgLab(g)
+    var ldone2 = cgLab(g)
+    var lout = cgLab(g)
+    iMovRegReg(g.code, 2, 0)
+    iMovRegImm64(g.code, 8, 9223372036854775807)
+    iAndRegReg(g.code, 0, 8)
+    iAndRegReg(g.code, 1, 8)
+    iMovRegImm64(g.code, 9, 9218868437227405312)
+    iCmpRegReg(g.code, 0, 9)
+    cgPatch(g, iJg(g.code), lnan)
+    cgPatch(g, iJe(g.code), lnan)
+    iCmpRegReg(g.code, 1, 9)
+    cgPatch(g, iJg(g.code), lnan)
+    iTestRcxRcx(g.code)
+    cgJz(g, lnan)
+    iCmpRegReg(g.code, 1, 9)
+    cgPatch(g, iJe(g.code), lretx)
+    iTestRax(g.code)
+    cgJz(g, lretx)
+    iMovqXmmGp(g.code, 0, 0)
+    iMovqXmmGp(g.code, 1, 1)
+    iMovsdXmmXmm(g.code, 2, 1)
+    cgSet(g, lloop1)
+    iMovsdXmmXmm(g.code, 3, 2)
+    iOpSdXmmXmm(g.code, 88, 3, 3)
+    iUcomisdXmmXmm(g.code, 3, 0)
+    cgPatch(g, iJa(g.code), ldone1)
+    iMovsdXmmXmm(g.code, 2, 3)
+    cgJmp(g, lloop1)
+    cgSet(g, ldone1)
+    iMovRegImm64(g.code, 0, 4602678819172646912)
+    iMovqXmmGp(g.code, 3, 0)
+    cgSet(g, lloop2)
+    iUcomisdXmmXmm(g.code, 1, 2)
+    cgPatch(g, iJa(g.code), ldone2)
+    iUcomisdXmmXmm(g.code, 2, 0)
+    cgPatch(g, iJa(g.code), lskip)
+    iOpSdXmmXmm(g.code, 92, 0, 2)
+    cgSet(g, lskip)
+    iOpSdXmmXmm(g.code, 89, 2, 3)
+    cgJmp(g, lloop2)
+    cgSet(g, ldone2)
+    iMovqGpXmm(g.code, 0, 0)
+    iMovRegImm64(g.code, 8, 0 - 9223372036854775807 - 1)
+    iAndRegReg(g.code, 2, 8)
+    iOrRaxRdx(g.code)
+    cgJmp(g, lout)
+    cgSet(g, lnan)
+    iMovRegImm64(g.code, 0, 9221120237041090560)
+    cgJmp(g, lout)
+    cgSet(g, lretx)
+    iMovRegReg(g.code, 0, 2)
+    cgSet(g, lout)
 
 // cgBinApply emits the operator itself once both operands are loaded
 // (left in rax, right in rcx). Split out of cgBin so a long left-deep
@@ -2537,6 +2616,9 @@ dfn cgBinApply(g: Cg, f: Fn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
         if lt != "Float" or rt != "Float":
             cgerr(g, "VLE4901", "codegen: cannot combine " + lt + " with " + rt, line)
             return "<error>"
+        if op == T_PCT:
+            cgFloatMod(g)
+            return "Float"
         if op != T_PLUS and op != T_MINUS and op != T_STAR and op != T_SLASH:
             cgerr(g, "VLE4901", "codegen: unsupported float operator", line)
             return "<error>"
