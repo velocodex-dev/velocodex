@@ -880,10 +880,13 @@ dfn checkBinCombine(k: Chk, id: Int, lt: Str, rt: Str) -> Str:
             cerr(k, "VLE4001", "arithmetic requires two Int or two Float operands", line)
         return "<error>"
     if bop == T_PCT:
-        if lt != "Int" or rt != "Int":
-            if lt != "<error>" and rt != "<error>":
-                cerr(k, "VLE4001", "% requires Int operands", line)
-        return "Int"
+        if lt == "Int" and rt == "Int":
+            return "Int"
+        if lt == "Float" and rt == "Float":
+            return "Float"
+        if lt != "<error>" and rt != "<error>":
+            cerr(k, "VLE4001", "% requires two Int or two Float operands", line)
+        return "<error>"
     if bop == T_SHL or bop == T_SHR or bop == T_AMP or bop == T_PIPE or bop == T_CARET:
         if lt != "Int" or rt != "Int":
             if lt != "<error>" and rt != "<error>":
