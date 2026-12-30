@@ -2,6 +2,7 @@
 // parse() entry point.
 
 import "../../core/diag.velo"
+import "../../core/f128.velo"
 import "../../core/str.velo"
 import "../ast/arena.velo"
 import "../ast/tags.velo"
@@ -25,6 +26,8 @@ dfn pconstLookup(p: Parse, name: Str, line: Int) -> [Str]:
   if p.ast.ntag[it - 1] == N_CONST and p.ast.nx[it - 1] == name:
    if p.ast.nd[it - 1] == T_INT:
     return ["Int", str(p.ast.nb[it - 1]), ""]
+   if p.ast.nd[it - 1] == T_FLOAT:
+    return ["Float", str(p.ast.nb[it - 1]), ""]
    return ["Str", "", p.ast.nt[it - 1]]
   it = p.ast.nn[it - 1]
  pfailLine(p, "VLE2001", "unknown constant " + name + " in constant expression", line)
@@ -34,11 +37,62 @@ dfn pconstLookup(p: Parse, name: Str, line: Int) -> [Str]:
 // strVal] where kind is "Int" or "Str". Supported: literals, references to
 // earlier constants, unary minus, and + - * / % << >> & | ^ on Ints (plus
 // string concatenation). Anything else is a parse-time VLE2001.
+
+// pfmodBits is the exact truncated remainder on IEEE-754 bits, shared by
+// constant folding here and mirrored by the Float % lowering in every
+// backend: scaling by powers of two and subtracting within a factor of
+// two are both exact, so the result is bit-identical everywhere. NaN
+// results canonicalize to the quiet NaN std:math nan() returns.
+dfn pfmodBits(xb: Int, yb: Int) -> Int:
+ var x = @ffrombits(xb)
+ var y = @ffrombits(yb)
+ var axb = xb & 9223372036854775807
+ var ayb = yb & 9223372036854775807
+ if axb > 9218868437227405312 or ayb > 9218868437227405312:
+  return 9221120237041090560
+ if axb == 9218868437227405312 or ayb == 0:
+  return 9221120237041090560
+ if ayb == 9218868437227405312 or axb == 0:
+  return xb
+ var ax = @ffrombits(axb)
+ var ay = @ffrombits(ayb)
+ var sc = ay
+ while sc + sc <= ax:
+  sc = sc + sc
+ while sc >= ay:
+  if ax >= sc:
+   ax = ax - sc
+  sc = sc * 0.5
+ return @fbits(ax) | (xb & (0 - 9223372036854775807 - 1))
+
+dfn pfloatCombine(op: Int, a: Int, b: Int) -> Int:
+ var x = @ffrombits(a)
+ var y = @ffrombits(b)
+ var r = 0.0
+ if op == T_PLUS:
+  r = x + y
+ if op == T_MINUS:
+  r = x - y
+ if op == T_STAR:
+  r = x * y
+ if op == T_SLASH:
+  r = x / y
+ if op == T_PCT:
+  return pfmodBits(a, b)
+ var rb = @fbits(r)
+ if (rb & 9223372036854775807) > 9218868437227405312:
+  return 9221120237041090560
+ return rb
+
 dfn pfoldCombine(p: Parse, op: Int, lv: [Str], rv: [Str], line: Int) -> [Str]:
  if op == T_PLUS and lv[0] == "Str" and rv[0] == "Str":
   return ["Str", "", lv[2] + rv[2]]
+ if lv[0] == "Float" and rv[0] == "Float":
+  if op == T_PLUS or op == T_MINUS or op == T_STAR or op == T_SLASH or op == T_PCT:
+   return ["Float", str(pfloatCombine(op, pint(lv[1]), pint(rv[1]))), ""]
+  pfailLine(p, "VLE2001", "constant expression: unsupported operator for Float", line)
  if lv[0] != "Int" or rv[0] != "Int":
-  pfailLine(p, "VLE2001", "constant expression: operands must be Int (or Str for +)", line)
+  pfailLine(p, "VLE2001", "constant expression: operands must be Int, Float, or Str for +", line)
  var a = pint(lv[1])
  var b = pint(rv[1])
  if op == T_PLUS:
@@ -74,6 +128,8 @@ dfn pfoldConst(p: Parse, id: Int, line: Int) -> [Str]:
   return ["Int", str(p.ast.nb[id - 1]), ""]
  if t == N_STR:
   return ["Str", "", p.ast.nx[id - 1]]
+ if t == N_FLOAT:
+  return ["Float", str(decToBits(p.ast.nx[id - 1])), ""]
  if t == N_ID:
   return pconstLookup(p, p.ast.nx[id - 1], line)
  if t == N_UNARY:
@@ -81,6 +137,8 @@ dfn pfoldConst(p: Parse, id: Int, line: Int) -> [Str]:
   var inner = pfoldConst(p, p.ast.na[id - 1], line)
   if op == T_MINUS and inner[0] == "Int":
    return ["Int", str(0 - pint(inner[1])), ""]
+  if op == T_MINUS and inner[0] == "Float":
+   return ["Float", str(pint(inner[1]) ^ (0 - 9223372036854775807 - 1)), ""]
   pfailLine(p, "VLE2001", "constant expression: unsupported unary operator", line)
  if t == N_BIN:
   // A long left-deep constant chain (const K = 1 + 1 + ... x100000)
@@ -116,7 +174,7 @@ dfn pfoldConst(p: Parse, id: Int, line: Int) -> [Str]:
   var lv = pfoldConst(p, p.ast.nb[id - 1], line)
   var rv2 = pfoldConst(p, p.ast.nc[id - 1], line)
   return pfoldCombine(p, p.ast.nd[id - 1], lv, rv2, line)
- pfailLine(p, "VLE2001", "not a constant expression (constant must be Int or Str)", line)
+ pfailLine(p, "VLE2001", "not a constant expression (constant must be Int, Float, or Str)", line)
  return ["Int", "0", ""]
 
 // ptop parses one top-level item, honoring an optional leading `pub`
@@ -172,10 +230,16 @@ dfn ptopInner(p: Parse) -> Int:
    if len(cann) > 0 and cann != "Int":
     pfailLine(p, "VLE2001", "constant " + name + " is Int but annotated " + cann, line)
   else:
-   p.ast.nd[n - 1] = T_STR
-   p.ast.nt[n - 1] = folded[2]
-   if len(cann) > 0 and cann != "Str":
-    pfailLine(p, "VLE2001", "constant " + name + " is Str but annotated " + cann, line)
+   if folded[0] == "Float":
+    p.ast.nd[n - 1] = T_FLOAT
+    p.ast.nb[n - 1] = pint(folded[1])
+    if len(cann) > 0 and cann != "Float":
+     pfailLine(p, "VLE2001", "constant " + name + " is Float but annotated " + cann, line)
+   else:
+    p.ast.nd[n - 1] = T_STR
+    p.ast.nt[n - 1] = folded[2]
+    if len(cann) > 0 and cann != "Str":
+     pfailLine(p, "VLE2001", "constant " + name + " is Str but annotated " + cann, line)
   return n
  if k == T_EXTERN:
   padv(p)
