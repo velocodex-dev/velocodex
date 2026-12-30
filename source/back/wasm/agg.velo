@@ -4533,14 +4533,15 @@ dfn wgLiveScanStmt(g: WG, id: Int, cand: Str, decl: [Str], dty: [Str], shadow: I
 
 // wgLiveHasMutation reports whether the body stores into the
 // candidate's graph (field/index assignment, push/arr_extend)
-// anywhere, including nested blocks. Such a mutation is only sound
-// when the candidate root itself is fresh at the iteration end:
-// compaction deep-copies the graph, but a mutation-only candidate
-// would be copied whole every iteration and diverge from any
-// retained alias of its pre-loop value, so it stays rejected. wgLiveMutationOk therefore
-// requires the body's first top-level statement to be a whole
-// assignment to the candidate, which also dominates every
-// break/continue path.
+// anywhere, including nested blocks. When the body's first
+// top-level statement is a whole assignment to the candidate the
+// root is fresh at the iteration end and plain compaction copies
+// the whole graph. Otherwise the candidate is recorded with the
+// "#mut:" type prefix: the root may predate the checkpoint, so
+// restore deep-compacts the managed words of a below-watermark
+// root in place (identity preserved, aliases see the mutation)
+// instead of copying it whole, which would diverge from any
+// retained alias of its pre-loop value.
 dfn wgLiveHasMutation(g: WG, id: Int, cand: Str) -> Bool:
     if id == 0:
         return false
@@ -4985,7 +4986,10 @@ dfn wgLoopEsc(g: WG, bodyId: Int, varName: Str, varInner: Bool, extraId: Int, ex
             if varName == cand:
                 cshadow = 1
             if not wgLiveMutationOk(g, bodyId, cand):
-                ok = false
+                if wgIsClo(_wgLiveTy[ci]) or len(_wgLiveTy[ci]) > 6 and slice(_wgLiveTy[ci], 0, 6) == "#alias":
+                    ok = false
+                else:
+                    _wgLiveTy[ci] = "#mut:" + _wgLiveTy[ci]
             _wgLiveScanCandCall = 1
             if ok and not wgLiveScanBlock(g, bodyId, cand, decl, dty, cshadow):
                 ok = false
@@ -5481,8 +5485,20 @@ dfn wgCompactSafeTy(g: WG, ty: Str) -> Bool:
     return false
 
 // wrCompactVal deep-copies the managed value at srcSlot into
-// outSlot; a null handle copies as null.
-dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
+// outSlot; a null handle copies as null. With deep != 0 (a "#mut:"
+// candidate) a root below the checkpoint watermark in cpSlot is
+// kept in place instead -- identity and aliases preserved -- and
+// its managed words are deep-compacted in the old record by
+// wrCompactDeep, so fresh field/element handles stored during the
+// iteration are copied above the high-water mark and the word is
+// rewritten to the copy. A fresh root copies whole as usual. The
+// block-start test (handle - 8, the wrAlloc header word) separates
+// pre-checkpoint blocks from iteration scratch exactly. Deep mode
+// encodes deep = hiTmpSlot + 1, hi being the cursor at restore
+// start: a handle at/above hi is already a compaction copy (a
+// shared old node visited again), kept as-is without copying the
+// copy or re-traversing it. Mirrors the x64 cgCompactValue.
+dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int, cpSlot: Int, deep: Int) -> Unit:
     if not wgIsManagedTy(g, ty):
         wrLGet(g, srcSlot)
         wrLSet(g, outSlot)
@@ -5495,11 +5511,41 @@ dfn wrCompactVal(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
     wrI64(g, 0)
     wrLSet(g, outSlot)
     push(g.code, 5)     // else
-    wrCompactValInner(g, ty, srcSlot, outSlot)
+    if deep == 0:
+        wrCompactValInner(g, ty, srcSlot, outSlot, cpSlot)
+    else:
+        wrLGet(g, srcSlot)
+        wrI64(g, 8)
+        push(g.code, 125)   // i64.sub
+        wrLGet(g, deep - 1)
+        push(g.code, 89)    // i64.ge_s
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, srcSlot)
+        wrLSet(g, outSlot)
+        push(g.code, 5)     // else
+        wrLGet(g, srcSlot)
+        wrI64(g, 8)
+        push(g.code, 125)   // i64.sub
+        wrLGet(g, cpSlot)
+        push(g.code, 83)    // i64.lt_s
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, srcSlot)
+        wrLSet(g, outSlot)
+        wrCompactDeep(g, ty, srcSlot, cpSlot, deep)
+        push(g.code, 5)     // else
+        wrCompactValInner(g, ty, srcSlot, outSlot, cpSlot)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
 
-dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
+dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int, cpSlot: Int) -> Unit:
     if not wgIsManagedTy(g, ty):
         wrLGet(g, srcSlot)
         wrLSet(g, outSlot)
@@ -5550,7 +5596,7 @@ dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
                 wrLSet(g, oc)
                 var nc = wgTmp(g)
                 if wgIsManagedTy(g, caps[ci]):
-                    wrCompactVal(g, caps[ci], oc, nc)
+                    wrCompactVal(g, caps[ci], oc, nc, cpSlot, 0)
                 else:
                     wrLGet(g, oc)
                     wrLSet(g, nc)
@@ -5648,7 +5694,7 @@ dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
             wgLoad64(g, 0)
             wrLSet(g, elem)
             var newElem = wgTmp(g)
-            wrCompactVal(g, et, elem, newElem)
+            wrCompactVal(g, et, elem, newElem, cpSlot, 0)
             wrLGet(g, ndata)
             wrLGet(g, idx)
             wrI64(g, 8)
@@ -5691,7 +5737,7 @@ dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
             var ft = wgFieldTypeAt(g, si, fi)
             var ns = wgTmp(g)
             if wgIsManagedTy(g, ft):
-                wrCompactVal(g, ft, olds[fi], ns)
+                wrCompactVal(g, ft, olds[fi], ns, cpSlot, 0)
             else:
                 wrLGet(g, olds[fi])
                 wrLSet(g, ns)
@@ -5734,7 +5780,7 @@ dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
             var tt = wgTupleElemTy(ty, ti)
             var tn = wgTmp(g)
             if wgIsManagedTy(g, tt):
-                wrCompactVal(g, tt, tolds[ti], tn)
+                wrCompactVal(g, tt, tolds[ti], tn, cpSlot, 0)
             else:
                 wrLGet(g, tolds[ti])
                 wrLSet(g, tn)
@@ -5784,7 +5830,7 @@ dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
                 push(g.code, 64)
                 g.ctl = g.ctl + 1
                 var cpv = wgTmp(g)
-                wrCompactVal(g, pt, oldPay, cpv)
+                wrCompactVal(g, pt, oldPay, cpv, cpSlot, 0)
                 wrLGet(g, cpv)
                 wrLSet(g, newPay)
                 push(g.code, 11)
@@ -5808,6 +5854,237 @@ dfn wrCompactValInner(g: WG, ty: Str, srcSlot: Int, outSlot: Int) -> Unit:
         return
     wrLGet(g, srcSlot)
     wrLSet(g, outSlot)
+// wrCompactDeepWord deep-compacts the managed word at baseSlot+off
+// in place: a below-watermark word recurses into its old record, a
+// fresh word is copied above the high-water mark and the word in
+// the old record is rewritten to the copy (the relocate step then
+// adjusts it down with the rest of the copied range).
+dfn wrCompactDeepWord(g: WG, ty: Str, baseSlot: Int, off: Int, cpSlot: Int, deep: Int) -> Unit:
+    if not wgIsManagedTy(g, ty):
+        return
+    var w = wgTmp(g)
+    wrLGet(g, baseSlot)
+    wrI64(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wgLoad64(g, 0)
+    wrLSet(g, w)
+    var nw = wgTmp(g)
+    wrCompactVal(g, ty, w, nw, cpSlot, deep)
+    wrLGet(g, baseSlot)
+    wrI64(g, off)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, nw)
+    wgStore64(g, 0)
+
+// wrCompactDeep deep-compacts the managed words of the
+// below-watermark record at srcSlot in place. Nested
+// below-watermark records recurse the same way; the type graph is
+// acyclic (wgLiveTyOk depth cap), so this ends. An array buffer or
+// closure env that is itself fresh (push realloc) is copied above
+// the high-water mark and the header/env word rewritten, since
+// keeping the old header alone would leave the buffer dangling at
+// the cursor reset; scalar elements/captures ride the buffer copy.
+dfn wrCompactDeep(g: WG, ty: Str, srcSlot: Int, cpSlot: Int, deep: Int) -> Unit:
+    if ty == "Str":
+        return
+    if wgIsClo(ty):
+        var caps = wgCloCaps(ty)
+        if len(caps) == 0:
+            return
+        var env = wgTmp(g)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wgLoad64(g, 8)
+        wrLSet(g, env)
+        var buf = wgTmp(g)
+        wrLGet(g, env)
+        wrLSet(g, buf)
+        wrLGet(g, env)
+        push(g.code, 80)    // i64.eqz
+        push(g.code, 69)    // i32.eqz
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, env)
+        wrI64(g, 8)
+        push(g.code, 125)
+        wrLGet(g, cpSlot)
+        push(g.code, 89)
+        wrLGet(g, env)
+        wrI64(g, 8)
+        push(g.code, 125)
+        wrLGet(g, deep - 1)
+        push(g.code, 83)    // i64.lt_s
+        push(g.code, 113)   // i32.and    // i64.ge_s
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        var esz = wgTmp(g)
+        var nenv = wgTmp(g)
+        wrI64(g, len(caps) * 8)
+        wrLSet(g, esz)
+        wrAlloc(g, esz, nenv)
+        wrCopy(g, nenv, 0, env, 0, esz)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wrLGet(g, nenv)
+        wgStore64(g, 8)
+        wrLGet(g, nenv)
+        wrLSet(g, buf)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        var ci = 0
+        while ci < len(caps):
+            wrCompactDeepWord(g, caps[ci], buf, ci * 8, cpSlot, deep)
+            ci = ci + 1
+        return
+    if wgIsArrTy(ty):
+        var alen = wgTmp(g)
+        var odata = wgTmp(g)
+        var abuf = wgTmp(g)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wrLoad32(g, 0)
+        wrExtend(g)
+        wrLSet(g, alen)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wrLoad32(g, 8)
+        wrExtend(g)
+        wrLSet(g, odata)
+        wrLGet(g, odata)
+        wrLSet(g, abuf)
+        wrLGet(g, odata)
+        push(g.code, 80)
+        push(g.code, 69)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, odata)
+        wrI64(g, 8)
+        push(g.code, 125)
+        wrLGet(g, cpSlot)
+        push(g.code, 89)
+        wrLGet(g, odata)
+        wrI64(g, 8)
+        push(g.code, 125)
+        wrLGet(g, deep - 1)
+        push(g.code, 83)    // i64.lt_s
+        push(g.code, 113)   // i32.and
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        var bsz = wgTmp(g)
+        var ndata = wgTmp(g)
+        wrLGet(g, alen)
+        wrI64(g, 8)
+        push(g.code, 126)   // i64.mul
+        wrLSet(g, bsz)
+        wrAlloc(g, bsz, ndata)
+        wrCopy(g, ndata, 0, odata, 0, bsz)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wrLGet(g, alen)
+        wrWrap(g)
+        wrStore32(g, 4)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wrLGet(g, ndata)
+        wrWrap(g)
+        wrStore32(g, 8)
+        wrLGet(g, ndata)
+        wrLSet(g, abuf)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        var et = wgArrElemTy(ty)
+        if wgIsManagedTy(g, et):
+            var idx = wgTmp(g)
+            wrI64(g, 0)
+            wrLSet(g, idx)
+            var b = g.ctl
+            push(g.code, 2)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            push(g.code, 3)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            wrLGet(g, idx)
+            wrLGet(g, alen)
+            push(g.code, 89)
+            push(g.code, 13)
+            uleb(g.ctl - b - 1, g.code)
+            var elem = wgTmp(g)
+            wrLGet(g, abuf)
+            wrLGet(g, idx)
+            wrI64(g, 8)
+            push(g.code, 126)
+            push(g.code, 124)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, elem)
+            var newElem = wgTmp(g)
+            wrCompactVal(g, et, elem, newElem, cpSlot, deep)
+            wrLGet(g, abuf)
+            wrLGet(g, idx)
+            wrI64(g, 8)
+            push(g.code, 126)
+            push(g.code, 124)
+            wrWrap(g)
+            wrLGet(g, newElem)
+            wgStore64(g, 0)
+            wrLGet(g, idx)
+            wrI64(g, 1)
+            push(g.code, 124)
+            wrLSet(g, idx)
+            push(g.code, 12)
+            uleb(0, g.code)
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+        return
+    var si = wgStFind(g, ty)
+    if si >= 0:
+        var fi = 0
+        while fi < wgFieldCount(g, si):
+            wrCompactDeepWord(g, wgFieldTypeAt(g, si, fi), srcSlot, fi * 8, cpSlot, deep)
+            fi = fi + 1
+        return
+    if wgIsTupleTy(ty):
+        var ti = 0
+        while ti < wgTupleCount(ty):
+            wrCompactDeepWord(g, wgTupleElemTy(ty, ti), srcSlot, ti * 8, cpSlot, deep)
+            ti = ti + 1
+        return
+    var ei = wgEnFind(g, ty)
+    if ei >= 0:
+        var tag = wgTmp(g)
+        wrLGet(g, srcSlot)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, tag)
+        var vi = 0
+        while vi < wgVariantCount(g, ei):
+            var pt = wgVariantPayload(g, ei, vi)
+            if len(pt) > 0 and wgIsManagedTy(g, pt):
+                wrLGet(g, tag)
+                wrI64(g, vi)
+                push(g.code, 81)    // i64.eq
+                push(g.code, 4)
+                push(g.code, 64)
+                g.ctl = g.ctl + 1
+                wrCompactDeepWord(g, pt, srcSlot, 8, cpSlot, deep)
+                push(g.code, 11)
+                g.ctl = g.ctl - 1
+            vi = vi + 1
+        return
+
 // wrRelocAdjust subtracts delta from valSlot when it points into
 // [hi, end), the compacted block range being relocated down.
 dfn wrRelocAdjust(g: WG, valSlot: Int, hi: Int, end: Int, delta: Int) -> Unit:
@@ -5834,6 +6111,9 @@ dfn wrRelocAdjust(g: WG, valSlot: Int, hi: Int, end: Int, delta: Int) -> Unit:
 // elements) are never touched, however pointer-shaped their bits look;
 // Str payloads are bytes. The compacted graph is a tree (compaction
 // deep-copies every managed field), so each block is visited once.
+// For a "#mut:" root kept below the watermark the same walk adjusts
+// the copy pointers deep-compaction rewrote into the old record;
+// below-watermark words are outside [hi, end) and pass through.
 dfn wrRelocFix(g: WG, ty: Str, ptrSlot: Int, hi: Int, end: Int, delta: Int) -> Unit:
     if ty == "Str" or not wgIsManagedTy(g, ty):
         return
@@ -6049,7 +6329,7 @@ dfn wrCompactReloc(g: WG, ty: Str, srcSlot: Int, outSlot: Int, cpSlot: Int) -> U
     wrLoad32(g, 0)
     wrExtend(g)
     wrLSet(g, hi)
-    wrCompactVal(g, ty, srcSlot, outSlot)
+    wrCompactVal(g, ty, srcSlot, outSlot, cpSlot, 0)
     wrI32(g, 16)
     wrLoad32(g, 0)
     wrExtend(g)
@@ -6204,10 +6484,15 @@ dfn wrLiveRestore(g: WG, cpSlot: Int, names: [Str], tys: [Str], enc: [Int]) -> U
             wrLGet(g, roots[srcIdx])
             wrLSet(g, roots[i])
         else:
+            var deep = 0
+            var cty = tys[i]
+            if len(cty) > 5 and slice(cty, 0, 5) == "#mut:":
+                deep = hi + 1
+                cty = slice(cty, 5, len(cty))
             var src = wgTmp(g)
             wgLiveLoad(g, enc[i])
             wrLSet(g, src)
-            wrCompactVal(g, tys[i], src, roots[i])
+            wrCompactVal(g, cty, src, roots[i], cpSlot, deep)
         i = i + 1
     wrI32(g, 16)
     wrLoad32(g, 0)
@@ -6243,8 +6528,11 @@ dfn wrLiveRestore(g: WG, cpSlot: Int, names: [Str], tys: [Str], enc: [Int]) -> U
             wrLGet(g, roots[srcIdx2])
             wrLSet(g, roots[j])
         else:
+            var rty = tys[j]
+            if len(rty) > 5 and slice(rty, 0, 5) == "#mut:":
+                rty = slice(rty, 5, len(rty))
             wrRelocAdjust(g, roots[j], hi, end, delta)
-            wrRelocFix(g, tys[j], roots[j], hi, end, delta)
+            wrRelocFix(g, rty, roots[j], hi, end, delta)
         j = j + 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
