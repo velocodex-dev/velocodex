@@ -449,6 +449,69 @@ dfn agBin(g: AGCg, f: AGFn, id: Int) -> Str:
     aPop16(g.code, 9)
     return agBinApply(g, f, id, op, lt3, rt4)
 
+
+// agFloatMod emits Float % (truncated remainder, sign of the dividend)
+// with x9 = x bits, x0 = y bits, result bits in x0. Exact scaling
+// algorithm mirrored by pfmodBits (const fold) and the x64/wasm
+// lowerings; see cgFloatMod for the invariants.
+dfn agFloatMod(g: AGCg) -> Unit:
+    var lnan = agLab(g)
+    var lretx = agLab(g)
+    var lloop1 = agLab(g)
+    var ldone1 = agLab(g)
+    var lloop2 = agLab(g)
+    var lskip = agLab(g)
+    var ldone2 = agLab(g)
+    var lout = agLab(g)
+    aMovReg(g.code, 11, 9)
+    aMovImm(g.code, 12, 9223372036854775807)
+    aAndReg(g.code, 9, 9, 12)
+    aAndReg(g.code, 0, 0, 12)
+    aMovImm(g.code, 13, 9218868437227405312)
+    aCmpReg(g.code, 9, 13)
+    agEmitBcond(g, g.code, 12, lnan)
+    agEmitBcond(g, g.code, 0, lnan)
+    aCmpReg(g.code, 0, 13)
+    agEmitBcond(g, g.code, 12, lnan)
+    aCmpImm(g.code, 0, 0)
+    agEmitBcond(g, g.code, 0, lnan)
+    aCmpReg(g.code, 0, 13)
+    agEmitBcond(g, g.code, 0, lretx)
+    aCmpImm(g.code, 9, 0)
+    agEmitBcond(g, g.code, 0, lretx)
+    aFmovG2F(g.code, 0, 9)
+    aFmovG2F(g.code, 1, 0)
+    aFmovDD(g.code, 2, 1)
+    agSet(g, lloop1)
+    aFadd(g.code, 3, 2, 2)
+    aFcmp(g.code, 3, 0)
+    agEmitBcond(g, g.code, 12, ldone1)
+    aFmovDD(g.code, 2, 3)
+    agEmitB(g, g.code, lloop1)
+    agSet(g, ldone1)
+    agEmitFpConstD(g, 3, 4602678819172646912)
+    agSet(g, lloop2)
+    aFcmp(g.code, 1, 2)
+    agEmitBcond(g, g.code, 12, ldone2)
+    aFcmp(g.code, 2, 0)
+    agEmitBcond(g, g.code, 12, lskip)
+    aFsub(g.code, 0, 0, 2)
+    agSet(g, lskip)
+    aFmul(g.code, 2, 2, 3)
+    agEmitB(g, g.code, lloop2)
+    agSet(g, ldone2)
+    aFmovF2G(g.code, 0, 0)
+    aMovImm(g.code, 12, 0 - 9223372036854775807 - 1)
+    aAndReg(g.code, 11, 11, 12)
+    aOrrReg(g.code, 0, 0, 11)
+    agEmitB(g, g.code, lout)
+    agSet(g, lnan)
+    aMovImm(g.code, 0, 9221120237041090560)
+    agEmitB(g, g.code, lout)
+    agSet(g, lretx)
+    aMovReg(g.code, 0, 11)
+    agSet(g, lout)
+
 // agBinApply emits the operator once both operands are loaded (left in
 // x9, right in x0). Split out of agBin so a long left-deep spine can be
 // emitted iteratively (see agBinSpine).
@@ -460,6 +523,9 @@ dfn agBinApply(g: AGCg, f: AGFn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
         if lt != "Float" or rt != "Float":
             agErr(g, "codegen: cannot combine " + lt + " with " + rt + " on linux_arm64", line)
             return "<error>"
+        if op == T_PCT:
+            agFloatMod(g)
+            return "Float"
         aFmovG2F(g.code, 0, 0)
         aFmovG2F(g.code, 1, 9)
         if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
@@ -776,10 +842,12 @@ dfn agExpr(g: AGCg, f: AGFn, id: Int) -> Str:
             return f.vt[agLocalIdx(f, nm)]
         var ci = agConstFind(g, nm)
         if ci >= 0:
-            if g.cIsStr[ci] != 0:
+            if g.cIsStr[ci] == 1:
                 agAddrRo(g, 0, agStrLit(g, g.cStr[ci]))
                 return "Str"
             aMovImm(g.code, 0, g.cVal[ci])
+            if g.cIsStr[ci] == 2:
+                return "Float"
             return "Int"
         var gi = agGlobFind(g, nm)
         if gi >= 0:
