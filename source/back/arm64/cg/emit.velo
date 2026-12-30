@@ -246,7 +246,7 @@ dfn agCompactRecord(g: AGCg, f: AGFn, h: Int, frSlot: Int, fields: [Str], et: St
             agLdSlot(g, 9, ndSlot)
             aAddReg(g.code, 9, 9, 10)
             aLdrImm(g.code, 0, 9, 0)
-            agCompactValue(g, f, et, frSlot)
+            agCompactValue(g, f, et, frSlot, 0)
             agLdSlot(g, 10, idxSlot)
             aLslImm(g.code, 10, 10, 3)
             agLdSlot(g, 9, ndSlot)
@@ -263,12 +263,12 @@ dfn agCompactRecord(g: AGCg, f: AGFn, h: Int, frSlot: Int, fields: [Str], et: St
             if agRelocTy(g, fields[fi]):
                 var off = fi * 8
                 agCpLoadWord(g, f, ndSlot, off, 0)
-                agCompactValue(g, f, fields[fi], frSlot)
+                agCompactValue(g, f, fields[fi], frSlot, 0)
                 agCpStoreWord(g, f, ndSlot, off, 0)
             fi = fi + 1
     agLdSlot(g, 0, newBoxSlot)
 
-dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int) -> Unit:
+dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int, deep: Int) -> Unit:
     // Relocate x0 when it is an arena handle at or above this frame's
     // checkpoint. Non-fresh handles (parameters, rodata literals, older
     // allocations) pass through untouched.
@@ -278,7 +278,17 @@ dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int) -> Unit:
     agStSlot(g, 0, hSlot)
     var lkeep = agLab(g)
     var ldone = agLab(g)
+    var lload = agLab(g)
     agEmitCbz(g, g.code, 0, lkeep)
+    if deep != 0:
+        // Deep mode: deep-1 is the tmp slot holding hi, the cursor at
+        // restore start. A handle at/above hi is already a compaction
+        // copy (shared old node visited again): keep it, do not copy
+        // the copy or re-traverse it. Mirrors the x64 entry check
+        // (ARM64 handles and hi are both absolute pointers).
+        agLdSlot(g, 10, deep - 1)
+        aCmpReg(g.code, 0, 10)
+        agEmitBcond(g, g.code, 10, lload)
     agLdSlot(g, 10, frSlot)
     // A watermark of 0 means the heap did not exist at frame entry, so
     // every arena handle is fresh and must compact/promote; skipping
@@ -322,7 +332,7 @@ dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int) -> Unit:
                 aCmpImm(g.code, 0, vi)
                 agEmitBcond(g, g.code, 1, lnext)
                 agCpLoadWord(g, f, ndSlot2, 8, 0)
-                agCompactValue(g, f, pt, frSlot)
+                agCompactValue(g, f, pt, frSlot, 0)
                 agCpStoreWord(g, f, ndSlot2, 8, 0)
                 agEmitB(g, g.code, lend2)
                 agSet(g, lnext)
@@ -353,6 +363,105 @@ dfn agCompactValue(g: AGCg, f: AGFn, ty: Str, frSlot: Int) -> Unit:
                     agLdSlot(g, 0, hSlot)
     agEmitB(g, g.code, ldone)
     agSet(g, lkeep)
+    if deep != 0 and ty != "Str":
+        // Mutated root below the watermark ("#mut:" live-out): keep
+        // the box and its data block in place (identity and aliases
+        // preserved, root not copied) but deep-compact the managed
+        // words of the old data block in place, so fresh
+        // field/element handles stored during the iteration are
+        // copied above the high-water mark and the word in the old
+        // record is rewritten to the copy; agRelocFix then adjusts
+        // that word when the copied range relocates down. Nested
+        // below-watermark records recurse the same way (deep forwarded);
+        // the type graph is acyclic (rcLiveTyOk depth cap), so this
+        // ends. Mirrors the x64 cgCompactValue deep section, adapted
+        // to the ARM64 box [len, cap, data] layout.
+        var dskip = agLab(g)
+        agLdSlot(g, 0, hSlot)
+        agEmitCbz(g, g.code, 0, dskip)
+        var ddata = agTmpSlot(f)
+        agCpLoadWord(g, f, hSlot, 16, 0)
+        agStSlot(g, 0, ddata)
+        agEmitCbz(g, g.code, 0, dskip)
+        if cgEnFind(g.en, ty) >= 0 and cgEnFat(g.en, cgEnFind(g.en, ty)):
+            var deni = cgEnFind(g.en, ty)
+            var dlend = agLab(g)
+            var dvi = 0
+            while dvi < g.en.ec[deni]:
+                var dpt = cgEnPayTy(g.en, deni, dvi)
+                if dpt != "" and agRelocTy(g, dpt):
+                    var dlnext = agLab(g)
+                    agCpLoadWord(g, f, ddata, 0, 0)
+                    aCmpImm(g.code, 0, dvi)
+                    agEmitBcond(g, g.code, 1, dlnext)
+                    agCpLoadWord(g, f, ddata, 8, 0)
+                    agCompactValue(g, f, dpt, frSlot, deep)
+                    agCpStoreWord(g, f, ddata, 8, 0)
+                    agEmitB(g, g.code, dlend)
+                    agSet(g, dlnext)
+                dvi = dvi + 1
+            agSet(g, dlend)
+        elif agIsArr(ty):
+            var det = agElemType(ty)
+            if agRelocTy(g, det):
+                var dlen = agTmpSlot(f)
+                var didx = agTmpSlot(f)
+                agCpLoadWord(g, f, hSlot, 0, 0)
+                agStSlot(g, 0, dlen)
+                aMovImm(g.code, 0, 0)
+                agStSlot(g, 0, didx)
+                var dltop = agLab(g)
+                var dlend2 = agLabSet(g, dltop)
+                agLdSlot(g, 0, didx)
+                agLdSlot(g, 9, dlen)
+                aCmpReg(g.code, 0, 9)
+                agEmitBcond(g, g.code, 10, dlend2)
+                agLdSlot(g, 10, didx)
+                aLslImm(g.code, 10, 10, 3)
+                agLdSlot(g, 9, ddata)
+                aAddReg(g.code, 9, 9, 10)
+                aLdrImm(g.code, 0, 9, 0)
+                agCompactValue(g, f, det, frSlot, deep)
+                agLdSlot(g, 10, didx)
+                aLslImm(g.code, 10, 10, 3)
+                agLdSlot(g, 9, ddata)
+                aAddReg(g.code, 9, 9, 10)
+                aStrImm(g.code, 0, 9, 0)
+                agLdSlot(g, 0, didx)
+                aAddImm(g.code, 0, 0, 1)
+                agStSlot(g, 0, didx)
+                agEmitB(g, g.code, dltop)
+                agSet(g, dlend2)
+        else:
+            var dfields = make_array(0, "")
+            if tyIsClo(ty):
+                push(dfields, "Int")
+                var dcaps = tyCloCaps(ty)
+                var dci = 0
+                while dci < len(dcaps):
+                    push(dfields, dcaps[dci])
+                    dci = dci + 1
+            elif isTuple(ty):
+                var dti = 0
+                while dti < len(tupleTyParts(ty)):
+                    push(dfields, tupleTyParts(ty)[dti])
+                    dti = dti + 1
+            else:
+                var dsx = stFind(g.st, ty)
+                if dsx >= 0:
+                    var dsi = 0
+                    while dsi < g.st.sc[dsx]:
+                        push(dfields, stFieldTy(g.st, dsx, dsi))
+                        dsi = dsi + 1
+            var dfi = 0
+            while dfi < len(dfields):
+                if agRelocTy(g, dfields[dfi]):
+                    agCpLoadWord(g, f, ddata, dfi * 8, 0)
+                    agCompactValue(g, f, dfields[dfi], frSlot, deep)
+                    agCpStoreWord(g, f, ddata, dfi * 8, 0)
+                dfi = dfi + 1
+        agSet(g, dskip)
+    agSet(g, lload)
     agLdSlot(g, 0, hSlot)
     agSet(g, ldone)
 
@@ -534,7 +643,7 @@ dfn agEmitFn(g: AGCg, idx: Int) -> Unit:
                 agAddrGlob(g, 10, g.heapIdx)
                 aStrImm(g.code, 9, 10, 0)
                 agSet(g, lNoDown)
-            agCompactValue(g, f, frRetTy, frSlot)
+            agCompactValue(g, f, frRetTy, frSlot, 0)
             agAddrGlob(g, 9, g.heapIdx)
             aLdrImm(g.code, 9, 9, 0)
             agStSlot(g, 9, frSlot)
