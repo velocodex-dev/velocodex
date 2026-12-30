@@ -6,6 +6,9 @@
 name: CI
 
 on:
+
+  workflow_dispatch:
+
   push:
     branches: [main, master]
   pull_request:
@@ -34,6 +37,8 @@ jobs:
           VELOCODEX_NO_CACHE: "1"
         run: |
           set -euo pipefail
+          cp -r source selfhost
+
           chmod +x assets/velocodex-linux-x64
           ./assets/velocodex-linux-x64 --version
           # Stage 1: committed (possibly stale) binary builds gen1
@@ -41,16 +46,16 @@ jobs:
           work="$(mktemp -d)"
           mv std "$work/std-hidden"
           trap 'mv "$work/std-hidden" std 2>/dev/null || true' EXIT
-          ./assets/velocodex-linux-x64 build source/main.velo -o "$work/gen1"
+          ./assets/velocodex-linux-x64 build selfhost/main.velo -o "$work/gen1"
           mv "$work/std-hidden" std
           trap - EXIT
           chmod +x "$work/gen1"
           # Stage 2: gen1 builds gen2 with the new std/; gen2 = gen3
           # is the fixpoint proof. The record may lag a source-only
           # push; the commit-back job refreshes it on main.
-          "$work/gen1" build source/main.velo -o "$work/gen2"
+          "$work/gen1" build selfhost/main.velo -o "$work/gen2"
           chmod +x "$work/gen2"
-          "$work/gen2" build source/main.velo -o "$work/gen3"
+          "$work/gen2" build selfhost/main.velo -o "$work/gen3"
           cmp "$work/gen2" "$work/gen3"
           expected=$(cut -d' ' -f1 source/FIXPOINT-linux-x64.txt | tr 'A-F' 'a-f')
           actual=$(sha256sum "$work/gen2" | cut -d' ' -f1)
@@ -79,21 +84,23 @@ jobs:
           VELOCODEX_NO_CACHE: "1"
         run: |
           $ErrorActionPreference = 'Stop'
+          Copy-Item source selfhost -Recurse
+
           .\assets\velocodex-windows-x64.exe --version
           # Stage 1: committed binary against its embedded std.
           $work = Join-Path $env:RUNNER_TEMP 'velo-bootstrap'
           New-Item -ItemType Directory -Force $work | Out-Null
           Move-Item std (Join-Path $work 'std-hidden')
           try {
-            .\assets\velocodex-windows-x64.exe build source/main.velo -o "$work\gen1.exe"
+            .\assets\velocodex-windows-x64.exe build selfhost/main.velo -o "$work\gen1.exe"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Move-Item (Join-Path $work 'std-hidden') std
           }
           # Stage 2: gen2 = gen3 fixpoint proof; record may lag.
-          & "$work\gen1.exe" build source/main.velo -o "$work\gen2.exe"
+          & "$work\gen1.exe" build selfhost/main.velo -o "$work\gen2.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$work\gen2.exe" build source/main.velo -o "$work\gen3.exe"
+          & "$work\gen2.exe" build selfhost/main.velo -o "$work\gen3.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $gen2 = (Get-FileHash "$work\gen2.exe" -Algorithm SHA256).Hash
           $gen3 = (Get-FileHash "$work\gen3.exe" -Algorithm SHA256).Hash
@@ -124,18 +131,20 @@ jobs:
           VELOCODEX_NO_CACHE: "1"
         run: |
           set -euo pipefail
+          cp -r source selfhost
+
           chmod +x assets/velocodex-linux-arm64
           ./assets/velocodex-linux-arm64 --version
           work="$(mktemp -d)"
           mv std "$work/std-hidden"
           trap 'mv "$work/std-hidden" std 2>/dev/null || true' EXIT
-          ./assets/velocodex-linux-arm64 build source/main.velo -o "$work/gen1"
+          ./assets/velocodex-linux-arm64 build selfhost/main.velo -o "$work/gen1"
           mv "$work/std-hidden" std
           trap - EXIT
           chmod +x "$work/gen1"
-          "$work/gen1" build source/main.velo -o "$work/gen2"
+          "$work/gen1" build selfhost/main.velo -o "$work/gen2"
           chmod +x "$work/gen2"
-          "$work/gen2" build source/main.velo -o "$work/gen3"
+          "$work/gen2" build selfhost/main.velo -o "$work/gen3"
           cmp "$work/gen2" "$work/gen3"
           expected=$(cut -d' ' -f1 source/FIXPOINT-linux-arm64.txt | tr 'A-F' 'a-f')
           actual=$(sha256sum "$work/gen2" | cut -d' ' -f1)
@@ -157,7 +166,7 @@ jobs:
   # they never lag the source. One job cross-builds all three targets
   # from a single gen2 (cross-built binaries are byte-identical to
   # native-built ones; gen2 = gen3 is verified first), so the refresh
-  # lands as one commit. Anti-loop: the commit carries [skip ci],
+  # lands as one commit. Anti-loop: the commit carries,
   # this job only runs on push (never PR), and it skips when the
   # actor is the Actions bot. It commits only when something changed.
   # Pushing source is therefore enough; binaries update themselves.
@@ -184,18 +193,20 @@ jobs:
           work="$(mktemp -d)"
           # Stage 1: committed (possibly stale) binary builds gen1
           # with the on-disk std/ hidden, against its embedded std.
+          cp -r source selfhost
+
           chmod +x ./assets/velocodex-linux-x64
           mv std "$work/std-hidden"
           trap 'mv "$work/std-hidden" std 2>/dev/null || true' EXIT
-          ./assets/velocodex-linux-x64 build source/main.velo -o "$work/gen1"
+          ./assets/velocodex-linux-x64 build selfhost/main.velo -o "$work/gen1"
           mv "$work/std-hidden" std
           trap - EXIT
           chmod +x "$work/gen1"
           # Stage 2: gen1 (new compiler logic) builds gen2 with the
           # new std/; gen2 builds gen3. gen2 = gen3 is the proof.
-          "$work/gen1" build source/main.velo -o "$work/gen2"
+          "$work/gen1" build selfhost/main.velo -o "$work/gen2"
           chmod +x "$work/gen2"
-          "$work/gen2" build source/main.velo -o "$work/gen3"
+          "$work/gen2" build selfhost/main.velo -o "$work/gen3"
           cmp "$work/gen2" "$work/gen3"
           echo "fixpoint gen2=gen3: $(sha256sum "$work/gen2" | cut -d' ' -f1)"
           # Cross-build every committed binary from the same gen2,
@@ -204,8 +215,8 @@ jobs:
           build_twice() {
             target="$1"; out="$2"
             mkdir -p "$work/a" "$work/b"
-            "$work/gen2" build source/main.velo -t "$target" -o "$work/a/$out"
-            "$work/gen2" build source/main.velo -t "$target" -o "$work/b/$out"
+            "$work/gen2" build selfhost/main.velo -t "$target" -o "$work/a/$out"
+            "$work/gen2" build selfhost/main.velo -t "$target" -o "$work/b/$out"
             cmp "$work/a/$out" "$work/b/$out"
             cp "$work/a/$out" "assets/$out"
           }
@@ -229,6 +240,16 @@ jobs:
       - name: Commit refreshed binaries (only when changed)
         run: |
           set -euo pipefail
+          git fetch origin main
+
+          if [ "$(git rev-parse origin/main)" != "$(git rev-parse HEAD)" ]; then
+
+            echo 'main moved since this run started; newer run refreshes binaries'
+
+            exit 0
+
+          fi
+
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add assets/velocodex-windows-x64.exe assets/velocodex-linux-x64 \
@@ -238,7 +259,7 @@ jobs:
             echo 'binaries already current; nothing to commit'
             exit 0
           fi
-          git commit -m 'fix(ci): refresh binaries and FIXPOINT records [skip ci]' \
+          git commit -m 'fix(ci): refresh binaries and FIXPOINT records' \
                      -m 'Two-stage bootstrap proved gen2 = gen3 on main; cross-built all three committed binaries from the same gen2 so binary + record never lag the source.'
           # Main may have moved while the gates ran; rebase the
           # refresh onto it. A binary conflict here means a newer
