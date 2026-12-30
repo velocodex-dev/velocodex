@@ -206,9 +206,16 @@ dfn cgDecls(g: Cg) -> Unit:
             if g.ast.nd[it - 1] == T_INT:
                 push(g.cni, g.ast.nb[it - 1])
                 push(g.cns, "")
+                push(g.cnk, 1)
             else:
-                push(g.cni, 0)
-                push(g.cns, g.ast.nt[it - 1])
+                if g.ast.nd[it - 1] == T_FLOAT:
+                    push(g.cni, g.ast.nb[it - 1])
+                    push(g.cns, "")
+                    push(g.cnk, 3)
+                else:
+                    push(g.cni, 0)
+                    push(g.cns, g.ast.nt[it - 1])
+                    push(g.cnk, 2)
         it = g.ast.nn[it - 1]
     // Finalise the .bss layout now that global/extern counts are known.
     // Extern resolver slots grow up from EXT_SLOT_OFF and globals from
@@ -516,8 +523,10 @@ dfn cgCensusTy(g: Cg, f: Fn, id: Int, depth: Int) -> Str:
             return cgType(f, name)
         var ci = cgConstFind(g, name)
         if ci >= 0:
-            if len(g.cns[ci]) > 0:
+            if g.cnk[ci] == 2:
                 return "Str"
+            if g.cnk[ci] == 3:
+                return "Float"
             return "Int"
         var gj = cgGlobFind(g, name)
         if gj >= 0:
@@ -1751,22 +1760,13 @@ dfn cgEmitFnInner(g: Cg, f: Fn, idx: Int) -> Unit:
             // A return whose payload has no nested arena handles can be copied
             // down to the checkpoint watermark safely: Str is a leaf, and an
             // array of Int/Bool/Float owns only its handle block (the element
-            // buffer is on the system heap). Composite returns keep the
-            // historical up-copy -- the destination could otherwise overtake
-            // the field sources it still has to read -- so their frame stays
-            // retained.
+            // buffer is on the system heap). Composite returns with managed
+            // fields keep the historical up-copy -- the destination could
+            // otherwise overtake the field handle blocks it still has to
+            // read -- so their frame stays retained. See cgDownOk.
             var downOk = 0
-            if frRetTy == "Str":
+            if cgDownOk(g, frRetTy):
                 downOk = 1
-            // No arena pointer anywhere in the value: copying the block down
-            // cannot invalidate a source it still has to read (scalar structs
-            // and tuples fall here).
-            if not cgArenaPtrTy(g, frRetTy, 0):
-                downOk = 1
-            if cgIsArr(frRetTy):
-                var det = cgElemOf(frRetTy)
-                if det == "Int" or det == "Bool" or det == "Float":
-                    downOk = 1
             if downOk != 0:
                 iLoadRdx(g.code, cgSlot(frSlot))
                 cgDtFix(g, iRipStoreRdx(g.code), ARENA_OFF)
@@ -2381,7 +2381,7 @@ dfn cgCondJump(g: Cg, f: Fn, id: Int, target: Int) -> Bool:
                     f.maxtmp = f.tmpd
                 var fpark = 0
                 if fbase < 2 and cgFloatPure(g, f, frn):
-                    fpark = 2 + fbase
+                    fpark = 3 + fbase
                     iMovsdXmmXmm(g.code, fpark, 0)
                 else:
                     iMovsdMemXmm(g.code, cgTmp(g, f, fbase), 0)
@@ -3650,6 +3650,46 @@ dfn cgExplainFn(g: Cg, idx: Int) -> Str:
 // target is unknown). Scalars and thin enums carry none.
 dfn cgArenaPtrTy(g: Cg, t: Str, depth: Int) -> Bool:
     return rcArenaPtrTy(g.st, g.en, t, depth)
+
+dfn cgScalarOnlyTy(g: Cg, ty: Str) -> Bool:
+    if cgManagedTy(g, ty):
+        return false
+    if cgArenaPtrTy(g, ty, 0):
+        return false
+    return true
+
+// cgDownOk gates the frame-return down-copy to the checkpoint watermark:
+// only leaf values that own no nested arena handles may be copied down.
+// rcArenaPtrTy alone is not enough -- it recurses through array elements
+// and struct fields, so S{a: [Int]} reads as pointer-free even though the
+// array handle block itself sits in the frame at the watermark and the
+// down-copy would overwrite it before compaction reads it. Composites
+// with managed fields use the safe up-copy (valid result, frame retained),
+// mirroring agDownOk on ARM64.
+dfn cgDownOk(g: Cg, ty: Str) -> Bool:
+    if ty == "Str":
+        return true
+    if cgIsArr(ty):
+        var et = cgElemOf(ty)
+        if et == "Int" or et == "Bool" or et == "Float":
+            return true
+        return false
+    if isTuple(ty):
+        var ti = 0
+        while ti < len(tupleTyParts(ty)):
+            if not cgScalarOnlyTy(g, tupleTyParts(ty)[ti]):
+                return false
+            ti = ti + 1
+        return true
+    var sx = stFind(g.st, ty)
+    if sx >= 0:
+        var si = 0
+        while si < g.st.sc[sx]:
+            if not cgScalarOnlyTy(g, stFieldTy(g.st, sx, si)):
+                return false
+            si = si + 1
+        return true
+    return false
 
 // cgCompactedTy reports whether cgCompactValue fully relocates every arena
 // pointer a value of type t may carry: Str (leaf bytes, no internal handles),
