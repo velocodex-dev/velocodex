@@ -12,7 +12,11 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     // limit, +4 the committed (mprotected RW) watermark. The heap is a
     // PROT_NONE mmap reservation (~1.5 GiB, x64 PE parity) whose pages
     // commit RW on demand, so the ELF carries no giant BSS segment that
-    // small-RAM guests refuse to exec. Overflow traps like the x64 arena.
+    // small-RAM guests refuse to exec. MAP_NORESERVE keeps the untouched
+    // reservation out of commit accounting: parallel CI suites spawn many
+    // compiler processes, and without it the kernel can refuse the mmap
+    // under overcommit limits even though only a few pages will commit.
+    // Overflow traps like the x64 arena.
     agSet(g, g.rtBump)
     // A request larger than the whole reservation can never fit; reject
     // it before cursor+size wraps into a small in-range top.
@@ -39,20 +43,17 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     aMovImm(x, 0, 0)
     aMovImm(x, 1, 1610612736)
     aMovImm(x, 2, 0)
-    aMovImm(x, 3, 34)
+    aMovImm(x, 3, 16418)  // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
     aMovImm(x, 4, -1)
     aMovImm(x, 5, 0)
     aMovImm(x, 8, 222)
     aSvc(x)
-    var lhStore = agLab(g)
-    var lhOk = agLab(g)
+    // A refused reservation is a clean OOM panic, never a fallback base
+    // inside the globals: that fallback segfaulted silently on first use
+    // (CI linux-arm64 unlock suite, static-leak check died with no text).
     aCmpImm(x, 0, 0)
-    agEmitBcond(g, x, 11, lhOk)
+    agEmitBcond(g, x, 11, g.rtPanicOom)
     aMovReg(x, 10, 0)
-    agEmitB(g, x, lhStore)
-    agSet(g, lhOk)
-    agAddrGlob(g, 10, g.heapIdx + 5)
-    agSet(g, lhStore)
     agAddrGlob(g, 1, g.heapIdx + 2)
     aStrImm(x, 10, 1, 0)
     aMovImm(x, 11, 1610612736)
