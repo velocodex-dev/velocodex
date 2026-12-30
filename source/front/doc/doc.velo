@@ -169,7 +169,10 @@ dfn docConstSection(p: Parse, src: Str, id: Int, doc: Str) -> Str:
     if p.ast.nd[id - 1] == T_INT:
         sig = sig + ": Int = " + str(p.ast.nb[id - 1])
     else:
-        sig = sig + ": Str"
+        if p.ast.nd[id - 1] == T_FLOAT:
+            sig = sig + ": Float"
+        else:
+            sig = sig + ": Str"
     var out = "## " + name + "\n\n```velo\n" + sig + "\n```\n"
     if doc != "":
         out = out + "\n" + doc + "\n"
