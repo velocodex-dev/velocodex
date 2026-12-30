@@ -108,10 +108,12 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     aMovReg(x, 23, 0)
     // Per-task 64 MiB PROT_NONE arena reservation; pages commit lazily via
     // the task's own heap slots when rtBump/rtBumpBuf runs after switch-in.
+    // MAP_NORESERVE: untouched reservation pages stay out of commit
+    // accounting (same reason as the program heap in rt/heap.velo).
     aMovImm(x, 0, 0)
     aMovImm(x, 1, TK_ARENA_SZ)
     aMovImm(x, 2, 0)
-    aMovImm(x, 3, 34)
+    aMovImm(x, 3, 16418)  // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
     aMovImm(x, 4, -1)
     aMovImm(x, 5, 0)
     aMovImm(x, 8, 222)
