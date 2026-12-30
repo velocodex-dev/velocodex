@@ -187,6 +187,8 @@ dfn wgTypeOf(g: WG, id: Int) -> Str:
         if cid >= 0:
             if g.constKind[cid] == 2:
                 return "Str"
+            if g.constKind[cid] == 3:
+                return "Float"
             return "Int"
         var gid = wgGlobFind(g, idn)
         if gid >= 0:
@@ -304,6 +306,150 @@ dfn wgTypeOf(g: WG, id: Int) -> Str:
 // step always uses #rt_concat, because the base may be a variable
 // holding a marked accumulator block that must not be mutated through
 // this read (mirrors x64/ARM64).
+
+// wgFloatMod emits Float % (truncated remainder, sign of the dividend),
+// consuming x bits and y bits (i64) and producing result bits. Exact
+// scaling algorithm mirrored by pfmodBits (const fold) and the x64/ARM64
+// lowerings; see cgFloatMod for the invariants.
+dfn wgFloatMod(g: WG) -> Unit:
+    var yv = wgTmp(g)
+    var xv = wgTmp(g)
+    var ax = wgTmp(g)
+    var ay = wgTmp(g)
+    var sc = wgTmp(g)
+    var sgn = wgTmp(g)
+    wrLSet(g, yv)
+    wrLSet(g, xv)
+    wrLGet(g, xv)
+    append(g.code, i64const(9223372036854775807))
+    push(g.code, 131)
+    wrLSet(g, ax)
+    wrLGet(g, yv)
+    append(g.code, i64const(9223372036854775807))
+    push(g.code, 131)
+    wrLSet(g, ay)
+    wrLGet(g, xv)
+    append(g.code, i64const(0 - 9223372036854775807 - 1))
+    push(g.code, 131)
+    wrLSet(g, sgn)
+    push(g.code, 2)
+    push(g.code, 126)
+    // NaN: |x| >= inf, |y| > inf, or y == 0
+    wrLGet(g, ax)
+    append(g.code, i64const(9218868437227405312))
+    push(g.code, 89)
+    push(g.code, 4)
+    push(g.code, 64)
+    append(g.code, i64const(9221120237041090560))
+    push(g.code, 12)
+    push(g.code, 1)
+    push(g.code, 11)
+    wrLGet(g, ay)
+    append(g.code, i64const(9218868437227405312))
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    append(g.code, i64const(9221120237041090560))
+    push(g.code, 12)
+    push(g.code, 1)
+    push(g.code, 11)
+    wrLGet(g, ay)
+    append(g.code, i64const(0))
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    append(g.code, i64const(9221120237041090560))
+    push(g.code, 12)
+    push(g.code, 1)
+    push(g.code, 11)
+    // |y| == inf or x == 0: result is x
+    wrLGet(g, ay)
+    append(g.code, i64const(9218868437227405312))
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    wrLGet(g, xv)
+    push(g.code, 12)
+    push(g.code, 1)
+    push(g.code, 11)
+    wrLGet(g, ax)
+    append(g.code, i64const(0))
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    wrLGet(g, xv)
+    push(g.code, 12)
+    push(g.code, 1)
+    push(g.code, 11)
+    wrLGet(g, ay)
+    wrLSet(g, sc)
+    push(g.code, 2)
+    push(g.code, 64)
+    push(g.code, 3)
+    push(g.code, 64)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    push(g.code, 160)
+    wrLGet(g, ax)
+    push(g.code, 191)
+    push(g.code, 100)
+    push(g.code, 13)
+    push(g.code, 1)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    push(g.code, 160)
+    push(g.code, 189)
+    wrLSet(g, sc)
+    push(g.code, 12)
+    push(g.code, 0)
+    push(g.code, 11)
+    push(g.code, 11)
+    push(g.code, 2)
+    push(g.code, 64)
+    push(g.code, 3)
+    push(g.code, 64)
+    wrLGet(g, ay)
+    push(g.code, 191)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    push(g.code, 100)
+    push(g.code, 13)
+    push(g.code, 1)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    wrLGet(g, ax)
+    push(g.code, 191)
+    push(g.code, 101)
+    push(g.code, 4)
+    push(g.code, 64)
+    wrLGet(g, ax)
+    push(g.code, 191)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    push(g.code, 161)
+    push(g.code, 189)
+    wrLSet(g, ax)
+    push(g.code, 11)
+    wrLGet(g, sc)
+    push(g.code, 191)
+    append(g.code, i64const(4602678819172646912))
+    push(g.code, 191)
+    push(g.code, 162)
+    push(g.code, 189)
+    wrLSet(g, sc)
+    push(g.code, 12)
+    push(g.code, 0)
+    push(g.code, 11)
+    push(g.code, 11)
+    wrLGet(g, ax)
+    wrLGet(g, sgn)
+    push(g.code, 132)
+    push(g.code, 11)
+
 dfn wgBinStep(g: WG, id: Int, lt: Str, owned: Int) -> Str:
     var op2 = g.ast.nd[id - 1]
     var rid = g.ast.nc[id - 1]
@@ -383,6 +529,10 @@ dfn wgBinStep(g: WG, id: Int, lt: Str, owned: Int) -> Str:
             push(g.code, 173)
         return "Bool"
     if lt == "Float" or rty == "Float":
+        if op2 == T_PCT:
+            wgExpr(g, rid)
+            wgFloatMod(g)
+            return "Float"
         if op2 == T_PLUS or op2 == T_MINUS or op2 == T_STAR or op2 == T_SLASH:
             push(g.code, 191)
             wgExpr(g, rid)
@@ -652,6 +802,11 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                 push(g.code, 173)
             return 1
         if lty == "Float" or rty == "Float":
+            if op2 == T_PCT:
+                wgExpr(g, g.ast.nb[id - 1])
+                wgExpr(g, g.ast.nc[id - 1])
+                wgFloatMod(g)
+                return 1
             if op2 == T_PLUS or op2 == T_MINUS or op2 == T_STAR or op2 == T_SLASH:
                 wgExpr(g, g.ast.nb[id - 1])
                 push(g.code, 191)    // f64.reinterpret_i64
