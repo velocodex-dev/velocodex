@@ -343,9 +343,14 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
                 push(g.constStr, "")
                 push(g.constKind, 1)
             else:
-                push(g.constVal, 0)
-                push(g.constStr, g.ast.nt[it - 1])
-                push(g.constKind, 2)
+                if g.ast.nd[it - 1] == T_FLOAT:
+                    push(g.constVal, g.ast.nb[it - 1])
+                    push(g.constStr, "")
+                    push(g.constKind, 3)
+                else:
+                    push(g.constVal, 0)
+                    push(g.constStr, g.ast.nt[it - 1])
+                    push(g.constKind, 2)
         if g.ast.ntag[it - 1] == N_STRUCT:
             push(g.stName, g.ast.nx[it - 1])
             push(g.stHead, g.ast.na[it - 1])
