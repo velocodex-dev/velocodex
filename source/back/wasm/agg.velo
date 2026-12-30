@@ -3066,6 +3066,8 @@ dfn wgEscTy(g: WG, e: Int) -> Str:
         if cid >= 0:
             if g.constKind[cid] == 2:
                 return "Str"
+            if g.constKind[cid] == 3:
+                return "Float"
             return "Int"
         var gid = wgGlobFind(g, idn)
         if gid >= 0:
