@@ -3718,15 +3718,15 @@ dfn rcLiveScanStmt(cx: ReclaimCtx, id: Int, cand: Str, decl: [Str], dty: [Str], 
 
 // rcLiveHasMutation reports whether the body stores into the
 // candidate's graph (field/index assignment, push/arr_extend)
-// anywhere, including nested blocks. Such a mutation is only sound
-// when the candidate root itself is fresh at the iteration end:
-// compaction copies a root at/above the watermark and keeps a root
-// below it in place (preserving identity for conditional whole
-// assignments), so a fresh field stored into a pre-checkpoint root
-// would dangle at the cursor reset. rcLiveMutationOk therefore
-// requires the body's first top-level statement to be a whole
-// assignment to the candidate, which also dominates every
-// break/continue path.
+// anywhere, including nested blocks. When the body's first
+// top-level statement is a whole assignment to the candidate the
+// root is fresh at the iteration end and plain compaction copies
+// the whole graph. Otherwise the candidate is recorded with the
+// "#mut:" type prefix: the root may predate the checkpoint, so
+// restore deep-compacts the managed words of a below-watermark
+// root in place (identity preserved, aliases see the mutation)
+// instead of keeping it untouched, which would leave fresh
+// field/element handles dangling at the cursor reset.
 dfn rcLiveHasMutation(cx: ReclaimCtx, id: Int, cand: Str) -> Bool:
     if id == 0:
         return false
@@ -4192,7 +4192,10 @@ dfn rcLoopLiveOut(cx: ReclaimCtx, bodyId: Int, varName: Str, varFresh: Bool, ext
             if varName == cand:
                 cshadow = 1
             if not rcLiveMutationOk(cx, bodyId, cand):
-                ok = false
+                if tyIsClo(_rcLiveTy[ci]) or len(_rcLiveTy[ci]) > 6 and slice(_rcLiveTy[ci], 0, 6) == "#alias":
+                    ok = false
+                else:
+                    _rcLiveTy[ci] = "#mut:" + _rcLiveTy[ci]
             _rcLiveScanCandCall = 1
             if ok and not rcLiveScanBlock(cx, bodyId, cand, decl, dty, cshadow):
                 ok = false
