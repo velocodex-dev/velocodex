@@ -328,7 +328,12 @@ dfn pkgDirEntries(dir: Str) -> [Str]:
     return list_dir(dir + "/*")
 
 // pkgTreeFiles lists every file under dir as a path relative to dir,
-// sorted, excluding the cache marker. A subdirectory is an entry whose
+// sorted, excluding the cache marker and any nested .velo directory:
+// .velo is local Velocodex state (project cache, incremental units),
+// never package content, and a package that was built in place inside
+// the cache carries one -- hashing or copying it would nest caches
+// inside caches and die reading its empty directories as files. A
+// subdirectory is an entry whose
 // own listing is non-empty (an empty directory contributes its name
 // only, through the file branch reading nothing).
 dfn pkgTreeFiles(dir: Str, rel: Str) -> [Str]:
@@ -346,7 +351,7 @@ dfn pkgTreeFiles(dir: Str, rel: Str) -> [Str]:
     i = 0
     while i < len(names):
         var name = names[i]
-        if name != "." and name != ".." and name != ".velo-ok":
+        if name != "." and name != ".." and name != ".velo-ok" and name != ".velo":
             var childRel = name
             if len(rel) > 0:
                 childRel = rel + "/" + name
@@ -380,8 +385,9 @@ dfn pkgTreeHash(dir: Str) -> Str:
     return pkgSha256Hex(str_join(parts, ""))
 
 // pkgCopyTree copies a package tree byte for byte, excluding the
-// .velo-ok marker at every level (the same exclusion pkgTreeHash
-// applies, so a copied tree hashes exactly like its source). The
+// .velo-ok marker and any nested .velo directory at every level (the
+// same exclusions pkgTreeHash applies, so a copied tree hashes
+// exactly like its source). The
 // caller writes the destination marker last, after verifying the
 // copied tree hash, so an interrupted copy has no marker and the
 // next install simply copies over it again. An entry with no
@@ -394,7 +400,7 @@ dfn pkgCopyTree(src: Str, dst: Str) -> Unit:
     var i = 0
     while i < len(names):
         var name = names[i]
-        if name != "." and name != ".." and name != ".velo-ok":
+        if name != "." and name != ".." and name != ".velo-ok" and name != ".velo":
             var s = modJoin(src, name)
             var d = modJoin(dst, name)
             if len(pkgDirEntries(s)) > 0:
