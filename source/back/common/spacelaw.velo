@@ -1,0 +1,2600 @@
+// Velocodex self-host: SpaceLaw eligibility scan, shared by the ARM64
+// backend through an SlCtx view of its codegen state. The x64 backend
+// carries the same scan inside back/x64/cg/spacelaw.velo (sl* names
+// there too); wasm32 still has its own stage-1 scan. The store law
+// itself is emitted per backend. Out-of-subset programs are rejected
+// with VLE4903 (cx.err/cx.errLine) instead of guessed at.
+//
+// The law: a lease word counts container/global slots holding an
+// array/struct/Str value, plus counted alias locals; plain owner
+// locals and parameters are never counted. Values are born with
+// lease 0. Storing into a field, element, push slot, literal/ctor
+// slot, make_array/arr_extend fill, or global slot retains (+1).
+// Overwriting a container or global slot retains the new value
+// first, then releases the old graph: decrement, and at zero the
+// graph dies recursively and its blocks join death holes the next
+// allocation of the class claims before bump-allocating, so space
+// follows proven-live data and uncertainty is paid in bounded reuse
+// work, never in retained memory. Overwriting or leaving the scope
+// of an owner local releases the old value only when its lease is
+// still 0 (unique owner); counted/borrow alias locals release by
+// their ownership mode. Self-assign never frees. Cycles leak instead
+// of corrupting. Checkpoint rollback is off under --mem=spacelaw.
+// Users write no memory code; manual memory stays explicit.
+//
+// cx.level gates the widening stages the calling backend's emission
+// implements, fail-closed: 2 = core (Str/alias/pop-slice, std:map
+// counted-transfer returns and guarded arguments, owned temporaries,
+// guard slots, non-escaping closures), 3 = file/str builtins and
+// scalar intrinsics, 4 = enums/match/tuples/cleanup, 6 = Ptr and
+// cooperative task/chan. A shape above the backend's level rejects
+// VLE4903 instead of being guessed at.
+
+import "../../core/str.velo"
+import "../../core/types.velo"
+import "../../front/ast/arena.velo"
+import "../../front/ast/tags.velo"
+import "../../front/tokens.velo"
+import "tables.velo"
+import "types.velo"
+
+// SlCtx is the backend-neutral view the scan needs: AST, struct/enum
+// tables, function/global/constant tables, and the name hash indexes
+// the backend already maintains (same djb2 buckets). cnKind uses the
+// x64 encoding: 1 Int, 2 Str, 3 Float. err/errLine carry the VLE4903
+// diagnostic back; slRetAlias/slParStore carry the ownership summaries
+// emission needs (retAlias per function, "fi:idx" parameter-store keys
+// plus "bc:fi:name" branch-counted keys).
+struct SlCtx:
+    ast: Ast
+    st: Structs
+    en: Enums
+    fnName: [Str]
+    fnRet: [Str]
+    fnPar: [Int]
+    fnBody: [Int]
+    fnExt: [Int]
+    fnLine: [Int]
+    glName: [Str]
+    glType: [Str]
+    cnName: [Str]
+    cnKind: [Int]
+    fnHashHead: [Int]
+    fnHashNext: [Int]
+    glHashHead: [Int]
+    glHashNext: [Int]
+    err: Str
+    errLine: Int
+    slRetAlias: [Int]
+    slParStore: [Str]
+    level: Int
+
+var _slcLevel: Int = 2
+
+dfn slcNameHash(s: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(s):
+        h = (h * 33 + s[i]) & 8191
+        i = i + 1
+    return h
+
+dfn slcFnFind(cx: SlCtx, name: Str) -> Int:
+    if len(cx.fnHashHead) == 0 or len(cx.fnHashNext) != len(cx.fnName):
+        var i = 0
+        while i < len(cx.fnName):
+            if cx.fnName[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    var i = cx.fnHashHead[slcNameHash(name)]
+    while i >= 0:
+        if cx.fnName[i] == name:
+            return i
+        i = cx.fnHashNext[i]
+    return 0 - 1
+
+dfn slcGlobFind(cx: SlCtx, name: Str) -> Int:
+    if len(cx.glHashHead) == 0:
+        var i = 0
+        while i < len(cx.glName):
+            if cx.glName[i] == name:
+                return i
+            i = i + 1
+        return 0 - 1
+    // Chains are prepended at registration, so a bucket walks
+    // newest-first; keep the smallest matching index so duplicate
+    // global names resolve to the first match a linear scan returns.
+    var best = 0 - 1
+    var i = cx.glHashHead[slcNameHash(name)]
+    while i >= 0:
+        if cx.glName[i] == name and (best < 0 or i < best):
+            best = i
+        i = cx.glHashNext[i]
+    return best
+
+dfn slcConstFind(cx: SlCtx, name: Str) -> Int:
+    var i = 0
+    while i < len(cx.cnName):
+        if cx.cnName[i] == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+// Anonymous closures are registered under a synthetic name no source
+// identifier can collide with (same shape in both backends).
+dfn slcLamName(id: Int) -> Str:
+    return "<closure#" + str(id) + ">"
+
+dfn slcIsLamName(n: Str) -> Bool:
+    if len(n) < 10:
+        return false
+    return n[0] == 60 and n[1] == 99 and n[2] == 108 and n[3] == 111 and n[4] == 115 and n[5] == 117 and n[6] == 114 and n[7] == 101 and n[8] == 35
+
+dfn slcLamNodeId(n: Str) -> Int:
+    var v = 0
+    var i = 9
+    while i < len(n) and n[i] >= 48 and n[i] <= 57:
+        v = v * 10 + (n[i] - 48)
+        i = i + 1
+    return v
+
+dfn slcIsClosureTy(ty: Str) -> Bool:
+    return len(ty) >= 8 and slice(ty, 0, 8) == "<closure"
+
+// slcClosureCaps splits a closure encoding into its capture types.
+dfn slcClosureCaps(ty: Str) -> [Str]:
+    var out = make_array(0, "")
+    var i = 8
+    while i < len(ty):
+        if ty[i] == 59:
+            var j = i + 1
+            var cap = ""
+            while j < len(ty) and ty[j] != 59 and ty[j] != 62:
+                cap = cap + slice(ty, j, j + 1)
+                j = j + 1
+            push(out, cap)
+            i = j
+        else:
+            i = i + 1
+    return out
+
+// slcClosureTyOfNode builds the release-type encoding for the lambda at
+// AST node id, in the checker's capture order (the order cgLamLit
+// stores them and the prologue loads them).
+dfn slcClosureTyOfNode(cx: SlCtx, id: Int) -> Str:
+    var out = "<closure"
+    var e = cx.ast.nd[id - 1]
+    while e != 0:
+        out = out + ";" + cx.ast.capTy[e - 1]
+        e = cx.ast.capNext[e - 1]
+    return out + ">"
+
+// slcIsFatEnum reports whether ty is an enum with at least one payload
+// variant: its values are [tag, payload] struct_new records (lease in
+// the meta word H-24, size class 5), so they carry a lease like a
+// two-field struct. A thin enum (no payloads) is its ordinal word, a
+// plain scalar that never retains or releases.
+dfn slcIsFatEnum(cx: SlCtx, ty: Str) -> Bool:
+    var ei = cgEnFind(cx.en, ty)
+    if ei < 0:
+        return false
+    return cgEnFat(cx.en, ei)
+
+dfn slcIsThinEnum(cx: SlCtx, ty: Str) -> Bool:
+    var ei = cgEnFind(cx.en, ty)
+    if ei < 0:
+        return false
+    return not cgEnFat(cx.en, ei)
+
+// slcTyOk reports whether ty is inside the subset: Int/Bool/Float/Str,
+// Ptr (an opaque scalar word: chan/task handles and flat-struct cells;
+// it never carries a lease and the scan restricts the intrinsics that
+// can forge or dereference one), thin enums (ordinal words), fat enums
+// whose payload types are subset types, tuples of subset types (a
+// struct_new record with one word per element, like a struct), arrays
+// of subset elements, structs whose fields are subset types, and
+// closure encodings whose captures are subset types. Function
+// signature types and Unit are outside.
+dfn slcTyOk(cx: SlCtx, ty: Str, seen: [Str]) -> Bool:
+    if ty == "Int" or ty == "Bool" or ty == "Float" or ty == "Str":
+        return true
+    if ty == "Ptr":
+        return _slcLevel >= 6
+    if slcIsClosureTy(ty):
+        var caps = slcClosureCaps(ty)
+        var ci = 0
+        while ci < len(caps):
+            if isFnTy(caps[ci]) or not slcTyOk(cx, caps[ci], seen):
+                return false
+            ci = ci + 1
+        return true
+    if tyIsArr(ty):
+        return slcTyOk(cx, tyElem(ty), seen)
+    if isTuple(ty):
+        if _slcLevel < 4:
+            return false
+        var parts = tupleTyParts(ty)
+        if len(parts) < 2 or len(parts) > 56:
+            return false
+        var pi = 0
+        while pi < len(parts):
+            if isFnTy(parts[pi]) or not slcTyOk(cx, parts[pi], seen):
+                return false
+            pi = pi + 1
+        return true
+    var ei = cgEnFind(cx.en, ty)
+    if ei >= 0:
+        if _slcLevel < 4:
+            return false
+        if not cgEnFat(cx.en, ei):
+            return true
+        var i2 = 0
+        while i2 < len(seen):
+            if seen[i2] == ty:
+                return true
+            i2 = i2 + 1
+        push(seen, ty)
+        var vi = 0
+        while vi < cx.en.ec[ei]:
+            var pty = cgEnPayTy(cx.en, ei, vi)
+            if pty != "" and (isFnTy(pty) or not slcTyOk(cx, pty, seen)):
+                return false
+            vi = vi + 1
+        return true
+    var sx = stFind(cx.st, ty)
+    if sx < 0:
+        return false
+    if cx.st.sc[sx] > 56:
+        return false
+    var i = 0
+    while i < len(seen):
+        if seen[i] == ty:
+            return true
+        i = i + 1
+    push(seen, ty)
+    var fi = 0
+    while fi < cx.st.sc[sx]:
+        if not slcTyOk(cx, stFieldTy(cx.st, sx, fi), seen):
+            return false
+        fi = fi + 1
+    return true
+
+// slcManaged reports whether values of ty carry a lease: Str, subset
+// arrays (including [Str]), subset structs, tuples (heap records even
+// when every element is scalar), and fat enums. Int/Bool/Float and
+// thin enums never retain or release.
+dfn slcManaged(cx: SlCtx, ty: Str) -> Bool:
+    if ty == "Str" or slcIsClosureTy(ty):
+        return true
+    if not tyIsArr(ty) and not isTuple(ty) and stFind(cx.st, ty) < 0 and not slcIsFatEnum(cx, ty):
+        return false
+    return slcTyOk(cx, ty, make_array(0, ""))
+
+// Lease word offset from the handle: the array reserved word H+8, the
+// struct/Str meta word H-24. The death-hole link lives in a word that is
+// dead once the graph dies (array H+16 spare, struct H-16 length, Str
+// H-8 capacity), never in the lease word itself, so a dangling local
+// overwrite can still read the -1 death sentinel instead of a freelist
+// pointer.
+
+// --- Eligibility scan -------------------------------------------------
+// Structured walk over the reachable post-inline AST. Expression walks
+// return a type and leave provenance in _slcProv: 0 scalar, 1 fresh/call
+// (unique lease-0 graph), 2 local id, 3 parameter/inline/loop-variable id,
+// 4 global id, 5 field/index read, 6 push/arr_extend alias of its subject
+// (subject provenance in _slcProvSubj, subject root name in _slcProvName),
+// 7 counted-transfer temporary (a field/index read on an owned fresh or
+// transfer base, or push/arr_extend on a transfer subject: emission
+// retains the result, releases the base, and the caller owns exactly one
+// counted slot, exactly like a retAlias call result), 8 immortal Str
+// (literal/constant). Contexts then enforce the ownership
+// rules the lease law needs. Each local also carries its ownership mode
+// (0 owner, 1 borrow, 2 counted, 3 for-in, 5 parameter, 6 inline), its
+// alias source name, and the branch depth it was declared at: mode or
+// source changes inside a branch/loop for a local declared outside it
+// are rejected, so compile-time mode tracking stays exact.
+
+var _slcName: [Str] = make_array(0, "")
+var _slcTy: [Str] = make_array(0, "")
+var _slcKind: [Int] = make_array(0, 0)
+var _slcStored: [Int] = make_array(0, 0)
+var _slcAlias: [Str] = make_array(0, "")
+var _slcMode: [Int] = make_array(0, 0)
+var _slcDeclBranch: [Int] = make_array(0, 0)
+var _slcLayout: [Str] = make_array(0, "")
+var _slcLam: [Int] = make_array(0, 0)
+// 1 when the local's current value is provably an immortal Str
+// (literal/constant origin): retain/release are no-ops on it, so
+// storing it inside a branch needs no owner-to-counted conversion
+// fence (the conversion retain and the counted release both no-op
+// whether or not the branch ran).
+var _slcImmortal: [Int] = make_array(0, 0)
+var _slcProv: Int = 0
+var _slcProvName: Str = ""
+var _slcProvSubj: Int = 0
+var _slcErr: Str = ""
+var _slcErrLine: Int = 1
+var _slcInFn: Int = 0
+var _slcLoop: Int = 0
+var _slcBranch: Int = 0
+var _slcCurFn: Int = 0 - 1
+var _slcParStoreList: [Str] = make_array(0, "")
+var _slcMayRel: [Int] = make_array(0, 0)
+var _slcSummaryChanged: Int = 0
+var _slcAccRhs: Int = 0
+var _slcRetAliasList: [Int] = make_array(0, 0)
+var _slcTaskFn: [Int] = make_array(0, 0)
+var _slcSpawnWrap: [Int] = make_array(0, 0)
+var _slcInTask: Int = 0
+var _slcProvLayout: Str = ""
+var _slcProvLam: Int = 0
+// One entry per enclosing loop in the current function: 1 when the loop
+// is a for-in over an owned temporary subject (released at the loop end
+// label, which break also targets; a return or a break/continue crossing
+// it to an outer loop would skip that release, so those stay rejected).
+var _slcLoopOwned: [Int] = make_array(0, 0)
+
+dfn slcFail(msg: Str, line: Int) -> Unit:
+    if _slcErr == "":
+        _slcErr = msg
+        if line > 0:
+            _slcErrLine = line
+
+dfn slcFindLocal(name: Str) -> Int:
+    var i = len(_slcName) - 1
+    while i >= 0:
+        if _slcName[i] == name:
+            return i
+        i = i - 1
+    return 0 - 1
+
+dfn slcPushScope(name: Str, ty: Str, kind: Int, alias: Str, mode: Int) -> Unit:
+    push(_slcName, name)
+    push(_slcTy, ty)
+    push(_slcKind, kind)
+    push(_slcStored, 0)
+    push(_slcAlias, alias)
+    push(_slcMode, mode)
+    push(_slcDeclBranch, _slcBranch)
+    push(_slcLayout, "")
+    push(_slcLam, 0)
+    push(_slcImmortal, 0)
+
+// slcScopeManaged reports whether scope entry i holds a lease-carrying
+// value: a managed type, or a closure local (signature type plus a
+// capture layout).
+dfn slcScopeManaged(cx: SlCtx, i: Int) -> Bool:
+    return _slcLayout[i] != "" or slcManaged(cx, _slcTy[i])
+
+// slcMarkTaskFn records fi as reachable from a task entry: its body
+// runs on a fiber with its own arena, which the reap pass frees
+// wholesale, so managed allocation/access there is outside the subset
+// (death holes would point into the freed task arena).
+dfn slcMarkTaskFn(fi: Int) -> Unit:
+    if fi >= 0 and fi < len(_slcTaskFn) and _slcTaskFn[fi] == 0:
+        _slcTaskFn[fi] = 1
+        _slcSummaryChanged = 1
+
+// slcMarkRetAlias records that the current function may return a
+// counted transfer: every managed return path then retains (or
+// transfers an existing counted slot) and callers own one counted
+// slot instead of a unique lease-0 graph.
+dfn slcMarkRetAlias() -> Unit:
+    if _slcCurFn >= 0 and _slcCurFn < len(_slcRetAliasList) and _slcRetAliasList[_slcCurFn] == 0:
+        _slcRetAliasList[_slcCurFn] = 1
+        _slcSummaryChanged = 1
+
+// slcMarkSpawnWrap records that the current function forwards its Ptr
+// parameter `name` as a task entry (directly to @task_spawn or to
+// another spawn wrapper). Every call site of such a wrapper then has
+// to supply a literal dfn entry, so the worker body is always known
+// and held to the task rules; a Ptr entry from anywhere else stays
+// rejected instead of guessed at.
+dfn slcMarkSpawnWrap(cx: SlCtx, name: Str, line: Int) -> Unit:
+    if _slcCurFn < 0 or _slcCurFn >= len(_slcSpawnWrap):
+        slcFail("task spawn entry forwarded outside a function is outside the subset", line)
+        return
+    var pr = cx.fnPar[_slcCurFn]
+    var idx = 0
+    while pr != 0:
+        if cx.ast.nx[pr - 1] == name:
+            if cx.ast.nt[pr - 1] != "Ptr":
+                slcFail("task spawn entry parameter " + name + " must be Ptr in the subset", line)
+                return
+            if _slcSpawnWrap[_slcCurFn] != 0 and _slcSpawnWrap[_slcCurFn] != idx + 1:
+                slcFail("function forwarding two different task spawn entries is outside the subset", line)
+                return
+            if _slcSpawnWrap[_slcCurFn] == 0:
+                _slcSpawnWrap[_slcCurFn] = idx + 1
+                _slcSummaryChanged = 1
+            return
+        pr = cx.ast.nn[pr - 1]
+        idx = idx + 1
+    slcFail("task spawn entry " + name + " is not a parameter of the wrapper in the subset", line)
+
+dfn slcPopScopeTo(n: Int) -> Unit:
+    while len(_slcName) > n:
+        pop(_slcName)
+        pop(_slcTy)
+        pop(_slcKind)
+        pop(_slcStored)
+        pop(_slcAlias)
+        pop(_slcMode)
+        pop(_slcDeclBranch)
+        pop(_slcLayout)
+        pop(_slcLam)
+        pop(_slcImmortal)
+
+// slcMarkStored records that the managed parameter `name` now also
+// lives in a container/global slot (or a storing callee). A parameter
+// (kind 1) is marked 2, guarded: emission retain-guards it once into
+// a hidden borrow slot, so the graph cannot die under the parameter
+// for the rest of the frame and reads/death events stay exact. Any
+// other stored shape is marked 1, unguarded, and stays fenced by
+// slcStoredInScope. Plain locals never land here: storing one converts
+// an owner to counted (slcStoreLocal), and a counted/borrow/capture/for
+// slot already protects its graph.
+dfn slcMarkStored(cx: SlCtx, name: Str) -> Unit:
+    var i = slcFindLocal(name)
+    if i < 0:
+        return
+    if _slcStored[i] != 0 and _slcKind[i] != 1:
+        return
+    if _slcKind[i] == 1:
+        _slcStored[i] = 2
+    else:
+        _slcStored[i] = 1
+    if _slcKind[i] == 1 and _slcCurFn >= 0:
+        var pr = cx.fnPar[_slcCurFn]
+        var idx = 0
+        while pr != 0:
+            if cx.ast.nx[pr - 1] == name:
+                var key = str(_slcCurFn) + ":" + str(idx)
+                var found = false
+                var k = 0
+                while k < len(_slcParStoreList):
+                    if _slcParStoreList[k] == key:
+                        found = true
+                    k = k + 1
+                if not found:
+                    push(_slcParStoreList, key)
+                    _slcSummaryChanged = 1
+            pr = cx.ast.nn[pr - 1]
+            idx = idx + 1
+    if _slcAlias[i] != "" and _slcAlias[i] != name:
+        slcMarkStored(cx, _slcAlias[i])
+
+// slcMarkParStoreOnly records the parameter-store summary for `name`
+// (or its alias source) without the stored flag: a borrow alias slot
+// protects the graph inside this frame, but the ultimate caller owner
+// still has to convert to counted at the call site.
+dfn slcMarkParStoreOnly(cx: SlCtx, name: Str) -> Unit:
+    var i = slcFindLocal(name)
+    if i < 0:
+        return
+    if _slcKind[i] == 1 and _slcCurFn >= 0:
+        var pr = cx.fnPar[_slcCurFn]
+        var idx = 0
+        while pr != 0:
+            if cx.ast.nx[pr - 1] == name:
+                var key = str(_slcCurFn) + ":" + str(idx)
+                var found = false
+                var k = 0
+                while k < len(_slcParStoreList):
+                    if _slcParStoreList[k] == key:
+                        found = true
+                    k = k + 1
+                if not found:
+                    push(_slcParStoreList, key)
+                    _slcSummaryChanged = 1
+            pr = cx.ast.nn[pr - 1]
+            idx = idx + 1
+    if _slcAlias[i] != "" and _slcAlias[i] != name:
+        slcMarkParStoreOnly(cx, _slcAlias[i])
+
+// slcStoreBorrowAlias accounts for storing a borrow alias (mode 1,
+// including an inline parameter binding of an owner local) into a
+// container or a storing callee: the ultimate owner local converts
+// to counted at the store, and an ultimate parameter is guarded and
+// summarized. The borrow slot alone only protects the graph inside
+// this frame; without conversion the container could die under the
+// owner local after the borrow scope exits.
+dfn slcStoreBorrowAlias(cx: SlCtx, name: Str, line: Int) -> Unit:
+    var i = slcFindLocal(name)
+    if i < 0 or _slcAlias[i] == "" or _slcAlias[i] == name:
+        return
+    if _slcKind[i] == 0:
+        // Every owner/borrow local carries a hidden guard slot
+        // (like a parameter): the first store retain-guards it once,
+        // so storing it inside a branch or loop is exact without
+        // converting the ultimate owner local -- if the branch never
+        // runs, the guard slot stays zero and the owner release
+        // still dies unique; if it runs, the guard count keeps the
+        // graph alive until the local scope exits and the container
+        // count takes over. An ultimate parameter still needs its
+        // store summary so the caller converts its owner local.
+        var usrc = _slcAlias[i]
+        var ui = slcFindLocal(usrc)
+        if ui >= 0 and _slcKind[ui] == 1:
+            slcMarkStored(cx, usrc)
+        elif ui >= 0 and _slcMode[ui] == 1:
+            slcStoreBorrowAlias(cx, usrc, line)
+        return
+    var src = _slcAlias[i]
+    var si = slcFindLocal(src)
+    if si < 0:
+        return
+    if _slcKind[si] == 1:
+        slcMarkStored(cx, src)
+    elif _slcKind[si] == 0 and _slcMode[si] == 0:
+        if _slcBranch > _slcDeclBranch[si] and _slcImmortal[si] == 0:
+            slcFail("storing owner local " + src + " through a borrow/inline alias inside a branch or loop is outside the subset; store it beside its declaration or bind a counted alias first", line)
+        _slcMode[si] = 2
+    elif _slcMode[si] == 1:
+        slcStoreBorrowAlias(cx, src, line)
+
+// slcStoreLocal accounts for storing the managed value of provenance
+// prov (push subject subj, source name) into a container/global slot.
+// An owner local converts to counted at the store (emission retains
+// once for its slot in addition to the container slot), so it stays
+// readable and its graph cannot die under it; counted/borrow/capture/
+// for slots already carry a count. A bare parameter has no counted
+// slot in this frame, so it is marked stored and summarized: the
+// caller converts its owner local to counted at the call site.
+dfn slcStoreLocal(cx: SlCtx, prov: Int, name: Str, subj: Int, line: Int) -> Unit:
+    var p = prov
+    if p == 6:
+        p = subj
+    if p != 2 and p != 3:
+        return
+    var i = slcFindLocal(name)
+    if i < 0:
+        return
+    if _slcKind[i] == 1:
+        slcMarkStored(cx, name)
+        return
+    if _slcKind[i] != 0:
+        return
+    if _slcMode[i] == 0:
+        // The local's hidden guard slot takes the first-store
+        // retain; the local stays owner and readable, exact inside
+        // a branch or loop.
+        return
+    elif _slcMode[i] == 1:
+        slcStoreBorrowAlias(cx, name, line)
+
+// overwritten) becomes a dangling alias: its scope-exit unique release
+// would read the lease of whatever graph recycled the block and could
+// kill a live value. Death events -- managed overwrite, managed
+// discard, a call into a function that may release, a block exit
+// declaring a managed local -- are therefore forbidden while an
+// unguarded stored managed local (mark 1) is in scope. A guarded
+// stored parameter (mark 2) carries a hidden borrow slot, so its
+// graph cannot reach lease zero inside the frame and no fence is
+// needed. Fresh and global arguments stay allowed: retain counting
+// protects them and no local alias dangles.
+dfn slcStoredInScope(cx: SlCtx) -> Int:
+    var n = 0
+    var i = 0
+    while i < len(_slcName):
+        if _slcStored[i] == 1 and _slcKind[i] != 2 and slcScopeManaged(cx, i):
+            n = n + 1
+        i = i + 1
+    return n
+
+dfn slcMarkMayRel(cx: SlCtx) -> Unit:
+    if _slcCurFn >= 0 and _slcCurFn < len(_slcMayRel) and _slcMayRel[_slcCurFn] == 0:
+        _slcMayRel[_slcCurFn] = 1
+        _slcSummaryChanged = 1
+
+dfn slcDeathEvent(cx: SlCtx, line: Int, storedBefore: Int) -> Unit:
+    slcMarkMayRel(cx)
+    if storedBefore > 0:
+        slcFail("managed overwrite/discard while a stored managed local is in scope is outside the subset (no generation word yet; the stored local would dangle)", line)
+
+dfn slcParStoredFn(fi: Int, idx: Int) -> Bool:
+    var key = str(fi) + ":" + str(idx)
+    var k = 0
+    while k < len(_slcParStoreList):
+        if _slcParStoreList[k] == key:
+            return true
+        k = k + 1
+    return false
+
+dfn slcDeclTyOk(cx: SlCtx, ty: Str) -> Bool:
+    if ty == "Int" or ty == "Bool" or ty == "Float" or ty == "Unit" or ty == "Ptr":
+        return true
+    // Thin enums are scalar ordinals: declarable, but not managed.
+    return slcTyOk(cx, ty, make_array(0, ""))
+
+// Allocations with no owning slot to reclaim them (args() builds a
+// fresh [Str] handle per call) leak per call or iteration inside a
+// function or loop, so they stay outside the subset there rather than
+// silently retained. Fresh Str temporaries in read-only contexts
+// (print/len/show/str/int/float/assert/equal, field/index base) are
+// admitted: emission releases the owned temporary after the read.
+dfn slcAllocCheck(what: Str, line: Int) -> Unit:
+    if _slcInFn != 0 or _slcLoop > 0:
+        slcFail(what + " allocates inside a function or loop with no owning slot to reclaim it; outside the subset there", line)
+
+// slcAliasMode determines the ownership mode a managed local/target
+// acquires from provenance prov (source name srcName, push subject
+// provenance subj), converting an owner source local to counted.
+// Returns the mode; the alias source name is left in _slcProvName for
+// the caller to record. Inline bindings are ordinary locals under the
+// law (their initializer is the call argument), so they alias and
+// convert exactly like any other local.
+dfn slcAliasMode(cx: SlCtx, prov: Int, srcName: Str, subj: Int, line: Int) -> Int:
+    if prov == 1 or prov == 8 or prov == 0:
+        _slcProvName = ""
+        return 0
+    if prov == 4 or prov == 5 or prov == 7:
+        _slcProvName = ""
+        return 2
+    var p = prov
+    if prov == 6:
+        p = subj
+        if p == 1 or p == 8:
+            _slcProvName = ""
+            return 0
+        if p == 4 or p == 5:
+            _slcProvName = ""
+            return 2
+    if p == 2 or p == 3:
+        var si = slcFindLocal(srcName)
+        if si < 0:
+            _slcProvName = ""
+            return 2
+        _slcProvName = srcName
+        if _slcKind[si] == 1:
+            return 1
+        if _slcKind[si] == 2:
+            return 2
+        // Owner source: its guard slot takes the extra retain at
+        // emission; it stays owner, exact inside a branch or loop.
+        return 2
+    _slcProvName = ""
+    return 0
+
+// slcInlineAliasMode is slcAliasMode for an inline parameter binding
+// (__inl...): the binding mirrors a callee parameter, so an owner
+// local argument binds borrow without converting the source. Only
+// if the inline body stores the binding does the source convert
+// (slcStoreBorrowAlias), exactly like a storing callee parameter.
+// A non-storing inline call in a loop therefore stays legal.
+dfn slcInlineAliasMode(cx: SlCtx, prov: Int, srcName: Str, subj: Int, line: Int) -> Int:
+    if prov == 1 or prov == 8 or prov == 0:
+        _slcProvName = ""
+        return 0
+    if prov == 4 or prov == 5 or prov == 7:
+        _slcProvName = ""
+        return 2
+    var p = prov
+    if prov == 6:
+        p = subj
+        if p == 1 or p == 8:
+            _slcProvName = ""
+            return 0
+        if p == 4 or p == 5:
+            _slcProvName = ""
+            return 2
+    if p == 2 or p == 3:
+        var si = slcFindLocal(srcName)
+        if si < 0:
+            _slcProvName = ""
+            return 2
+        _slcProvName = srcName
+        if _slcKind[si] == 2 or _slcMode[si] == 2 or _slcMode[si] == 3:
+            return 2
+        return 1
+    _slcProvName = ""
+    return 0
+
+dfn slcArgs(cx: SlCtx, id: Int) -> [Int]:
+    var out = make_array(0, 0)
+    var h = cx.ast.nc[id - 1]
+    while h != 0:
+        push(out, h)
+        h = cx.ast.nn[h - 1]
+    return out
+
+// slcSamePlace reports whether two place expressions denote the same slot
+// syntactically (push self-assignment shapes). Conservative: anything
+// not obviously identical is a different place.
+dfn slcSamePlace(cx: SlCtx, a: Int, b: Int) -> Bool:
+    if a == 0 or b == 0:
+        return false
+    var ta = cx.ast.ntag[a - 1]
+    if ta != cx.ast.ntag[b - 1]:
+        return false
+    if ta == N_ID:
+        return cx.ast.nx[a - 1] == cx.ast.nx[b - 1]
+    if ta == N_FIELD:
+        return cx.ast.nx[a - 1] == cx.ast.nx[b - 1] and slcSamePlace(cx, cx.ast.na[a - 1], cx.ast.na[b - 1])
+    if ta == N_INDEX:
+        var ia = cx.ast.nb[a - 1]
+        var ib = cx.ast.nb[b - 1]
+        var sameIdx = false
+        if cx.ast.ntag[ia - 1] == N_ID and cx.ast.ntag[ib - 1] == N_ID and cx.ast.nx[ia - 1] == cx.ast.nx[ib - 1]:
+            sameIdx = true
+        if cx.ast.ntag[ia - 1] == N_INT and cx.ast.ntag[ib - 1] == N_INT and cx.ast.nb[ia - 1] == cx.ast.nb[ib - 1]:
+            sameIdx = true
+        return sameIdx and slcSamePlace(cx, cx.ast.na[a - 1], cx.ast.na[b - 1])
+    return false
+
+// slcFlatStruct reports whether ty is a struct of scalar/Ptr fields
+// only (task argument packs, Mutex/Job shapes): its block carries a
+// lease but no managed children.
+dfn slcFlatStruct(cx: SlCtx, ty: Str) -> Bool:
+    var sx = stFind(cx.st, ty)
+    if sx < 0:
+        return false
+    var fi = 0
+    while fi < cx.st.sc[sx]:
+        var ft = stFieldTy(cx.st, sx, fi)
+        if ft != "Int" and ft != "Bool" and ft != "Float" and ft != "Ptr":
+            return false
+        fi = fi + 1
+    return true
+
+dfn slcIntrArgs(cx: SlCtx, id: Int) -> [Int]:
+    var out = make_array(0, 0)
+    var h = cx.ast.na[id - 1]
+    while h != 0:
+        push(out, h)
+        h = cx.ast.nn[h - 1]
+    return out
+
+// slcTaskManagedFail rejects a managed shape inside a task-reachable
+// function: the fiber allocates from its own arena and the reap pass
+// frees that arena wholesale, so a lease graph or death hole there
+// would dangle. Scalar/Ptr/chan work stays allowed.
+dfn slcTaskManagedFail(what: Str, line: Int) -> Unit:
+    if _slcInTask != 0:
+        slcFail(what + " inside a task is outside the subset (the task arena is freed wholesale on reap; managed graphs and death holes would dangle -- keep managed work in the main flow and pass Int/Ptr through chan/task arguments)", line)
+
+dfn slcExpr(cx: SlCtx, id: Int, depth: Int) -> Str:
+    _slcProv = 0
+    _slcProvName = ""
+    _slcProvSubj = 0
+    _slcProvLayout = ""
+    _slcProvLam = 0
+    if id == 0 or depth > 512:
+        slcFail("expression too deep for the subset scan", 1)
+        return "Int"
+    var t = cx.ast.ntag[id - 1]
+    var line = cx.ast.nl[id - 1]
+    if t == N_INT:
+        return "Int"
+    if t == N_FLOAT:
+        return "Float"
+    if t == N_BOOL:
+        return "Bool"
+    if t == N_STR:
+        _slcProv = 8
+        return "Str"
+    if t == N_ID:
+        var name = cx.ast.nx[id - 1]
+        var li = slcFindLocal(name)
+        if li >= 0:
+            if _slcStored[li] == 1 and slcScopeManaged(cx, li):
+                slcFail("managed local " + name + " is read after being stored into a container; subset forbids it (no generation word yet)", line)
+            if slcScopeManaged(cx, li) and not slcFlatStruct(cx, _slcTy[li]):
+                slcTaskManagedFail("reading managed local " + name, line)
+            if _slcKind[li] == 0:
+                _slcProv = 2
+            else:
+                _slcProv = 3
+            _slcProvName = name
+            _slcProvLayout = _slcLayout[li]
+            _slcProvLam = _slcLam[li]
+            return _slcTy[li]
+        var ci = slcConstFind(cx, name)
+        if ci >= 0:
+            if cx.cnKind[ci] == 2:
+                _slcProv = 8
+                return "Str"
+            if cx.cnKind[ci] == 3:
+                return "Float"
+            return "Int"
+        var gj = slcGlobFind(cx, name)
+        if gj >= 0:
+            if slcManaged(cx, cx.glType[gj]) and not slcFlatStruct(cx, cx.glType[gj]):
+                slcTaskManagedFail("reading managed global " + name, line)
+            _slcProv = 4
+            _slcProvName = name
+            return cx.glType[gj]
+        slcFail("name " + name + " is not a local, global, or constant in the subset (function values and enum names are outside)", line)
+        return "Int"
+    if t == N_ARRAY:
+        slcTaskManagedFail("array literal allocation", line)
+        var et = ""
+        var e = cx.ast.na[id - 1]
+        while e != 0:
+            var xt = slcExpr(cx, cx.ast.na[e - 1], depth + 1)
+            if isFnTy(xt):
+                slcFail("storing a closure in an array is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
+            if slcManaged(cx, xt):
+                if _slcProv == 6:
+                    slcFail("push result stored as an array element is outside the subset", line)
+                if _slcProv == 2 or _slcProv == 3:
+                    slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+            if et == "":
+                et = xt
+            e = cx.ast.nb[e - 1]
+        _slcProv = 1
+        if et == "":
+            return "[]"
+        return "[" + et + "]"
+    if t == N_TUPLE and _slcLevel < 4:
+        slcFail("tuple values are outside this backend's SpaceLaw subset stage", line)
+        _slcProv = 0
+        return "Int"
+    if t == N_TUPLE:
+        if cx.ast.nb[id - 1] == 0:
+            return "Unit"
+        // A tuple literal is a fresh record whose element slots are
+        // counted container slots, exactly like a struct ctor.
+        slcTaskManagedFail("tuple allocation", line)
+        var tty = "("
+        var tidx = 0
+        var te = cx.ast.na[id - 1]
+        while te != 0:
+            var xt2 = slcExpr(cx, cx.ast.na[te - 1], depth + 1)
+            if isFnTy(xt2):
+                slcFail("storing a closure in a tuple is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
+            if slcManaged(cx, xt2):
+                if _slcProv == 6:
+                    slcFail("push result stored as a tuple element is outside the subset", line)
+                if _slcProv == 2 or _slcProv == 3:
+                    slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+            if tidx > 0:
+                tty = tty + ", "
+            tty = tty + xt2
+            tidx = tidx + 1
+            te = cx.ast.nb[te - 1]
+        _slcProv = 1
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return tty + ")"
+    if t == N_FN:
+        // Closure literal: a fresh record whose capture slots are
+        // counted container slots. Capturing an owner local converts
+        // it to counted (one retain for its slot, one for the capture
+        // slot), so the source stays readable and the graph dies only
+        // when both slots release. Escaping closures (return/store/
+        // argument/global) are rejected at those contexts because the
+        // signature type does not carry the capture layout.
+        slcTaskManagedFail("closure allocation", line)
+        var ps = make_array(0, "")
+        var prm = cx.ast.na[id - 1]
+        while prm != 0:
+            var pty = cx.ast.nt[prm - 1]
+            if isFnTy(pty) or not slcDeclTyOk(cx, pty) or pty == "Unit":
+                slcFail("closure parameter type " + pty + " is outside the subset", line)
+            push(ps, pty)
+            prm = cx.ast.nn[prm - 1]
+        var lrt = cx.ast.nt[id - 1]
+        if isFnTy(lrt) or not slcDeclTyOk(cx, lrt):
+            slcFail("closure return type " + lrt + " is outside the subset (escaping closures are not allowed)", line)
+        var capE = cx.ast.nd[id - 1]
+        while capE != 0:
+            var cname = cx.ast.capName[capE - 1]
+            var cty = cx.ast.capTy[capE - 1]
+            if isFnTy(cty) or not slcTyOk(cx, cty, make_array(0, "")):
+                slcFail("capturing " + cname + " of type " + cty + " is outside the subset (closure captures of closures/enums/tuples are not allowed)", line)
+            elif slcManaged(cx, cty):
+                var si = slcFindLocal(cname)
+                if si < 0:
+                    slcFail("capturing managed " + cname + ", which is not a local, is outside the subset", line)
+                else:
+                    if _slcStored[si] == 1:
+                        slcFail("capturing managed local " + cname + " after it was stored into a container is outside the subset (no generation word yet)", line)
+                    if _slcKind[si] == 2 or _slcMode[si] == 3:
+                        slcFail("capturing for-in element " + cname + " is outside the subset (its slot is recycled per iteration)", line)
+                    elif _slcMode[si] == 0:
+                        // Guard slot takes the extra retain; the
+                        // source stays owner.
+                        si = si
+            capE = cx.ast.capNext[capE - 1]
+        _slcProv = 1
+        _slcProvName = ""
+        _slcProvLayout = slcClosureTyOfNode(cx, id)
+        _slcProvLam = id
+        return fnTyBuild(ps, lrt)
+    if t == N_FIELD:
+        // Enum.Variant with no payload: a thin enum is its ordinal
+        // (scalar), a fat enum allocates a fresh [tag, 0] record.
+        var fbase = cx.ast.na[id - 1]
+        if fbase != 0 and cx.ast.ntag[fbase - 1] == N_ID and slcFindLocal(cx.ast.nx[fbase - 1]) < 0:
+            var fei = cgEnFind(cx.en, cx.ast.nx[fbase - 1])
+            if fei >= 0:
+                var ford = cgEnOrd(cx.en, fei, cx.ast.nx[id - 1])
+                if ford < 0 or cgEnPayTy(cx.en, fei, ford) != "":
+                    slcFail("enum variant " + cx.ast.nx[fbase - 1] + "." + cx.ast.nx[id - 1] + " needs a payload or does not exist in the subset", line)
+                    return "Int"
+                if cgEnFat(cx.en, fei):
+                    slcTaskManagedFail("enum allocation", line)
+                    _slcProv = 1
+                else:
+                    _slcProv = 0
+                _slcProvName = ""
+                _slcProvSubj = 0
+                return cx.ast.nx[fbase - 1]
+        var bt = slcExpr(cx, cx.ast.na[id - 1], depth + 1)
+        var bprov = _slcProv
+        var bsubj = _slcProvSubj
+        var ft = ""
+        if isTuple(bt):
+            var tparts = tupleTyParts(bt)
+            var tix = decInt(cx.ast.nx[id - 1])
+            if tix < 0 or tix >= len(tparts):
+                slcFail("tuple index " + cx.ast.nx[id - 1] + " is outside the subset", line)
+                return "Int"
+            ft = tparts[tix]
+        elif slcIsFatEnum(cx, bt):
+            // Reading the payload word through a variant name: the
+            // same counted-slot read as a struct field.
+            var bei = cgEnFind(cx.en, bt)
+            var bord = cgEnOrd(cx.en, bei, cx.ast.nx[id - 1])
+            if bord < 0 or cgEnPayTy(cx.en, bei, bord) == "":
+                slcFail("reading the payload of " + bt + "." + cx.ast.nx[id - 1] + " is outside the subset", line)
+                return "Int"
+            ft = cgEnPayTy(cx.en, bei, bord)
+        else:
+            var sx = stFind(cx.st, bt)
+            if sx < 0:
+                slcFail("field access on " + bt + " is outside the subset", line)
+                return "Int"
+            var fi = stField(cx.st, sx, cx.ast.nx[id - 1])
+            if fi < 0:
+                slcFail("struct " + bt + " has no field " + cx.ast.nx[id - 1], line)
+                return "Int"
+            ft = stFieldTy(cx.st, sx, fi)
+        if slcManaged(cx, ft):
+            slcTaskManagedFail("reading managed field " + cx.ast.nx[id - 1], line)
+            // A read on an owned temporary base (fresh, transfer, or
+            // push/arr_extend on one) is itself a counted transfer:
+            // emission retains the field value and releases the base
+            // graph, so the caller owns one counted slot. A read on a
+            // push alias of a named place is a plain field alias.
+            if bprov == 1 or bprov == 7 or (bprov == 6 and (bsubj == 1 or bsubj == 7)):
+                _slcProv = 7
+            else:
+                _slcProv = 5
+        else:
+            _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return ft
+    if t == N_INDEX:
+        var bt2 = slcExpr(cx, cx.ast.na[id - 1], depth + 1)
+        var bprov2 = _slcProv
+        var bsubj2 = _slcProvSubj
+        var it2 = slcExpr(cx, cx.ast.nb[id - 1], depth + 1)
+        if bt2 == "Str":
+            _slcProv = 0
+            _slcProvName = ""
+            _slcProvSubj = 0
+            return "Int"
+        if not tyIsArr(bt2):
+            slcFail("indexing " + bt2 + " is outside the subset", line)
+            return "Int"
+        var et2 = tyElem(bt2)
+        if slcManaged(cx, et2):
+            slcTaskManagedFail("reading a managed element", line)
+            if bprov2 == 1 or bprov2 == 7 or (bprov2 == 6 and (bsubj2 == 1 or bsubj2 == 7)):
+                _slcProv = 7
+            else:
+                _slcProv = 5
+        else:
+            _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return et2
+    if t == N_UNARY:
+        var ut = slcExpr(cx, cx.ast.na[id - 1], depth + 1)
+        if slcManaged(cx, ut):
+            slcFail("unary operator on a managed value is outside the subset", line)
+        _slcProv = 0
+        return ut
+    if t == N_BIN:
+        var lt = slcExpr(cx, cx.ast.nb[id - 1], depth + 1)
+        var lprov = _slcProv
+        var rt = slcExpr(cx, cx.ast.nc[id - 1], depth + 1)
+        var rprov = _slcProv
+        var op = cx.ast.nd[id - 1]
+        if isFnTy(lt) or isFnTy(rt):
+            slcFail("binary operator on a closure value is outside the subset", line)
+        if cgEnIsEnum(cx.en, lt) or cgEnIsEnum(cx.en, rt):
+            // Enum comparison only: thin enums compare ordinals, fat
+            // enums compare tag then payload (owned temporary operands
+            // release after the compare, like fresh Str operands).
+            if lt != rt or not (op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE):
+                slcFail("binary operator on enum " + lt + " other than comparison is outside the subset", line)
+            _slcProv = 0
+            _slcProvName = ""
+            _slcProvSubj = 0
+            return "Bool"
+        if (slcManaged(cx, lt) and lt != "Str") or (slcManaged(cx, rt) and rt != "Str"):
+            slcFail("binary operator on a managed array/struct/tuple value (including equality and array concat) is outside the subset; use equal()", line)
+        if lt == "Str" or rt == "Str":
+            if lt != "Str" or rt != "Str":
+                slcFail("binary operator mixing Str with " + rt + " is outside the subset", line)
+                _slcProv = 0
+                return "Int"
+            // Fresh Str operands are released by cgBinApply after the
+            // copy/compare (and by the accumulator append path).
+            if op == T_PLUS:
+                slcTaskManagedFail("string concatenation allocation", line)
+                _slcProv = 1
+                _slcProvName = ""
+                return "Str"
+            if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE:
+                _slcProv = 0
+                return "Bool"
+            slcFail("binary operator on Str other than + and comparison is outside the subset", line)
+            _slcProv = 0
+            return "Int"
+        _slcProv = 0
+        if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE or op == T_AND or op == T_OR:
+            return "Bool"
+        if lt == "Float" or rt == "Float":
+            return "Float"
+        return "Int"
+    if t == N_CALL:
+        return slcCall(cx, id, depth)
+    if t == N_INTRINSIC:
+        return slcIntrinsic(cx, id, depth)
+    if t == N_MATCH:
+        return slcMatch(cx, id, depth, true)
+    slcFail("expression form is outside the subset", line)
+    return "Int"
+
+// slcMatch scans a match statement or expression. Subjects are Int/
+// Bool/Str/enum (the lowering's set). A managed pattern binder (the
+// whole subject, or a fat-enum payload) is a counted slot: emission
+// retains on bind and container-releases at the case exit, so the
+// binder stays exact whatever the subject provenance, and an owned
+// temporary subject releases at the taken arm's body entry (after the
+// binder retain) or after the last pattern test. A managed match
+// expression result is a counted transfer: emission retains the arm
+// result unless it already is one. Arms are branches: stored marks
+// union across arms like if/else, and outer-local mode changes inside
+// an arm stay fenced.
+dfn slcMatch(cx: SlCtx, id: Int, depth: Int, isExpr: Bool) -> Str:
+    var line = cx.ast.nl[id - 1]
+    if _slcLevel < 4:
+        slcFail("match is outside this backend's SpaceLaw subset stage", line)
+        _slcProv = 0
+        return "Int"
+    var subj = cx.ast.na[id - 1]
+    var st = slcExpr(cx, subj, depth + 1)
+    if st != "Int" and st != "Bool" and st != "Str" and not cgEnIsEnum(cx.en, st):
+        slcFail("match subject of type " + st + " is outside the subset (Int/Bool/Str/enum only)", line)
+        _slcProv = 0
+        return "Int"
+    if slcManaged(cx, st):
+        slcTaskManagedFail("match on a managed subject", line)
+    var snapStored = make_array(len(_slcStored), 0)
+    var si = 0
+    while si < len(_slcStored):
+        snapStored[si] = _slcStored[si]
+        si = si + 1
+    var unionStored = make_array(len(_slcStored), 0)
+    si = 0
+    while si < len(_slcStored):
+        unionStored[si] = _slcStored[si]
+        si = si + 1
+    var c = cx.ast.nb[id - 1]
+    while c != 0:
+        si = 0
+        while si < len(_slcStored) and si < len(snapStored):
+            _slcStored[si] = snapStored[si]
+            si = si + 1
+        var pat = cx.ast.na[c - 1]
+        var ptag = cx.ast.ntag[pat - 1]
+        var bindName = ""
+        var bindTy = ""
+        if ptag == PAT_NAME:
+            if cx.ast.nx[pat - 1] != "_":
+                bindName = cx.ast.nx[pat - 1]
+                bindTy = st
+        elif ptag == PAT_QUAL:
+            var binds = cx.ast.nd[c - 1]
+            if binds != 0:
+                var ei = cgEnFind(cx.en, cx.ast.nx[pat - 1])
+                var ord = 0 - 1
+                if ei >= 0:
+                    ord = cgEnOrd(cx.en, ei, cx.ast.nt[pat - 1])
+                if ei < 0 or ord < 0 or cgEnPayTy(cx.en, ei, ord) == "":
+                    slcFail("match pattern binds a payload that does not exist in the subset", cx.ast.nl[pat - 1])
+                else:
+                    bindName = cx.ast.nx[binds - 1]
+                    bindTy = cgEnPayTy(cx.en, ei, ord)
+        elif ptag != PAT_LIT and ptag != PAT_RANGE:
+            slcFail("match pattern form is outside the subset", cx.ast.nl[pat - 1])
+        var snap = len(_slcName)
+        _slcBranch = _slcBranch + 1
+        if bindName != "":
+            if isFnTy(bindTy) or not slcDeclTyOk(cx, bindTy):
+                slcFail("match binder " + bindName + " of type " + bindTy + " is outside the subset", cx.ast.nl[pat - 1])
+            var bmode = 0
+            if slcManaged(cx, bindTy):
+                bmode = 2
+            slcPushScope(bindName, bindTy, 0, "", bmode)
+        slcBlock(cx, cx.ast.nb[c - 1], depth + 1)
+        if isExpr and slcManaged(cx, cx.ast.nt[id - 1]):
+            // Emission normalizes the arm result to a counted
+            // transfer by retaining it unless it already is one; that
+            // classification needs the arm's final expression.
+            var last = cx.ast.na[cx.ast.nb[c - 1] - 1]
+            var lastTag = 0
+            while last != 0:
+                lastTag = cx.ast.ntag[last - 1]
+                last = cx.ast.nn[last - 1]
+            if lastTag != N_EXPR and lastTag != N_DISCARD:
+                slcFail("managed match expression arm without a final expression is outside the subset (the result ownership cannot be normalized)", cx.ast.nl[c - 1])
+        _slcBranch = _slcBranch - 1
+        slcPopScopeTo(snap)
+        si = 0
+        while si < len(_slcStored) and si < len(unionStored):
+            if _slcStored[si] > unionStored[si]:
+                unionStored[si] = _slcStored[si]
+            si = si + 1
+        c = cx.ast.nn[c - 1]
+    si = 0
+    while si < len(_slcStored) and si < len(unionStored):
+        _slcStored[si] = unionStored[si]
+        si = si + 1
+    if not isExpr:
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return "Unit"
+    var rt = cx.ast.nt[id - 1]
+    if isFnTy(rt) or not slcDeclTyOk(cx, rt):
+        slcFail("match expression result of type " + rt + " is outside the subset", line)
+        _slcProv = 0
+        return "Int"
+    if slcManaged(cx, rt):
+        slcTaskManagedFail("managed match expression result", line)
+        _slcProv = 7
+    else:
+        _slcProv = 0
+    _slcProvName = ""
+    _slcProvSubj = 0
+    return rt
+
+// slcIntrinsic admits the cooperative task/chan intrinsics and the
+// flat-cell primitives std:task/std:chan/std:thread's atomic helpers
+// use (Ptr/Int words on the system heap, no lease graph). OS thread
+// spawn stays rejected: lease increments and death-hole bins are not
+// atomic, so a worker thread allocating or releasing a managed graph
+// would race the main flow. Anything that can forge a pointer to a
+// managed graph (@pbits of a managed value, @addr of a managed local)
+// is rejected instead of guessed at.
+dfn slcIntrinsic(cx: SlCtx, id: Int, depth: Int) -> Str:
+    var line = cx.ast.nl[id - 1]
+    var name = cx.ast.nx[id - 1]
+    var argv = slcIntrArgs(cx, id)
+    if name == "thread_spawn" or name == "thread_join" or name == "thread_create":
+        slcFail("OS thread @" + name + " is outside the subset (lease counts and death-hole bins are not atomic; use cooperative task/chan, whose single thread keeps the law exact)", line)
+        _slcProv = 0
+        return "Ptr"
+    var rt = ""
+    if name == "chan_new" or name == "task_spawn" or name == "alloc" or name == "pfrombits" or name == "addr":
+        rt = "Ptr"
+    elif name == "chan_send" or name == "chan_close" or name == "chan_free" or name == "task_join" or name == "task_yield" or name == "task_free" or name == "sleep_ms" or name == "free" or name == "store_u64" or name == "fence":
+        rt = "Unit"
+    elif name == "chan_recv" or name == "chan_select2" or name == "chan_select3" or name == "time_ms" or name == "time_ns" or name == "wall_ns" or name == "rdtsc" or name == "load_u64" or name == "atomic_add" or name == "pbits":
+        rt = "Int"
+    elif name == "chan_try_send" or name == "chan_try_recv" or name == "chan_is_closed" or name == "task_cancel" or name == "cas":
+        rt = "Bool"
+    elif name == "sqrt" or name == "floor" or name == "ceil" or name == "trunc" or name == "fabs" or name == "copysign" or name == "ffrombits":
+        // Pure scalar Float intrinsics (std:math): no graph, no lease.
+        rt = "Float"
+    elif name == "fbits":
+        rt = "Int"
+    elif name == "platform" or name == "exe_path":
+        rt = "Str"
+    if rt != "" and _slcLevel < 6 and (name == "chan_new" or name == "task_spawn" or name == "alloc" or name == "pfrombits" or name == "addr" or name == "chan_send" or name == "chan_close" or name == "chan_free" or name == "task_join" or name == "task_yield" or name == "task_free" or name == "free" or name == "store_u64" or name == "fence" or name == "chan_recv" or name == "chan_select2" or name == "chan_select3" or name == "load_u64" or name == "atomic_add" or name == "pbits" or name == "chan_try_send" or name == "chan_try_recv" or name == "chan_is_closed" or name == "task_cancel" or name == "cas"):
+        slcFail("intrinsic @" + name + " is outside this backend's SpaceLaw subset stage", line)
+        _slcProv = 0
+        return rt
+    if rt != "" and _slcLevel < 3 and (name == "platform" or name == "exe_path" or name == "sqrt" or name == "floor" or name == "ceil" or name == "trunc" or name == "fabs" or name == "copysign" or name == "ffrombits" or name == "fbits" or name == "sleep_ms" or name == "time_ms" or name == "time_ns" or name == "wall_ns" or name == "rdtsc"):
+        slcFail("intrinsic @" + name + " is outside this backend's SpaceLaw subset stage", line)
+        _slcProv = 0
+        return rt
+    if rt == "":
+        slcFail("intrinsic @" + name + " is outside the subset (only cooperative task/chan and flat Ptr/Int cell primitives are admitted; no extern/manual/thread)", line)
+        _slcProv = 0
+        return "Int"
+    if name == "addr":
+        if len(argv) != 1 or cx.ast.ntag[argv[0] - 1] != N_ID:
+            slcFail("@addr of a non-name is outside the subset", line)
+            _slcProv = 0
+            return "Ptr"
+        var aname = cx.ast.nx[argv[0] - 1]
+        var ali = slcFindLocal(aname)
+        if ali >= 0:
+            if slcScopeManaged(cx, ali) and not slcFlatStruct(cx, _slcTy[ali]):
+                slcFail("@addr of managed local " + aname + " is outside the subset (it would expose the lease graph to raw writes)", line)
+            _slcProv = 0
+            return "Ptr"
+        var agj = slcGlobFind(cx, aname)
+        if agj >= 0:
+            if slcManaged(cx, cx.glType[agj]) and not slcFlatStruct(cx, cx.glType[agj]):
+                slcFail("@addr of managed global " + aname + " is outside the subset (it would expose the lease graph to raw writes)", line)
+            _slcProv = 0
+            return "Ptr"
+        if slcFnFind(cx, aname) < 0:
+            slcFail("@addr of unknown name " + aname + " is outside the subset", line)
+        _slcProv = 0
+        return "Ptr"
+    if name == "task_spawn":
+        // The entry must be a literal @addr(dfn) so the worker body is
+        // known and can be held to the task rules, or this function's
+        // own Ptr parameter forwarded by a spawn wrapper whose call
+        // sites are then held to the literal-entry rule. A Ptr entry
+        // from anywhere else is rejected.
+        var entryOk = false
+        if len(argv) >= 1 and cx.ast.ntag[argv[0] - 1] == N_ID:
+            var eli = slcFindLocal(cx.ast.nx[argv[0] - 1])
+            if eli >= 0 and _slcKind[eli] == 1:
+                slcMarkSpawnWrap(cx, cx.ast.nx[argv[0] - 1], line)
+                entryOk = true
+        if len(argv) >= 1 and cx.ast.ntag[argv[0] - 1] == N_INTRINSIC and cx.ast.nx[argv[0] - 1] == "addr":
+            var eargv = slcIntrArgs(cx, argv[0])
+            if len(eargv) == 1 and cx.ast.ntag[eargv[0] - 1] == N_ID:
+                var efi = slcFnFind(cx, cx.ast.nx[eargv[0] - 1])
+                if efi >= 0:
+                    slcMarkTaskFn(efi)
+                    entryOk = true
+        if not entryOk:
+            slcFail("raw @task_spawn with a non-literal entry is outside the subset (the worker body must be known to enforce the task rules; use task.spawn(dfn, arg))", line)
+    var ai = 0
+    while ai < len(argv):
+        var at = slcExpr(cx, argv[ai], depth + 1)
+        if slcManaged(cx, at) or isFnTy(at):
+            slcFail("managed argument to @" + name + " is outside the subset (task/chan values are Int/Ptr words; managed graphs do not cross tasks)", line)
+        ai = ai + 1
+    _slcProv = 0
+    if name == "platform":
+        _slcProv = 8
+    elif name == "exe_path":
+        _slcProv = 1
+        slcTaskManagedFail("fresh Str from @exe_path", line)
+    _slcProvName = ""
+    _slcProvLayout = ""
+    _slcProvLam = 0
+    return rt
+
+// slcScanCallFi returns the function index a call node invokes when it
+// is a direct user call or a closure call through a local/literal
+// with a known capture layout, else -1.
+dfn slcScanCallFi(cx: SlCtx, id: Int) -> Int:
+    if id == 0 or cx.ast.ntag[id - 1] != N_CALL:
+        return 0 - 1
+    var callee = cx.ast.na[id - 1]
+    if callee == 0:
+        return 0 - 1
+    if cx.ast.ntag[callee - 1] == N_FN:
+        return slcFnFind(cx, slcLamName(callee))
+    if cx.ast.ntag[callee - 1] != N_ID:
+        return 0 - 1
+    var name = cx.ast.nx[callee - 1]
+    var li = slcFindLocal(name)
+    if li >= 0 and _slcLam[li] > 0:
+        return slcFnFind(cx, slcLamName(_slcLam[li]))
+    if li >= 0:
+        return 0 - 1
+    return slcFnFind(cx, name)
+
+// slcScanTransfer reports whether evaluating id yields a counted
+// transfer: a call to a retAlias function (the callee retained, the
+// caller owns one counted slot), possibly through show/str identity.
+dfn slcScanTransfer(cx: SlCtx, id: Int) -> Bool:
+    if id == 0 or cx.ast.ntag[id - 1] != N_CALL:
+        return false
+    var callee = cx.ast.na[id - 1]
+    if callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+        var nm = cx.ast.nx[callee - 1]
+        if (nm == "show" or nm == "str") and slcFindLocal(nm) < 0:
+            var argv = slcArgs(cx, id)
+            if len(argv) == 1:
+                return slcScanTransfer(cx, argv[0])
+    var fi = slcScanCallFi(cx, id)
+    return fi >= 0 and fi < len(_slcRetAliasList) and _slcRetAliasList[fi] != 0
+
+// slcScanCallArgs scans the arguments of a user/closure call to fi.
+// Field/index/global managed arguments are admitted under a caller
+// guard (retain before the call, container release after), so the
+// callee overwriting the source slot cannot kill the graph mid-call.
+// An owner local passed to a parameter the callee stores converts to
+// counted at the call site; a parameter passed onward to a storing
+// callee is summarized so its own caller converts. Closures never
+// cross a call boundary (escaping closure).
+dfn slcScanCallArgs(cx: SlCtx, fi: Int, argv: [Int], depth: Int, line: Int, calleeName: Str) -> Unit:
+    var storedBeforeCall = slcStoredInScope(cx)
+    var ai = 0
+    while ai < len(argv):
+        var storedBeforeArg = slcStoredInScope(cx)
+        var at = slcExpr(cx, argv[ai], depth + 1)
+        if isFnTy(at):
+            slcFail("passing a closure as an argument to " + calleeName + " is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
+        if slcManaged(cx, at):
+            slcTaskManagedFail("managed argument to " + calleeName, line)
+            if _slcProv == 6:
+                slcFail("push result passed as an argument to " + calleeName + " is outside the subset; bind it to a local first", line)
+            if _slcProv == 2 and slcParStoredFn(fi, ai):
+                var si = slcFindLocal(_slcProvName)
+                if si >= 0 and _slcKind[si] == 0 and _slcMode[si] == 0:
+                    // Guard slot takes the retain; mode stays owner,
+                    // exact inside a branch or loop.
+                    si = si
+                elif si >= 0 and _slcMode[si] == 1:
+                    slcStoreBorrowAlias(cx, _slcProvName, line)
+            if _slcProv == 3 and slcParStoredFn(fi, ai):
+                var si2 = slcFindLocal(_slcProvName)
+                if si2 >= 0 and _slcKind[si2] == 2:
+                    slcFail("passing for-in element " + _slcProvName + " to " + calleeName + ", which stores that parameter, is outside the subset (its slot is recycled per iteration)", line)
+                elif si2 >= 0 and _slcKind[si2] == 1:
+                    slcMarkStored(cx, _slcProvName)
+            if (_slcProv == 1 or _slcProv == 7) and slcStoredInScope(cx) > storedBeforeArg:
+                slcFail("fresh argument to " + calleeName + " that stores a managed local is outside the subset (the argument graph may die inside the callee)", line)
+        ai = ai + 1
+    if fi >= 0 and fi < len(_slcMayRel) and _slcMayRel[fi] != 0:
+        if storedBeforeCall > 0:
+            slcFail("call to " + calleeName + ", which may release a managed graph, while a stored managed parameter is in scope is outside the subset (no generation word yet)", line)
+        slcMarkMayRel(cx)
+    if _slcInTask != 0 and fi >= 0:
+        slcMarkTaskFn(fi)
+
+
+// slcSpawnEntryName extracts the top-level dfn name from a spawn entry:
+// a bare name, or the capture-free eta wrapper the checker builds for
+// a namespaced task.spawn(worker, arg) call (mirrors cgSpawnSafe).
+// Anything else (a real closure, a Ptr value) returns "".
+dfn slcSpawnEntryName(cx: SlCtx, id: Int) -> Str:
+    if id == 0:
+        return ""
+    if cx.ast.ntag[id - 1] == N_ID:
+        return cx.ast.nx[id - 1]
+    if cx.ast.ntag[id - 1] == N_FN and cx.ast.nx[id - 1] == "" and cx.ast.nd[id - 1] == 0:
+        var wb = cx.ast.nc[id - 1]
+        if wb >= 1:
+            var retn = cx.ast.na[wb - 1]
+            if retn >= 1 and cx.ast.ntag[retn - 1] == N_RETURN:
+                var cn = cx.ast.na[retn - 1]
+                if cn >= 1 and cx.ast.ntag[cn - 1] == N_CALL:
+                    var idn = cx.ast.na[cn - 1]
+                    if idn >= 1 and cx.ast.ntag[idn - 1] == N_ID:
+                        return cx.ast.nx[idn - 1]
+    return ""
+
+dfn slcCall(cx: SlCtx, id: Int, depth: Int) -> Str:
+    var line = cx.ast.nl[id - 1]
+    var callee = cx.ast.na[id - 1]
+    var argv = slcArgs(cx, id)
+    // Closure call through a local with a known capture layout, or an
+    // immediately-invoked literal. A closure read from a field/index/
+    // global/parameter has no layout and stays rejected.
+    var lamFi = 0 - 1
+    var lamTy = ""
+    if callee != 0 and cx.ast.ntag[callee - 1] == N_FN:
+        lamTy = slcExpr(cx, callee, depth + 1)
+        lamFi = slcFnFind(cx, slcLamName(callee))
+    elif callee != 0 and cx.ast.ntag[callee - 1] == N_ID:
+        var cli = slcFindLocal(cx.ast.nx[callee - 1])
+        if cli >= 0 and isFnTy(_slcTy[cli]):
+            if _slcLam[cli] <= 0:
+                slcFail("calling closure " + cx.ast.nx[callee - 1] + " with no known capture layout is outside the subset", line)
+            lamTy = _slcTy[cli]
+            lamFi = slcFnFind(cx, slcLamName(_slcLam[cli]))
+            if _slcStored[cli] == 1:
+                slcFail("closure local " + cx.ast.nx[callee - 1] + " is called after being stored into a container; subset forbids it", line)
+    if lamTy != "":
+        slcTaskManagedFail("closure call", line)
+        slcScanCallArgs(cx, lamFi, argv, depth, line, "closure")
+        var lrt = fnTyRet(lamTy)
+        if isFnTy(lrt):
+            slcFail("closure returning a closure is outside the subset (escaping closures are not allowed)", line)
+        if slcManaged(cx, lrt):
+            slcTaskManagedFail("managed closure result", line)
+            _slcProv = 1
+        else:
+            _slcProv = 0
+        _slcProvName = ""
+        _slcProvLayout = ""
+        _slcProvLam = 0
+        return lrt
+    if callee != 0 and cx.ast.ntag[callee - 1] == N_FIELD:
+        // Enum.Variant(payload): a fresh [tag, payload] record whose
+        // payload slot is a counted container slot.
+        var fb = cx.ast.na[callee - 1]
+        if fb != 0 and cx.ast.ntag[fb - 1] == N_ID and slcFindLocal(cx.ast.nx[fb - 1]) < 0:
+            var cei = cgEnFind(cx.en, cx.ast.nx[fb - 1])
+            if cei >= 0 and _slcLevel < 4:
+                slcFail("enum constructors are outside this backend's SpaceLaw subset stage", line)
+                _slcProv = 0
+                return "Int"
+            if cei >= 0:
+                var cord = cgEnOrd(cx.en, cei, cx.ast.nx[callee - 1])
+                if cord < 0 or cgEnPayTy(cx.en, cei, cord) == "" or len(argv) != 1:
+                    slcFail("enum constructor " + cx.ast.nx[fb - 1] + "." + cx.ast.nx[callee - 1] + " is outside the subset", line)
+                    _slcProv = 0
+                    return "Int"
+                slcTaskManagedFail("enum allocation", line)
+                var pat2 = slcExpr(cx, argv[0], depth + 1)
+                if isFnTy(pat2):
+                    slcFail("storing a closure as an enum payload is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
+                if slcManaged(cx, pat2):
+                    if _slcProv == 6:
+                        slcFail("push result stored as an enum payload is outside the subset", line)
+                    if _slcProv == 2 or _slcProv == 3:
+                        slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+                _slcProv = 1
+                _slcProvName = ""
+                _slcProvSubj = 0
+                return cx.ast.nx[fb - 1]
+    if callee == 0 or cx.ast.ntag[callee - 1] != N_ID:
+        slcFail("indirect call through a field/index/global closure value is outside the subset (escaping closures have no capture layout in their type)", line)
+        _slcProv = 0
+        return "Int"
+    var name = cx.ast.nx[callee - 1]
+    if name == "spawn" and slcFindLocal(name) < 0 and _slcLevel < 6:
+        slcFail("task spawn is outside this backend's SpaceLaw subset stage", line)
+        _slcProv = 0
+        return "Ptr"
+    if name == "spawn" and slcFindLocal(name) < 0:
+        // Safe task spawn: spawn(dfn, flatArg). The entry body is held
+        // to the task rules; the argument is copied into the task
+        // arena by the runtime, so a flat struct/scalar only.
+        var entryName = ""
+        if len(argv) == 2:
+            entryName = slcSpawnEntryName(cx, argv[0])
+        if len(argv) != 2 or entryName == "" or slcFindLocal(entryName) >= 0:
+            slcFail("spawn entry must be a top-level dfn name in the subset (spawned closures are outside)", line)
+            _slcProv = 0
+            return "Ptr"
+        var efi = slcFnFind(cx, entryName)
+        if efi < 0:
+            slcFail("spawn entry " + entryName + " is not a known function in the subset", line)
+        else:
+            slcMarkTaskFn(efi)
+        var sat2 = slcExpr(cx, argv[1], depth + 1)
+        if slcManaged(cx, sat2) and not slcFlatStruct(cx, sat2):
+            slcFail("spawn argument of type " + sat2 + " is outside the subset (task arguments are flat scalar/Ptr structs copied into the task arena; managed graphs do not cross tasks)", line)
+        if isFnTy(sat2):
+            slcFail("spawn argument closure is outside the subset", line)
+        _slcProv = 0
+        _slcProvName = ""
+        return "Ptr"
+    if name == "push" and len(argv) == 2:
+        slcTaskManagedFail("push allocation", line)
+        var at = slcExpr(cx, argv[0], depth + 1)
+        var aprov = _slcProv
+        var asubj = _slcProvSubj
+        var aname = _slcProvName
+        if slcScanTransfer(cx, argv[0]):
+            aprov = 7
+        var vt = slcExpr(cx, argv[1], depth + 1)
+        if not tyIsArr(at) or not slcTyOk(cx, at, make_array(0, "")):
+            slcFail("push into " + at + " is outside the subset", line)
+        if isFnTy(vt):
+            slcFail("pushing a closure into an array is outside the subset (escaping closures have no capture layout in their type)", line)
+        if slcManaged(cx, vt):
+            if _slcProv == 6:
+                slcFail("push result stored by push is outside the subset", line)
+            if _slcProv == 2 or _slcProv == 3:
+                slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+        // The result handle is the subject handle: a fresh subject
+        // stays a fresh unique graph (prov 1, storable/bindable like a
+        // literal), a transfer subject stays a counted transfer
+        // (prov 7), and a named-place subject is a push alias of that
+        // place (prov 6, subject provenance/name normalized through
+        // nested pushes).
+        if aprov == 1:
+            _slcProv = 1
+            _slcProvSubj = 0
+            _slcProvName = ""
+        elif aprov == 7:
+            _slcProv = 7
+            _slcProvSubj = 0
+            _slcProvName = ""
+        elif aprov == 6:
+            _slcProv = 6
+            _slcProvSubj = asubj
+            _slcProvName = aname
+        else:
+            _slcProv = 6
+            _slcProvSubj = aprov
+            _slcProvName = aname
+        return at
+    if name == "make_array" and len(argv) == 2:
+        slcTaskManagedFail("make_array allocation", line)
+        var ct = slcExpr(cx, argv[0], depth + 1)
+        var storedBeforeFill = slcStoredInScope(cx)
+        var vt2 = slcExpr(cx, argv[1], depth + 1)
+        if slcManaged(cx, vt2) and slcStoredInScope(cx) > storedBeforeFill:
+            var posLit = cx.ast.ntag[argv[0] - 1] == N_INT and cx.ast.nb[argv[0] - 1] > 0
+            if not posLit:
+                slcFail("make_array fill that stores a managed local needs a positive literal count in the subset (a zero-count dummy release would dangle the local)", line)
+        if isFnTy(vt2):
+            slcFail("make_array of closures is outside the subset (escaping closures have no capture layout in their type)", line)
+        if slcManaged(cx, vt2):
+            if _slcProv == 6:
+                slcFail("push result as make_array fill is outside the subset", line)
+            if _slcProv == 2 or _slcProv == 3:
+                slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+        _slcProv = 1
+        _slcProvName = ""
+        return "[" + vt2 + "]"
+    if name == "pop" and len(argv) == 1:
+        slcTaskManagedFail("pop of a managed array", line)
+        var pat = slcExpr(cx, argv[0], depth + 1)
+        if not tyIsArr(pat) or not slcTyOk(cx, pat, make_array(0, "")):
+            slcFail("pop of " + pat + " is outside the subset", line)
+            _slcProv = 0
+            return "Int"
+        // Pop of an owned temporary subject is exact: emission
+        // retains the popped element, releases the subject graph, and
+        // borrow-decrements the element, netting the same owner result
+        // as pop of a named array.
+        _slcProv = 1
+        _slcProvName = ""
+        return tyElem(pat)
+    if name == "slice" and len(argv) == 3:
+        slcTaskManagedFail("slice allocation", line)
+        var sat = slcExpr(cx, argv[0], depth + 1)
+        var sprov = _slcProv
+        var sb0 = slcExpr(cx, argv[1], depth + 1)
+        var sb1 = slcExpr(cx, argv[2], depth + 1)
+        if sat != "Str" and (not tyIsArr(sat) or not slcTyOk(cx, sat, make_array(0, ""))):
+            slcFail("slice of " + sat + " is outside the subset", line)
+            _slcProv = 0
+            return "Int"
+        // Slice of an owned temporary subject copies (Str) or retains
+        // every copied element (array), then emission releases the
+        // subject graph; the result is a fresh owner either way.
+        _slcProv = 1
+        _slcProvName = ""
+        return sat
+    if name == "arr_extend" and len(argv) == 3:
+        slcTaskManagedFail("arr_extend allocation", line)
+        var eat = slcExpr(cx, argv[0], depth + 1)
+        var eprov = _slcProv
+        var esubj = _slcProvSubj
+        var ename = _slcProvName
+        if slcScanTransfer(cx, argv[0]):
+            eprov = 7
+        var ect = slcExpr(cx, argv[1], depth + 1)
+        var storedBeforeExt = slcStoredInScope(cx)
+        var evt = slcExpr(cx, argv[2], depth + 1)
+        if not tyIsArr(eat) or not slcTyOk(cx, eat, make_array(0, "")):
+            slcFail("arr_extend into " + eat + " is outside the subset", line)
+        if slcManaged(cx, evt) and slcStoredInScope(cx) > storedBeforeExt:
+            var epos = cx.ast.ntag[argv[1] - 1] == N_INT and cx.ast.nb[argv[1] - 1] > 0
+            if not epos:
+                slcFail("arr_extend fill that stores a managed local needs a positive literal count in the subset (a zero-count dummy release would dangle the local)", line)
+        if isFnTy(evt):
+            slcFail("arr_extend fill closure is outside the subset (escaping closures have no capture layout in their type)", line)
+        if slcManaged(cx, evt):
+            if _slcProv == 6:
+                slcFail("push result as arr_extend fill is outside the subset", line)
+            if _slcProv == 2 or _slcProv == 3:
+                slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+        if eprov == 1:
+            _slcProv = 1
+            _slcProvSubj = 0
+            _slcProvName = ""
+        elif eprov == 7:
+            _slcProv = 7
+            _slcProvSubj = 0
+            _slcProvName = ""
+        elif eprov == 6:
+            _slcProv = 6
+            _slcProvSubj = esubj
+            _slcProvName = ename
+        else:
+            _slcProv = 6
+            _slcProvSubj = eprov
+            _slcProvName = ename
+        return eat
+    if name == "len" and len(argv) == 1:
+        // len reads the header word only; an owned temporary subject
+        // is released by emission right after the read.
+        var lt = slcExpr(cx, argv[0], depth + 1)
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return "Int"
+    if (name == "println" or name == "eprintln" or name == "print" or name == "eprint") and len(argv) == 1:
+        // A fresh/transfer Str argument is released by emission after
+        // the write; a Float argument's formatting temporary is too.
+        // A fat enum prints its tag; an owned temporary releases after.
+        var pt = slcExpr(cx, argv[0], depth + 1)
+        if slcManaged(cx, pt) and pt != "Str" and not slcIsFatEnum(cx, pt):
+            slcFail("printing a managed array/struct/tuple value is outside the subset", line)
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return "Unit"
+    if name == "show" and len(argv) == 1 and slcFnFind(cx, name) < 0 and stFind(cx.st, name) < 0:
+        var st2 = slcExpr(cx, argv[0], depth + 1)
+        if isFnTy(st2):
+            slcFail("show of a closure is outside the subset", line)
+        if slcManaged(cx, st2) and st2 != "Str" and not slcIsFatEnum(cx, st2):
+            slcFail("show of a managed array/struct/tuple value is outside the subset", line)
+        if st2 == "Float":
+            // The formatting temporary is released by emission after
+            // the write, like a printed Float.
+            _slcProv = 0
+            _slcProvName = ""
+            _slcProvSubj = 0
+        elif not slcManaged(cx, st2):
+            _slcProv = 0
+            _slcProvName = ""
+            _slcProvSubj = 0
+        // A managed Str argument keeps its provenance: show is the
+        // identity on the handle, so a fresh/transfer argument stays
+        // an owned temporary the caller context must release or bind.
+        return st2
+    if name == "str" and len(argv) == 1:
+        var vt3 = slcExpr(cx, argv[0], depth + 1)
+        if slcManaged(cx, vt3) and vt3 != "Str" and not slcIsFatEnum(cx, vt3):
+            slcFail("str of a managed array/struct/tuple value is outside the subset", line)
+        if vt3 != "Str":
+            // str(enum) formats the tag/ordinal into a fresh Str; an
+            // owned temporary fat-enum argument releases after the
+            // tag read, exactly like a fresh Str conversion operand.
+            slcTaskManagedFail("str conversion allocation", line)
+            _slcProv = 1
+            _slcProvName = ""
+            _slcProvSubj = 0
+        // str(Str) is the identity: provenance passes through.
+        return "Str"
+    if (name == "int" or name == "float") and len(argv) == 1:
+        // The conversion reads the Str payload (or the fat-enum tag);
+        // an owned temporary argument is released by emission after.
+        var vt4 = slcExpr(cx, argv[0], depth + 1)
+        if slcManaged(cx, vt4) and vt4 != "Str" and not (name == "int" and slcIsFatEnum(cx, vt4)):
+            slcFail(name + " of a managed array/struct/tuple value is outside the subset", line)
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        if name == "float":
+            return "Float"
+        return "Int"
+    if name == "args" and len(argv) == 0:
+        slcTaskManagedFail("args() allocation", line)
+        slcAllocCheck("args()", line)
+        _slcProv = 1
+        _slcProvName = ""
+        return "[Str]"
+    if name == "exit" and len(argv) == 1:
+        var et3 = slcExpr(cx, argv[0], depth + 1)
+        _slcProv = 0
+        return "Unit"
+    if name == "assert" and len(argv) >= 1:
+        var ai = 0
+        while ai < len(argv):
+            var at2 = slcExpr(cx, argv[ai], depth + 1)
+            ai = ai + 1
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return "Unit"
+    if name == "panic" and len(argv) == 1:
+        var pt2 = slcExpr(cx, argv[0], depth + 1)
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return "Unit"
+    if (name == "equal" or name == "same") and len(argv) == 2:
+        // Deep/pointer equality over subset managed values only reads
+        // both graphs; owned temporary operands are released by
+        // emission after the compare. Enum/tuple/closure operands
+        // stay outside (no lease layout in the subset).
+        var e0 = slcExpr(cx, argv[0], depth + 1)
+        var e1 = slcExpr(cx, argv[1], depth + 1)
+        if isFnTy(e0) or isFnTy(e1) or not slcTyOk(cx, e0, make_array(0, "")) or not slcTyOk(cx, e1, make_array(0, "")):
+            slcFail(name + " on " + e0 + " values is outside the subset (enum/tuple/closure equality has no lease layout)", line)
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        return "Bool"
+    // File/str builtins: managed arguments are borrows (the helper
+    // reads/copies them and stores nothing), an owned temporary
+    // argument releases after the call in emission, and a managed
+    // result is a fresh owner (lease 0; [Str] elements carry their
+    // counted slot from the helper). str_buf_append mutates its [Int]
+    // buffer in place like push; the buffer graph is scalar-element,
+    // so no element lease is involved.
+    var biArgs = make_array(0, "")
+    var biRet = ""
+    if name == "read_file" or name == "env":
+        push(biArgs, "Str")
+        biRet = "Str"
+    elif name == "list_dir":
+        push(biArgs, "Str")
+        biRet = "[Str]"
+    elif name == "cwd":
+        biRet = "Str"
+    elif name == "file_exists" or name == "remove_file":
+        push(biArgs, "Str")
+        biRet = "Bool"
+    elif name == "rename_file" or name == "write_file":
+        push(biArgs, "Str")
+        push(biArgs, "Str")
+        if name == "rename_file":
+            biRet = "Bool"
+        else:
+            biRet = "Unit"
+    elif name == "write_bytes":
+        push(biArgs, "Str")
+        push(biArgs, "[Int]")
+        biRet = "Unit"
+    elif name == "run_wait":
+        push(biArgs, "Str")
+        biRet = "Int"
+    elif name == "run_wait_max":
+        push(biArgs, "Str")
+        push(biArgs, "Int")
+        biRet = "Int"
+    elif name == "str_from_bytes" or name == "str_buf_str":
+        push(biArgs, "[Int]")
+        biRet = "Str"
+    elif name == "str_upper" or name == "str_lower":
+        push(biArgs, "Str")
+        biRet = "Str"
+    elif name == "str_join":
+        push(biArgs, "[Str]")
+        push(biArgs, "Str")
+        biRet = "Str"
+    elif name == "str_split":
+        push(biArgs, "Str")
+        push(biArgs, "Str")
+        biRet = "[Str]"
+    elif name == "str_buf_append":
+        push(biArgs, "[Int]")
+        push(biArgs, "Str")
+        biRet = "Unit"
+    elif name == "str_buf_append_byte":
+        push(biArgs, "[Int]")
+        push(biArgs, "Int")
+        biRet = "Unit"
+    if biRet != "" and _slcLevel < 3 and slcFindLocal(name) < 0 and slcFnFind(cx, name) < 0 and stFind(cx.st, name) < 0:
+        slcFail("builtin " + name + " is outside this backend's SpaceLaw subset stage", line)
+        _slcProv = 0
+        return "Int"
+    if biRet != "" and slcFindLocal(name) < 0 and slcFnFind(cx, name) < 0 and stFind(cx.st, name) < 0:
+        if len(argv) != len(biArgs):
+            slcFail("builtin " + name + " arity is outside the subset", line)
+            _slcProv = 0
+            return "Int"
+        var bai = 0
+        while bai < len(argv):
+            var bat = slcExpr(cx, argv[bai], depth + 1)
+            if bat != biArgs[bai]:
+                slcFail("builtin " + name + " argument of type " + bat + " is outside the subset", line)
+            bai = bai + 1
+        if slcManaged(cx, biRet):
+            slcTaskManagedFail("managed result of builtin " + name, line)
+            _slcProv = 1
+        else:
+            _slcProv = 0
+        _slcProvName = ""
+        _slcProvSubj = 0
+        _slcProvLayout = ""
+        _slcProvLam = 0
+        return biRet
+    var sx = stFind(cx.st, name)
+    if sx >= 0:
+        slcTaskManagedFail("struct allocation", line)
+        if not slcTyOk(cx, name, make_array(0, "")):
+            slcFail("struct " + name + " has a field outside the subset (enum/tuple/closure fields are not allowed)", line)
+        var fi = 0
+        while fi < len(argv) and fi < cx.st.sc[sx]:
+            var ft = slcExpr(cx, argv[fi], depth + 1)
+            if isFnTy(ft):
+                slcFail("storing a closure in a struct field is outside the subset (escaping closures have no capture layout in their type)", line)
+            if slcManaged(cx, ft):
+                if _slcProv == 6:
+                    slcFail("push result stored as a struct field is outside the subset", line)
+                if _slcProv == 2 or _slcProv == 3:
+                    slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+            fi = fi + 1
+        _slcProv = 1
+        _slcProvName = ""
+        return name
+    var fi2 = slcFnFind(cx, name)
+    if fi2 >= 0 and fi2 < len(_slcSpawnWrap) and _slcSpawnWrap[fi2] != 0:
+        // Spawn wrapper call: the entry argument must be a literal dfn
+        // (or this function's own forwarded Ptr parameter, which makes
+        // this function a wrapper too); every other argument is a
+        // scalar/Ptr/flat struct copied into the task arena.
+        var entryIdx = _slcSpawnWrap[fi2] - 1
+        if len(argv) <= entryIdx:
+            slcFail("spawn wrapper " + name + " called without its entry argument is outside the subset", line)
+        var aiw = 0
+        while aiw < len(argv):
+            if aiw == entryIdx:
+                var enode = argv[aiw]
+                var entryDone = false
+                if cx.ast.ntag[enode - 1] == N_ID:
+                    var ename = cx.ast.nx[enode - 1]
+                    var eli2 = slcFindLocal(ename)
+                    if eli2 >= 0 and _slcKind[eli2] == 1:
+                        slcMarkSpawnWrap(cx, ename, line)
+                        entryDone = true
+                    elif eli2 < 0:
+                        var efi2 = slcFnFind(cx, ename)
+                        if efi2 >= 0:
+                            slcMarkTaskFn(efi2)
+                            entryDone = true
+                if not entryDone:
+                    var etaName = slcSpawnEntryName(cx, enode)
+                    if etaName != "" and slcFindLocal(etaName) < 0:
+                        var efi4 = slcFnFind(cx, etaName)
+                        if efi4 >= 0:
+                            slcMarkTaskFn(efi4)
+                            entryDone = true
+                elif cx.ast.ntag[enode - 1] == N_INTRINSIC and cx.ast.nx[enode - 1] == "addr":
+                    var eargv2 = slcIntrArgs(cx, enode)
+                    if len(eargv2) == 1 and cx.ast.ntag[eargv2[0] - 1] == N_ID and slcFindLocal(cx.ast.nx[eargv2[0] - 1]) < 0:
+                        var efi3 = slcFnFind(cx, cx.ast.nx[eargv2[0] - 1])
+                        if efi3 >= 0:
+                            slcMarkTaskFn(efi3)
+                            entryDone = true
+                if not entryDone:
+                    slcFail("spawn wrapper " + name + " entry must be a literal dfn name in the subset (the worker body must be known to enforce the task rules)", line)
+            else:
+                var awt = slcExpr(cx, argv[aiw], depth + 1)
+                if isFnTy(awt):
+                    slcFail("spawn wrapper " + name + " argument closure is outside the subset", line)
+                if slcManaged(cx, awt) and not slcFlatStruct(cx, awt):
+                    slcFail("spawn wrapper " + name + " argument of type " + awt + " is outside the subset (task arguments are flat scalar/Ptr structs copied into the task arena; managed graphs do not cross tasks)", line)
+            aiw = aiw + 1
+        if _slcInTask != 0:
+            slcMarkTaskFn(fi2)
+        _slcProv = 0
+        _slcProvName = ""
+        _slcProvLayout = ""
+        _slcProvLam = 0
+        return cx.fnRet[fi2]
+    if fi2 >= 0:
+        if cx.fnExt[fi2] > 0:
+            slcFail("extern call " + name + " is outside the subset", line)
+        slcScanCallArgs(cx, fi2, argv, depth, line, name)
+        var rt2 = cx.fnRet[fi2]
+        if isFnTy(rt2):
+            slcFail("function " + name + " returning a closure is outside the subset (escaping closures have no capture layout in their type)", line)
+        if slcManaged(cx, rt2):
+            slcTaskManagedFail("managed result of " + name, line)
+            _slcProv = 1
+        else:
+            _slcProv = 0
+        _slcProvName = ""
+        _slcProvLayout = ""
+        _slcProvLam = 0
+        return rt2
+    slcFail("call to " + name + " is outside the subset (unknown calls are not allowed)", line)
+    _slcProv = 0
+    return "Int"
+
+dfn slcBlock(cx: SlCtx, id: Int, depth: Int) -> Unit:
+    if id == 0:
+        return
+    var snap = len(_slcName)
+    var outerStored = slcStoredInScope(cx)
+    var s = cx.ast.na[id - 1]
+    while s != 0:
+        slcStmt(cx, s, depth)
+        s = cx.ast.nn[s - 1]
+    if outerStored > 0:
+        var i = snap
+        while i < len(_slcName):
+            if _slcKind[i] == 0 and slcScopeManaged(cx, i):
+                slcFail("block declaring managed local " + _slcName[i] + " exits while a stored managed local from an outer scope is live; outside the subset (no generation word yet)", cx.ast.nl[id - 1])
+            i = i + 1
+    slcPopScopeTo(snap)
+
+dfn slcIsInl(name: Str) -> Bool:
+    return len(name) > 5 and slice(name, 0, 5) == "__inl"
+
+dfn slcStmt(cx: SlCtx, id: Int, depth: Int) -> Unit:
+    var t = cx.ast.ntag[id - 1]
+    var line = cx.ast.nl[id - 1]
+    if t == N_LET or t == N_VAR:
+        if cx.ast.na[id - 1] == 1:
+            // Tuple destructuring: each managed element binds counted
+            // (emission retains it out of the tuple slot), and an owned
+            // temporary tuple releases after the binds, so the element
+            // counts net to exactly the new counted slots.
+            var dinit = cx.ast.nb[id - 1]
+            var dty = slcExpr(cx, dinit, 0)
+            if not isTuple(dty):
+                slcFail("tuple binding of " + dty + " is outside the subset", line)
+                return
+            var dparts = tupleTyParts(dty)
+            var dnames = splitComma(cx.ast.nx[id - 1])
+            if len(dnames) != len(dparts):
+                slcFail("tuple binding arity is outside the subset", line)
+                return
+            var di = 0
+            while di < len(dnames):
+                if isFnTy(dparts[di]) or not slcDeclTyOk(cx, dparts[di]):
+                    slcFail("tuple binding element of type " + dparts[di] + " is outside the subset (escaping closures are not allowed)", line)
+                // Destructured names are frame locals even at the top
+                // level (cgTupleBind declares them there; they are not
+                // registered globals).
+                var dmode = 0
+                if slcManaged(cx, dparts[di]):
+                    slcTaskManagedFail("managed tuple binding " + dnames[di], line)
+                    dmode = 2
+                slcPushScope(dnames[di], dparts[di], 0, "", dmode)
+                di = di + 1
+            return
+        var name = cx.ast.nx[id - 1]
+        var decl = cx.ast.nt[id - 1]
+        var init = cx.ast.nb[id - 1]
+        var ity = slcExpr(cx, init, 0)
+        var prov = _slcProv
+        var provName = _slcProvName
+        var provSubj = _slcProvSubj
+        var provLayout = _slcProvLayout
+        var provLam = _slcProvLam
+        var ty = decl
+        if ty == "":
+            ty = ity
+        if ity == "[]":
+            ity = ty
+        if _slcCurFn < 0 and depth == 0:
+            // Global initializer: a container slot store.
+            if isFnTy(ty):
+                slcFail("global closure " + name + " is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
+            elif not slcDeclTyOk(cx, ty):
+                slcFail("type " + ty + " is outside the subset (only scalar/Ptr and array/struct/Str of scalar/array/struct/Str/Ptr)", line)
+            if slcManaged(cx, ty):
+                slcStoreLocal(cx, prov, provName, provSubj, line)
+            return
+        if isFnTy(ty):
+            if slcIsInl(name):
+                slcFail("passing a closure as an argument is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
+            // Local closure: only a literal or an alias of a local
+            // closure with a known capture layout.
+            if provLayout == "":
+                slcFail("closure local " + name + " initialized from a value with no known capture layout is outside the subset (escaping closures are not allowed)", line)
+            var cmode = 0
+            var csrc = ""
+            if prov == 2:
+                var si = slcFindLocal(provName)
+                if si >= 0 and _slcMode[si] == 0:
+                    if _slcBranch > _slcDeclBranch[si]:
+                        slcFail("alias converting owner closure " + provName + " to counted inside a branch or loop is outside the subset; declare the alias beside its source", line)
+                    _slcMode[si] = 2
+                cmode = 2
+                csrc = provName
+            slcPushScope(name, ty, 0, csrc, cmode)
+            _slcLayout[len(_slcLayout) - 1] = provLayout
+            _slcLam[len(_slcLam) - 1] = provLam
+            return
+        if not slcDeclTyOk(cx, ty):
+            slcFail("type " + ty + " is outside the subset (only scalar/Ptr and array/struct/Str of scalar/array/struct/Str/Ptr)", line)
+        if slcManaged(cx, ty):
+            slcTaskManagedFail("managed local " + name, line)
+        var mode = 0
+        var src = ""
+        if slcManaged(cx, ty):
+            if slcScanTransfer(cx, init):
+                mode = 2
+            elif slcIsInl(name):
+                mode = slcInlineAliasMode(cx, prov, provName, provSubj, line)
+                src = _slcProvName
+            else:
+                mode = slcAliasMode(cx, prov, provName, provSubj, line)
+                src = _slcProvName
+        slcPushScope(name, ty, 0, src, mode)
+        if prov == 8:
+            _slcImmortal[len(_slcImmortal) - 1] = 1
+        return
+    if t == N_ASSIGN:
+        var tgt = cx.ast.na[id - 1]
+        var rhs = cx.ast.nb[id - 1]
+        var tt = cx.ast.ntag[tgt - 1]
+        var storedBeforeAssign = slcStoredInScope(cx)
+        if tt == N_ID:
+            var name2 = cx.ast.nx[tgt - 1]
+            var li = slcFindLocal(name2)
+            // Accumulator shape s = s + rhs: an owner local appends in
+            // place (a fresh rhs is released after the copy); a counted
+            // or borrow alias goes through generic cat plus mode
+            // release. A reset (s = "") releases the old block by mode.
+            var accShape = false
+            var spine = rhs
+            while spine != 0 and cx.ast.ntag[spine - 1] == N_BIN and cx.ast.nd[spine - 1] == T_PLUS:
+                spine = cx.ast.nb[spine - 1]
+            if spine != 0 and cx.ast.ntag[spine - 1] == N_ID and cx.ast.nx[spine - 1] == name2 and spine != rhs:
+                accShape = true
+            if accShape:
+                _slcAccRhs = cx.ast.nc[rhs - 1]
+            var rty = slcExpr(cx, rhs, 0)
+            if accShape:
+                _slcAccRhs = 0
+            var prov2 = _slcProv
+            var provName2 = _slcProvName
+            var provSubj2 = _slcProvSubj
+            var provLayout2 = _slcProvLayout
+            var provLam2 = _slcProvLam
+            if li >= 0:
+                var lty = _slcTy[li]
+                if isFnTy(lty):
+                    if _slcKind[li] != 0:
+                        slcFail("overwriting closure parameter/loop variable " + name2 + " is outside the subset", line)
+                    if provLayout2 == "":
+                        slcFail("assigning a closure with no known capture layout to " + name2 + " is outside the subset (escaping closures are not allowed)", line)
+                    var selfClosure = prov2 == 2 and provName2 == name2
+                    if not selfClosure:
+                        var cmode2 = 0
+                        var csrc2 = ""
+                        if prov2 == 2:
+                            var si3 = slcFindLocal(provName2)
+                            if si3 >= 0 and _slcMode[si3] == 0:
+                                if _slcBranch > _slcDeclBranch[si3]:
+                                    slcFail("alias converting owner closure " + provName2 + " to counted inside a branch or loop is outside the subset", line)
+                                _slcMode[si3] = 2
+                            cmode2 = 2
+                            csrc2 = provName2
+                        if _slcBranch > _slcDeclBranch[li] and (cmode2 != _slcMode[li] or csrc2 != _slcAlias[li] or provLayout2 != _slcLayout[li] or provLam2 != _slcLam[li]):
+                            slcFail("closure local " + name2 + " changes ownership mode/layout inside a branch or loop; outside the subset (declare a new local there instead)", line)
+                        slcDeathEvent(cx, line, storedBeforeAssign)
+                        _slcMode[li] = cmode2
+                        _slcAlias[li] = csrc2
+                        _slcLayout[li] = provLayout2
+                        _slcLam[li] = provLam2
+                elif slcManaged(cx, lty):
+                    slcTaskManagedFail("assigning managed local " + name2, line)
+                    if _slcKind[li] != 0:
+                        slcFail("overwriting managed parameter/loop variable " + name2 + " is outside the subset", line)
+                    var selfOk = prov2 == 2 and provName2 == name2
+                    var pushSelf = prov2 == 6 and provName2 == name2 and (provSubj2 == 2 or provSubj2 == 3)
+                    // Overwrite after a store is exact for every
+                    // mode now: the guard slot plus the container
+                    // count keep the stored graph alive, and the
+                    // old-value release no-ops or decrements
+                    // exactly.
+                    if not selfOk and not pushSelf:
+                        var newMode = slcAliasMode(cx, prov2, provName2, provSubj2, line)
+                        var newSrc = _slcProvName
+                        if slcScanTransfer(cx, rhs):
+                            newMode = 2
+                            newSrc = ""
+                        if accShape:
+                            // A counted accumulator stays counted:
+                            // the generic cat result retains for the
+                            // counted slot and the old value releases
+                            // counted, exact whether or not the
+                            // branch/loop body ever ran. Owner and
+                            // borrow accumulators become owner.
+                            if _slcMode[li] == 2:
+                                newMode = 2
+                            else:
+                                newMode = 0
+                            newSrc = ""
+                        if _slcMode[li] == 2 and not accShape:
+                            // Assigning into a counted local keeps it
+                            // counted whatever the rhs provenance:
+                            // the rhs retains for the counted slot
+                            // (a borrow/parameter source also
+                            // retain-guards, so the counted release
+                            // can never kill the ultimate owner's
+                            // graph) and the old value releases
+                            // counted -- exact inside a branch or
+                            // loop on either path.
+                            if prov2 == 2 or prov2 == 3:
+                                slcStoreLocal(cx, prov2, provName2, provSubj2, line)
+                            newMode = 2
+                            newSrc = ""
+                        // Mode change inside a branch is exact when the
+                        // old value is immortal and the new value is
+                        // immortal or an accumulator append: every
+                        // release of the immortal value no-ops on
+                        // either path, and the fresh accumulator is an
+                        // owner on the path that built it.
+                        if _slcBranch > _slcDeclBranch[li] and (newMode != _slcMode[li] or newSrc != _slcAlias[li]) and not (_slcImmortal[li] == 1 and (prov2 == 8 or accShape)) and not (_slcMode[li] == 2 and newMode == 2) and _slcMode[li] != 1:
+                            // Borrow locals are exempt: their guard
+                            // slot was initialized with the borrowed
+                            // graph at bind, so any conditional mode
+                            // or source change releases exactly on
+                            // either path (scope release compares
+                            // the slot against its guard).
+                            // An owner local assigned an alias inside
+                            // a branch/loop (cl = nl) starts counted
+                            // from its declaration instead: the scan
+                            // records it (bc: key, summary fixpoint)
+                            // and emission retains the initializer
+                            // for the counted slot, so the assign is
+                            // counted-to-counted and the scope release
+                            // is exact whether or not the branch ran.
+                            if _slcMode[li] == 0 and (newMode == 1 or newMode == 2):
+                                var bckey = "bc:" + str(_slcCurFn) + ":" + name2
+                                var bcfound = false
+                                var bci = 0
+                                while bci < len(_slcParStoreList):
+                                    if _slcParStoreList[bci] == bckey:
+                                        bcfound = true
+                                    bci = bci + 1
+                                if not bcfound:
+                                    push(_slcParStoreList, bckey)
+                                    _slcSummaryChanged = 1
+                                if prov2 == 2 or prov2 == 3:
+                                    slcStoreLocal(cx, prov2, provName2, provSubj2, line)
+                                newMode = 2
+                                newSrc = ""
+                                _slcMode[li] = 2
+                            else:
+                                slcFail("managed local " + name2 + " changes ownership mode/source inside a branch or loop; outside the subset (declare a new local there instead)", line)
+                        if prov2 == 1 and _slcMode[li] != 0 and cx.ast.ntag[rhs - 1] == N_CALL and cx.ast.nx[cx.ast.na[rhs - 1] - 1] == "pop":
+                            slcFail("assigning a pop result to alias local " + name2 + " is outside the subset; declare a new local for the popped value", line)
+                        if _slcMode[li] == 0 or _slcMode[li] == 2:
+                            slcDeathEvent(cx, line, storedBeforeAssign)
+                        _slcMode[li] = newMode
+                        _slcAlias[li] = newSrc
+                        if prov2 == 8 and not accShape:
+                            _slcImmortal[li] = 1
+                        else:
+                            _slcImmortal[li] = 0
+            else:
+                var gj = slcGlobFind(cx, name2)
+                if gj < 0:
+                    slcFail("assignment to unknown name " + name2, line)
+                    return
+                var gty = cx.glType[gj]
+                if isFnTy(gty) or isFnTy(rty):
+                    slcFail("assigning a closure to global " + name2 + " is outside the subset (escaping closures have no capture layout in their type)", line)
+                if slcManaged(cx, gty):
+                    slcTaskManagedFail("assigning managed global " + name2, line)
+                    slcDeathEvent(cx, line, storedBeforeAssign)
+                    slcStoreLocal(cx, prov2, provName2, provSubj2, line)
+            return
+        if tt == N_FIELD:
+            var bt = slcExpr(cx, cx.ast.na[tgt - 1], 0)
+            var baseProvF = _slcProv
+            if baseProvF == 1 or baseProvF == 7:
+                // Storing into an owned temporary base releases the
+                // base graph after the store (emission); that is a
+                // death event like any managed overwrite.
+                slcDeathEvent(cx, line, storedBeforeAssign)
+            var sx = stFind(cx.st, bt)
+            var fty = "Int"
+            if sx >= 0:
+                var fi = stField(cx.st, sx, cx.ast.nx[tgt - 1])
+                if fi >= 0:
+                    fty = stFieldTy(cx.st, sx, fi)
+            var rty2 = slcExpr(cx, rhs, 0)
+            if isFnTy(rty2):
+                slcFail("storing a closure in a field is outside the subset (escaping closures have no capture layout in their type)", line)
+            if slcManaged(cx, fty):
+                slcTaskManagedFail("assigning a managed field", line)
+                slcDeathEvent(cx, line, storedBeforeAssign)
+                if _slcProv == 6:
+                    var pargv = slcArgs(cx, rhs)
+                    if len(pargv) == 0 or not slcSamePlace(cx, pargv[0], tgt):
+                        slcFail("push result stored into a field is outside the subset unless it pushes into that same field", line)
+                if _slcProv == 2 or _slcProv == 3:
+                    slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+            return
+        if tt == N_INDEX:
+            var bt2 = slcExpr(cx, cx.ast.na[tgt - 1], 0)
+            var baseProvI = _slcProv
+            if baseProvI == 1 or baseProvI == 7:
+                slcDeathEvent(cx, line, storedBeforeAssign)
+            var ixt = slcExpr(cx, cx.ast.nb[tgt - 1], 0)
+            var ety = "Int"
+            if tyIsArr(bt2):
+                ety = tyElem(bt2)
+            var rty3 = slcExpr(cx, rhs, 0)
+            if isFnTy(rty3):
+                slcFail("storing a closure in an element is outside the subset (escaping closures have no capture layout in their type)", line)
+            if slcManaged(cx, ety):
+                slcTaskManagedFail("assigning a managed element", line)
+                slcDeathEvent(cx, line, storedBeforeAssign)
+                if _slcProv == 6:
+                    var pargv2 = slcArgs(cx, rhs)
+                    if len(pargv2) == 0 or not slcSamePlace(cx, pargv2[0], tgt):
+                        slcFail("push result stored into an element is outside the subset unless it pushes into that same element", line)
+                if _slcProv == 2 or _slcProv == 3:
+                    slcStoreLocal(cx, _slcProv, _slcProvName, _slcProvSubj, line)
+            return
+        slcFail("assignment target form is outside the subset", line)
+        return
+    if t == N_EXPR or t == N_DISCARD:
+        var ety2 = slcExpr(cx, cx.ast.na[id - 1], 0)
+        if isFnTy(ety2):
+            if _slcProv == 1:
+                slcDeathEvent(cx, line, slcStoredInScope(cx))
+            return
+        if slcManaged(cx, ety2) and _slcProv != 1 and _slcProv != 6 and _slcProv != 7 and _slcProv != 8:
+            slcFail("discarding a managed alias/field/index/global value is outside the subset; only fresh/call/push results may be discarded", line)
+        if slcManaged(cx, ety2) and (_slcProv == 1 or _slcProv == 7 or (_slcProv == 6 and _slcProvSubj == 1)):
+            slcDeathEvent(cx, line, slcStoredInScope(cx))
+        return
+    if t == N_IF:
+        var ct = slcExpr(cx, cx.ast.na[id - 1], 0)
+        var snapStored = make_array(len(_slcStored), 0)
+        var si = 0
+        while si < len(_slcStored):
+            snapStored[si] = _slcStored[si]
+            si = si + 1
+        _slcBranch = _slcBranch + 1
+        slcBlock(cx, cx.ast.nb[id - 1], depth + 1)
+        _slcBranch = _slcBranch - 1
+        var thenStored = make_array(len(_slcStored), 0)
+        si = 0
+        while si < len(_slcStored) and si < len(thenStored):
+            thenStored[si] = _slcStored[si]
+            si = si + 1
+        si = 0
+        while si < len(_slcStored) and si < len(snapStored):
+            _slcStored[si] = snapStored[si]
+            si = si + 1
+        var els = cx.ast.nc[id - 1]
+        if els != 0:
+            _slcBranch = _slcBranch + 1
+            if cx.ast.ntag[els - 1] == N_IF:
+                slcStmt(cx, els, depth)
+            else:
+                slcBlock(cx, els, depth + 1)
+            _slcBranch = _slcBranch - 1
+        si = 0
+        while si < len(_slcStored) and si < len(thenStored):
+            if thenStored[si] > _slcStored[si]:
+                _slcStored[si] = thenStored[si]
+            si = si + 1
+        return
+    if t == N_WHILE:
+        var ct2 = slcExpr(cx, cx.ast.na[id - 1], 0)
+        _slcLoop = _slcLoop + 1
+        push(_slcLoopOwned, 0)
+        _slcBranch = _slcBranch + 1
+        slcBlock(cx, cx.ast.nb[id - 1], depth + 1)
+        _slcBranch = _slcBranch - 1
+        pop(_slcLoopOwned)
+        _slcLoop = _slcLoop - 1
+        // The condition runs again after the body: a stored mark from the
+        // body must also gate the next condition read.
+        var ct3 = slcExpr(cx, cx.ast.na[id - 1], 0)
+        return
+    if t == N_FOR:
+        var subj = cx.ast.nb[id - 1]
+        var isRange = subj != 0 and cx.ast.ntag[subj - 1] == N_BIN and (cx.ast.nd[subj - 1] == T_DOTDOT or cx.ast.nd[subj - 1] == T_DOTDOTLT)
+        var vty = "Int"
+        var forOwned = 0
+        if isRange:
+            var lo = slcExpr(cx, cx.ast.nb[subj - 1], 0)
+            var hi = slcExpr(cx, cx.ast.nc[subj - 1], 0)
+        else:
+            var sty = slcExpr(cx, subj, 0)
+            if isFnTy(sty):
+                slcFail("for-in over a closure is outside the subset", line)
+            // For-in over an owned temporary subject (fresh, transfer,
+            // push on one, fresh Str) releases the subject graph at
+            // the loop end label, which break also targets; the loop
+            // variable's per-iteration counted slot keeps each element
+            // alive through the body. A return, or a break/continue
+            // crossing this loop to an outer one, would skip that
+            // release and stays rejected (see N_RETURN/N_BREAK).
+            if slcManaged(cx, sty) and (_slcProv == 1 or _slcProv == 7 or slcScanTransfer(cx, subj)):
+                forOwned = 1
+                slcDeathEvent(cx, line, slcStoredInScope(cx))
+            if tyIsArr(sty):
+                vty = tyElem(sty)
+            elif sty == "Str":
+                vty = "Int"
+            else:
+                slcFail("for-in over " + sty + " is outside the subset", line)
+        var snap2 = len(_slcName)
+        _slcBranch = _slcBranch + 1
+        slcPushScope(cx.ast.nx[id - 1], vty, 2, "", 3)
+        _slcLoop = _slcLoop + 1
+        push(_slcLoopOwned, forOwned)
+        slcBlock(cx, cx.ast.nc[id - 1], depth + 1)
+        pop(_slcLoopOwned)
+        _slcLoop = _slcLoop - 1
+        _slcBranch = _slcBranch - 1
+        slcPopScopeTo(snap2)
+        return
+    if t == N_RETURN:
+        // Return inside an owned-subject for-in is exact: the hidden
+        // subject entry releases during return unwinding.
+        var e = cx.ast.na[id - 1]
+        if e != 0:
+            var rty4 = slcExpr(cx, e, 0)
+            if isFnTy(rty4):
+                slcFail("returning a closure is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
+            if slcManaged(cx, rty4):
+                slcTaskManagedFail("returning a managed value", line)
+                // Alias returns become counted transfers: the callee
+                // retains (or transfers an existing counted/borrow
+                // slot) and the caller owns one counted slot. Fresh
+                // and owner returns in such a function retain too, so
+                // every path hands over exactly one counted slot.
+                if _slcProv == 2:
+                    var li2 = slcFindLocal(_slcProvName)
+                    if li2 >= 0 and (_slcMode[li2] != 0 or _slcStored[li2] == 1):
+                        // Stored owner returns as a counted transfer
+                        // too: guard + container + caller counts
+                        // stay exact.
+                        slcMarkRetAlias()
+                elif _slcProv == 8:
+                    slcMarkRetAlias()
+                elif _slcProv == 1:
+                    if slcScanTransfer(cx, e):
+                        slcMarkRetAlias()
+                else:
+                    slcMarkRetAlias()
+        return
+    if t == N_BREAK or t == N_CONTINUE:
+        // Break/continue crossing an owned-subject for-in is exact:
+        // the hidden subject entry releases during unwinding (break)
+        // or is skipped (continue to an outer loop still crosses it
+        // -- but continue unwinding releases deeper locals with
+        // forRel=0, which skips mode-7 subjects, so a continue that
+        // crosses an owned for-in would leak its subject; that one
+        // shape stays rejected below).
+        if t == N_CONTINUE:
+            var loi2 = 0
+            while loi2 + 1 < len(_slcLoopOwned):
+                if _slcLoopOwned[loi2] != 0:
+                    slcFail("continue crossing a for-in over a fresh/call subject is outside the subset (it would skip the subject release; bind the subject to a local first)", line)
+                loi2 = loi2 + 1
+        if slcStoredInScope(cx) > 0:
+            var bi = 0
+            while bi < len(_slcName):
+                if _slcKind[bi] == 0 and slcScopeManaged(cx, bi):
+                    slcFail("break/continue unwinding managed locals while a stored managed local is in scope is outside the subset (no generation word yet)", line)
+                bi = bi + 1
+        return
+    if t == N_BLOCK:
+        slcBlock(cx, id, depth + 1)
+        return
+    if t == N_MANUAL:
+        // [unlock-memory-partial]: block: admitted as a plain block
+        // because every intrinsic inside still has to pass the
+        // allowlist scan (task/chan/flat-cell primitives only).
+        slcBlock(cx, cx.ast.na[id - 1], depth + 1)
+        return
+    if t == N_REGION:
+        slcFail("region blocks are outside the subset", line)
+        return
+    if t == N_CLEANUP and _slcLevel < 4:
+        slcFail("cleanup blocks are outside this backend's SpaceLaw subset stage", line)
+        return
+    if t == N_CLEANUP:
+        // The action evaluates at scope exit, before the scope's
+        // local releases on every path (block end, break/continue,
+        // return with the result parked and retained first), so it
+        // reads the scope's locals alive with their exit values.
+        // Scan it as a discard expression at registration (names
+        // declared later in the scope are not visible to it), but
+        // restore stored/mode marks afterwards: a store inside the
+        // action happens at exit, after the body, so it must not
+        // fence body reads that run before it. Emission releases a
+        // discarded owned temporary result after the action.
+        var snapStored2 = make_array(len(_slcStored), 0)
+        var snapMode = make_array(len(_slcMode), 0)
+        var ci2 = 0
+        while ci2 < len(_slcStored):
+            snapStored2[ci2] = _slcStored[ci2]
+            snapMode[ci2] = _slcMode[ci2]
+            ci2 = ci2 + 1
+        var act = cx.ast.na[id - 1]
+        var aty3 = slcExpr(cx, act, 0)
+        if isFnTy(aty3):
+            if _slcProv == 1:
+                slcDeathEvent(cx, line, slcStoredInScope(cx))
+        elif slcManaged(cx, aty3) and _slcProv != 1 and _slcProv != 6 and _slcProv != 7 and _slcProv != 8:
+            slcFail("cleanup action discarding a managed alias/field/index/global value is outside the subset; only fresh/call/push results may be discarded", line)
+        elif slcManaged(cx, aty3) and (_slcProv == 1 or _slcProv == 7 or (_slcProv == 6 and _slcProvSubj == 1)):
+            slcDeathEvent(cx, line, slcStoredInScope(cx))
+        ci2 = 0
+        while ci2 < len(_slcStored) and ci2 < len(snapStored2):
+            _slcStored[ci2] = snapStored2[ci2]
+            _slcMode[ci2] = snapMode[ci2]
+            ci2 = ci2 + 1
+        return
+    if t == N_MATCH:
+        var mrt = slcMatch(cx, id, depth, false)
+        return
+    slcFail("statement form is outside the subset", line)
+
+// slcCheckProgram runs the eligibility scan over reachable functions and
+// the top level, iterating the parameter-store summary to a fixpoint.
+// Returns false (with cx.err/cx.errLine set) outside the subset.
+dfn slcCheckProgram(cx: SlCtx, dfeSeen: [Int]) -> Bool:
+    _slcLevel = cx.level
+    var gi = 0
+    while gi < len(cx.glName):
+        if not slcDeclTyOk(cx, cx.glType[gi]):
+            cx.err = "spacelaw: global " + cx.glName[gi] + " has type " + cx.glType[gi] + " outside the subset"
+            cx.errLine = 1
+            return false
+        gi = gi + 1
+    // The Str death-hole bins sit in the .bss gap after the extern
+    // slots; too many extern declarations would overlap them.
+    var extCount = 0
+    var ei = 0
+    while ei < len(cx.fnName):
+        if cx.fnExt[ei] > 0:
+            extCount = extCount + 1
+        ei = ei + 1
+    if extCount > 64:
+        cx.err = "spacelaw: more than 64 extern declarations is outside the subset"
+        cx.errLine = 1
+        return false
+    _slcParStoreList = make_array(0, "")
+    _slcMayRel = make_array(len(cx.fnName), 0)
+    _slcRetAliasList = make_array(len(cx.fnName), 0)
+    _slcTaskFn = make_array(len(cx.fnName), 0)
+    _slcSpawnWrap = make_array(len(cx.fnName), 0)
+    _slcInTask = 0
+    var pass = 0
+    var maxPass = len(cx.fnName) + 2
+    if maxPass > 128:
+        maxPass = 128
+    while pass < maxPass:
+        _slcErr = ""
+        _slcErrLine = 1
+        _slcSummaryChanged = 0
+        _slcName = make_array(0, "")
+        _slcTy = make_array(0, "")
+        _slcKind = make_array(0, 0)
+        _slcStored = make_array(0, 0)
+        _slcAlias = make_array(0, "")
+        _slcMode = make_array(0, 0)
+        _slcDeclBranch = make_array(0, 0)
+        _slcLayout = make_array(0, "")
+        _slcLam = make_array(0, 0)
+        _slcImmortal = make_array(0, 0)
+        _slcBranch = 0
+        _slcAccRhs = 0
+        var fi = 0
+        while fi < len(cx.fnName):
+            if cx.fnExt[fi] == 0 and cx.fnBody[fi] >= 1 and dfeSeen[cx.fnBody[fi] - 1] != 0:
+                _slcCurFn = fi
+                _slcInFn = 1
+                _slcLoop = 0
+                _slcLoopOwned = make_array(0, 0)
+                _slcBranch = 0
+                _slcInTask = _slcTaskFn[fi]
+                if isFnTy(cx.fnRet[fi]):
+                    slcFail("function " + cx.fnName[fi] + " returns a closure, which is outside the subset (escaping closures have no capture layout in their type)", cx.fnLine[fi])
+                elif not slcDeclTyOk(cx, cx.fnRet[fi]):
+                    slcFail("function " + cx.fnName[fi] + " returns " + cx.fnRet[fi] + " outside the subset", cx.fnLine[fi])
+                if _slcInTask != 0 and slcManaged(cx, cx.fnRet[fi]):
+                    slcFail("task-reachable function " + cx.fnName[fi] + " returns managed " + cx.fnRet[fi] + ", which is outside the subset (the task arena is freed wholesale on reap)", cx.fnLine[fi])
+                var snap = len(_slcName)
+                if slcIsLamName(cx.fnName[fi]):
+                    // Captures are counted env slots: reading one is a
+                    // borrow of the closure record, storing one is
+                    // protected by the capture slot, and the body
+                    // never releases them (mode 5 like a parameter).
+                    var lamNode = slcLamNodeId(cx.fnName[fi])
+                    var capE = cx.ast.nd[lamNode - 1]
+                    while capE != 0:
+                        var cty = cx.ast.capTy[capE - 1]
+                        if isFnTy(cty) or not slcTyOk(cx, cty, make_array(0, "")):
+                            slcFail("closure capture of type " + cty + " is outside the subset", cx.fnLine[fi])
+                        slcPushScope(cx.ast.capName[capE - 1], cty, 3, "", 5)
+                        capE = cx.ast.capNext[capE - 1]
+                var pr = cx.fnPar[fi]
+                while pr != 0:
+                    var pty = cx.ast.nt[pr - 1]
+                    if isFnTy(pty):
+                        slcFail("parameter " + cx.ast.nx[pr - 1] + " of " + cx.fnName[fi] + " is a closure, which is outside the subset (escaping closures have no capture layout in their type)", cx.ast.nl[pr - 1])
+                    elif not slcDeclTyOk(cx, pty) or pty == "Unit":
+                        slcFail("parameter " + cx.ast.nx[pr - 1] + " of " + cx.fnName[fi] + " has type " + pty + " outside the subset", cx.ast.nl[pr - 1])
+                    if _slcInTask != 0 and slcManaged(cx, pty):
+                        slcFail("task-reachable function " + cx.fnName[fi] + " takes managed parameter " + cx.ast.nx[pr - 1] + " of type " + pty + ", which is outside the subset (managed graphs do not cross tasks; pass Int/Ptr)", cx.ast.nl[pr - 1])
+                    slcPushScope(cx.ast.nx[pr - 1], pty, 1, "", 5)
+                    pr = cx.ast.nn[pr - 1]
+                slcBlock(cx, cx.fnBody[fi], 1)
+                slcPopScopeTo(snap)
+                _slcInTask = 0
+            fi = fi + 1
+        _slcCurFn = 0 - 1
+        _slcInFn = 0
+        _slcLoop = 0
+        _slcLoopOwned = make_array(0, 0)
+        _slcBranch = 0
+        _slcInTask = 0
+        var it = cx.ast.ihead
+        while it != 0:
+            var tt = cx.ast.ntag[it - 1]
+            if tt == N_EXTERN:
+                // Only a reachable extern call fails (slcCall); an unused
+                // declaration emits nothing.
+                it = it
+            elif tt != N_FN and tt != N_CONST and tt != N_STRUCT and tt != N_ENUM:
+                slcStmt(cx, it, 0)
+            it = cx.ast.nn[it - 1]
+        pass = pass + 1
+        if _slcSummaryChanged == 0:
+            pass = maxPass
+    if _slcSummaryChanged != 0:
+        cx.err = "spacelaw: ownership summary did not converge; outside the subset"
+        cx.errLine = 1
+        return false
+    if _slcErr != "":
+        cx.err = "spacelaw: " + _slcErr
+        cx.errLine = _slcErrLine
+        return false
+    cx.slRetAlias = _slcRetAliasList
+    cx.slParStore = _slcParStoreList
+    return true
+
+// slcFreshCall reports whether evaluating node id produces a unique
+// lease-0 (or immortal) managed graph: array literal, Str literal,
+// struct ctor, make_array, pop/slice transfer, args, str of a scalar,
+// show of a fresh value, or a user call, as opposed to an alias
+// (id/field/index/push/arr_extend/show of an alias).
+dfn slcFreshCall(cx: SlCtx, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = cx.ast.ntag[id - 1]
+    if t == N_ARRAY or t == N_STR:
+        return true
+    if t == N_TUPLE:
+        return cx.ast.nb[id - 1] > 0
+    if t == N_FIELD:
+        // A unit variant of a fat enum allocates a fresh record.
+        var fb = cx.ast.na[id - 1]
+        if fb != 0 and cx.ast.ntag[fb - 1] == N_ID:
+            var ei = cgEnFind(cx.en, cx.ast.nx[fb - 1])
+            if ei >= 0 and cgEnFat(cx.en, ei):
+                return true
+        return false
+    if t != N_CALL:
+        return false
+    var callee = cx.ast.na[id - 1]
+    if callee != 0 and cx.ast.ntag[callee - 1] == N_FIELD:
+        // Enum.Variant(payload) constructor: fresh record.
+        var fb2 = cx.ast.na[callee - 1]
+        if fb2 != 0 and cx.ast.ntag[fb2 - 1] == N_ID and cgEnFind(cx.en, cx.ast.nx[fb2 - 1]) >= 0:
+            return true
+        return false
+    if callee == 0 or cx.ast.ntag[callee - 1] != N_ID:
+        return false
+    var name = cx.ast.nx[callee - 1]
+    var argv = slcArgs(cx, id)
+    if name == "make_array" or name == "pop" or name == "slice" or name == "args":
+        return true
+    if name == "read_file" or name == "list_dir" or name == "env" or name == "cwd" or name == "str_from_bytes" or name == "str_join" or name == "str_split" or name == "str_upper" or name == "str_lower" or name == "str_buf_str":
+        return slcFnFind(cx, name) < 0 and stFind(cx.st, name) < 0
+    if name == "show" and len(argv) == 1:
+        return slcFreshCall(cx, argv[0])
+    if name == "str" and len(argv) == 1:
+        var at = cx.ast.ntag[argv[0] - 1]
+        if at == N_INT or at == N_FLOAT or at == N_BOOL:
+            return true
+        return slcFreshCall(cx, argv[0])
+    if stFind(cx.st, name) >= 0:
+        return true
+    var fi = slcFnFind(cx, name)
+    if fi >= 0 and cx.fnExt[fi] == 0:
+        return true
+    return false
+
+// slcFreshExpr is slcFreshCall plus Str concatenation, for contexts that
+// know the result type is managed (discard, fresh argument, dummy fill).
+dfn slcFreshExpr(cx: SlCtx, id: Int, ty: Str) -> Bool:
+    if ty == "Str" and id != 0 and cx.ast.ntag[id - 1] == N_BIN and cx.ast.nd[id - 1] == T_PLUS:
+        return true
+    return slcFreshCall(cx, id)
+
+// slcNodeTyApprox is a shallow type lookup for freshness classification:
+// str(x) is fresh only when x is not a Str (identity otherwise), and
+// the AST alone does not say which. Unknown shapes return "".

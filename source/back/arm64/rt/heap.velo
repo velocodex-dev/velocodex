@@ -153,7 +153,11 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     var lHave = agLab(g)
     var lOk = agLab(g)
     var lCommitDone = agLab(g)
-    if g.hasArr != 0:
+    if g.hasArr != 0 or g.memLaw != 0:
+        // SpaceLaw recycles element buffers through this same free list
+        // but exact-size only: a first-fit larger block consumed for a
+        // smaller request strands the size class it came from and RSS
+        // grows per frame, while exact matches recycle deterministically.
         agAddrGlob(g, 10, g.heapIdx + H_SLOT_BUF_FREE)
         aLdrImm(x, 11, 10, 0)
         aMovImm(x, 12, 0)
@@ -165,7 +169,10 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
         agEmitCbz(g, x, 11, lfNotFound)
         aLdrImm(x, 13, 11, 0)
         aCmpReg(x, 13, 9)
-        agEmitBcond(g, x, 2, lfFound)
+        if g.memLaw != 0:
+            agEmitBcond(g, x, 0, lfFound)
+        else:
+            agEmitBcond(g, x, 2, lfFound)
         aMovReg(x, 12, 11)
         aLdrImm(x, 11, 11, 8)
         agEmitB(g, x, lfLoop)
@@ -259,7 +266,7 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     aSvc(x)
     aRet(x)
     agSet(g, lBufFreeList)
-    if g.hasArr != 0:
+    if g.hasArr != 0 or g.memLaw != 0:
         agAddrGlob(g, 10, g.heapIdx + H_SLOT_BUF_FREE)
         aLdrImm(x, 11, 10, 0)
         aStrImm(x, 11, 0, 8)

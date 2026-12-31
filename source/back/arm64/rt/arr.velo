@@ -3,6 +3,7 @@
 // header; struct/tuple/enum/closure records use rtMakeRec with arena data.
 
 import "../cg/state.velo"
+import "../cg/spacelaw.velo"
 import "../isa.velo"
 import "layout.velo"
 import "core.velo"
@@ -24,9 +25,14 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aLslImm(x, 0, 19, 3)
     agEmitBl(g, x, g.rtBumpBuf)
     aMovReg(x, 21, 0)
-    aMovImm(x, 0, 24)
-    agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 22, 0)
+    if g.memLaw != 0:
+        // SpaceLaw: 32-byte box with the lease word at +24, recycled
+        // from the bin-0 death hole when one is waiting.
+        agSlBoxAlloc(g, 22)
+    else:
+        aMovImm(x, 0, 24)
+        agEmitBl(g, x, g.rtBump)
+        aMovReg(x, 22, 0)
     aStrImm(x, 19, 22, 0)
     aStrImm(x, 19, 22, 8)
     aStrImm(x, 21, 22, 16)
@@ -307,14 +313,19 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aCmpReg(x, 21, 22)
     agEmitBcond(g, x, 8, g.rtPanicIdx)
     aSubReg(x, 23, 21, 20)
-    aAddImm(x, 0, 23, 15)
-    aMovImm(x, 3, -8)
-    aAndReg(x, 0, 0, 3)
-    aAddImm(x, 0, 0, 16)
-    agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 24, 0)
-    aStrImm(x, 31, 24, 0)
-    aAddImm(x, 24, 24, 8)
+    if g.memLaw != 0:
+        aMovReg(x, 0, 23)
+        agEmitBl(g, x, g.slStrAllocLab)
+        aMovReg(x, 24, 0)
+    else:
+        aAddImm(x, 0, 23, 15)
+        aMovImm(x, 3, -8)
+        aAndReg(x, 0, 0, 3)
+        aAddImm(x, 0, 0, 16)
+        agEmitBl(g, x, g.rtBump)
+        aMovReg(x, 24, 0)
+        aStrImm(x, 31, 24, 0)
+        aAddImm(x, 24, 24, 8)
     aStrImm(x, 23, 24, 0)
     aMovReg(x, 25, 19)
     aAddImm(x, 25, 25, 8)
@@ -391,12 +402,18 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aMovImm(x, 9, 1152921504606846975)
     aCmpReg(x, 19, 9)
     agEmitBcond(g, x, 8, g.rtPanicOom)
-    aLslImm(x, 0, 19, 3)
-    agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 21, 0)
-    aMovImm(x, 0, 24)
-    agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 22, 0)
+    if g.memLaw != 0:
+        // SpaceLaw: data block from its exact-size death hole, box
+        // widened to 32 bytes with the lease word at +24.
+        agSlDataAlloc(g)
+        agSlBoxAlloc(g, 22)
+    else:
+        aLslImm(x, 0, 19, 3)
+        agEmitBl(g, x, g.rtBump)
+        aMovReg(x, 21, 0)
+        aMovImm(x, 0, 24)
+        agEmitBl(g, x, g.rtBump)
+        aMovReg(x, 22, 0)
     aStrImm(x, 19, 22, 0)
     aStrImm(x, 19, 22, 8)
     aStrImm(x, 21, 22, 16)
@@ -463,14 +480,19 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aMovReg(x, 19, 0)
     aLdrImm(x, 21, 19, 0)
     aLdrImm(x, 22, 19, 16)
-    aAddImm(x, 0, 21, 15)
-    aMovImm(x, 3, -8)
-    aAndReg(x, 0, 0, 3)
-    aAddImm(x, 0, 0, 16)
-    agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 20, 0)
-    aStrImm(x, 31, 20, 0)
-    aAddImm(x, 20, 20, 8)
+    if g.memLaw != 0:
+        aMovReg(x, 0, 21)
+        agEmitBl(g, x, g.slStrAllocLab)
+        aMovReg(x, 20, 0)
+    else:
+        aAddImm(x, 0, 21, 15)
+        aMovImm(x, 3, -8)
+        aAndReg(x, 0, 0, 3)
+        aAddImm(x, 0, 0, 16)
+        agEmitBl(g, x, g.rtBump)
+        aMovReg(x, 20, 0)
+        aStrImm(x, 31, 20, 0)
+        aAddImm(x, 20, 20, 8)
     aStrImm(x, 21, 20, 0)
     aMovReg(x, 25, 22)
     aMovReg(x, 26, 20)

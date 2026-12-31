@@ -6,6 +6,7 @@
 import "../../common/runtime.velo"
 import "state.velo"
 import "types.velo"
+import "spacelaw.velo"
 import "equal.velo"
 import "../../common/tables.velo"
 import "../../../core/types.velo"
@@ -55,6 +56,31 @@ dfn agClosureCall(g: AGCg, f: AGFn, callee: Int, id: Int, line: Int) -> Str:
     if nargs != len(ps):
         agErr(g, "codegen: closure arity mismatch on linux_arm64", line)
         return "<error>"
+    // SpaceLaw argument ownership, mirroring the direct-call path:
+    // fresh/guard/transfer arguments release after the call, owner/
+    // parameter/borrow arguments to a storing parameter guard or
+    // convert once at the call site. An immediately-invoked lambda
+    // record releases unique-style after the call.
+    var lamFi = agSlCallFiEmission(g, f, id)
+    var slKind = make_array(nargs, 0)
+    var slAnyAfter = 0
+    if g.memLaw != 0:
+        var ki = 0
+        while ki < nargs:
+            slKind[ki] = agSlArgKind(g, f, lamFi, ki, argv[ki], ps[ki])
+            if slKind[ki] == 4:
+                var csrcName = agSlRhsSrcName(g, f, argv[ki])
+                var dup = 0
+                var dj = 0
+                while dj < ki:
+                    if slKind[dj] == 4 and agSlRhsSrcName(g, f, argv[dj]) == csrcName:
+                        dup = 1
+                    dj = dj + 1
+                if dup != 0:
+                    slKind[ki] = 0
+            if slKind[ki] >= 1 and slKind[ki] <= 3:
+                slAnyAfter = 1
+            ki = ki + 1
     agPushScope(f)
     var cslot = agDeclare(g, f, "", fty)
     agStSlot(g, 0, cslot)
@@ -70,6 +96,14 @@ dfn agClosureCall(g: AGCg, f: AGFn, callee: Int, id: Int, line: Int) -> Str:
             agErr(g, "codegen: closure argument " + str(i + 1) + " must be " + ps[i] + ", got " + aty + " on linux_arm64", g.ast.nl[argv[i] - 1])
             agPopScope(f)
             return "<error>"
+        if slKind[i] == 2:
+            agSlRetainReg(g, ps[i], 0)
+        if slKind[i] == 4:
+            agSlGuardOrConvert(g, f, agSlRhsSrcName(g, f, argv[i]), ps[i])
+        if slKind[i] == 5:
+            agSlGuardRetain(g, f, agSlParamSrcName(g, f, argv[i]), ps[i])
+        if slKind[i] == 6:
+            agSlStoreConvert(g, f, argv[i], ps[i])
         var asl = agDeclare(g, f, "", aty)
         agStSlot(g, 0, asl)
         push(slots, asl)
@@ -90,6 +124,21 @@ dfn agClosureCall(g: AGCg, f: AGFn, callee: Int, id: Int, line: Int) -> Str:
     var nstk = nargs - 7
     if nstk > 0:
         aAddImm(g.code, 31, 31, 16 * nstk)
+    if slAnyAfter != 0 or (g.memLaw != 0 and g.ast.ntag[callee - 1] == N_FN):
+        aPush16(g.code, 0)
+        if g.memLaw != 0 and g.ast.ntag[callee - 1] == N_FN:
+            agLdSlot(g, 0, cslot)
+            agSlCallRelease(g, agSlClosureTyOfNode(g, callee), 1)
+        var ri2 = 0
+        while ri2 < nargs:
+            if slKind[ri2] >= 1 and slKind[ri2] <= 3:
+                agLdSlot(g, 0, slots[ri2])
+                if slKind[ri2] == 1:
+                    agSlCallRelease(g, ps[ri2], 1)
+                else:
+                    agSlCallRelease(g, ps[ri2], 0)
+            ri2 = ri2 + 1
+        aPop16(g.code, 0)
     agPopScope(f)
     if rt == "Unit":
         aMovImm(g.code, 0, 0)
@@ -139,6 +188,17 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if ty == "<error>":
             return "<error>"
         var origTy = ty
+        // SpaceLaw: an owned temporary argument releases after the
+        // write (show returns the value itself, so its provenance
+        // passes through unreleased); a Float argument's formatting
+        // temporary releases after the write too.
+        var prKind = 0 - 1
+        var prSlot = 0 - 1
+        if name != "show":
+            prKind = agSlOwnedKind(g, f, argv[0], ty)
+            if prKind >= 0:
+                prSlot = agSlTmpSlot(f)
+                agStSlot(g, 0, prSlot)
         if showSlot >= 0:
             agAccClearTransfer(g, f, argv[0], ty)
             agStSlot(g, 0, showSlot)
@@ -146,6 +206,10 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             agSite(g, f, 24)
             agEmitBl(g, g.code, g.rtFloatToStr)
             ty = "Str"
+            if g.memLaw != 0 and name != "show":
+                prKind = 1
+                prSlot = agSlTmpSlot(f)
+                agStSlot(g, 0, prSlot)
         if cgEnIsEnum(g.en, ty):
             if cgEnFat(g.en, cgEnFind(g.en, ty)):
                 agRawLoadTop(g, 0)
@@ -179,6 +243,11 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if showSlot >= 0:
             agLdSlot(g, 0, showSlot)
             return origTy
+        if prKind >= 0:
+            var prTy = origTy
+            if origTy == "Float":
+                prTy = "Str"
+            agSlReleaseParked(g, prSlot, prTy, prKind)
         aMovImm(g.code, 0, 0)
         return "Unit"
     if name == "len":
@@ -191,7 +260,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if lt3 != "Str" and not agIsArr(lt3):
             agErr(g, "codegen: len of " + lt3 + " is not implemented yet on linux_arm64", line)
             return "<error>"
+        var lenKind = agSlOwnedKind(g, f, argv[0], lt3)
+        var lenSlot = 0 - 1
+        if lenKind >= 0:
+            lenSlot = agSlTmpSlot(f)
+            agStSlot(g, 0, lenSlot)
         aLdrImm(g.code, 0, 0, 0)
+        if lenKind >= 0:
+            agSlReleaseOwnedAfter(g, lenSlot, lt3, lenKind)
         return "Int"
     if name == "exit":
         if len(argv) != 1:
@@ -224,6 +300,11 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         var it = agExpr(g, f, argv[0])
         if it == "<error>":
             return "<error>"
+        var intKind = agSlOwnedKind(g, f, argv[0], it)
+        var intSlot = 0 - 1
+        if intKind >= 0:
+            intSlot = agSlTmpSlot(f)
+            agStSlot(g, 0, intSlot)
         if it == "Float":
             aFmovG2F(g.code, 0, 0)
             aFcvtzs(g.code, 0, 0)
@@ -289,10 +370,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             agPat(g, bZ, lRet, 1, 0, 0)
             aNeg(g.code, 0, 0)
             agSet(g, lRet)
+            if intKind >= 0:
+                agSlReleaseOwnedAfter(g, intSlot, it, intKind)
             return "Int"
         if cgEnIsEnum(g.en, it):
             if cgEnFat(g.en, cgEnFind(g.en, it)):
                 agRawLoadTop(g, 0)
+            if intKind >= 0:
+                agSlReleaseOwnedAfter(g, intSlot, it, intKind)
         return "Int"
     if name == "str":
         if len(argv) != 1:
@@ -301,6 +386,13 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         var st = agExpr(g, f, argv[0])
         if st == "<error>":
             return "<error>"
+        var strKind = 0 - 1
+        var strSlot = 0 - 1
+        if st != "Str":
+            strKind = agSlOwnedKind(g, f, argv[0], st)
+            if strKind >= 0:
+                strSlot = agSlTmpSlot(f)
+                agStSlot(g, 0, strSlot)
         if st == "Str":
             // str(s) is the identity on Str: a transfer like any other.
             agAccClearTransfer(g, f, argv[0], st)
@@ -322,6 +414,8 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
                 agRawLoadTop(g, 0)
             agSite(g, f, 13)
             agEmitBl(g, g.code, g.rtStrInt)
+            if strKind >= 0:
+                agSlReleaseOwnedAfter(g, strSlot, st, strKind)
             return "Str"
         if st == "Ptr":
             // "0x" + 16 hex digits, matching x64's .ptr_to_str. The ARM64
@@ -330,8 +424,13 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             // data at handle + 8.
             aSubImm(g.code, 31, 31, 16)
             aStrImm(g.code, 0, 31, 0)
-            aMovImm(g.code, 0, 48)
-            agEmitBl(g, g.code, g.rtBump)
+            if g.memLaw != 0:
+                aMovImm(g.code, 0, 18)
+                agEmitBl(g, g.code, g.slStrAllocLab)
+                aSubImm(g.code, 0, 0, 8)
+            else:
+                aMovImm(g.code, 0, 48)
+                agEmitBl(g, g.code, g.rtBump)
             var lhex = agLab(g)
             var ldig = agLab(g)
             var lst = agLab(g)
@@ -379,6 +478,11 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         var ft2 = agExpr(g, f, argv[0])
         if ft2 == "<error>":
             return "<error>"
+        var flKind = agSlOwnedKind(g, f, argv[0], ft2)
+        var flSlot = 0 - 1
+        if flKind >= 0:
+            flSlot = agSlTmpSlot(f)
+            agStSlot(g, 0, flSlot)
         if ft2 == "Int":
             aScvtf(g.code, 0, 0)
             aFmovF2G(g.code, 0, 0)
@@ -485,6 +589,8 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             aFdiv(g.code, 1, 1, 2)
             aFadd(g.code, 0, 0, 1)
             aFmovF2G(g.code, 0, 0)
+            if flKind >= 0:
+                agSlReleaseOwnedAfter(g, flSlot, ft2, flKind)
             return "Float"
         agErr(g, "codegen: float requires Int, Float, or Str on linux_arm64", line)
         return "<error>"
@@ -510,8 +616,43 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         aMovReg(g.code, 2, 0)
         aMovReg(g.code, 0, 1)
         aMovReg(g.code, 1, 2)
+        // SpaceLaw: every filled slot retains the fill value; a fresh
+        // fill with a zero count was never stored, so it is released
+        // unique-style after the call (count/fill parked on the stack).
+        agSlRetainCount(g, vt3)
+        if g.memLaw != 0 and agSlManaged(g, vt3):
+            // An owner/parameter/borrow fill guards or converts so
+            // the graph cannot die under it when the array releases.
+            aMovReg(g.code, 2, 0)
+            aMovReg(g.code, 0, 1)
+            agSlStoreConvert(g, f, argv[1], vt3)
+            aMovReg(g.code, 1, 0)
+            aMovReg(g.code, 0, 2)
+        var slDummy = g.memLaw != 0 and agSlManaged(g, vt3) and agSlFreshExprF(g, f, argv[1], vt3)
+        var slTrans = g.memLaw != 0 and agSlManaged(g, vt3) and agSlTransferExpr(g, f, argv[1])
+        if slDummy or slTrans:
+            aPush16(g.code, 0)
+            aPush16(g.code, 1)
         agSite(g, f, 4)
         agEmitBl(g, g.code, g.rtMakeArr)
+        if slDummy or slTrans:
+            // A fresh fill with a zero count was never stored and
+            // dies unique-style; a counted-transfer fill releases
+            // its transfer slot (the filled slots took their own
+            // counts, and at zero count the graph dies here).
+            aPush16(g.code, 0)
+            if slTrans:
+                aLdrImm(g.code, 0, 31, 16)
+                agSlCallRelease(g, vt3, 0)
+            else:
+                aLdrImm(g.code, 9, 31, 32)
+                var lkeep = agLab(g)
+                agEmitCbnz(g, g.code, 9, lkeep)
+                aLdrImm(g.code, 0, 31, 16)
+                agSlCallRelease(g, vt3, 1)
+                agSet(g, lkeep)
+            aPop16(g.code, 0)
+            aAddImm(g.code, 31, 31, 32)
         return "[" + vt3 + "]"
     if name == "push":
         if len(argv) != 2:
@@ -537,7 +678,25 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             if apt2 == "<error>":
                 return "<error>"
             aPop16(g.code, 1)
+            // SpaceLaw: the push slot retains the value in x1; an
+            // owner/parameter/borrow value guards or converts, and
+            // a counted-transfer value releases its transfer slot
+            // after the push.
+            agSlRetainReg(g, vt4, 1)
+            var pushTrans4 = g.memLaw != 0 and agSlManaged(g, vt4) and agSlTransferExpr(g, f, argv[1])
+            var pushSlot4 = 0 - 1
+            if g.memLaw != 0 and agSlManaged(g, vt4):
+                aPush16(g.code, 0)
+                aMovReg(g.code, 0, 1)
+                agSlStoreConvert(g, f, argv[1], vt4)
+                aMovReg(g.code, 1, 0)
+                aPop16(g.code, 0)
+            if pushTrans4:
+                pushSlot4 = agSlTmpSlot(f)
+                agStSlot(g, 1, pushSlot4)
             agPushInline(g, f)
+            if pushTrans4:
+                agSlReleaseOwnedAfter(g, pushSlot4, vt4, 0)
             return apt2
         aPush16(g.code, 0)
         var vt5 = agExpr(g, f, argv[1])
@@ -550,7 +709,23 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 0)
         aMovReg(g.code, 1, 2)
+        // SpaceLaw: the push slot retains the value in x1 (see the
+        // identifier-subject path above).
+        agSlRetainReg(g, vt5, 1)
+        var pushTrans5 = g.memLaw != 0 and agSlManaged(g, vt5) and agSlTransferExpr(g, f, argv[1])
+        var pushSlot5 = 0 - 1
+        if g.memLaw != 0 and agSlManaged(g, vt5):
+            aPush16(g.code, 0)
+            aMovReg(g.code, 0, 1)
+            agSlStoreConvert(g, f, argv[1], vt5)
+            aMovReg(g.code, 1, 0)
+            aPop16(g.code, 0)
+        if pushTrans5:
+            pushSlot5 = agSlTmpSlot(f)
+            agStSlot(g, 1, pushSlot5)
         agPushInline(g, f)
+        if pushTrans5:
+            agSlReleaseOwnedAfter(g, pushSlot5, vt5, 0)
         return apt
     if name == "arr_extend" and g.ast.nd[callee - 1] == 0:
         if len(argv) != 3:
@@ -580,6 +755,48 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 1)
         aPop16(g.code, 0)
+        if g.memLaw != 0 and agSlManaged(g, evt):
+            // SpaceLaw: every added slot retains the fill value (one
+            // retain per slot); a fresh fill with a zero count was
+            // never stored, so it is released unique-style after the
+            // call (count/fill parked on the stack). Subject x0,
+            // count x1, fill x2; agSlRetainCount wants count x0,
+            // fill x1 and clobbers x9-x13, so park the subject.
+            var extDummy = agSlFreshExprF(g, f, argv[2], evt)
+            var extTrans = agSlTransferExpr(g, f, argv[2])
+            if extDummy or extTrans:
+                aPush16(g.code, 1)
+                aPush16(g.code, 2)
+            aPush16(g.code, 0)
+            aMovReg(g.code, 0, 1)
+            aMovReg(g.code, 1, 2)
+            agSlRetainCount(g, evt)
+            aMovReg(g.code, 2, 1)
+            aMovReg(g.code, 1, 0)
+            aMovReg(g.code, 0, 2)
+            agSlStoreConvert(g, f, argv[2], evt)
+            aMovReg(g.code, 2, 0)
+            aPop16(g.code, 0)
+            agSite(g, f, 86)
+            agEmitBl(g, g.code, g.rtExtend)
+            if extDummy or extTrans:
+                // Stack: [sp]=fill, [sp+16]=count. A fresh fill at
+                // zero count dies unique; a transfer fill releases
+                // its transfer slot either way.
+                aPush16(g.code, 0)
+                if extTrans:
+                    aLdrImm(g.code, 0, 31, 16)
+                    agSlCallRelease(g, evt, 0)
+                else:
+                    aLdrImm(g.code, 9, 31, 32)
+                    var extKeep = agLab(g)
+                    agEmitCbnz(g, g.code, 9, extKeep)
+                    aLdrImm(g.code, 0, 31, 16)
+                    agSlCallRelease(g, evt, 1)
+                    agSet(g, extKeep)
+                aPop16(g.code, 0)
+                aAddImm(g.code, 31, 31, 32)
+            return ept
         agSite(g, f, 86)
         agEmitBl(g, g.code, g.rtExtend)
         return ept
@@ -593,10 +810,31 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if not agIsArr(pt3):
             agErr(g, "codegen: pop requires an array, got " + pt3, line)
             return "<error>"
+        var popKind = agSlOwnedKind(g, f, argv[0], pt3)
+        var popSlot = 0 - 1
+        if popKind >= 0:
+            popSlot = agSlTmpSlot(f)
+            agStSlot(g, 0, popSlot)
         agEmitBl(g, g.code, g.rtPop)
         var et5 = agElemType(pt3)
         if et5 == "":
             et5 = "Int"
+        if popKind >= 0:
+            // Pop of an owned temporary subject: retain the popped
+            // element, release the subject graph, then
+            // borrow-decrement the element -- netting the same
+            // owner result as pop of a named array.
+            if g.memLaw != 0 and agSlManaged(g, et5):
+                agSlRetainReg(g, et5, 0)
+            aPush16(g.code, 0)
+            agSlReleaseParked(g, popSlot, pt3, popKind)
+            aPop16(g.code, 0)
+            if g.memLaw != 0 and agSlManaged(g, et5):
+                agSlCallRelease(g, et5, 2)
+        elif g.memLaw != 0 and agSlManaged(g, et5):
+            // Ownership transfer: the element slot's counted lease
+            // moves to the result, so decrement without dying.
+            agSlCallRelease(g, et5, 2)
         return et5
     if name == "assert":
         if len(argv) != 1:
@@ -627,6 +865,11 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if sbt3 != "Str" and not agIsArr(sbt3):
             agErr(g, "codegen: slice of " + sbt3 + " is not implemented yet on linux_arm64", line)
             return "<error>"
+        var slcKind = agSlOwnedKind(g, f, argv[0], sbt3)
+        var slcSlot = 0 - 1
+        if slcKind >= 0:
+            slcSlot = agSlTmpSlot(f)
+            agStSlot(g, 0, slcSlot)
         aPush16(g.code, 0)
         var lot3 = agExpr(g, f, argv[1])
         if lot3 == "<error>":
@@ -654,6 +897,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         else:
             agSite(g, f, 8)
             agPat(g, bsl, g.rtArrSlice, 0, 0, 0)
+            if g.memLaw != 0 and agSlManaged(g, agElemType(sbt3)):
+                // The slice copied element words without retaining them.
+                agSlCallRelease(g, sbt3, 3)
+        if slcKind >= 0:
+            // Slice of an owned temporary subject copies (Str) or
+            // retains every copied element (array), then the
+            // subject graph releases; the result is a fresh owner.
+            agSlReleaseOwnedAfter(g, slcSlot, sbt3, slcKind)
         return sbt3
     if name == "args":
         if len(argv) != 0:
@@ -673,8 +924,10 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if rft != "Str":
             agErr(g, "codegen: read_file expects Str, got " + rft, line)
             return "<error>"
+        var rfSlot = agSlParkOwned(g, f, argv[0], rft)
         agSite(g, f, 16)
         agEmitBl(g, g.code, g.rtReadFile)
+        agSlReleaseOwnedAfter(g, rfSlot, rft, agSlOwnedKind(g, f, argv[0], rft))
         return "Str"
     if name == "file_exists":
         if len(argv) != 1:
@@ -686,7 +939,9 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if fet != "Str":
             agErr(g, "codegen: file_exists expects Str, got " + fet, line)
             return "<error>"
+        var feSlot = agSlParkOwned(g, f, argv[0], fet)
         agEmitBl(g, g.code, g.rtFileExists)
+        agSlReleaseOwnedAfter(g, feSlot, fet, agSlOwnedKind(g, f, argv[0], fet))
         return "Bool"
     if name == "remove_file":
         if len(argv) != 1:
@@ -698,7 +953,9 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if rmt != "Str":
             agErr(g, "codegen: remove_file expects Str, got " + rmt, line)
             return "<error>"
+        var rmSlot = agSlParkOwned(g, f, argv[0], rmt)
         agEmitBl(g, g.code, g.rtRemoveFile)
+        agSlReleaseOwnedAfter(g, rmSlot, rmt, agSlOwnedKind(g, f, argv[0], rmt))
         return "Bool"
     if name == "rename_file":
         if len(argv) != 2:
@@ -710,6 +967,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if rnft != "Str":
             agErr(g, "codegen: rename_file from must be Str, got " + rnft, line)
             return "<error>"
+        var rnSlot0 = agSlParkOwned(g, f, argv[0], rnft)
         aPush16(g.code, 0)
         var rntt = agExpr(g, f, argv[1])
         if rntt == "<error>":
@@ -719,10 +977,13 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             agErr(g, "codegen: rename_file to must be Str, got " + rntt, line)
             aPop16(g.code, 0)
             return "<error>"
+        var rnSlot1 = agSlParkOwned(g, f, argv[1], rntt)
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 0)
         aMovReg(g.code, 1, 2)
         agEmitBl(g, g.code, g.rtRenameFile)
+        agSlReleaseOwnedAfter(g, rnSlot0, rnft, agSlOwnedKind(g, f, argv[0], rnft))
+        agSlReleaseOwnedAfter(g, rnSlot1, rntt, agSlOwnedKind(g, f, argv[1], rntt))
         return "Bool"
     if name == "write_file":
         if len(argv) != 2:
@@ -734,6 +995,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if wpt != "Str":
             agErr(g, "codegen: write_file path must be Str, got " + wpt, line)
             return "<error>"
+        var wfSlot0 = agSlParkOwned(g, f, argv[0], wpt)
         aPush16(g.code, 0)
         var wct = agExpr(g, f, argv[1])
         if wct == "<error>":
@@ -741,11 +1003,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if wct != "Str":
             agErr(g, "codegen: write_file content must be Str, got " + wct, line)
             return "<error>"
+        var wfSlot1 = agSlParkOwned(g, f, argv[1], wct)
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 0)
         aMovReg(g.code, 1, 2)
         agEmitBl(g, g.code, g.rtWriteFile)
         aMovImm(g.code, 0, 0)
+        agSlReleaseOwnedAfter(g, wfSlot0, wpt, agSlOwnedKind(g, f, argv[0], wpt))
+        agSlReleaseOwnedAfter(g, wfSlot1, wct, agSlOwnedKind(g, f, argv[1], wct))
         return "Unit"
     if name == "write_bytes":
         if len(argv) != 2:
@@ -757,6 +1022,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if wbt != "Str":
             agErr(g, "codegen: write_bytes path must be Str, got " + wbt, line)
             return "<error>"
+        var wbSlot0 = agSlParkOwned(g, f, argv[0], wbt)
         aPush16(g.code, 0)
         var wdt = agExpr(g, f, argv[1])
         if wdt == "<error>":
@@ -764,13 +1030,19 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if wdt != "[Int]":
             agErr(g, "codegen: write_bytes expects [Int], got " + wdt, line)
             return "<error>"
+        var wbSlot1 = agSlParkOwned(g, f, argv[1], wdt)
         agSite(g, f, 14)
         agEmitBl(g, g.code, g.rtBytesToStr)
+        var wbTmp = agSlTmpSlot(f)
+        agStSlot(g, 0, wbTmp)
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 0)
         aMovReg(g.code, 1, 2)
         agEmitBl(g, g.code, g.rtWriteFile)
         aMovImm(g.code, 0, 0)
+        agSlReleaseOwnedAfter(g, wbTmp, "Str", 1)
+        agSlReleaseOwnedAfter(g, wbSlot0, wbt, agSlOwnedKind(g, f, argv[0], wbt))
+        agSlReleaseOwnedAfter(g, wbSlot1, wdt, agSlOwnedKind(g, f, argv[1], wdt))
         return "Unit"
     if name == "str_from_bytes" and g.ast.nd[callee - 1] == 0:
         if len(argv) != 1:
@@ -782,8 +1054,10 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if sfb != "[Int]":
             agErr(g, "codegen: str_from_bytes expects [Int], got " + sfb, line)
             return "<error>"
+        var sfbSlot = agSlParkOwned(g, f, argv[0], sfb)
         agSite(g, f, 14)
         agEmitBl(g, g.code, g.rtBytesToStr)
+        agSlReleaseOwnedAfter(g, sfbSlot, sfb, agSlOwnedKind(g, f, argv[0], sfb))
         return "Str"
     if name == "str_join" and g.ast.nd[callee - 1] == 0:
         if len(argv) != 2:
@@ -795,6 +1069,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if jpt != "[Str]":
             agErr(g, "codegen: str_join expects [Str] parts, got " + jpt, line)
             return "<error>"
+        var sjSlot0 = agSlParkOwned(g, f, argv[0], jpt)
         aPush16(g.code, 0)
         var jst = agExpr(g, f, argv[1])
         if jst == "<error>":
@@ -804,11 +1079,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             agErr(g, "codegen: str_join expects a Str separator, got " + jst, line)
             aPop16(g.code, 0)
             return "<error>"
+        var sjSlot1 = agSlParkOwned(g, f, argv[1], jst)
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 0)
         aMovReg(g.code, 1, 2)
         agSite(g, f, 79)
         agEmitBl(g, g.code, g.rtStrJoin)
+        agSlReleaseOwnedAfter(g, sjSlot0, jpt, agSlOwnedKind(g, f, argv[0], jpt))
+        agSlReleaseOwnedAfter(g, sjSlot1, jst, agSlOwnedKind(g, f, argv[1], jst))
         return "Str"
     if name == "str_split" and g.ast.nd[callee - 1] == 0:
         if len(argv) != 2:
@@ -820,6 +1098,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if spt != "Str":
             agErr(g, "codegen: str_split expects Str subject, got " + spt, line)
             return "<error>"
+        var ssSlot0 = agSlParkOwned(g, f, argv[0], spt)
         aPush16(g.code, 0)
         var sst = agExpr(g, f, argv[1])
         if sst == "<error>":
@@ -829,11 +1108,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             agErr(g, "codegen: str_split expects a Str separator, got " + sst, line)
             aPop16(g.code, 0)
             return "<error>"
+        var ssSlot1 = agSlParkOwned(g, f, argv[1], sst)
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 0)
         aMovReg(g.code, 1, 2)
         agSite(g, f, 81)
         agEmitBl(g, g.code, g.rtStrSplit)
+        agSlReleaseOwnedAfter(g, ssSlot0, spt, agSlOwnedKind(g, f, argv[0], spt))
+        agSlReleaseOwnedAfter(g, ssSlot1, sst, agSlOwnedKind(g, f, argv[1], sst))
         return "[Str]"
     if (name == "str_upper" or name == "str_lower") and g.ast.nd[callee - 1] == 0:
         if len(argv) != 1:
@@ -845,12 +1127,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if uct != "Str":
             agErr(g, "codegen: " + name + " expects Str, got " + uct, line)
             return "<error>"
+        var ucSlot = agSlParkOwned(g, f, argv[0], uct)
         if name == "str_upper":
             aMovImm(g.code, 1, 1)
         else:
             aMovImm(g.code, 1, 0)
         agSite(g, f, 80)
         agEmitBl(g, g.code, g.rtStrCase)
+        agSlReleaseOwnedAfter(g, ucSlot, uct, agSlOwnedKind(g, f, argv[0], uct))
         return "Str"
     if (name == "str_buf_append" or name == "str_buf_append_byte") and g.ast.nd[callee - 1] == 0:
         if len(argv) != 2:
@@ -862,6 +1146,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if bpt != "[Int]":
             agErr(g, "codegen: " + name + " expects [Int] buffer, got " + bpt, line)
             return "<error>"
+        var sbSlot0 = agSlParkOwned(g, f, argv[0], bpt)
         aPush16(g.code, 0)
         var bst2 = agExpr(g, f, argv[1])
         if bst2 == "<error>":
@@ -874,6 +1159,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             agErr(g, "codegen: " + name + " expects " + bwant + ", got " + bst2, line)
             aPop16(g.code, 0)
             return "<error>"
+        var sbSlot1 = agSlParkOwned(g, f, argv[1], bst2)
         aMovReg(g.code, 2, 0)
         aPop16(g.code, 0)
         aMovReg(g.code, 1, 2)
@@ -884,6 +1170,8 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             aMovImm(g.code, 2, 0)
             agSite(g, f, 82)
         agEmitBl(g, g.code, g.rtStrBuf)
+        agSlReleaseOwnedAfter(g, sbSlot0, bpt, agSlOwnedKind(g, f, argv[0], bpt))
+        agSlReleaseOwnedAfter(g, sbSlot1, bst2, agSlOwnedKind(g, f, argv[1], bst2))
         return "Unit"
     if name == "str_buf_str" and g.ast.nd[callee - 1] == 0:
         if len(argv) != 1:
@@ -895,10 +1183,12 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if bst3 != "[Int]":
             agErr(g, "codegen: str_buf_str expects [Int], got " + bst3, line)
             return "<error>"
+        var sbsSlot = agSlParkOwned(g, f, argv[0], bst3)
         aMovImm(g.code, 1, 0)
         aMovImm(g.code, 2, 2)
         agSite(g, f, 83)
         agEmitBl(g, g.code, g.rtStrBuf)
+        agSlReleaseOwnedAfter(g, sbsSlot, bst3, agSlOwnedKind(g, f, argv[0], bst3))
         return "Str"
     if name == "run_wait" or name == "run_wait_max":
         var nw = 1
@@ -913,6 +1203,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if ct9 != "Str":
             agErr(g, "codegen: " + name + " expects Str, got " + ct9, line)
             return "<error>"
+        var rwSlot = agSlParkOwned(g, f, argv[0], ct9)
         aPush16(g.code, 0)
         if nw == 2:
             var bt9 = agExpr(g, f, argv[1])
@@ -923,6 +1214,7 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
             aMovImm(g.code, 1, 0)
         aPop16(g.code, 0)
         agEmitBl(g, g.code, g.rtRunWait)
+        agSlReleaseOwnedAfter(g, rwSlot, ct9, agSlOwnedKind(g, f, argv[0], ct9))
         return "Int"
     if name == "spawn":
         if len(argv) != 2:
@@ -1007,6 +1299,39 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
     // last to first, sixteen bytes per slot). Temporaries keep evaluation
     // order independent of the ABI shuffle and survive the allocator calls
     // an argument expression may make.
+    // SpaceLaw argument ownership (agSlArgKind): a fresh managed
+    // argument is a unique lease-0 graph lent to the callee and
+    // releases unique-style afterwards (if the callee stored it the
+    // lease is positive and the release is a no-op; if not, the
+    // graph dies here instead of leaking per call); a field/index/
+    // global guard argument retains before and container-releases
+    // after; a counted-transfer argument container-releases after;
+    // an owner/parameter/borrow argument to a parameter the callee
+    // stores guards or converts once at the call site. The same
+    // owner local passed twice to storing parameters converts once.
+    var slKind = make_array(len(argv), 0)
+    var slKindTy = make_array(len(argv), "")
+    var slAnyAfter = 0
+    if g.memLaw != 0:
+        var prs = g.fnPar[fi]
+        var ai3 = 0
+        while ai3 < len(argv) and prs != 0:
+            slKindTy[ai3] = g.ast.nt[prs - 1]
+            slKind[ai3] = agSlArgKind(g, f, fi, ai3, argv[ai3], slKindTy[ai3])
+            if slKind[ai3] == 4:
+                var usrcName = agSlRhsSrcName(g, f, argv[ai3])
+                var udup = 0
+                var udj = 0
+                while udj < ai3:
+                    if slKind[udj] == 4 and agSlRhsSrcName(g, f, argv[udj]) == usrcName:
+                        udup = 1
+                    udj = udj + 1
+                if udup != 0:
+                    slKind[ai3] = 0
+            if slKind[ai3] >= 1 and slKind[ai3] <= 3:
+                slAnyAfter = 1
+            prs = g.ast.nn[prs - 1]
+            ai3 = ai3 + 1
     agPushScope(f)
     var slots = make_array(0, 0)
     var ai = 0
@@ -1016,6 +1341,14 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
         if aty == "<error>":
             agPopScope(f)
             return "<error>"
+        if slKind[ai] == 2:
+            agSlRetainReg(g, slKindTy[ai], 0)
+        if slKind[ai] == 4:
+            agSlGuardOrConvert(g, f, agSlRhsSrcName(g, f, argv[ai]), slKindTy[ai])
+        if slKind[ai] == 5:
+            agSlGuardRetain(g, f, agSlParamSrcName(g, f, argv[ai]), slKindTy[ai])
+        if slKind[ai] == 6:
+            agSlStoreConvert(g, f, argv[ai], slKindTy[ai])
         var asl = agDeclare(g, f, "", aty)
         agStSlot(g, 0, asl)
         push(slots, asl)
@@ -1033,6 +1366,18 @@ dfn agCall(g: AGCg, f: AGFn, id: Int) -> Str:
     var nstk = len(argv) - 8
     if nstk > 0:
         aAddImm(g.code, 31, 31, 16 * nstk)
+    if slAnyAfter != 0:
+        aPush16(g.code, 0)
+        var fi3 = 0
+        while fi3 < len(argv):
+            if slKind[fi3] >= 1 and slKind[fi3] <= 3:
+                agLdSlot(g, 0, slots[fi3])
+                if slKind[fi3] == 1:
+                    agSlCallRelease(g, slKindTy[fi3], 1)
+                else:
+                    agSlCallRelease(g, slKindTy[fi3], 0)
+            fi3 = fi3 + 1
+        aPop16(g.code, 0)
     agPopScope(f)
     if g.fnRet[fi] == "Unit":
         aMovImm(g.code, 0, 0)
@@ -1133,6 +1478,7 @@ dfn agListDir(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     if pt != "Str":
         agErr(g, "codegen: list_dir pattern must be Str, got " + pt, line)
         return "<error>"
+    var ldSlot = agSlParkOwned(g, f, argv[0], pt)
     agPushScope(f)
     var sPat = agDeclare(g, f, "", "Int")
     var sFd = agDeclare(g, f, "", "Int")
@@ -1256,9 +1602,12 @@ dfn agListDir(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     agLdSlot(g, 9, sEnd)
     aCmpReg(g.code, 0, 9)
     agEmitBcond(g, g.code, 2, lRead)
+    // Load sPos before the buffer base goes into x9: agLdSlot uses
+    // x9 as scratch for slots past 32, which many live locals plus
+    // SpaceLaw park slots easily reach.
+    agLdSlot(g, 10, sPos)
     aMovImm(g.code, 9, bufOff)
     aAddReg(g.code, 9, 29, 9)
-    agLdSlot(g, 10, sPos)
     aAddReg(g.code, 10, 9, 10)
     agStSlot(g, 10, sRec)
     aLdrhImm(g.code, 0, 10, 16)
@@ -1290,11 +1639,20 @@ dfn agListDir(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     agEmitB(g, g.code, lScan)
     agSet(g, lScanDone)
     agStSlot(g, 11, sLen)
-    // block = rtBump(len + 17): header word, length word, bytes, NUL
-    aAddImm(g.code, 0, 11, 17)
-    agEmitBl(g, g.code, g.rtBump)
-    aStrImm(g.code, 31, 0, 0)
-    aAddImm(g.code, 0, 0, 8)
+    if g.memLaw != 0:
+        // SpaceLaw: bucket-hole entry born with lease 1 for its
+        // counted array slot (rtPush below stores it).
+        aMovReg(g.code, 0, 11)
+        agEmitBl(g, g.code, g.slStrAllocLab)
+        aLdUn(g.code, 9, 0, 0 - 8)
+        aAddImm(g.code, 9, 9, 1)
+        aStUn(g.code, 9, 0, 0 - 8)
+    else:
+        // block = rtBump(len + 17): header word, length word, bytes, NUL
+        aAddImm(g.code, 0, 11, 17)
+        agEmitBl(g, g.code, g.rtBump)
+        aStrImm(g.code, 31, 0, 0)
+        aAddImm(g.code, 0, 0, 8)
     agStSlot(g, 0, sPay)
     agLdSlot(g, 0, sPay)
     agLdSlot(g, 11, sLen)
@@ -1333,13 +1691,14 @@ dfn agListDir(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     aSvc(g.code)
     agLdSlot(g, 0, sArr)
     agSet(g, lDone)
+    agSlReleaseOwnedAfter(g, ldSlot, pt, agSlOwnedKind(g, f, argv[0], pt))
     agPopScope(f)
     return "[Str]"
 
-// Runtime helpers for linux_arm64 (exe_path/env/cwd and other helpers).
-// The ARM64 .velomap/.velosrc/.velobytes/.veloasm sidecars live in
-// arm64/sidecar.velo + arm64/decode.velo, in the same format as x64
-// (RVAs relative to image base 0x400000, code segment at 0x401000).
+// Runtime helpers for linux_arm64 (exe_path/env/cwd dan helper lain).
+// Sidecar .velomap/.velosrc/.velobytes/.veloasm untuk ARM64 ada di
+// arm64/sidecar.velo + arm64/decode.velo dengan format yang sama seperti x64
+// (RVA relatif terhadap image base 0x400000, code segment di 0x401000).
 dfn agExePath(g: AGCg, f: AGFn, line: Int) -> Str:
     // readlinkat(AT_FDCWD, "/proc/self/exe", buf, 511) = syscall 78 on
     // aarch64: the kernel writes the absolute image path (no NUL), so the
@@ -1363,10 +1722,13 @@ dfn agExePath(g: AGCg, f: AGFn, line: Int) -> Str:
     aMovImm(g.code, 0, 0)
     agSet(g, lClamp)
     agStSlot(g, 0, sLen)
-    aAddImm(g.code, 0, 0, 17)
-    agEmitBl(g, g.code, g.rtBump)
-    aStrImm(g.code, 31, 0, 0)
-    aAddImm(g.code, 0, 0, 8)
+    if g.memLaw != 0:
+        agEmitBl(g, g.code, g.slStrAllocLab)
+    else:
+        aAddImm(g.code, 0, 0, 17)
+        agEmitBl(g, g.code, g.rtBump)
+        aStrImm(g.code, 31, 0, 0)
+        aAddImm(g.code, 0, 0, 8)
     agStSlot(g, 0, sDst)
     agLdSlot(g, 0, sDst)
     agLdSlot(g, 11, sLen)
@@ -1421,10 +1783,14 @@ dfn agCwd(g: AGCg, f: AGFn, line: Int) -> Str:
     agEmitB(g, g.code, lScan)
     agSet(g, lScanDone)
     agStSlot(g, 11, sLen)
-    aAddImm(g.code, 0, 11, 17)
-    agEmitBl(g, g.code, g.rtBump)
-    aStrImm(g.code, 31, 0, 0)
-    aAddImm(g.code, 0, 0, 8)
+    if g.memLaw != 0:
+        aMovReg(g.code, 0, 11)
+        agEmitBl(g, g.code, g.slStrAllocLab)
+    else:
+        aAddImm(g.code, 0, 11, 17)
+        agEmitBl(g, g.code, g.rtBump)
+        aStrImm(g.code, 31, 0, 0)
+        aAddImm(g.code, 0, 0, 8)
     agStSlot(g, 0, sDst)
     agLdSlot(g, 0, sDst)
     agLdSlot(g, 11, sLen)
@@ -1471,6 +1837,7 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     if nt != "Str":
         agErr(g, "codegen: env name must be Str, got " + nt, line)
         return "<error>"
+    var envSlot = agSlParkOwned(g, f, argv[0], nt)
     agPushScope(f)
     var sName = agDeclare(g, f, "", "Int")
     var sEnvp = agDeclare(g, f, "", "Int")
@@ -1501,8 +1868,11 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     aLdrImm(g.code, 9, 9, 0)
     agEmitCbz(g, g.code, 9, lNotFound)
     agStSlot(g, 9, sPtr)
-    // name handle -> x11 bytes, x10 length; x9 = entry string
+    // name handle -> x11 bytes, x10 length; x9 = entry string.
+    // Reload the entry pointer after the slot load: agLdSlot uses
+    // x9 as scratch for slots past 32.
     agLdSlot(g, 11, sName)
+    agLdSlot(g, 9, sPtr)
     aLdrImm(g.code, 10, 11, 0)
     aAddImm(g.code, 11, 11, 8)
     aMovImm(g.code, 14, 0)
@@ -1536,10 +1906,14 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     agEmitB(g, g.code, lScan)
     agSet(g, lScanDone)
     agStSlot(g, 11, sLen)
-    aAddImm(g.code, 0, 11, 17)
-    agEmitBl(g, g.code, g.rtBump)
-    aStrImm(g.code, 31, 0, 0)
-    aAddImm(g.code, 0, 0, 8)
+    if g.memLaw != 0:
+        aMovReg(g.code, 0, 11)
+        agEmitBl(g, g.code, g.slStrAllocLab)
+    else:
+        aAddImm(g.code, 0, 11, 17)
+        agEmitBl(g, g.code, g.rtBump)
+        aStrImm(g.code, 31, 0, 0)
+        aAddImm(g.code, 0, 0, 8)
     agStSlot(g, 0, sDst)
     agLdSlot(g, 0, sDst)
     agLdSlot(g, 11, sLen)
@@ -1568,10 +1942,14 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     agStSlot(g, 9, sEnvp)
     agEmitB(g, g.code, lWalk)
     agSet(g, lNotFound)
-    aMovImm(g.code, 0, 17)
-    agEmitBl(g, g.code, g.rtBump)
-    aStrImm(g.code, 31, 0, 0)
-    aAddImm(g.code, 0, 0, 8)
+    if g.memLaw != 0:
+        aMovImm(g.code, 0, 0)
+        agEmitBl(g, g.code, g.slStrAllocLab)
+    else:
+        aMovImm(g.code, 0, 17)
+        agEmitBl(g, g.code, g.rtBump)
+        aStrImm(g.code, 31, 0, 0)
+        aAddImm(g.code, 0, 0, 8)
     agStSlot(g, 0, sDst)
     aMovImm(g.code, 9, 0)
     aStrImm(g.code, 9, 0, 0)
@@ -1580,5 +1958,6 @@ dfn agEnv(g: AGCg, f: AGFn, argv: [Int], line: Int) -> Str:
     aStrbImm(g.code, 7, 9, 0)
     agLdSlot(g, 0, sDst)
     agSet(g, lEnd)
+    agSlReleaseOwnedAfter(g, envSlot, nt, agSlOwnedKind(g, f, argv[0], nt))
     agPopScope(f)
     return "Str"

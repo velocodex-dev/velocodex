@@ -9,6 +9,7 @@ import "../isa/arr.velo"
 import "../isa/slot.velo"
 import "../isa/str.velo"
 import "../cg/state.velo"
+import "../cg/spacelaw.velo"
 import "arena.velo"
 import "../../pe/layout.velo"
 
@@ -219,11 +220,13 @@ dfn emitListDir(g: Cg) -> Unit:
     cgSet(g, scanDone)
     iStoreRbpRcx(g.code, 0 - 32)
     iIncRcx(g.code)
-    cgFix(g, 5)
+    cgFixStrAlloc(g)
     iStoreRbpRax(g.code, 0 - 40)
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
+    if g.memLaw != 0:
+        slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLeaRsiRbpD(g.code, 0 - 340)
@@ -232,6 +235,11 @@ dfn emitListDir(g: Cg) -> Unit:
     iLoadRbpRcx(g.code, 0 - 24)
     iLoadRbpRax(g.code, 0 - 40)
     cgFix(g, 11)
+    if g.memLaw != 0:
+        // The array slot is a counted container slot for the entry.
+        iLoadRbpRax(g.code, 0 - 40)
+        bseq3(g.code, 72, 255, 64)
+        bbyte(g.code, 232)
     cgSet(g, next)
     iLoadRbpRcx(g.code, 0 - 16)
     iLeaRdxRbpD(g.code, 0 - 384)
@@ -369,11 +377,13 @@ dfn emitListDirElf(g: Cg) -> Unit:
     cgSet(g, lScanDone)
     iStoreRbpRcx(g.code, 0 - 32)
     iIncRcx(g.code)
-    cgFix(g, 5)
+    cgFixStrAlloc(g)
     iStoreRbpRax(g.code, 0 - 40)
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
+    if g.memLaw != 0:
+        slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iLoadRbpRdi(g.code, 0 - 96)
     iAddRdiImm(g.code, 19)
@@ -384,6 +394,11 @@ dfn emitListDirElf(g: Cg) -> Unit:
     iLoadRbpRcx(g.code, 0 - 24)
     iLoadRbpRax(g.code, 0 - 40)
     cgFix(g, 11)
+    if g.memLaw != 0:
+        // The array slot is a counted container slot for the entry.
+        iLoadRbpRax(g.code, 0 - 40)
+        bseq3(g.code, 72, 255, 64)
+        bbyte(g.code, 232)
     cgSet(g, lAdvance)
     iLoadRbpRax(g.code, 0 - 64)
     iLoadRbpRcx(g.code, 0 - 80)
@@ -577,7 +592,7 @@ dfn emitReadFile(g: Cg) -> Unit:
     iStoreRbpRdx(g.code, 0 - 32)
     iLoadRbpRcx(g.code, 0 - 32)
     iIncRcx(g.code)
-    cgFix(g, 5)
+    cgFixStrAlloc(g)
     iStoreRbpRax(g.code, 0 - 40)
     iLoadRbpRcx(g.code, 0 - 16)
     iMovRdxRax(g.code)
@@ -597,6 +612,8 @@ dfn emitReadFile(g: Cg) -> Unit:
     iStoreRdxRaxNeg16(g.code)
     iMovRcxRdx(g.code)
     iIncRcx(g.code)
+    if g.memLaw != 0:
+        slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLoadRbpRcx(g.code, 0 - 48)
@@ -714,11 +731,13 @@ dfn emitCwd(g: Cg) -> Unit:
     cgSet(g, scanDone)
     iStoreRbpRcx(g.code, 0 - 32)
     iIncRcx(g.code)
-    cgFix(g, 5)
+    cgFixStrAlloc(g)
     iStoreRbpRax(g.code, 0 - 40)
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
+    if g.memLaw != 0:
+        slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLeaRsiRbpD(g.code, 0 - 4224)
@@ -776,11 +795,13 @@ dfn emitExePath(g: Cg) -> Unit:
     cgSet(g, scanDone)
     iStoreRbpRcx(g.code, 0 - 32)
     iIncRcx(g.code)
-    cgFix(g, 5)
+    cgFixStrAlloc(g)
     iStoreRbpRax(g.code, 0 - 40)
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
+    if g.memLaw != 0:
+        slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLeaRsiRbpD(g.code, 0 - 4224)
@@ -893,11 +914,13 @@ dfn emitEnv(g: Cg) -> Unit:
     cgSet(g, lScanDone)
     iStoreRbpRcx(g.code, 0 - 32)
     iIncRcx(g.code)
-    cgFix(g, 5)
+    cgFixStrAlloc(g)
     iStoreRbpRax(g.code, 0 - 40)
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
+    if g.memLaw != 0:
+        slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLoadRbpRsi(g.code, 0 - 48)

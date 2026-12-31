@@ -1,0 +1,116 @@
+// SpaceLaw owned-temporary fixture: fresh/transfer temporaries in
+// read positions (print/len/show/str/int/float/assert/equal), field
+// and index reads on fresh/call/push bases, pop/slice on owned
+// subjects, for-in over owned subjects with break/return, assign
+// into an owned base, and guard-slot stores/aliases/captures inside
+// branches. Run with --mem=spacelaw and a frame count; the checksum
+// must match the default build and peak RSS must stay flat.
+struct Inner:
+    s: Str
+    xs: [Int]
+
+struct Outer:
+    inner: Inner
+    name: Str
+
+dfn mk(i: Int) -> Outer:
+    return Outer(Inner("deep-" + str(i) + "-0123456789abcdef", [i, i + 1, i + 2]), "outer-" + str(i))
+
+dfn first(xs: [Str]) -> Str:
+    return xs[0]
+
+dfn find_first(n: Int) -> Int:
+    for x in [n, n + 1, n + 2]:
+        if x % 2 == 1:
+            return x
+    return 0 - 1
+
+dfn build_from(p: Str, n: Int) -> Int:
+    var out = p
+    var j = 0
+    while j < n:
+        out = out + "-seg" + str(j)
+        j = j + 1
+    return len(out)
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    var a0 = a[0]
+    frames = atoi(a0)
+
+var sum = 0
+var i = 0
+while i < frames:
+    // Fresh Str temporary reads.
+    sum = sum + len("frame-" + str(i) + "-0123456789abcdef")
+    sum = sum + len(str("t" + str(i % 7)))
+    sum = sum + int(str(i % 100))
+    assert(len("assert-" + str(i)) > 0)
+    if equal("eq-" + str(i % 3), "eq-1"):
+        sum = sum + 1
+    if equal([i % 3, 2], [1, 2]):
+        sum = sum + 2
+    if same(mk(i).name, mk(i).name):
+        sum = sum + 1000000
+    // Field/index reads on owned bases.
+    sum = sum + len(mk(i).inner.s) + mk(i).inner.xs[2] + len(mk(i).name)
+    sum = sum + [10, 20, 30][i % 3] + len(["aa", "bbb"][i % 2])
+    sum = sum + ("abc" + str(i % 10))[1]
+    sum = sum + len(push([i], i + 1)) + push(mk(i).inner.xs, 9)[3]
+    sum = sum + len(first(["head-" + str(i), "tail"]))
+    // Pop/slice on owned subjects.
+    sum = sum + pop([i, i + 5]) + len(slice("slice-" + str(i), 0, 5))
+    sum = sum + len(slice(mk(i).inner.xs, 1, 3))
+    // For-in over owned subjects, break and continue.
+    for x in [i % 5, 1, 2, 3]:
+        if x == 2:
+            continue
+        if x == 3:
+            break
+        sum = sum + x
+    for c in "ab" + str(i % 10):
+        sum = sum + c
+    sum = sum + find_first(i)
+    // Assign into an owned base; the stored value is released with it.
+    mk(i).name = "stored-" + str(i) + "-0123456789abcdef"
+    mk(i).inner.xs[0] = i + 1
+    // Guard-slot shapes inside branches: store, alias, capture.
+    var s = "guard-" + str(i) + "-0123456789abcdef"
+    var o = mk(i)
+    if i % 2 == 0:
+        o.name = s
+        var y = s
+        sum = sum + len(y)
+        var f = dfn() -> Int:
+            return len(s)
+        sum = sum + f()
+    sum = sum + len(o.name) + len(s)
+    // Accumulators: counted alias and borrow alias in a loop.
+    var root = "root-" + str(i)
+    var acc = root
+    var j = 0
+    while j < 3:
+        acc = acc + "-part" + str(j)
+        j = j + 1
+    sum = sum + len(acc) + len(root) + build_from("p-" + str(i), i % 3)
+    // Counted local reassigned inside a branch.
+    var held = mk(i).name
+    if i % 3 == 0:
+        held = "fresh-" + str(i) + "-0123456789"
+    sum = sum + len(held)
+    i = i + 1
+
+println("mode=temp frames=" + str(frames) + " sum=" + str(sum))
+println("fresh-print-" + str(frames))
+println(show("shown-" + str(frames % 10)))
+print(show(1.5 + float(frames % 3)))
+println("")

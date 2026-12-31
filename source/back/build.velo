@@ -13,6 +13,9 @@ import "x64/build.velo"
 
 dfn buildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t4: Int) -> Unit:
     var spec = targetSpec(bo.tgt)
+    // --mem=spacelaw is supported on every architecture (x64 stage 1,
+    // ARM64 and wasm32 stage 1b); each adapter runs its own eligibility
+    // scan and rejects out-of-subset programs with VLE4903.
     if spec.arch == TGT_ARCH_ARM64:
         agBuildBackend(p, bo, t0, t1, t2, t3, t4)
         return

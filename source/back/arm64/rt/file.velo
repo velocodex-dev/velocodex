@@ -2,6 +2,7 @@
 
 import "../../common/runtime.velo"
 import "../cg/state.velo"
+import "../cg/spacelaw.velo"
 import "../isa.velo"
 import "layout.velo"
 import "core.velo"
@@ -57,14 +58,20 @@ dfn agEmitRtFile(g: AGCg) -> Unit:
     aMovImm(x, 3, 4294967295)
     aCmpReg(x, 21, 3)
     agEmitBcond(g, x, 8, lrdFail)
-    aAddImm(x, 0, 21, 15)
-    aMovImm(x, 3, -8)
-    aAndReg(x, 0, 0, 3)
-    aAddImm(x, 0, 0, 16)
-    agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 22, 0)
-    aStrImm(x, 31, 22, 0)
-    aAddImm(x, 22, 22, 8)
+    if g.memLaw != 0:
+        // SpaceLaw: bucket-hole Str block, lease 0.
+        aMovReg(x, 0, 21)
+        agEmitBl(g, x, g.slStrAllocLab)
+        aMovReg(x, 22, 0)
+    else:
+        aAddImm(x, 0, 21, 15)
+        aMovImm(x, 3, -8)
+        aAndReg(x, 0, 0, 3)
+        aAddImm(x, 0, 0, 16)
+        agEmitBl(g, x, g.rtBump)
+        aMovReg(x, 22, 0)
+        aStrImm(x, 31, 22, 0)
+        aAddImm(x, 22, 22, 8)
     aMovReg(x, 23, 21)
     aMovImm(x, 24, 0)
     var lrd1 = agLab(g)

@@ -28,6 +28,7 @@ dfn cgBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t
         exit(1)
     var g = newCg(p)
     g.checkMem = bo.checkMem
+    g.memLaw = bo.memLaw
     g.trace = bo.trace
     g.elf = targetSpec(bo.tgt).elf
     g.gui = bo.gui

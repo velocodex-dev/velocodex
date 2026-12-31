@@ -2,6 +2,7 @@
 // point, function frames, and the control-flow statements.
 
 import "../../../core/diag.velo"
+import "spacelaw.velo"
 import "../../../core/str.velo"
 import "../../../core/types.velo"
 import "../../common/dfe.velo"
@@ -308,12 +309,18 @@ dfn cgProgram(g: Cg) -> Int:
         tnode = tnode + 1
     if g.threaded != 0:
         g.arrTrack = 0
+    if g.memLaw != 0:
+        // SpaceLaw: no checkpoint rollback, so no buffer tracking, and
+        // the eligibility scan runs before any emission (fail-closed).
+        g.arrTrack = 0
+        if not slCheckProgram(g, dfeSeen):
+            return 0
     g.tmDfe = g.tmDfe + @time_ns() - tm0
     tm0 = @time_ns()
     // Frame checkpoints are capped by program size (see rcFrameOk and
     // RC_SUM_CAP for the measured summary cost); above the cap skip the
     // whole fixpoint instead of paying for a verdict it cannot use.
-    if g.ast.nnode <= RC_SUM_CAP:
+    if g.memLaw == 0 and g.ast.nnode <= RC_SUM_CAP:
         cgSumLiteCompute(g)
     g.tmSum = g.tmSum + @time_ns() - tm0
     tm0 = @time_ns()
@@ -335,6 +342,7 @@ dfn cgProgram(g: Cg) -> Int:
     emitProcessRt(g)
     emitArgsRt(g)
     emitArrRt(g)
+    emitSpaceLawRt(g)
     // Task helpers run BEFORE the arena allocator: spawn's copy-in
     // records kind-5 sites that emitArenaRt must still patch (ADR-017).
     emitTaskRt(g)
@@ -1076,6 +1084,11 @@ dfn cgCensusStmt(g: Cg, f: Fn, id: Int) -> Unit:
 // cgCensusFn fills f (counting=1, acc sized by the caller) exactly as
 // cgEmitFnInner's counting pass would. Returns false on bail.
 dfn cgCensusFn(g: Cg, f: Fn, idx: Int) -> Bool:
+    if g.memLaw != 0:
+        // The census mirrors checkpoint hidden slots that SpaceLaw folds
+        // away; bail to the counting pass so slot numbering matches the
+        // real emission exactly.
+        return false
     f.body = g.fnBody[idx]
     var lamNode = 0
     if cgIsLamName(g.fnName[idx]):
@@ -1097,6 +1110,8 @@ dfn cgCensusFn(g: Cg, f: Fn, idx: Int) -> Bool:
     return f.censusBail == 0
 
 dfn cgCensusEntry(g: Cg, f: Fn) -> Bool:
+    if g.memLaw != 0:
+        return false
     f.body = g.ast.ihead
     var it = g.ast.ihead
     while it != 0 and f.censusBail == 0:
@@ -1622,6 +1637,8 @@ dfn cgEmitFnInner(g: Cg, f: Fn, idx: Int) -> Unit:
     var elide = 0
     if f.counting == 0:
         pat = cgMatchRecursion(g, idx)
+        if g.memLaw != 0:
+            pat.ok = 0
         if pat.ok != 0 and cgPromReg(f, 1) != 0 and cgAllPromoted(g, f, idx) == 1 and pat.identity == 1 and cgRecSparesOk(f) == 1 and not cgFpromAny(f):
             elide = 1
     var frSlot = 0
@@ -1673,6 +1690,7 @@ dfn cgEmitFnInner(g: Cg, f: Fn, idx: Int) -> Unit:
                 cgerr(g, "VLE8002", "codegen: local slot budget exceeded", g.ast.nl[lamNode - 1])
                 return
             cgDeclare(g, f, g.ast.capName[capIdx], g.ast.capTy[capIdx])
+            f.vown[f.nvn - 1] = 5
             var capR = cgPromReg(f, f.nloc)
             var capFR = cgFpromReg(f, f.nloc)
             iLoadRax(g.code, cgSlot(envSlot))
@@ -1692,6 +1710,7 @@ dfn cgEmitFnInner(g: Cg, f: Fn, idx: Int) -> Unit:
         var pt = g.ast.nt[pr - 1]
         f.nloc = f.nloc + 1
         cgDeclare(g, f, g.ast.nx[pr - 1], pt)
+        f.vown[f.nvn - 1] = 5
         var prr = cgPromReg(f, f.nloc)
         var abi = argi
         if lamNode > 0:
@@ -1731,6 +1750,29 @@ dfn cgEmitFnInner(g: Cg, f: Fn, idx: Int) -> Unit:
                         iStoreR11At(g.code, cgSlot(f.nloc))
         argi = argi + 1
         pr = g.ast.nn[pr - 1]
+    if g.memLaw != 0:
+        // Hidden guard slot per managed parameter: storing the
+        // parameter into a container (or passing it to a storing
+        // callee) retain-guards it once into this borrow slot, so the
+        // graph cannot die under the parameter for the rest of the
+        // frame. Depth 1 makes the body block exit and explicit
+        // returns release it (after body locals, reverse order),
+        // while break/continue and nested block exits leave it.
+        // Captures need none: their env slot is already counted.
+        var gpr = g.fnPar[idx]
+        while gpr != 0:
+            var gpt = g.ast.nt[gpr - 1]
+            if slManaged(g, gpt):
+                f.nloc = f.nloc + 1
+                if f.nloc > f.maxloc:
+                    cgerr(g, "VLE8002", "codegen: local slot budget exceeded", g.ast.nl[gpr - 1])
+                    return
+                cgDeclare(g, f, "@slguard_" + g.ast.nx[gpr - 1], gpt)
+                f.vown[f.nvn - 1] = 1
+                f.vd[f.nvn - 1] = 1
+                iXorEaxEax(g.code)
+                cgStoreVar(g, f, f.nloc)
+            gpr = g.ast.nn[gpr - 1]
     if f.counting == 0:
         if pat.ok != 0:
             if not cgFpromAny(f) and cgGenRecursion(g, f, idx, pat, fpat, start, spat, slab) == 1:
@@ -2032,9 +2074,88 @@ dfn cgCleanupsFrom(g: Cg, f: Fn, depth: Int) -> Unit:
         var acts = g.clScopes[s]
         var i = len(acts) - 1
         while i >= 0:
-            cgExpr(g, f, acts[i])
+            var aty = cgExpr(g, f, acts[i])
+            // SpaceLaw: a discarded owned temporary action result
+            // releases after the action, like a discard statement.
+            if g.memLaw != 0 and isFnTy(aty) and g.ast.ntag[acts[i] - 1] == N_FN:
+                slCallRelease(g, slClosureTyOfNode(g, acts[i]), 1)
+            elif g.memLaw != 0 and slManaged(g, aty) and slOwnedKind(g, f, acts[i], aty) >= 0:
+                slCallRelease(g, aty, slOwnedKind(g, f, acts[i], aty))
             i = i - 1
         s = s - 1
+
+// slScopeRelease emits releases for managed locals declared at exactly
+// `depth` (block exit), or deeper than `depth` when deep != 0
+// (break/continue/return unwinding), by ownership mode: owner unique,
+// borrow decrement-only, counted container, closure locals by their
+// capture layout. Parameters and captures (mode 5) are never released
+// here; for-in elements (mode 3, retained per iteration by cgFor) are
+// container-released only when forRel != 0 (break/return unwinding --
+// continue and fall-through release at the loop's continue label).
+dfn slScopeRelease(g: Cg, f: Fn, depth: Int, deep: Int, exceptSlot: Int, forRel: Int) -> Unit:
+    if g.memLaw == 0:
+        return
+    var i = f.nvn - 1
+    while i >= 0:
+        var take = false
+        if deep != 0:
+            take = f.vd[i] > depth
+        else:
+            take = f.vd[i] == depth
+        var mode = 0
+        if i < len(f.vown):
+            mode = f.vown[i]
+        var relTy = f.vt[i]
+        if i < len(f.vslTy) and f.vslTy[i] != "":
+            relTy = f.vslTy[i]
+        if take and f.vs[i] != exceptSlot and (mode <= 3 or mode == 7) and (mode != 3 or forRel != 0) and (mode != 7 or forRel != 0) and slManaged(g, relTy):
+            cgLoadVar(g, f, f.vs[i])
+            if mode == 0:
+                // A borrow local whose guard slot was initialized
+                // with the borrowed graph at bind may have become
+                // owner through a conditional assign/accumulator:
+                // if it still holds the borrowed graph, the assign
+                // never ran and this slot releases borrow (the
+                // guard slot borrow-releases right after); a
+                // different graph is a true owner value.
+                var gslot = cgFind(f, "@slguard_" + f.vn[i])
+                var borrowInit = false
+                if gslot != 0:
+                    var gi = 0
+                    while gi < f.nvn:
+                        if f.vn[gi] == "@slguard_" + f.vn[i] and gi < len(f.vslAlias) and f.vslAlias[gi] == "@borrowinit":
+                            borrowInit = true
+                        gi = gi + 1
+                if borrowInit:
+                    iLoadRcx(g.code, cgSlot(gslot))
+                    iCmpRegReg(g.code, 0, 1)
+                    var lBorrow = cgLab(g)
+                    var lDone = cgLab(g)
+                    cgPatch(g, iJe(g.code), lBorrow)
+                    cgLoadVar(g, f, f.vs[i])
+                    slCallRelease(g, relTy, 1)
+                    cgPatch(g, iJmp(g.code), lDone)
+                    cgSet(g, lBorrow)
+                    cgLoadVar(g, f, f.vs[i])
+                    slCallRelease(g, relTy, 2)
+                    cgSet(g, lDone)
+                else:
+                    slCallRelease(g, relTy, 1)
+            elif mode == 1:
+                if i < len(f.vslAlias) and f.vslAlias[i] == "@ownerguard":
+                    slCallRelease(g, relTy, 0)
+                else:
+                    slCallRelease(g, relTy, 2)
+            elif mode == 7:
+                // Owned for-in subject unwound by break/return:
+                // kind recorded in the alias marker at declare.
+                if i < len(f.vslAlias) and f.vslAlias[i] == "@forsubj1":
+                    slCallRelease(g, relTy, 1)
+                else:
+                    slCallRelease(g, relTy, 0)
+            else:
+                slCallRelease(g, relTy, 0)
+        i = i - 1
 
 dfn cgBlock(g: Cg, f: Fn, id: Int) -> Unit:
     if id == 0:
@@ -2048,6 +2169,7 @@ dfn cgBlock(g: Cg, f: Fn, id: Int) -> Unit:
         cgStmt(g, f, s)
         s = g.ast.nn[s - 1]
     cgCleanupsFrom(g, f, len(g.clScopes) - 1)
+    slScopeRelease(g, f, f.depth, 0, 0 - 1, 0)
     pop(g.clScopes)
     cgPopScope(f)
     f.depth = f.depth - 1
@@ -2072,7 +2194,7 @@ dfn cgStmt(g: Cg, f: Fn, id: Int) -> Unit:
         // Rollback is only sound single-threaded: a checkpoint in one thread
         // would rewind over blocks another thread allocated. Same rule as
         // frame/loop checkpoints.
-        if g.threaded != 0:
+        if g.threaded != 0 or g.memLaw != 0:
             sfold = 1
         if f.nloop > 0:
             if f.loopCp[f.nloop - 1] > 0:
@@ -2087,6 +2209,10 @@ dfn cgStmt(g: Cg, f: Fn, id: Int) -> Unit:
                 g.nStmt = g.nStmt + 1
                 g.cpDepth = g.cpDepth + 1
         var ty = cgExpr(g, f, se)
+        if g.memLaw != 0 and isFnTy(ty) and g.ast.ntag[se - 1] == N_FN:
+            slCallRelease(g, slClosureTyOfNode(g, se), 1)
+        elif g.memLaw != 0 and slManaged(g, ty) and slOwnedKind(g, f, se, ty) >= 0:
+            slCallRelease(g, ty, slOwnedKind(g, f, se, ty))
         if scp > 0:
             cgCpRestore(g, scp)
             g.cpDepth = g.cpDepth - 1
@@ -2136,7 +2262,7 @@ dfn cgStmt(g: Cg, f: Fn, id: Int) -> Unit:
         g.regDepth = g.regDepth + 1
         var rcp = 0
         var folded = 0
-        if g.threaded != 0:
+        if g.threaded != 0 or g.memLaw != 0:
             folded = 1
         if f.nloop > 0:
             if f.loopCp[f.nloop - 1] > 0:
@@ -2171,6 +2297,9 @@ dfn cgStmt(g: Cg, f: Fn, id: Int) -> Unit:
 
 // cgMatch lowers through the portable match builder (back/common/valir.velo).
 dfn cgMatch(g: Cg, f: Fn, id: Int) -> Unit:
+    if g.memLaw != 0:
+        var mrt = slMatchLaw(g, f, id, false)
+        return
     valMatch(x64ChanOps(g), x64ValOps(g, f), g.ast, id)
 dfn cgLet(g: Cg, f: Fn, id: Int) -> Unit:
     var line = g.ast.nl[id - 1]
@@ -2215,14 +2344,73 @@ dfn cgLet(g: Cg, f: Fn, id: Int) -> Unit:
         if decl != ty:
             cgerr(g, "VLE4901", "codegen: " + decl + " initializer has type " + ty, line)
             return
-    if g.curFnName == "<top>" and g.inHelper == 0 and f.depth == 0 and len(g.fnName) > 0:
+    // SpaceLaw: a top-level managed value is a global container slot even
+    // in a program with no functions, so its initializer retains.
+    if g.curFnName == "<top>" and g.inHelper == 0 and f.depth == 0 and (len(g.fnName) > 0 or g.memLaw != 0):
         var gjt = cgGlobFind(g, g.ast.nx[id - 1])
         if gjt >= 0:
+            slRetainRax(g, ty)
+            slStoreConvert(g, f, init, ty)
             if inXmm != 0:
                 cgDtFix(g, iMovsdRipXmm(g.code, 0), g.glOff + gjt * 8)
             else:
                 cgDtFix(g, iRipStoreRax(g.code), g.glOff + gjt * 8)
+            if g.memLaw != 0 and slManaged(g, ty) and slTransferExpr(g, f, init):
+                slCallRelease(g, ty, 0)
             return
+    // SpaceLaw alias bind: a counted/borrow local retains on bind, and
+    // an owner source local converts to counted (one retain for each
+    // counted slot). A counted-transfer result (retAlias call) already
+    // carries its counted slot, so it binds counted without retaining.
+    // A closure literal binds owner with its capture layout; an alias
+    // of a closure local binds counted and converts the source. An
+    // inline parameter binding (__inl...) mirrors a callee parameter:
+    // an owner/borrow/parameter argument binds borrow without
+    // converting the source, and only a store inside the inline body
+    // converts/guards the ultimate owner/parameter (slStoreConvert).
+    var slMode = 0
+    var slLayout = ""
+    var slLam = 0
+    var slAlias = ""
+    if g.memLaw != 0 and isFnTy(ty):
+        if g.ast.ntag[init - 1] == N_FN:
+            slLayout = slClosureTyOfNode(g, init)
+            slLam = init
+            slMode = 0
+        elif g.ast.ntag[init - 1] == N_ID:
+            var srcClosure = g.ast.nx[init - 1]
+            slLayout = slLocalLayout(f, srcClosure)
+            slLam = slLocalLam(f, srcClosure)
+            slMode = 2
+            slRetainRax(g, slLayout)
+            if slLocalMode(f, srcClosure) == 0:
+                slRetainRax(g, slLayout)
+                slSetLocalMode(f, srcClosure, 2)
+    elif g.memLaw != 0 and slManaged(g, ty):
+        if slTransferExpr(g, f, init):
+            slMode = 2
+        elif slIsInl(g.ast.nx[id - 1]) and slRhsLocalName(g, f, init) != "":
+            slAlias = slRhsLocalName(g, f, init)
+            var smode = slLocalMode(f, slAlias)
+            if smode == 2 or smode == 3:
+                slMode = 2
+            else:
+                slMode = 1
+            slRetainRax(g, ty)
+        else:
+            slMode = slRhsMode(g, f, init)
+            if slMode != 0:
+                slRetainRax(g, ty)
+                var srcName = slRhsSrcName(g, f, init)
+                if srcName != "":
+                    slGuardOrConvert(g, f, srcName, ty)
+                slAlias = slRhsLocalName(g, f, init)
+            elif slBranchCounted(g, f, g.ast.nx[id - 1]):
+                // Branch alias assignment into this owner local: it
+                // starts counted so the conditional assign and the
+                // scope release are exact on either path.
+                slRetainRax(g, ty)
+                slMode = 2
     f.nloc = f.nloc + 1
     if f.nloc > f.maxloc:
         cgerr(g, "VLE8002", "codegen: local slot budget exceeded", line)
@@ -2240,6 +2428,53 @@ dfn cgLet(g: Cg, f: Fn, id: Int) -> Unit:
     else:
         cgStoreVar(g, f, f.nloc)
     cgDeclare(g, f, g.ast.nx[id - 1], ty)
+    if g.memLaw != 0 and (slManaged(g, ty) or isFnTy(ty)):
+        f.vown[f.nvn - 1] = slMode
+        f.vslTy[f.nvn - 1] = slLayout
+        f.vslLam[f.nvn - 1] = slLam
+        f.vslAlias[f.nvn - 1] = slAlias
+    if g.memLaw != 0 and slManaged(g, ty) and not isFnTy(ty) and (slMode == 0 or slMode == 1):
+        // Hidden guard slot for every owner/borrow managed local,
+        // mirroring the parameter guard: the first time another
+        // counted slot takes a reference to this local's graph
+        // (container store, alias bind, closure capture, storing
+        // call), it retain-guards once here (container release at
+        // this block's exit for an owner local, borrow release for
+        // a borrow local), so a conditional taking site inside a
+        // branch or loop is exact without converting the local to
+        // counted. Counted locals need none: their slot is counted.
+        var localSlot = f.nloc
+        f.nloc = f.nloc + 1
+        if f.nloc > f.maxloc:
+            cgerr(g, "VLE8002", "codegen: local slot budget exceeded", line)
+            return
+        if slMode == 1:
+            // Borrow local: the guard slot starts holding the
+            // borrowed graph (retained), so a conditional assign or
+            // accumulator that changes this local's mode/source
+            // inside a branch or loop stays exact on either path
+            // (scope release compares against the guard slot).
+            cgLoadVar(g, f, localSlot)
+            slRetainRax(g, ty)
+            cgStoreVar(g, f, f.nloc)
+        else:
+            iXorEaxEax(g.code)
+            cgStoreVar(g, f, f.nloc)
+        cgDeclare(g, f, "@slguard_" + g.ast.nx[id - 1], ty)
+        f.vown[f.nvn - 1] = 1
+        if slMode == 1:
+            f.vslAlias[f.nvn - 1] = "@borrowinit"
+        else:
+            // An owner local's guard slot container-releases at
+            // scope exit, unlike a parameter/borrow guard: the graph
+            // was born in this frame at lease 0, so the guard retain
+            // is a counted slot like any other, and if the owner
+            // slot was overwritten after an alias or store took a
+            // reference, the guard release is the one that must let
+            // the graph die (a borrow release never dies and would
+            // leak it). A parameter guard stays borrow: the caller's
+            // owner slot may hold the graph at lease 0 behind it.
+            f.vslAlias[f.nvn - 1] = "@ownerguard"
 
 // cgTupleBind evaluates the tuple once, parks its handle, then copies each
 // element word into its own local, so the binding has no shared tuple value.
@@ -2269,9 +2504,20 @@ dfn cgTupleBind(g: Cg, f: Fn, id: Int) -> Unit:
             return
         iLoadRax(g.code, cgTmp(g, f, base))
         cgRawElemAt(g, i * 8)
+        // SpaceLaw: a managed element binds counted (retain out of
+        // the tuple slot; container release at scope exit).
+        slRetainRax(g, parts[i])
         cgStoreVar(g, f, f.nloc)
         cgDeclare(g, f, names[i], parts[i])
+        if g.memLaw != 0 and slManaged(g, parts[i]):
+            f.vown[f.nvn - 1] = 2
         i = i + 1
+    // SpaceLaw: an owned temporary tuple releases after the binds;
+    // its element container releases net against the counted binds.
+    if g.memLaw != 0:
+        var tkind = slOwnedKind(g, f, g.ast.nb[id - 1], tt)
+        if tkind >= 0:
+            slReleaseParked(g, f, base, tt, tkind)
     f.tmpd = base
 
 // Fused compare-and-branch for an Int comparison between a local and an
@@ -3558,6 +3804,8 @@ dfn cgCpAnyAllocBlock(g: Cg, f: Fn, bid: Int) -> Bool:
 // paths, whose bodies cannot have live-outs) passes 0 and simply
 // recomputes on a key mismatch.
 dfn cgLoopLiveInfo(g: Cg, f: Fn, bodyId: Int, varName: Str, varFresh: Bool, extraId: Int, extraKind: Int, outNames: [Str], outTys: [Str]) -> Bool:
+    if g.memLaw != 0:
+        return false
     if g.threaded != 0:
         return false
     if bodyId <= 0:
@@ -4042,6 +4290,8 @@ dfn cgCompactValue(g: Cg, f: Fn, ty: Str, frSlot: Int, deep: Int) -> Unit:
 // checkpoint: default tier, non-managed return (the result register
 // then holds no arena handle), and no capture in the body.
 dfn cgFrameOk(g: Cg, idx: Int) -> Bool:
+    if g.memLaw != 0:
+        return false
     var tmp = @time_ns()
     var r = rcFrameOk(cgCtxNoFn(g), idx)
     g.tmProof = g.tmProof + @time_ns() - tmp
@@ -4194,6 +4444,11 @@ dfn cgFor(g: Cg, f: Fn, id: Int) -> Unit:
     var slotLen = base + 2
     var slotIdx = base + 3
     var slotVar = base + 4
+    // For-in over an owned temporary subject (for x in mk(), for c in
+    // "x" + s) releases the subject graph at the loop end label,
+    // which break also targets; the scan rejects return and
+    // break/continue crossing this loop, which would skip it.
+    var subjKind = slOwnedKind(g, f, g.ast.nb[id - 1], ty)
     iStoreRax(g.code, cgSlot(slotArr))
     iLoadRax(g.code, cgSlot(slotArr))
     iStrLen(g.code)
@@ -4202,7 +4457,22 @@ dfn cgFor(g: Cg, f: Fn, id: Int) -> Unit:
     iStoreRax(g.code, cgSlot(slotIdx))
     var ld = f.depth
     f.depth = f.depth + 1
+    if subjKind >= 0:
+        // Hidden subject entry (mode 7) so break/return unwinding
+        // releases the subject graph exactly; continue skips it and
+        // fall-through releases at the end label (break releases
+        // during unwinding and lands past that release).
+        var saveNloc = f.nloc
+        f.nloc = slotArr
+        cgDeclare(g, f, "@slforsubj_" + str(id), ty)
+        f.vown[f.nvn - 1] = 7
+        if subjKind == 1:
+            f.vslAlias[f.nvn - 1] = "@forsubj1"
+        else:
+            f.vslAlias[f.nvn - 1] = "@forsubj0"
+        f.nloc = saveNloc
     cgDeclare(g, f, g.ast.nx[id - 1], et)
+    f.vown[f.nvn - 1] = 3
     if cpSlotF > 0:
         f.nloc = f.nloc + 2
         cgCpSave(g, cpSlotF)
@@ -4211,6 +4481,7 @@ dfn cgFor(g: Cg, f: Fn, id: Int) -> Unit:
     var ltop = cgLab(g)
     var lcont = cgLab(g)
     var lend = cgLabSet(g, ltop)
+    var lbreak = cgLab(g)
     iLoadRax(g.code, cgSlot(slotIdx))
     iLoadRbpRcx(g.code, cgSlot(slotLen))
     iCmp(g.code)
@@ -4227,16 +4498,21 @@ dfn cgFor(g: Cg, f: Fn, id: Int) -> Unit:
         iLoadRbpRcx(g.code, cgSlot(slotIdx))
         iArrElemRaxRcx(g.code)
     cgStoreVar(g, f, slotVar)
+    if g.memLaw != 0 and slManaged(g, et):
+        // The loop variable holds its own counted slot for the
+        // iteration, so overwriting the array element inside the body
+        // cannot kill the graph under it.
+        slRetainRax(g, et)
     var slot = f.nloop
     if slot < len(f.loopTop):
         f.loopTop[slot] = lcont
-        f.loopEnd[slot] = lend
+        f.loopEnd[slot] = lbreak
         f.loopDepth[slot] = ld
         f.loopClDepth[slot] = len(g.clScopes)
         f.loopCp[slot] = cpSlotF
     else:
         push(f.loopTop, lcont)
-        push(f.loopEnd, lend)
+        push(f.loopEnd, lbreak)
         push(f.loopDepth, ld)
         push(f.loopClDepth, len(g.clScopes))
         push(f.loopCp, cpSlotF)
@@ -4246,6 +4522,9 @@ dfn cgFor(g: Cg, f: Fn, id: Int) -> Unit:
     f.nloop = slot
     g.curLoop = g.curLoop - 1
     cgSet(g, lcont)
+    if g.memLaw != 0 and slManaged(g, et):
+        cgLoadVar(g, f, slotVar)
+        slCallRelease(g, et, 0)
     if cpSlotF > 0:
         cgLivePop()
         cgLiveRestore(g, f, cpSlotF, liveNamesF, liveTysF, liveSlotsF)
@@ -4253,6 +4532,10 @@ dfn cgFor(g: Cg, f: Fn, id: Int) -> Unit:
     iIncQwordRbp(g.code, cgSlot(slotIdx))
     cgJmp(g, ltop)
     cgSet(g, lend)
+    if subjKind >= 0:
+        cgLoadVar(g, f, slotArr)
+        slCallRelease(g, ty, subjKind)
+    cgSet(g, lbreak)
     cgPopScope(f)
     f.depth = f.depth - 1
 
@@ -5883,7 +6166,7 @@ dfn cgReturn(g: Cg, f: Fn, id: Int) -> Unit:
         cgerr(g, "VLE4901", "codegen: return is only supported inside a function", line)
         return
     var e = g.ast.na[id - 1]
-    if e != 0 and cgTailCall(g, f, e) == 1:
+    if e != 0 and g.memLaw == 0 and cgTailCall(g, f, e) == 1:
         cgJmp(g, f.epi)
         return
     if f.ret == "Unit":
@@ -5898,6 +6181,7 @@ dfn cgReturn(g: Cg, f: Fn, id: Int) -> Unit:
                 cgerr(g, "VLE4901", "codegen: returning " + ut + " from a Unit function", line)
                 return
         cgCleanupsFrom(g, f, 0)
+        slScopeRelease(g, f, 0, 1, 0 - 1, 1)
     else:
         if e == 0:
             cgerr(g, "VLE4901", "codegen: missing return value", line)
@@ -5908,14 +6192,36 @@ dfn cgReturn(g: Cg, f: Fn, id: Int) -> Unit:
         if ty != f.ret:
             cgerr(g, "VLE4901", "codegen: returning " + ty + " from " + f.ret, line)
             return
-        if cgHasCleanups(g):
+        if cgHasCleanups(g) or g.memLaw != 0:
             var park2 = f.tmpd
             f.tmpd = park2 + 1
+            if g.memLaw != 0 and f.ret == "Float":
+                // A Float result lives in xmm0, which a release helper
+                // (and its HeapFree call) clobbers; park it too.
+                f.tmpd = park2 + 2
             if f.tmpd > f.maxtmp:
                 f.maxtmp = f.tmpd
             iStoreRax(g.code, cgTmp(g, f, park2))
+            if g.memLaw != 0 and f.ret == "Float":
+                iMovsdMemXmm(g.code, cgTmp(g, f, park2 + 1), 0)
+            if g.memLaw != 0 and slManaged(g, f.ret) and f.fidx >= 0 and f.fidx < len(g.slRetAlias) and g.slRetAlias[f.fidx] != 0 and not slTransferExpr(g, f, e):
+                // Counted-transfer return: retain so the caller owns
+                // one counted slot on every path. Returning a counted
+                // or borrow alias local transfers its existing slot
+                // instead (exceptSlot below skips its release).
+                var retMode = 0 - 1
+                if g.ast.ntag[e - 1] == N_ID:
+                    retMode = slLocalMode(f, g.ast.nx[e - 1])
+                if retMode != 1 and retMode != 2:
+                    slRetainRax(g, f.ret)
             cgCleanupsFrom(g, f, 0)
+            var exceptSlot = 0 - 1
+            if g.ast.ntag[e - 1] == N_ID:
+                exceptSlot = cgFind(f, g.ast.nx[e - 1])
+            slScopeRelease(g, f, 0, 1, exceptSlot, 1)
             iLoadRax(g.code, cgTmp(g, f, park2))
+            if g.memLaw != 0 and f.ret == "Float":
+                iMovsdXmmMem(g.code, 0, cgTmp(g, f, park2 + 1))
             f.tmpd = park2
         else:
             cgCleanupsFrom(g, f, 0)
@@ -5934,6 +6240,7 @@ dfn cgBreak(g: Cg, f: Fn, id: Int) -> Unit:
         cgerr(g, "VLE4901", "codegen: break outside a loop", g.ast.nl[id - 1])
         return
     cgCleanupsFrom(g, f, f.loopClDepth[f.nloop - 1])
+    slScopeRelease(g, f, f.loopDepth[f.nloop - 1], 1, 0 - 1, 1)
     cgRegionRestoreTo(g, f, f.loopClDepth[f.nloop - 1])
     if f.loopCp[f.nloop - 1] > 0:
         cgLiveRestoreTop(g, f, f.loopCp[f.nloop - 1])
@@ -5944,6 +6251,7 @@ dfn cgContinue(g: Cg, f: Fn, id: Int) -> Unit:
         cgerr(g, "VLE4901", "codegen: continue outside a loop", g.ast.nl[id - 1])
         return
     cgCleanupsFrom(g, f, f.loopClDepth[f.nloop - 1])
+    slScopeRelease(g, f, f.loopDepth[f.nloop - 1], 1, 0 - 1, 0)
     cgRegionRestoreTo(g, f, f.loopClDepth[f.nloop - 1])
     if f.loopCp[f.nloop - 1] > 0:
         cgLiveRestoreTop(g, f, f.loopCp[f.nloop - 1])

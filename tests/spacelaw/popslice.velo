@@ -1,0 +1,42 @@
+// SpaceLaw typed pop/slice/arr_extend fixture: popped and sliced
+// managed values (including [Str] elements and nested rows) survive
+// overwriting their source array. Run with --mem=spacelaw and a frame
+// count; peak RSS must stay flat as frames grow.
+dfn frame_step(i: Int) -> Int:
+    var xs = make_array(0, "")
+    push(xs, "one-" + str(i))
+    push(xs, "two-" + str(i))
+    push(xs, "three-" + str(i))
+    var last = pop(xs)
+    var ys = slice(xs, 0, 2)
+    xs = make_array(0, "")
+    var zs = arr_extend(ys, 2, "fill")
+    var rows = make_array(0, make_array(0, 0))
+    push(rows, make_array(3, i))
+    push(rows, make_array(3, i + 1))
+    var row = pop(rows)
+    var head = slice(rows, 0, 1)
+    rows = make_array(0, make_array(0, 0))
+    var word = slice("hello world", 6, 11)
+    return len(last) + len(ys[1]) + len(zs[3]) + len(xs) + row[2] + head[0][1] + len(word)
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    var a0 = a[0]
+    frames = atoi(a0)
+var sum = 0
+var frame = 0
+while frame < frames:
+    sum = sum + frame_step(frame)
+    frame = frame + 1
+var line = "mode=popslice frames=" + str(frames) + " sum=" + str(sum)
+println(line)

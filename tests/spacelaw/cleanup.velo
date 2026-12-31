@@ -1,0 +1,53 @@
+// SpaceLaw cleanup fixture: cleanup actions run LIFO with the
+// block locals still alive, before the scope release on every exit
+// path (fall-through, break, continue, return); a discarded owned
+// temporary action result releases after the action. Run with
+// --mem=spacelaw and a frame count; the checksum must match the
+// default build and peak RSS must stay flat.
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var total = 0
+
+dfn note(s: Str) -> Int:
+    total = total + len(s)
+    return len(s)
+
+dfn work(i: Int) -> Int:
+    var held = "held-" + str(i) + "-0123456789abcdef"
+    cleanup note(held)
+    cleanup note("fresh-" + str(i))
+    if i % 3 == 0:
+        return len(held)
+    var inner = [held, "x-" + str(i)]
+    cleanup note(inner[1])
+    return len(inner[0])
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    frames = atoi(a[0])
+
+var sum = 0
+var i = 0
+while i < frames:
+    sum = sum + work(i)
+    var j = 0
+    while j < 4:
+        var cell = "cell-" + str(i) + "-" + str(j) + "-0123456789"
+        cleanup note(cell)
+        if j == 1:
+            j = j + 1
+            continue
+        if j == 3:
+            break
+        sum = sum + len(cell)
+        j = j + 1
+    i = i + 1
+
+println("mode=cleanup frames=" + str(frames) + " sum=" + str(sum) + " total=" + str(total))

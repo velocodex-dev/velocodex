@@ -2,9 +2,13 @@
 // Bool/Str values). All values are i64; Str is a pointer to a 4-byte little
 // endian length followed by UTF-8 bytes, with a header word at ptr-8 that
 // every creator reserves and zeroes (growable-accumulator marker+capacity
-// lives there; see wrStrAppendSlots, mirroring ARM64). Readers of the
-// [len][payload] shape are unchanged. A bump heap pointer lives at address
-// 16 (initialized to 65536 by the data section).
+// lives there; see wrStrAppendSlots, mirroring ARM64). Under
+// --mem=spacelaw the header is the Str lease word: low 32 bits count
+// container/global/counted-alias slots (literals and args() elements are
+// immortal -2, death is -1, the accumulator marker converts on first
+// retain), high 32 bits carry the footprint words for the death-hole
+// class. Readers of the [len][payload] shape are unchanged. A bump heap
+// pointer lives at address 16 (initialized to 65536 by the data section).
 import "state.velo"
 import "bytes.velo"
 import "isa.velo"
@@ -316,13 +320,19 @@ dfn wrVarWriteSlot(g: WG, name: Str, valSlot: Int) -> Unit:
         uleb(3, g.code)
         uleb(0, g.code)
 // wrStrLit appends a string record to the data pool and returns the
-// address of its length word. Eight zero bytes precede it: the header
-// word every Str block carries at ptr-8 (0 for literals and plain
-// strings; growable magic+capacity for accumulator blocks).
+// address of its length word. Eight bytes precede it: the header word
+// every Str block carries at ptr-8 (0 for literals and plain strings,
+// growable magic+capacity for accumulator blocks; under --mem=spacelaw
+// literals are immortal -2 so retain/release never write the header).
 dfn wrStrLit(g: WG, text: Str) -> Int:
     var h = 0
     while h < 8:
-        push(g.ro, 0)
+        if g.memLaw != 0 and h == 0:
+            push(g.ro, 254)
+        elif g.memLaw != 0:
+            push(g.ro, 255)
+        else:
+            push(g.ro, 0)
         h = h + 1
     var off = 1024 + len(g.ro)
     var ln = len(text)
@@ -432,6 +442,403 @@ dfn wrAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
     push(g.code, 124)
     wrLSet(g, outSlot)
 
+// ---- SpaceLaw death holes (stage 1b, --mem=spacelaw only) -----------------
+// Every wrAlloc block already carries a zeroed header word at ptr-8;
+// under the flag that word is the lease (container/global slot count,
+// -1 death sentinel) for array/struct values and the death-hole link
+// for word blocks. Hole heads are i32 slots in a table bump-allocated
+// on first use (base in the extra wasm global after the stack guard);
+// checkpoint rollback is off under the flag, so the table region is
+// virgin zero memory and needs no clearing. A pop zeroes the header
+// word, so a recycled handle/struct is born with lease 0 and a recycled
+// word block carries no stale growable-string marker. The link word
+// itself lives where death makes it free: array handle +12 (spare),
+// struct field 0, word block header -8 (never the lease word of a
+// handle/struct, so a dangling local still reads the -1 sentinel).
+// Nothing here is emitted unless g.memLaw != 0 at the call site.
+
+dfn wrSlTable(g: WG) -> Int:
+    var tab = wgTmp(g)
+    wrGlobGet(g, g.guardGlob + 1)
+    wrLSet(g, tab)
+    wrLGet(g, tab)
+    push(g.code, 80)    // i64.eqz
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    var sz = wgTmp(g)
+    wrI64(g, WSL_TABLE_BYTES)
+    wrLSet(g, sz)
+    wrAlloc(g, sz, tab)
+    wrLGet(g, tab)
+    wrGlobSet(g, g.guardGlob + 1)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    return tab
+
+dfn wrSlHoleAddrImm(g: WG, class: Int) -> Int:
+    var tab = wrSlTable(g)
+    var addr = wgTmp(g)
+    wrLGet(g, tab)
+    wrI64(g, class * 4)
+    push(g.code, 124)
+    wrLSet(g, addr)
+    return addr
+
+dfn wrSlHoleAddrSlot(g: WG, classSlot: Int) -> Int:
+    var tab = wrSlTable(g)
+    var addr = wgTmp(g)
+    wrLGet(g, tab)
+    wrLGet(g, classSlot)
+    wrI64(g, 4)
+    push(g.code, 126)
+    push(g.code, 124)
+    wrLSet(g, addr)
+    return addr
+
+// wrSlHolePushAt links ptrSlot's block onto the hole whose head cell is
+// addrSlot; the link i32 lives at ptr+linkOff.
+dfn wrSlHolePushAt(g: WG, addrSlot: Int, ptrSlot: Int, linkOff: Int) -> Unit:
+    wrLGet(g, ptrSlot)
+    wrI64(g, linkOff)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLGet(g, addrSlot)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrStore32(g, 0)
+    wrLGet(g, addrSlot)
+    wrWrap(g)
+    wrLGet(g, ptrSlot)
+    wrWrap(g)
+    wrStore32(g, 0)
+
+dfn wrSlHolePushImm(g: WG, class: Int, ptrSlot: Int, linkOff: Int) -> Unit:
+    var addr = wrSlHoleAddrImm(g, class)
+    wrSlHolePushAt(g, addr, ptrSlot, linkOff)
+
+// wrSlHolePopAt pops the hole at addrSlot into outSlot (0 on a miss)
+// and zeroes the recycled block's header word at ptr-8 (lease/marker).
+dfn wrSlHolePopAt(g: WG, addrSlot: Int, outSlot: Int, linkOff: Int) -> Unit:
+    wrLGet(g, addrSlot)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrExtend(g)
+    wrLSet(g, outSlot)
+    wrLGet(g, outSlot)
+    wrI64(g, 0)
+    push(g.code, 82)    // i64.ne
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, addrSlot)
+    wrWrap(g)
+    wrLGet(g, outSlot)
+    wrI64(g, linkOff)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad32(g, 0)
+    wrStore32(g, 0)
+    wrLGet(g, outSlot)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrI64(g, 0)
+    wrStore64(g, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrSlHolePopImm(g: WG, class: Int, outSlot: Int, linkOff: Int) -> Unit:
+    var addr = wrSlHoleAddrImm(g, class)
+    wrSlHolePopAt(g, addr, outSlot, linkOff)
+
+// Word blocks (array element buffers by capacity, growable-string
+// blocks by footprint words) share classes WSL_WORD_BASE+words; the
+// link lives in the header word at ptr-8. Oversize blocks leak.
+dfn wrSlWordPush(g: WG, wordsSlot: Int, ptrSlot: Int) -> Unit:
+    wrLGet(g, wordsSlot)
+    wrI64(g, WSL_WORD_MAX)
+    push(g.code, 88)    // i64.le_u folds the negative case in
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    var classSlot = wgTmp(g)
+    wrLGet(g, wordsSlot)
+    wrI64(g, WSL_WORD_BASE)
+    push(g.code, 124)
+    wrLSet(g, classSlot)
+    var addr = wrSlHoleAddrSlot(g, classSlot)
+    wrSlHolePushAt(g, addr, ptrSlot, 0 - 8)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+dfn wrSlWordPop(g: WG, wordsSlot: Int, outSlot: Int) -> Unit:
+    wrI64(g, 0)
+    wrLSet(g, outSlot)
+    wrLGet(g, wordsSlot)
+    wrI64(g, WSL_WORD_MAX)
+    push(g.code, 88)    // i64.le_u
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    var classSlot = wgTmp(g)
+    wrLGet(g, wordsSlot)
+    wrI64(g, WSL_WORD_BASE)
+    push(g.code, 124)
+    wrLSet(g, classSlot)
+    var addr = wrSlHoleAddrSlot(g, classSlot)
+    wrSlHolePopAt(g, addr, outSlot, 0 - 8)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrSlStrClassSlot maps footprint words to a Str death-hole class:
+// exact words up to WSL_WORD_MAX, else the power-of-two bucket whose
+// rounded footprint (8192<<i words) covers the request. The rounded
+// footprint is left in roundSlot for the allocation path.
+// wrSlStrClassSlot maps a Str payload word count to its death-hole
+// class and rounded footprint. Exact classes cover up to
+// WSL_WORD_MAX words; larger blocks use power-of-two buckets up to
+// 8192<<11 words (128 MiB payload). Beyond the largest bucket the
+// class is -1: allocation bumps the exact size and death leaks the
+// block (like x64 above its largest Str bin), never a too-small claim.
+dfn wrSlStrClassSlot(g: WG, wordsSlot: Int, roundSlot: Int) -> Int:
+    var classSlot = wgTmp(g)
+    wrLGet(g, wordsSlot)
+    wrLSet(g, roundSlot)
+    wrLGet(g, wordsSlot)
+    wrI64(g, 16777216)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 126)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0 - 1)
+    push(g.code, 5)
+    wrLGet(g, wordsSlot)
+    wrI64(g, WSL_WORD_MAX)
+    push(g.code, 87)    // i64.le_s
+    push(g.code, 4)
+    push(g.code, 126)
+    g.ctl = g.ctl + 1
+    wrLGet(g, wordsSlot)
+    wrI64(g, WSL_STR_BASE)
+    push(g.code, 124)
+    push(g.code, 5)
+    var idx = wgTmp(g)
+    wrI64(g, 8192)
+    wrLSet(g, roundSlot)
+    wrI64(g, 0)
+    wrLSet(g, idx)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, roundSlot)
+    wrLGet(g, wordsSlot)
+    push(g.code, 89)    // round >= words: done
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, idx)
+    wrI64(g, WSL_STR_BUCKETS - 1)
+    push(g.code, 89)    // last bucket: leak-sized, still claim it
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    wrLGet(g, roundSlot)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, roundSlot)
+    wrLGet(g, idx)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, idx)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, idx)
+    wrI64(g, WSL_STR_BUCKET_BASE)
+    push(g.code, 124)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLSet(g, classSlot)
+    return classSlot
+
+// wrSlStrPushWords links a dead Str block (lease already -1) onto its
+// footprint class; the link lives in the length word so the sentinel
+// in the header survives for dangling-local guards.
+dfn wrSlStrPushWords(g: WG, wordsSlot: Int, ptrSlot: Int) -> Unit:
+    var round = wgTmp(g)
+    var classSlot = wrSlStrClassSlot(g, wordsSlot, round)
+    wrLGet(g, classSlot)
+    wrI64(g, 0)
+    push(g.code, 89)    // i64.ge_s: class >= 0
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    var addr = wrSlHoleAddrSlot(g, classSlot)
+    wrSlHolePushAt(g, addr, ptrSlot, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrSlStrHole holes a Str block this site owns unique: an accumulator
+// marker block (capacity footprint) or a plain lease-0 block
+// (footprint words from the header high word, else from the length).
+// A counted/borrow/immortal/dead block (lease low word nonzero) is
+// left to its counted slots, never holed here.
+dfn wrSlStrHole(g: WG, ptrSlot: Int) -> Unit:
+    var hdr = wgTmp(g)
+    var words = wgTmp(g)
+    wrLGet(g, ptrSlot)
+    wrI64(g, 4096)
+    push(g.code, 85)    // i64.gt_s: heap blocks only, never rodata
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ptrSlot)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLoad64(g, 0)
+    wrLSet(g, hdr)
+    wrLGet(g, hdr)
+    wrI64(g, 4294967295)
+    push(g.code, 131)
+    wrI64(g, RT_STR_GROW_MAGIC)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    // words = align8(cap + 4) / 8, cap = hdr >> 32
+    wrLGet(g, hdr)
+    wrI64(g, 32)
+    push(g.code, 135)
+    wrI64(g, 11)
+    push(g.code, 124)
+    wrI64(g, 0 - 8)
+    push(g.code, 131)
+    wrI64(g, 3)
+    push(g.code, 136)   // i64.shr_u
+    wrLSet(g, words)
+    push(g.code, 5)
+    wrLGet(g, hdr)
+    wrI64(g, 4294967295)
+    push(g.code, 131)
+    push(g.code, 80)    // lease low word == 0
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, hdr)
+    wrI64(g, 32)
+    push(g.code, 135)
+    wrLSet(g, words)
+    wrLGet(g, words)
+    push(g.code, 80)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLoadLen64(g, ptrSlot)
+    wrI64(g, 11)
+    push(g.code, 124)
+    wrI64(g, 0 - 8)
+    push(g.code, 131)
+    wrI64(g, 3)
+    push(g.code, 136)
+    wrLSet(g, words)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // Mark dead before linking: lease -1, link in the length word.
+    wrLGet(g, words)
+    wrI64(g, 0)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ptrSlot)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrI64(g, 0 - 1)
+    wrStore64(g, 0)
+    wrSlStrPushWords(g, words, ptrSlot)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wrSlStrAllocSize allocates a Str block of sizeSlot payload bytes
+// (length word + bytes), claiming the exact-footprint (or bucket)
+// Str death hole before bump-allocating the rounded footprint. The
+// header high word records the footprint words at lease 0. Under the
+// default tier this is exactly wrAlloc.
+dfn wrSlStrAllocSize(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
+    if g.memLaw == 0:
+        wrAlloc(g, sizeSlot, outSlot)
+        return
+    var words = wgTmp(g)
+    var round = wgTmp(g)
+    var size = wgTmp(g)
+    wrLGet(g, sizeSlot)
+    wrI64(g, 7)
+    push(g.code, 124)
+    wrI64(g, 0 - 8)
+    push(g.code, 131)
+    wrI64(g, 3)
+    push(g.code, 136)
+    wrLSet(g, words)
+    var classSlot = wrSlStrClassSlot(g, words, round)
+    wrI64(g, 0)
+    wrLSet(g, outSlot)
+    wrLGet(g, classSlot)
+    wrI64(g, 0)
+    push(g.code, 89)    // i64.ge_s: class >= 0
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    var addr = wrSlHoleAddrSlot(g, classSlot)
+    wrSlHolePopAt(g, addr, outSlot, 0)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, outSlot)
+    push(g.code, 80)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, round)
+    wrI64(g, 8)
+    push(g.code, 126)
+    wrLSet(g, size)
+    wrAlloc(g, size, outSlot)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    // header = footprint words << 32 (lease 0)
+    wrLGet(g, outSlot)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLGet(g, round)
+    wrI64(g, 32)
+    push(g.code, 134)
+    wrStore64(g, 0)
+
+// wrSlStrAlloc is wrSlStrAllocSize for a capacity (accumulator grow).
+dfn wrSlStrAlloc(g: WG, capSlot: Int, outSlot: Int) -> Unit:
+    var size = wgTmp(g)
+    wrLGet(g, capSlot)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLSet(g, size)
+    wrSlStrAllocSize(g, size, outSlot)
+
 dfn wrLoadLen64(g: WG, ptrSlot: Int) -> Unit:
     wrLGet(g, ptrSlot)
     wrWrap(g)
@@ -527,7 +934,7 @@ dfn wrIntValToStr(g: WG, valSlot: Int) -> Unit:
     g.ctl = g.ctl - 1
     wrI64(g, 32)
     wrLSet(g, size)
-    wrAlloc(g, size, p)
+    wrSlStrAllocSize(g, size, p)
     wrLGet(g, p)
     wrI64(g, 28)
     push(g.code, 124)
@@ -659,7 +1066,7 @@ dfn wrStrConcatSlots(g: WG, p1: Int, p2: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, tail)
-    wrAlloc(g, tail, p)
+    wrSlStrAllocSize(g, tail, p)
     wrLGet(g, p)
     wrWrap(g)
     wrLGet(g, size)
@@ -809,6 +1216,13 @@ dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
     wrI64(g, 2000000000)
     push(g.code, 87)    // cap <= 2e9, else alloc path panics cleanly
     push(g.code, 113)
+    if g.memLaw != 0:
+        // SpaceLaw: never extend at the cursor; the fresh path claims
+        // the exact-footprint death hole and holes the old marked
+        // block, so a reset accumulator cycle reuses every size class
+        // instead of abandoning a geometric series per cycle.
+        wrI32(g, 0)
+        push(g.code, 113)
     push(g.code, 4)
     push(g.code, 126)   // if (result i64): extend in place
     g.ctl = g.ctl + 1
@@ -893,7 +1307,7 @@ dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, size)
-    wrAlloc(g, size, p)
+    wrSlStrAlloc(g, cap, p)
     // header at p-8 = (cap << 32) | MAGIC (wrAlloc zeroed it)
     wrLGet(g, p)
     wrI64(g, 8)
@@ -920,6 +1334,10 @@ dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
     push(g.code, 124)
     wrLSet(g, pdst)
     wrCopy(g, pdst, 0, p2, 4, l2)
+    if g.memLaw != 0:
+        // The old block is dead once copied (the marker proves it was
+        // unaliased; an unmarked plain string leaks, never corrupts).
+        wrSlStrHole(g, p1)
     wrLGet(g, p)
     push(g.code, 11)
     g.ctl = g.ctl - 1
@@ -971,7 +1389,10 @@ dfn wrAccClearBody(g: WG) -> Unit:
     var v = wgTmp(g)
     push(g.code, 34)    // local.tee
     uleb(v, g.code)
-    // if (load64(v - 8) & 0xffffffff) == MAGIC: store64(v - 8, 0)
+    // if (load64(v - 8) & 0xffffffff) == MAGIC: clear the marker.
+    // Under --mem=spacelaw the header becomes footprint-words<<32 at
+    // lease 0 (the retain that follows a container store then counts
+    // from zero); the default tier stores 0 exactly as before.
     wrLGet(g, v)
     wrI64(g, 8)
     push(g.code, 125)
@@ -988,7 +1409,27 @@ dfn wrAccClearBody(g: WG) -> Unit:
     wrI64(g, 8)
     push(g.code, 125)
     wrWrap(g)
-    wrI64(g, 0)
+    if g.memLaw != 0:
+        var hdr2 = wgTmp(g)
+        wrLGet(g, v)
+        wrI64(g, 8)
+        push(g.code, 125)
+        wrWrap(g)
+        wrLoad64(g, 0)
+        wrLSet(g, hdr2)
+        wrLGet(g, hdr2)
+        wrI64(g, 32)
+        push(g.code, 135)
+        wrI64(g, 11)
+        push(g.code, 124)
+        wrI64(g, 0 - 8)
+        push(g.code, 131)
+        wrI64(g, 3)
+        push(g.code, 136)
+        wrI64(g, 32)
+        push(g.code, 134)
+    else:
+        wrI64(g, 0)
     wrStore64(g, 0)
     push(g.code, 11)
     g.ctl = g.ctl - 1
@@ -1081,13 +1522,16 @@ dfn wgGuardPatch(g: WG) -> Unit:
 // sign, atoi-like) from a Str expression and leaves an i64.
 dfn wrStrToInt(g: WG, e: Int) -> Unit:
     var p = wgTmp(g)
+    wgExpr(g, e)
+    wrLSet(g, p)
+    wrStrToIntSlot(g, p)
+
+dfn wrStrToIntSlot(g: WG, p: Int) -> Unit:
     var ln = wgTmp(g)
     var ix = wgTmp(g)
     var neg = wgTmp(g)
     var acc = wgTmp(g)
     var ch = wgTmp(g)
-    wgExpr(g, e)
-    wrLSet(g, p)
     wrLoadLen64(g, p)
     wrLSet(g, ln)
     wrI64(g, 0)
@@ -1351,6 +1795,130 @@ dfn wrStrEqSlots(g: WG, p1: Int, p2: Int) -> Unit:
     wrLGet(g, ok)
 // wrFloatToStr leaves a Str pointer for a Float expression (f64 bits in i64),
 // matching the native %g-like six-significant-digit formatter.
+// wrStrCmpSlots leaves i64 -1/0/1 for lexicographic byte order of
+// two Str slots (shorter prefix is smaller), matching the native
+// Str ordering the wasm backend previously approximated by pointer.
+dfn wrStrCmpSlots(g: WG, p1: Int, p2: Int) -> Unit:
+    var l1 = wgTmp(g)
+    var l2 = wgTmp(g)
+    var n = wgTmp(g)
+    var ix = wgTmp(g)
+    var res = wgTmp(g)
+    wrLoadLen64(g, p1)
+    wrLSet(g, l1)
+    wrLoadLen64(g, p2)
+    wrLSet(g, l2)
+    wrLGet(g, l1)
+    wrLSet(g, n)
+    wrLGet(g, l2)
+    wrLGet(g, l1)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, l2)
+    wrLSet(g, n)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrI64(g, 0)
+    wrLSet(g, ix)
+    wrI64(g, 0)
+    wrLSet(g, res)
+    var b = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, ix)
+    wrLGet(g, n)
+    push(g.code, 89)
+    push(g.code, 13)
+    uleb(g.ctl - b - 1, g.code)
+    var c1 = wgTmp(g)
+    var c2 = wgTmp(g)
+    wrLGet(g, p1)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, c1)
+    wrLGet(g, p2)
+    wrI64(g, 4)
+    push(g.code, 124)
+    wrLGet(g, ix)
+    push(g.code, 124)
+    wrWrap(g)
+    wrLoad8(g, 0)
+    wrExtend(g)
+    wrLSet(g, c2)
+    wrLGet(g, c1)
+    wrLGet(g, c2)
+    push(g.code, 82)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, c1)
+    wrLGet(g, c2)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 126)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0 - 1)
+    push(g.code, 5)
+    wrI64(g, 1)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLSet(g, res)
+    push(g.code, 12)
+    uleb(g.ctl - b - 1, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, ix)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, ix)
+    push(g.code, 12)
+    uleb(0, g.code)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, res)
+    wrI64(g, 0)
+    push(g.code, 81)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, l1)
+    wrLGet(g, l2)
+    push(g.code, 83)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 0 - 1)
+    wrLSet(g, res)
+    push(g.code, 5)
+    wrLGet(g, l1)
+    wrLGet(g, l2)
+    push(g.code, 85)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrI64(g, 1)
+    wrLSet(g, res)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+    wrLGet(g, res)
+
 dfn wrFloatToStr(g: WG, e: Int) -> Unit:
     var fv0 = wgTmp(g)
     wgExpr(g, e)
@@ -1764,7 +2332,7 @@ dfn wrFloatToStrSlot(g: WG, valSlot: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, tail)
-    wrAlloc(g, tail, outp)
+    wrSlStrAllocSize(g, tail, outp)
     wrLGet(g, outp)
     wrWrap(g)
     wrLGet(g, outlen)
@@ -1791,6 +2359,9 @@ dfn wrFloatToStrSlot(g: WG, valSlot: Int) -> Unit:
     push(g.code, 11)
     g.ctl = g.ctl - 1
     wrCopy(g, pdst, 0, ips, 4, lenInt)
+    if g.memLaw != 0:
+        // The integer-part string is a temporary: hole it after the copy.
+        wrSlStrHole(g, ips)
     wrLGet(g, pdst)
     wrLGet(g, lenInt)
     push(g.code, 124)
@@ -1872,6 +2443,11 @@ dfn wrFloatToStrSlot(g: WG, valSlot: Int) -> Unit:
 // exponent, like native float(Str)) into f64 bits stored in an i64.
 dfn wrStrToFloat(g: WG, e: Int) -> Unit:
     var p = wgTmp(g)
+    wgExpr(g, e)
+    wrLSet(g, p)
+    wrStrToFloatSlot(g, p)
+
+dfn wrStrToFloatSlot(g: WG, p: Int) -> Unit:
     var ln = wgTmp(g)
     var ix = wgTmp(g)
     var neg = wgTmp(g)
@@ -1881,8 +2457,6 @@ dfn wrStrToFloat(g: WG, e: Int) -> Unit:
     var fc = wgTmp(g)
     var pw = wgTmp(g)
     var acc = wgTmp(g)
-    wgExpr(g, e)
-    wrLSet(g, p)
     wrLoadLen64(g, p)
     wrLSet(g, ln)
     wrI64(g, 0)
@@ -2182,3 +2756,22 @@ dfn wrStrToFloat(g: WG, e: Int) -> Unit:
     push(g.code, 11)
     g.ctl = g.ctl - 1
     wrLGet(g, acc)
+
+// Scratch blocks (WASI argument/environment/readdir buffers, byte
+// staging) recycle through the Str death-hole classes under
+// SpaceLaw: allocated by byte size, holed by footprint words after
+// use. Default mode is a plain bump allocation and no free.
+dfn wrSlScratchAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
+    wrSlStrAllocSize(g, sizeSlot, outSlot)
+
+dfn wrSlScratchFree(g: WG, sizeSlot: Int, ptrSlot: Int) -> Unit:
+    if g.memLaw == 0:
+        return
+    var words = wgTmp(g)
+    wrLGet(g, sizeSlot)
+    wrI64(g, 7)
+    push(g.code, 124)
+    wrI64(g, 3)
+    push(g.code, 136)
+    wrLSet(g, words)
+    wrSlStrPushWords(g, words, ptrSlot)

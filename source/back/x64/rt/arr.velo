@@ -15,6 +15,7 @@
 // emitted after this module because .array_new and .struct_new call it.
 
 import "../../common/runtime.velo"
+import "../cg/spacelaw.velo"
 import "../bytes.velo"
 import "../cg/state.velo"
 import "../isa.velo"
@@ -132,8 +133,12 @@ dfn emitArrNew(g: Cg) -> Unit:
     cgEnterFrame(g, 112)
     iStoreRbpRcx(g.code, 0 - 8)
     iStoreRbpRdx(g.code, 0 - 16)
+    var lhave = cgLab(g)
+    if g.memLaw != 0:
+        slHolePopArr(g, lhave)
     iMovRcx(g.code, 32)
     cgFix(g, 5)
+    cgSet(g, lhave)
     iStoreRbpRax(g.code, 0 - 24)
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 8)
@@ -148,6 +153,9 @@ dfn emitArrNew(g: Cg) -> Unit:
     cgSet(g, nonzero)
     iAddRegImm(g.code, 1, 48)
     iStoreRbpRcx(g.code, 0 - 40)
+    var lhavebuf = cgLab(g)
+    if g.memLaw != 0:
+        slHolePopBuf(g, lhavebuf)
     cgCallIat(g, IAT_GETHEAP)
     iMovRcxRax(g.code)
     iXorEdx(g.code)
@@ -155,6 +163,7 @@ dfn emitArrNew(g: Cg) -> Unit:
     cgCallIat(g, IAT_HEAPALLOC)
     cgTestJz(g, oom)
     iStoreRbpRax(g.code, 0 - 48)
+    cgSet(g, lhavebuf)
     // Track only spawned tasks: the main flow (TASK_CUR 0 before cur_init,
     // or the static main-task struct after) never reaps its arena.
     push(g.dtAt, iRipLoadRdx(g.code))
@@ -396,6 +405,9 @@ dfn emitArrPush(g: Cg) -> Unit:
     iLoadRbpRcx(g.code, 0 - 8)
     iLoadR11Rcx0(g.code)
     iStoreRbpR11(g.code, 0 - 32)
+    var lhavegrow = cgLab(g)
+    if g.memLaw != 0:
+        slPushGrowHole(g, lhavegrow)
     cgCallIat(g, IAT_GETHEAP)
     iMovRcxRax(g.code)
     iXorEdx(g.code)
@@ -405,6 +417,7 @@ dfn emitArrPush(g: Cg) -> Unit:
     cgCallIat(g, IAT_HEAPREALLOC)
     cgTestJz(g, oom)
     iStoreRbpRax(g.code, 0 - 48)
+    cgSet(g, lhavegrow)
     // A tracked block may have moved: rewrite the word that points at it,
     // then move the successor's backlink to the new block's next word.
     arrLoadDisp(g, 9, 0, 8)
@@ -510,6 +523,9 @@ dfn emitArrExtend(g: Cg) -> Unit:
     iLoadRbpRcx(g.code, 0 - 8)
     iLoadR11Rcx0(g.code)
     iStoreRbpR11(g.code, 0 - 40)
+    var lstore = cgLab(g)
+    if g.memLaw != 0:
+        slExtendGrowHole(g, lstore)
     cgCallIat(g, IAT_GETHEAP)
     iMovRcxRax(g.code)
     iXorEdx(g.code)
@@ -545,6 +561,7 @@ dfn emitArrExtend(g: Cg) -> Unit:
         iAddRegImm(g.code, 0, 16)
         arrStoreDisp(g, 0, 8, 24)
         cgSet(g, lbufDone)
+    cgSet(g, lstore)
     iLoadRbpRcx(g.code, 0 - 8)
     iLoadRax(g.code, 0 - 48)
     iAddRaxImm(g.code, 48)
@@ -635,8 +652,12 @@ dfn emitArrSlice(g: Cg) -> Unit:
 dfn emitStructNew(g: Cg) -> Unit:
     cgEnterFrame(g, 112)
     iStoreRbpRcx(g.code, 0 - 8)
+    var lhave2 = cgLab(g)
+    if g.memLaw != 0:
+        slHolePopStruct(g, lhave2)
     iLeaRcxRcx8(g.code)
     cgFix(g, 5)
+    cgSet(g, lhave2)
     iLoadRbpRcx(g.code, 0 - 8)
     cgArenaMeta(g)
     iStoreRcxRaxNeg16(g.code)

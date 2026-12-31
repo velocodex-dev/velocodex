@@ -1,0 +1,46 @@
+// SpaceLaw closure fixture: non-escaping local closures capture managed
+// arrays and Str values, an alias closure keeps the old captures after
+// the source locals are overwritten, a closure returns a managed
+// capture as a counted transfer, and reassigning a closure local to a
+// literal with a different capture layout releases the old record.
+//   velocodex build tests/spacelaw/closure.velo -o closure
+//   velocodex build tests/spacelaw/closure.velo -o closure-sl --mem=spacelaw
+// Checksums must match and peak RSS must stay flat as frames grow.
+
+dfn frame_step(i: Int) -> Int:
+    var xs = make_array(3, i)
+    xs[1] = i + 10
+    var name = "item-" + str(i)
+    var f = dfn(a: Int) -> Int = a + xs[0] + xs[1] + len(name)
+    var g = f
+    var h = dfn() -> Str = name
+    xs = make_array(3, i + 1000)
+    name = "replacement-" + str(i)
+    var captured = h()
+    var total = f(1) + g(2) + len(captured) + xs[0] + len(name)
+    var ys = make_array(2, i + 50)
+    f = dfn(a: Int) -> Int = a + ys[0] + ys[1]
+    ys = make_array(2, i + 2000)
+    total = total + f(3) + g(4) + ys[0]
+    return total
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    var a0 = a[0]
+    frames = atoi(a0)
+var sum = 0
+var frame = 0
+while frame < frames:
+    sum = sum + frame_step(frame)
+    frame = frame + 1
+var line = "mode=closure frames=" + str(frames) + " sum=" + str(sum)
+println(line)

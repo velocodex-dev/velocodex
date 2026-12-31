@@ -24,6 +24,30 @@ const W_TYPE_BASE = 13
 // and at 2.4x the compiler's own peak, so legal compiler recursion
 // is untouched while runaway user recursion panics cleanly first.
 const W_STACK_LIMIT = 28672
+// SpaceLaw stage 1b (--mem=spacelaw, spacelaw.velo): death-hole size
+// classes. Struct blocks class by field count (0..56, the subset cap),
+// array handles are one class, and word blocks (array element buffers
+// by capacity, growable-string blocks by footprint words) share classes
+// 58..58+4095; larger word blocks leak on death instead of corrupting.
+// Heads are i32 slots in a lazily bump-allocated table whose base lives
+// in one extra wasm global appended after the stack-guard global (only
+// emitted under the flag, so default modules stay byte-identical).
+const WSL_STRUCT_MAX = 56
+const WSL_HANDLE_CLASS = 57
+const WSL_WORD_BASE = 58
+const WSL_WORD_MAX = 4095
+// Managed Str death holes are separate exact-footprint-word classes
+// after the word classes (link in the length word, so the -1 lease
+// sentinel in the header survives), plus power-of-two bucket classes
+// for footprints above WSL_WORD_MAX words: bucket i holds blocks
+// whose footprint words round up to 8192<<i, and a large Str
+// allocation rounds its request up to the same bucket, so claim and
+// death name the same class (mirroring the x64 capacity buckets).
+const WSL_STR_BASE = 4154
+const WSL_STR_BUCKET_BASE = 8250
+const WSL_STR_BUCKETS = 12
+const WSL_CLASSES = 8262
+const WSL_TABLE_BYTES = 33048
 
 struct WG:
     ast: Ast
@@ -142,9 +166,58 @@ struct WG:
     sumStrMut: [Int]
     sumGlob: [Int]
     sumOk: Int
+    // --mem=spacelaw (spacelaw.velo): memLaw gates every hook so the
+    // default tier emits byte-identical code. locKind is parallel to
+    // locName (0 = owned local, 1 = parameter/capture, 2 = alias
+    // binding such as a for variable or __inl inline parameter, 3 =
+    // compiler temporary). locOwn is the SpaceLaw ownership mode per
+    // local (0 owner, 1 borrow, 2 counted, 3 for-in element, 5
+    // parameter, 6 inline binding, 9 temporary/scalar), mirroring the
+    // x64 Fn.vown modes, and drives scope-exit release.
+    // loopLoc is parallel to loopBr: the locName length at loop entry,
+    // so break/continue release exactly the locals declared inside the
+    // loop. slDescTy/slDescAddr register the rodata type descriptors
+    // the generic #sl_release walker reads. slPushSubj/slPushTy record
+    // the subject slot/type of the most recently emitted push, so a
+    // discarded push of a fresh subject can release that subject.
+    memLaw: Int
+    locKind: [Int]
+    loopLoc: [Int]
+    slDescTy: [Str]
+    slDescAddr: [Int]
+    slPushSubj: Int
+    slPushTy: Str
+    locOwn: [Int]
+    // Widened subset (mirrors x64 Fn.vslTy/vslLam/vslAlias and the
+    // Cg summaries): locLayout/locLam track a closure local's capture
+    // layout encoding and lambda node, locAlias a borrow local's
+    // alias source (or "@borrowinit"/"@forsubj0/1" markers),
+    // locGuard the hidden guard slot index of an owner/borrow local
+    // (-1 = none; the guard local itself is mode 1 borrow).
+    // slRetAlias/slParStore are the scan summaries (counted-transfer
+    // returns; storing parameters and bc: branch-counted keys).
+    // clScopes is the cleanup-action scope stack (action node ids),
+    // loopCl/loopFor/loopSubj* are parallel to loopBr (cleanup depth
+    // at loop entry; for-in variable slot and owned-subject slot/
+    // kind/type for break unwinding). retFlagSlot is the current
+    // function/entry "returned" flag slot (-1 = none) so fall-through
+    // cleanup/guard release does not double-run after a return.
+    locLayout: [Str]
+    locLam: [Int]
+    locAlias: [Str]
+    locGuard: [Int]
+    slRetAlias: [Int]
+    slParStore: [Str]
+    clScopes: [[Int]]
+    loopCl: [Int]
+    loopFor: [Int]
+    loopSubj: [Int]
+    loopSubjKind: [Int]
+    loopSubjTy: [Str]
+    retFlagSlot: Int
 
 dfn wgNew(p: Parse) -> WG:
-    return WG(p.ast, p.diag, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0, "", 0, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), -1, -1, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0)
+    return WG(p.ast, p.diag, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0, "", 0, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), -1, -1, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0 - 1, "", make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, make_array(0, 0)), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), 0 - 1)
 
 dfn wgErr(g: WG, msg: Str, line: Int) -> Unit:
     if g.fail == 0:
@@ -174,6 +247,12 @@ dfn wgDeclareTy(g: WG, name: Str, ty: Str) -> Int:
     push(g.locName, name)
     push(g.locIdx, slot)
     push(g.locType, ty)
+    push(g.locKind, 3)
+    push(g.locOwn, 9)
+    push(g.locLayout, "")
+    push(g.locLam, 0)
+    push(g.locAlias, "")
+    push(g.locGuard, 0 - 1)
     var ev = len(g.evSlot)
     push(g.evSlot, slot)
     push(g.evNext, 0 - 1)
@@ -231,6 +310,12 @@ dfn wgScopeRestore(g: WG, nloc: Int, nsh: Int) -> Unit:
         pop(g.locIdx)
         pop(g.locType)
         pop(g.locEv)
+        pop(g.locKind)
+        pop(g.locOwn)
+        pop(g.locLayout)
+        pop(g.locLam)
+        pop(g.locAlias)
+        pop(g.locGuard)
     while len(g.shName) > nsh:
         pop(g.shName)
         pop(g.shSlot)
@@ -293,6 +378,8 @@ dfn wgResetFn(g: WG) -> Unit:
     g.locName = make_array(0, "")
     g.locIdx = make_array(0, 0)
     g.locType = make_array(0, "")
+    g.locKind = make_array(0, 0)
+    g.locOwn = make_array(0, 0)
     g.locEv = make_array(0, 0)
     g.evSlot = make_array(0, 0)
     g.evNext = make_array(0, 0)
@@ -304,6 +391,20 @@ dfn wgResetFn(g: WG) -> Unit:
     g.loopCont = make_array(0, 0)
     g.loopCp = make_array(0, 0)
     g.loopReg = make_array(0, 0)
+    g.loopLoc = make_array(0, 0)
+    g.locLayout = make_array(0, "")
+    g.locLam = make_array(0, 0)
+    g.locAlias = make_array(0, "")
+    g.locGuard = make_array(0, 0)
+    g.clScopes = make_array(0, make_array(0, 0))
+    g.loopCl = make_array(0, 0)
+    g.loopFor = make_array(0, 0)
+    g.loopSubj = make_array(0, 0)
+    g.loopSubjKind = make_array(0, 0)
+    g.loopSubjTy = make_array(0, "")
+    g.retFlagSlot = 0 - 1
+    g.slPushSubj = 0 - 1
+    g.slPushTy = ""
     g.regCp = make_array(0, 0)
     g.shName = make_array(0, "")
     g.shSlot = make_array(0, 0)

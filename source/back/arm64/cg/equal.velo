@@ -7,6 +7,7 @@ import "../../common/valir.velo"
 import "../rt/chan.velo"
 import "state.velo"
 import "types.velo"
+import "spacelaw.velo"
 import "../../../front/ast/arena.velo"
 import "../../../front/ast/tags.velo"
 import "../../../front/tokens.velo"
@@ -85,10 +86,18 @@ dfn agEqFatPay(g: AGCg, dst: Int, handle: Int) -> Unit:
 // subject/result slots are allocated before the first case and the
 // case body block nests its own scope inside, so popping here only
 // reclaims pattern temps and the binder slot for the next case.
-dfn agMatchCaseBegin(f: AGFn) -> Unit:
+dfn agMatchCaseBegin(g: AGCg, f: AGFn) -> Unit:
     agPushScope(f)
+    if g.memLaw != 0:
+        f.depth = f.depth + 1
 
-dfn agMatchCaseEnd(f: AGFn) -> Unit:
+dfn agMatchCaseEnd(g: AGCg, f: AGFn) -> Unit:
+    if g.memLaw != 0:
+        // Release the case binder (declared at this depth) on the
+        // fall-through path; break/continue/return unwinding
+        // releases it through agSlScopeRelease instead.
+        agSlScopeRelease(g, f, f.depth, 0, 0 - 1, 0)
+        f.depth = f.depth - 1
     agPopScope(f)
 
 dfn agMatchLoadStr(g: AGCg, slot: Int, text: Str) -> Unit:
@@ -98,6 +107,12 @@ dfn agMatchLoadStr(g: AGCg, slot: Int, text: Str) -> Unit:
 dfn agMatchDeclareBind(g: AGCg, f: AGFn, name: Str, pty: Str, slot: Int, line: Int) -> Unit:
     var sl = agDeclare(g, f, name, pty)
     agLdSlot(g, 0, slot)
+    // SpaceLaw: a managed binder is a counted slot (retain on bind,
+    // container release at the case exit or during unwinding),
+    // exact for every subject provenance.
+    agSlRetainReg(g, pty, 0)
+    if g.memLaw != 0 and agSlManaged(g, pty):
+        f.vown[len(f.vown) - 1] = 2
     agStSlot(g, 0, sl)
 
 dfn agMatchErrSubject(g: AGCg, line: Int) -> Unit:
@@ -141,8 +156,8 @@ dfn agValOps(g: AGCg, f: AGFn) -> ValOps:
     let declareBind = dfn(nm: Str, pty: Str, s: Int, ln: Int) -> Unit = agMatchDeclareBind(g, f, nm, pty, s, ln)
     let matchBlock = dfn(id: Int) -> Unit = agBlock(g, f, id)
     let matchExprBlock = dfn(id: Int, res: Int) -> Unit = agMatchExprBlock(g, f, id, res)
-    let caseBegin = dfn() -> Unit = agMatchCaseBegin(f)
-    let caseEnd = dfn() -> Unit = agMatchCaseEnd(f)
+    let caseBegin = dfn() -> Unit = agMatchCaseBegin(g, f)
+    let caseEnd = dfn() -> Unit = agMatchCaseEnd(g, f)
     let matchErrSubject = dfn(ln: Int) -> Unit = agMatchErrSubject(g, ln)
     let matchErrUnknown = dfn(pat: Int) -> Unit = agMatchErrUnknown(g, pat)
     let matchErrBind = dfn(pat: Int) -> Unit = agMatchErrBind(g, pat)
@@ -155,7 +170,128 @@ dfn agMatchExprBlock(g: AGCg, f: AGFn, id: Int, res: Int) -> Unit:
     agBlock(g, f, id)
     agStSlot(g, 0, res)
 
+// SpaceLaw match lowering: replicates valMatch/valMatchExpr with
+// subject ownership, mirroring x64 slMatchLaw. An owned temporary
+// subject (fresh or counted transfer) releases once, at the taken
+// arm's body entry after the binder retain, or after the last
+// pattern test when no arm is taken; a runtime flag slot makes the
+// two paths exclusive, and break/continue/return inside an arm
+// therefore never skip or repeat it. A managed match-expression
+// arm result retains unless it already is a counted transfer,
+// normalizing the result to one counted slot; the arm's result
+// statement itself is not a discard, so its owned release is
+// suppressed while it emits (agSlMatchArmBlock).
+dfn agSlMatchSubjRelease(g: AGCg, subj: Int, flag: Int, st: Str, kind: Int) -> Unit:
+    if kind < 0:
+        return
+    var lskip = agLab(g)
+    agLdSlot(g, 9, flag)
+    agEmitCbz(g, g.code, 9, lskip)
+    aMovImm(g.code, 9, 0)
+    agStSlot(g, 9, flag)
+    agLdSlot(g, 0, subj)
+    agSlCallRelease(g, st, kind)
+    agSet(g, lskip)
+
+dfn agSlMatchArmBlock(g: AGCg, f: AGFn, id: Int, res: Int) -> Unit:
+    // agBlock twin for a match-expression arm: the last expression
+    // statement is the arm result. Its discard release is
+    // suppressed, and the result parks in res before cleanups and
+    // the block scope release clobber x0.
+    if g.fail != 0 or id == 0:
+        return
+    var lastExprStmt = 0
+    var scan = g.ast.na[id - 1]
+    while scan != 0:
+        if g.ast.ntag[scan - 1] == N_EXPR or g.ast.ntag[scan - 1] == N_DISCARD:
+            lastExprStmt = scan
+        scan = g.ast.nn[scan - 1]
+    agPushScope(f)
+    push(g.clScopes, make_array(0, 0))
+    f.depth = f.depth + 1
+    var s = g.ast.na[id - 1]
+    while s != 0:
+        if s == lastExprStmt:
+            g.slNoDiscard = 1
+            agStmt(g, f, s)
+            g.slNoDiscard = 0
+        else:
+            agStmt(g, f, s)
+        if g.fail != 0:
+            break
+        s = g.ast.nn[s - 1]
+    agStSlot(g, 0, res)
+    agCleanupsFrom(g, f, len(g.clScopes) - 1)
+    agSlScopeRelease(g, f, f.depth, 0, 0 - 1, 0)
+    pop(g.clScopes)
+    f.depth = f.depth - 1
+    agPopScope(f)
+    agLdSlot(g, 0, res)
+
+dfn agSlMatchLaw(g: AGCg, f: AGFn, id: Int, isExpr: Bool) -> Str:
+    var o = agChanOps(g)
+    var v = agValOps(g, f)
+    var st = agExpr(g, f, g.ast.na[id - 1])
+    if st == "<error>":
+        return "<error>"
+    if st != "Int" and st != "Bool" and st != "Str" and cgEnFind(g.en, st) < 0:
+        agMatchErrSubject(g, g.ast.nl[id - 1])
+        return "<error>"
+    var kind = agSlOwnedKind(g, f, g.ast.na[id - 1], st)
+    var subj = agTmpSlot(f)
+    agStSlot(g, 0, subj)
+    var flag = agTmpSlot(f)
+    if kind >= 0:
+        aMovImm(g.code, 9, 1)
+    else:
+        aMovImm(g.code, 9, 0)
+    agStSlot(g, 9, flag)
+    var res = agTmpSlot(f)
+    var lend = agLab(g)
+    var rt = g.ast.nt[id - 1]
+    var c = g.ast.nb[id - 1]
+    while c != 0:
+        var pat = g.ast.na[c - 1]
+        var nxt = agLab(g)
+        var body = agLab(g)
+        agMatchCaseBegin(g, f)
+        var ok = valMatchPat(o, v, g.ast, pat, subj, st, body, nxt, c)
+        if not ok:
+            agMatchCaseEnd(g, f)
+            return "<error>"
+        agEmitB(g, g.code, nxt)
+        agSet(g, body)
+        agSlMatchSubjRelease(g, subj, flag, st, kind)
+        if isExpr:
+            agSlMatchArmBlock(g, f, g.ast.nb[c - 1], res)
+            if agSlManaged(g, rt):
+                var last = g.ast.na[g.ast.nb[c - 1] - 1]
+                var lastExpr = 0
+                while last != 0:
+                    if g.ast.ntag[last - 1] == N_EXPR or g.ast.ntag[last - 1] == N_DISCARD:
+                        lastExpr = g.ast.na[last - 1]
+                    last = g.ast.nn[last - 1]
+                if lastExpr == 0 or not agSlTransferExpr(g, f, lastExpr):
+                    agSlRetainReg(g, rt, 0)
+            agStSlot(g, 0, res)
+        else:
+            agBlock(g, f, g.ast.nb[c - 1])
+        agMatchCaseEnd(g, f)
+        if g.fail != 0:
+            return "<error>"
+        agEmitB(g, g.code, lend)
+        agSet(g, nxt)
+        c = g.ast.nn[c - 1]
+    agSlMatchSubjRelease(g, subj, flag, st, kind)
+    agSet(g, lend)
+    if isExpr:
+        agLdSlot(g, 0, res)
+        return rt
+    return "Unit"
+
 dfn agMatchExpr(g: AGCg, f: AGFn, id: Int) -> Str:
+    if g.memLaw != 0:
+        return agSlMatchLaw(g, f, id, true)
     valMatchExpr(agChanOps(g), agValOps(g, f), g.ast, id)
     return g.ast.nt[id - 1]
 dfn agEqRec(g: AGCg, f: AGFn, ty: Str) -> Unit:
@@ -172,4 +308,44 @@ dfn agEqRec(g: AGCg, f: AGFn, ty: Str) -> Unit:
     v.releaseSlots(mark)
 
 dfn agEqCall(g: AGCg, f: AGFn, argv: [Int], sameId: Bool, line: Int) -> Str:
-    return valEqCall(agChanOps(g), agValOps(g, f), argv, sameId, line)
+    if g.memLaw == 0 or len(argv) != 2:
+        return valEqCall(agChanOps(g), agValOps(g, f), argv, sameId, line)
+    // SpaceLaw: equal/same over managed values only reads both
+    // graphs. Replicate valEqCall with known operand slots so owned
+    // temporary operands (equal([1, 2], xs), equal(mk().name, s))
+    // release after the compare; alias operands release nothing.
+    var o = agChanOps(g)
+    var v = agValOps(g, f)
+    var mark = v.markSlots()
+    var sa = v.newSlot()
+    var sb = v.newSlot()
+    var res = v.newSlot()
+    var lt = v.evalExpr(argv[0])
+    if lt == "<error>":
+        v.releaseSlots(mark)
+        return "<error>"
+    v.storeResult(sa)
+    var rt = v.evalExpr(argv[1])
+    if rt == "<error>":
+        v.releaseSlots(mark)
+        return "<error>"
+    if rt != lt:
+        v.sameTypeErr(line)
+        v.releaseSlots(mark)
+        return "<error>"
+    v.storeResult(sb)
+    if sameId:
+        v.cmpWord(res, sa, sb)
+    else:
+        valEqSlots(o, v, lt, sa, sb, res)
+    var k0 = agSlOwnedKind(g, f, argv[0], lt)
+    var k1 = agSlOwnedKind(g, f, argv[1], rt)
+    if k0 >= 0:
+        agLdSlot(g, 0, sa)
+        agSlCallRelease(g, lt, k0)
+    if k1 >= 0:
+        agLdSlot(g, 0, sb)
+        agSlCallRelease(g, rt, k1)
+    v.loadResult(res)
+    v.releaseSlots(mark)
+    return "Bool"

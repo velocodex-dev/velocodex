@@ -1,0 +1,91 @@
+// SpaceLaw std:map fixture: MapStrInt, MapStrStr, and MapIntInt with
+// local keys/values read after put, overwrite, get/get_str counted
+// transfer, keys, grow, and deletion that moves the last entry.
+//   velocodex build tests/spacelaw/map.velo -o map
+//   velocodex build tests/spacelaw/map.velo -o map-sl --mem=spacelaw
+// Checksums must match and peak RSS must stay flat as frames grow.
+import "std:map" as map
+
+dfn frame_step(i: Int) -> Int:
+    var total = 0
+    var m = map.new()
+    var j = 0
+    while j < 16:
+        var key = "key-" + str(j) + "-" + str(i)
+        map.put(m, key, i + j)
+        total = total + len(key)
+        j = j + 1
+    var again = "key-3-" + str(i)
+    map.put(m, again, i + 300)
+    total = total + len(again) + map.get(m, again, 0 - 1)
+    var ks = map.keys(m)
+    var k = 0
+    while k < len(ks):
+        total = total + len(ks[k])
+        k = k + 1
+    var del0 = "key-0-" + str(i)
+    var del7 = "key-7-" + str(i)
+    var del15 = "key-15-" + str(i)
+    map.del(m, del0)
+    map.del(m, del7)
+    map.del(m, del15)
+    if map.has(m, del0):
+        total = total + 1000000
+    if map.has(m, again):
+        total = total + map.size(m) + map.get(m, "key-14-" + str(i), 0 - 1)
+
+    var ms = map.new_str()
+    var skey = "name-" + str(i)
+    var sval = "value-" + str(i) + "-0123456789"
+    map.put_str(ms, skey, sval)
+    total = total + len(skey) + len(sval)
+    var other = "other-" + str(i)
+    map.put_str(ms, other, "other-value-" + str(i))
+    var replacement = "replacement-" + str(i)
+    map.put_str(ms, skey, replacement)
+    var got = map.get_str(ms, skey, "missing")
+    var missing = map.get_str(ms, "missing-" + str(i), "fallback-" + str(i))
+    total = total + len(got) + len(missing) + len(replacement)
+    var sks = map.keys_str(ms)
+    total = total + len(sks[0]) + len(sks[1]) + map.size_str(ms)
+    map.del_str(ms, other)
+    if map.has_str(ms, other):
+        total = total + 1000000
+    var kept = map.get_str(ms, skey, "missing")
+    total = total + len(kept)
+
+    var mi = map.new_int()
+    var n = 0
+    while n < 16:
+        map.put_int(mi, n, i + n * 3)
+        n = n + 1
+    map.put_int(mi, 4, i + 400)
+    map.del_int(mi, 0)
+    map.del_int(mi, 15)
+    var iks = map.keys_int(mi)
+    total = total + map.get_int(mi, 4, 0 - 1) + map.get_int(mi, 14, 0 - 1)
+    total = total + map.size_int(mi) + len(iks)
+    if map.has_int(mi, 0):
+        total = total + 1000000
+    return total
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    var a0 = a[0]
+    frames = atoi(a0)
+var sum = 0
+var frame = 0
+while frame < frames:
+    sum = sum + frame_step(frame)
+    frame = frame + 1
+var line = "mode=map frames=" + str(frames) + " sum=" + str(sum)
+println(line)

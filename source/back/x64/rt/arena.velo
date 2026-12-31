@@ -8,6 +8,7 @@
 import "../../common/runtime.velo"
 import "../bytes.velo"
 import "../cg/rodata.velo"
+import "../cg/spacelaw.velo"
 import "../cg/state.velo"
 import "../isa.velo"
 import "../isa/arr.velo"
@@ -22,6 +23,7 @@ dfn emitArenaRt(g: Cg) -> Unit:
         return
     var start = len(g.pAt)
     var need = 0
+    var needStr = 0
     var needEnsure = 0
     var off = 0
     var eoff = 0
@@ -29,11 +31,21 @@ dfn emitArenaRt(g: Cg) -> Unit:
     while i < len(g.fxAt):
         if g.fxK[i] == 5:
             need = 1
+        if g.fxK[i] == 92:
+            needStr = 1
         if g.fxK[i] == 30:
             needEnsure = 1
         i = i + 1
-    if need == 0 and needEnsure == 0:
+    if need == 0 and needStr == 0 and needEnsure == 0:
         return
+    if needStr != 0:
+        off = bcur(g.code)
+        emitArenaAllocStr(g)
+        i = 0
+        while i < len(g.fxAt):
+            if g.fxK[i] == 92:
+                patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
+            i = i + 1
     if need != 0:
         off = bcur(g.code)
         emitArenaAlloc(g)
@@ -42,6 +54,8 @@ dfn emitArenaRt(g: Cg) -> Unit:
             if g.fxK[i] == 5:
                 patch(g.code, g.fxAt[i], off - (g.fxAt[i] + 4))
             i = i + 1
+    if needStr != 0:
+        need = 1
     // The allocator's own grow path is a kind-30 site recorded while
     // emitArenaAlloc runs, after the scan above, so PE builds that emit
     // the allocator always emit .arena_ensure too.
@@ -70,6 +84,13 @@ dfn emitArenaAlloc(g: Cg) -> Unit:
         emitArenaAllocElf(g)
         return
     emitArenaAllocPE(g)
+
+// emitArenaAllocStr is the SpaceLaw Str payload entry (fixup kind 92; 80 is str_case):
+// a dead Str block of the request's capacity bucket is claimed first
+// (and the bump request rounded to the bucket payload), then the bump.
+dfn emitArenaAllocStr(g: Cg) -> Unit:
+    slHolePopArena(g)
+    emitArenaAlloc(g)
 
 // emitArenaAllocElf is the load2 bump: CAS against the cursor, limit at
 // ARENA_BASE + ARENA_LIMIT (the ELF writer reserves both). The payload

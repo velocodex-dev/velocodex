@@ -3,6 +3,7 @@
 
 import "state.velo"
 import "types.velo"
+import "spacelaw.velo"
 import "../../common/dfe.velo"
 import "../../x64/bytes.velo"
 import "../../../front/ast/arena.velo"
@@ -11,7 +12,7 @@ import "../../../front/tokens.velo"
 import "../isa.velo"
 
 dfn agNewFn(ret: Str, isTop: Int, epiLab: Int) -> AGFn:
-    return AGFn(ret, isTop, epiLab, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0 - 1, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0))
+    return AGFn(ret, isTop, epiLab, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0 - 1, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 0 - 1)
 
 // agSubFrame emits the frame-reserve sequence with a patchable 64-bit
 // immediate in x9 (kind 8): movz/movk x9, sub sp via x10 (SUB shifted-reg
@@ -545,6 +546,7 @@ dfn agEmitFn(g: AGCg, idx: Int) -> Unit:
     push(g.srcLine, g.pnFnLine)
     push(g.srcCol, 1)
     var f = agNewFn(g.fnRet[idx], 0, agLab(g))
+    f.fidx = idx
     agPanicLabs(g, f)
     var lamNode = 0
     if agIsLamName(g.fnName[idx]):
@@ -588,6 +590,7 @@ dfn agEmitFn(g: AGCg, idx: Int) -> Unit:
         while capE != 0:
             var capIdx = capE - 1
             var capSlot = agDeclare(g, f, g.ast.capName[capIdx], g.ast.capTy[capIdx])
+            f.vown[len(f.vown) - 1] = 5
             agLdSlot(g, 0, envSlot)
             agRawLoadTop(g, (capI + 1) * 8)
             agStSlot(g, 0, capSlot)
@@ -600,6 +603,7 @@ dfn agEmitFn(g: AGCg, idx: Int) -> Unit:
         if pt2 == "":
             pt2 = "Int"
         var slot = agDeclare(g, f, g.ast.nx[pr - 1], pt2)
+        f.vown[len(f.vown) - 1] = 5
         var abi = ai
         if lamNode > 0:
             abi = ai + 1
@@ -619,6 +623,25 @@ dfn agEmitFn(g: AGCg, idx: Int) -> Unit:
             agStSlot(g, 0, slot)
         ai = ai + 1
         pr = g.ast.nn[pr - 1]
+    if g.memLaw != 0:
+        // Hidden guard slot per managed parameter: storing the
+        // parameter into a container (or passing it to a storing
+        // callee) retain-guards it once into this borrow slot, so
+        // the graph cannot die under the parameter for the rest of
+        // the frame. Depth 1 makes the body block exit and explicit
+        // returns release it (after body locals, reverse order),
+        // while break/continue and nested block exits leave it.
+        // Captures need none: their env slot is already counted.
+        var gpr = g.fnPar[idx]
+        while gpr != 0:
+            var gpt = g.ast.nt[gpr - 1]
+            if agSlManaged(g, gpt):
+                aMovImm(g.code, 0, 0)
+                var gslot3 = agDeclare(g, f, "@slguard_" + g.ast.nx[gpr - 1], gpt)
+                f.vown[len(f.vown) - 1] = 1
+                f.vd[len(f.vd) - 1] = 1
+                agStSlot(g, 0, gslot3)
+            gpr = g.ast.nn[gpr - 1]
     var frSlot = 0
     var frRetTy = ""
     if agFrameOk(g, idx):
@@ -673,6 +696,11 @@ dfn agEmitArgsBuild(g: AGCg) -> Unit:
     aMovImm(g.code, 1, 0)
     agEmitBl(g, g.code, g.rtMakeArr)
     aMovReg(g.code, 20, 0)
+    if g.memLaw != 0:
+        // SpaceLaw: the cached args() array is immortal (every call
+        // returns the same handle, so no owner may kill it).
+        aMovImm(g.code, 9, 0 - 2)
+        aStrImm(g.code, 9, 20, 24)
     aLdrImm(g.code, 22, 20, 16)
     aMovImm(g.code, 21, 0)
     var lalp = agLab(g)
@@ -703,7 +731,13 @@ dfn agEmitArgsBuild(g: AGCg) -> Unit:
     aAddImm(g.code, 0, 0, 16)
     agEmitBl(g, g.code, g.rtBump)
     aMovReg(g.code, 23, 0)
-    aStrImm(g.code, 31, 23, 0)
+    if g.memLaw != 0:
+        // args() elements are immortal under SpaceLaw: the array
+        // slots never retained them, so retain/release are no-ops.
+        aMovImm(g.code, 9, 0 - 2)
+        aStrImm(g.code, 9, 23, 0)
+    else:
+        aStrImm(g.code, 31, 23, 0)
     aAddImm(g.code, 23, 23, 8)
     aStrImm(g.code, 25, 23, 0)
     aMovReg(g.code, 2, 24)

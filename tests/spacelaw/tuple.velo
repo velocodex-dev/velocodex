@@ -1,0 +1,52 @@
+// SpaceLaw tuple fixture: a tuple is a lease record with one word
+// per element; element slots are counted container slots, and a
+// destructured managed element binds counted. Run with
+// --mem=spacelaw and a frame count; the checksum must match the
+// default build and peak RSS must stay flat.
+struct Holder:
+    pair: (Str, [Int])
+    n: Int
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+dfn mk(i: Int) -> (Str, Int, [Str]):
+    return ("tuple-" + str(i) + "-0123456789abcdef", i, ["a-" + str(i), "b"])
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    frames = atoi(a[0])
+
+var sum = 0
+var i = 0
+while i < frames:
+    var t = mk(i)
+    sum = sum + len(t.0) + t.1 % 5 + len(t.2[0])
+    var (name, n, tags) = mk(i + 1)
+    sum = sum + len(name) + n % 3 + len(tags[1])
+    var (x, y) = (i, i + 2)
+    sum = sum + (x + y) % 11
+    var nested = (("inner-" + str(i), i), "outer")
+    var innerPair = nested.0
+    sum = sum + len(innerPair.0) + len(nested.1)
+    var rows = [mk(i), mk(i + 2)]
+    sum = sum + len(rows[0].0) + len(rows[1].2[0])
+    var h = Holder(("held-" + str(i), [i, i + 1]), i)
+    sum = sum + len(h.pair.0) + h.pair.1[1] % 7
+    h.pair = ("swapped-" + str(i), [i + 3])
+    sum = sum + len(h.pair.0)
+    if equal(mk(i), mk(i)):
+        sum = sum + 1
+    var big = (1, 2.5, "three-" + str(i), true, [i])
+    sum = sum + big.0 + len(big.2) + big.4[0] % 13
+    i = i + 1
+
+println("mode=tuple frames=" + str(frames) + " sum=" + str(sum))
+var (p, q) = (20, 22)
+println("pair=" + str(p + q))

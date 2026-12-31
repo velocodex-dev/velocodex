@@ -198,6 +198,33 @@ struct Cg:
     // IEEE-754 bits). Explicit because len(cns)>0 misread an empty Str
     // constant as Int and would misread a Float constant as Str.
     cnk: [Int]
+    // --mem=spacelaw (cg/spacelaw.velo): memLaw gates every hook so the
+    // default tier emits byte-identical code. slRelTy registers each
+    // managed type that needs a typed helper; slRelOff/slUniOff/
+    // slBorOff/slRetOff/slSlcOff/slOwnOff hold the emitted container/
+    // unique/borrow/retain/slice-retain/counted-or-owner helper
+    // offsets (-1 until emitted) and slFixAt/slFixTy/slFixKind record
+    // call sites to patch (kind 0 = container release, 1 = unique
+    // release, 2 = borrow release, 3 = slice element retain,
+    // 4 = retain, 5 = counted-or-owner release).
+    memLaw: Int
+    slRelTy: [Str]
+    slRelOff: [Int]
+    slUniOff: [Int]
+    slFixAt: [Int]
+    slFixTy: [Int]
+    slFixKind: [Int]
+    slBorOff: [Int]
+    slRetOff: [Int]
+    slSlcOff: [Int]
+    slOwnOff: [Int]
+    // SpaceLaw summaries from the eligibility scan, consumed by
+    // emission: slRetAlias[fi] = 1 when fi may return a counted
+    // transfer (the callee retains, the caller owns one counted
+    // slot); slParStore holds "fi:idx" keys for parameters the
+    // callee stores into a container/global slot.
+    slRetAlias: [Int]
+    slParStore: [Str]
 
 struct Fn:
     maxloc: Int
@@ -210,6 +237,11 @@ struct Fn:
     vt: [Str]
     vs: [Int]
     vd: [Int]
+    // SpaceLaw ownership mode per vn entry (cg/spacelaw.velo): 0 owner
+    // (unique release), 1 borrow guard (dec, never dies), 2 counted
+    // alias (container release), 3 for-in element, 5 parameter,
+    // 6 inline binding. Only read under --mem=spacelaw.
+    vown: [Int]
     loopTop: [Int]
     loopEnd: [Int]
     nloop: Int
@@ -276,6 +308,17 @@ struct Fn:
     // the *caller* that this function itself never promoted, so the
     // prologue saves all of xmm8-xmm15 (see cgFpromSave).
     ffi: Int
+    // SpaceLaw closure layout per vn entry: vslTy is the release-type
+    // encoding ("<closure;capTy;...>") for a local closure value, ""
+    // otherwise; vslLam is its lambda node id (0 otherwise), so a
+    // closure call can find the body's summaries. Only read under
+    // --mem=spacelaw.
+    vslTy: [Str]
+    vslLam: [Int]
+    // SpaceLaw alias source per vn entry for borrow locals (inline
+    // parameter bindings): storing a borrow alias converts/guards
+    // the ultimate owner/parameter named here. "" otherwise.
+    vslAlias: [Str]
 
 // cgBegin starts a codegen with an empty state; build commands fill the parse
 // tree and diagnostics in once the front end has accepted the program.
@@ -284,12 +327,12 @@ struct Fn:
 // element, so a 64K floor cost ~0.4ms of zeroing/page faults on every
 // hello-sized build. Overflow past the hint falls back to push.
 dfn newCg(p: Parse) -> Cg:
-    return Cg(make_array(1, newFn()), 0, p.ast, p.diag, newBytesCap(p.ast.nnode * 6 + 2048), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 4096, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), newBytesCap(p.ast.nnode / 2 + 512), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, newStructs(), newEnums(), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, 0)), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 1, "", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, p.mod, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 4096, 8192, make_array(0, ""), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, make_array(0, 0), 0, newPnTab(), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0))
+    return Cg(make_array(1, newFn()), 0, p.ast, p.diag, newBytesCap(p.ast.nnode * 6 + 2048), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), 4096, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), newBytesCap(p.ast.nnode / 2 + 512), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, newStructs(), newEnums(), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, make_array(0, 0)), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), 1, "", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), 0, 0, 0, p.mod, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 4096, 8192, make_array(0, ""), make_array(0, 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, make_array(0, 0), 0, newPnTab(), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""))
 
 
 
 dfn newFn() -> Fn:
-    var f = Fn(0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, "Unit", 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0 - 1, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, "", 0 - 1, 0 - 1, 0, 0)
+    var f = Fn(0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, "Unit", 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0 - 1, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, "", 0 - 1, 0 - 1, 0, 0, make_array(0, ""), make_array(0, 0), make_array(0, ""))
     return f
 
 // Code reaches the working function through g.fnAt[g.fi], so no stage has to
@@ -1297,6 +1340,18 @@ dfn cgDeclare(g: Cg, f: Fn, name: Str, ty: Str) -> Unit:
         f.vt[f.nvn] = ty
         f.vs[f.nvn] = f.nloc
         f.vd[f.nvn] = f.depth
+        if f.nvn < len(f.vown):
+            f.vown[f.nvn] = 0
+        else:
+            push(f.vown, 0)
+        if f.nvn < len(f.vslTy):
+            f.vslTy[f.nvn] = ""
+            f.vslLam[f.nvn] = 0
+            f.vslAlias[f.nvn] = ""
+        else:
+            push(f.vslTy, "")
+            push(f.vslLam, 0)
+            push(f.vslAlias, "")
         if f.nvn < len(f.vcase):
             f.vcase[f.nvn] = vc
         else:
@@ -1306,6 +1361,10 @@ dfn cgDeclare(g: Cg, f: Fn, name: Str, ty: Str) -> Unit:
         push(f.vt, ty)
         push(f.vs, f.nloc)
         push(f.vd, f.depth)
+        push(f.vown, 0)
+        push(f.vslTy, "")
+        push(f.vslLam, 0)
+        push(f.vslAlias, "")
         push(f.vcase, vc)
     // The hash index is built lazily only once a function/entry grows
     // past 128 visible declarations: below that the reverse scan in

@@ -1,0 +1,51 @@
+// SpaceLaw local alias fixture: counted aliases of a field and of an
+// owner local survive overwriting their source, and a borrow alias of
+// a parameter is released without killing the caller's graph. Run
+// with --mem=spacelaw and a frame count; peak RSS must stay flat.
+struct Holder:
+    rows: [[Int]]
+    name: Str
+
+dfn build_holder(i: Int) -> Holder:
+    var rows = make_array(0, make_array(0, 0))
+    var r = 0
+    while r < 4:
+        push(rows, make_array(3, i + r))
+        r = r + 1
+    return Holder(rows, "holder-" + str(i))
+
+dfn borrow_len(s: Str) -> Int:
+    var y = s
+    return len(y)
+
+dfn frame_step(i: Int) -> Int:
+    var h = build_holder(i)
+    var rows = h.rows
+    var nm = h.name
+    var keep = h
+    h = build_holder(i + 100000)
+    var x = make_array(2, i)
+    var y = x
+    x = make_array(2, i + 7)
+    return rows[3][2] + len(nm) + len(keep.name) + borrow_len(nm) + y[0] + x[0] + h.rows[0][0]
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    var a0 = a[0]
+    frames = atoi(a0)
+var sum = 0
+var frame = 0
+while frame < frames:
+    sum = sum + frame_step(frame)
+    frame = frame + 1
+var line = "mode=alias frames=" + str(frames) + " sum=" + str(sum)
+println(line)

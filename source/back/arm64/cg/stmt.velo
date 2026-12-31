@@ -3,6 +3,7 @@
 
 import "state.velo"
 import "types.velo"
+import "spacelaw.velo"
 import "match.velo"
 import "../../common/reclaim.velo"
 import "../../../front/ast/arena.velo"
@@ -24,6 +25,12 @@ dfn agCleanupsFrom(g: AGCg, f: AGFn, depth: Int) -> Unit:
             var t = agExpr(g, f, acts[i])
             if t == "<error>":
                 return
+            // SpaceLaw: a discarded owned temporary action result
+            // releases after the action, like a discard statement.
+            if g.memLaw != 0 and isFnTy(t) and g.ast.ntag[acts[i] - 1] == N_FN:
+                agSlCallRelease(g, agSlClosureTyOfNode(g, acts[i]), 1)
+            elif g.memLaw != 0 and agSlManaged(g, t) and agSlOwnedKind(g, f, acts[i], t) >= 0:
+                agSlCallRelease(g, t, agSlOwnedKind(g, f, acts[i], t))
             i = i - 1
         s = s - 1
 
@@ -107,6 +114,9 @@ dfn agBlock(g: AGCg, f: AGFn, id: Int) -> Unit:
             break
         s = g.ast.nn[s - 1]
     agCleanupsFrom(g, f, len(g.clScopes) - 1)
+    // SpaceLaw: managed locals declared in this block die at its exit
+    // when no container/global slot holds them (lease still 0).
+    agSlScopeRelease(g, f, f.depth, 0, 0 - 1, 0)
     pop(g.clScopes)
     f.depth = f.depth - 1
     agPopScope(f)
@@ -203,6 +213,23 @@ dfn agAccAppendEmit(g: AGCg, f: AGFn, right: Int, line: Int) -> Bool:
     if rty != "Str":
         agErr(g, "codegen: cannot combine Str with " + rty + " on linux_arm64", line)
         return false
+    var accKind = agSlOwnedKind(g, f, right, "Str")
+    if accKind >= 0:
+        // An owned rhs (s = s + str(i), s = s + get()) is copied by
+        // the append and then released by its kind instead of
+        // leaking per iteration.
+        // Stack: [sp]=rhs, [sp+16]=current.
+        aPush16(g.code, 0)
+        aMovReg(g.code, 1, 0)
+        aLdrImm(g.code, 0, 31, 16)
+        agSite(g, f, 77)
+        agEmitBl(g, g.code, g.rtStrAppend)
+        aPush16(g.code, 0)
+        aLdrImm(g.code, 0, 31, 16)
+        agSlCallRelease(g, "Str", accKind)
+        aPop16(g.code, 0)
+        aAddImm(g.code, 31, 31, 32)
+        return true
     aMovReg(g.code, 1, 0)
     aPop16(g.code, 0)
     agSite(g, f, 77)
@@ -724,16 +751,128 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
                 agErr(g, "codegen: top-level declaration " + g.ast.nx[id - 1] + " missing from globals on linux_arm64", line)
                 return
             g.gType[gi] = ty
+            // SpaceLaw: a top-level managed value is a global
+            // container slot, so its initializer retains, an owner
+            // source guards/converts, and a counted-transfer
+            // initializer releases its transfer slot after the store
+            // (the global slot took its own count).
+            agSlRetainReg(g, ty, 0)
+            agSlStoreConvert(g, f, init, ty)
             agAddrGlob(g, 9, gi)
             aStrImm(g.code, 0, 9, 0)
+            if g.memLaw != 0 and agSlManaged(g, ty) and agSlTransferExpr(g, f, init):
+                agSlCallRelease(g, ty, 0)
             return
+        // SpaceLaw alias bind: a counted/borrow local retains on
+        // bind, and an owner source local guard-retains once into
+        // its hidden slot. A counted-transfer result (retAlias call,
+        // owned-base read) already carries its counted slot, so it
+        // binds counted without retaining. A closure literal binds
+        // owner with its capture layout; an alias of a closure local
+        // binds counted and converts the source. An inline parameter
+        // binding (__inl...) mirrors a callee parameter: an
+        // owner/borrow/parameter argument binds borrow without
+        // converting the source, and only a store inside the inline
+        // body converts/guards the ultimate owner/parameter.
+        var slMode = 0
+        var slLayout = ""
+        var slLam = 0
+        var slAlias = ""
+        if g.memLaw != 0 and isFnTy(ty):
+            if g.ast.ntag[init - 1] == N_FN:
+                slLayout = agSlClosureTyOfNode(g, init)
+                slLam = init
+                slMode = 0
+            elif g.ast.ntag[init - 1] == N_ID:
+                var srcClosure = g.ast.nx[init - 1]
+                slLayout = agSlLocalLayout(f, srcClosure)
+                slLam = agSlLocalLam(f, srcClosure)
+                slMode = 2
+                agSlRetainReg(g, slLayout, 0)
+                if agSlLocalMode(f, srcClosure) == 0:
+                    agSlRetainReg(g, slLayout, 0)
+                    agSlSetLocalMode(f, srcClosure, 2)
+        elif g.memLaw != 0 and agSlManaged(g, ty):
+            if agSlTransferExpr(g, f, init):
+                slMode = 2
+            elif agSlIsInl(g.ast.nx[id - 1]) and agSlRhsLocalName(g, f, init) != "":
+                slAlias = agSlRhsLocalName(g, f, init)
+                var smode = agSlLocalMode(f, slAlias)
+                if smode == 2 or smode == 3:
+                    slMode = 2
+                else:
+                    slMode = 1
+                agSlRetainReg(g, ty, 0)
+            else:
+                slMode = agSlRhsMode(g, f, init)
+                if slMode != 0:
+                    agSlRetainReg(g, ty, 0)
+                    var srcName = agSlRhsSrcName(g, f, init)
+                    if srcName != "":
+                        agSlGuardOrConvert(g, f, srcName, ty)
+                    slAlias = agSlRhsLocalName(g, f, init)
+                elif agSlBranchCounted(g, f, g.ast.nx[id - 1]):
+                    // Branch alias assignment into this owner local:
+                    // it starts counted so the conditional assign and
+                    // the scope release are exact on either path.
+                    agSlRetainReg(g, ty, 0)
+                    slMode = 2
         var slot = agDeclare(g, f, g.ast.nx[id - 1], ty)
+        if g.memLaw != 0 and (agSlManaged(g, ty) or isFnTy(ty)):
+            f.vown[len(f.vown) - 1] = slMode
+            f.vslTy[len(f.vslTy) - 1] = slLayout
+            f.vslLam[len(f.vslLam) - 1] = slLam
+            f.vslAlias[len(f.vslAlias) - 1] = slAlias
         agStSlot(g, 0, slot)
+        if g.memLaw != 0 and agSlManaged(g, ty) and not isFnTy(ty) and (slMode == 0 or slMode == 1):
+            // Hidden guard slot for every owner/borrow managed
+            // local, mirroring the parameter guard: the first time
+            // another counted slot takes a reference to this local's
+            // graph (container store, alias bind, closure capture,
+            // storing call), it retain-guards once here (borrow
+            // release at this block's exit), so a conditional taking
+            // site inside a branch or loop is exact without
+            // converting the local to counted. Counted locals need
+            // none: their slot is counted.
+            if slMode == 1:
+                // Borrow local: the guard slot starts holding the
+                // borrowed graph (retained), so a conditional assign
+                // or accumulator that changes this local's mode or
+                // source inside a branch or loop stays exact on
+                // either path (scope release compares the guard).
+                agLdSlot(g, 0, slot)
+                agSlRetainReg(g, ty, 0)
+            else:
+                aMovImm(g.code, 0, 0)
+            var gslot2 = agDeclare(g, f, "@slguard_" + g.ast.nx[id - 1], ty)
+            f.vown[len(f.vown) - 1] = 1
+            if slMode == 1:
+                f.vslAlias[len(f.vslAlias) - 1] = "@borrowinit"
+            else:
+                // An owner local's guard slot container-releases at
+                // scope exit, unlike a parameter/borrow guard: the
+                // graph was born in this frame at lease 0, so the
+                // guard retain is a counted slot like any other, and
+                // if the owner slot was overwritten after an alias
+                // or store took a reference, the guard release is
+                // the one that must let the graph die (a borrow
+                // release never dies and would leak it). A parameter
+                // guard stays borrow: the caller's owner slot may
+                // hold the graph at lease 0 behind it.
+                f.vslAlias[len(f.vslAlias) - 1] = "@ownerguard"
+            agStSlot(g, 0, gslot2)
         return
     if tag == N_ASSIGN:
         var tgt = g.ast.na[id - 1]
         if tgt != 0 and g.ast.ntag[tgt - 1] == N_INDEX:
             var bt3 = agExpr(g, f, g.ast.na[tgt - 1])
+            // Storing into an owned temporary base (mk()[i] = v)
+            // releases the base graph after the store.
+            var bkind3 = agSlOwnedKind(g, f, g.ast.na[tgt - 1], bt3)
+            var bslot3 = 0 - 1
+            if bkind3 >= 0:
+                bslot3 = agSlTmpSlot(f)
+                agStSlot(g, 0, bslot3)
             if bt3 == "<error>":
                 return
             if agElemType(bt3) == "":
@@ -748,14 +887,63 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agAccClearTransfer(g, f, g.ast.nb[id - 1], vt3)
             if vt3 == "<error>":
                 return
+            if g.memLaw != 0 and agSlManaged(g, vt3):
+                // Container slot overwrite: bounds-check exactly like
+                // rtArrSet first (a trap must not move any lease), park
+                // the old element, skip on self-assign, else retain the
+                // new value, store, and release the old graph.
+                // Stack: [sp]=index, [sp,16]=base, value in x0.
+                aPush16(g.code, 0)
+                aLdrImm(g.code, 9, 31, 16)
+                aLdrImm(g.code, 10, 31, 32)
+                aCmpImm(g.code, 9, 0)
+                agEmitBcond(g, g.code, 11, agPnBranch(g, f, g.rtPanicIdx))
+                aLdrImm(g.code, 11, 10, 0)
+                aCmpReg(g.code, 9, 11)
+                agEmitBcond(g, g.code, 2, agPnBranch(g, f, g.rtPanicIdx))
+                aLdrImm(g.code, 11, 10, 16)
+                aLdrRegLsl3(g.code, 12, 11, 9)
+                aPush16(g.code, 12)
+                var idone = agLab(g)
+                aLdrImm(g.code, 9, 31, 16)
+                aCmpReg(g.code, 9, 12)
+                if not agSlTransferExpr(g, f, g.ast.nb[id - 1]):
+                    agEmitBcond(g, g.code, 0, idone)
+                aMovReg(g.code, 0, 9)
+                agSlRetainReg(g, vt3, 0)
+                agSlStoreConvert(g, f, g.ast.nb[id - 1], vt3)
+                aLdrImm(g.code, 9, 31, 32)
+                aLdrImm(g.code, 10, 31, 48)
+                aLdrImm(g.code, 11, 10, 16)
+                aLslImm(g.code, 9, 9, 3)
+                aAddReg(g.code, 11, 11, 9)
+                aLdrImm(g.code, 0, 31, 16)
+                aStrImm(g.code, 0, 11, 0)
+                aLdrImm(g.code, 0, 31, 0)
+                agSlCallRelease(g, vt3, 0)
+                if agSlTransferExpr(g, f, g.ast.nb[id - 1]):
+                    aLdrImm(g.code, 0, 31, 16)
+                    agSlCallRelease(g, vt3, 0)
+                agSet(g, idone)
+                aAddImm(g.code, 31, 31, 64)
+                if bkind3 >= 0:
+                    agSlReleaseParked(g, bslot3, bt3, bkind3)
+                return
             aMovReg(g.code, 3, 0)
             aPop16(g.code, 1)
             aPop16(g.code, 0)
             aMovReg(g.code, 2, 3)
             agEmitBl(g, g.code, g.rtArrSet)
+            if bkind3 >= 0:
+                agSlReleaseParked(g, bslot3, bt3, bkind3)
             return
         if tgt != 0 and g.ast.ntag[tgt - 1] == N_FIELD:
             var bt4 = agExpr(g, f, g.ast.na[tgt - 1])
+            var bkind4 = agSlOwnedKind(g, f, g.ast.na[tgt - 1], bt4)
+            var bslot4 = 0 - 1
+            if bkind4 >= 0:
+                bslot4 = agSlTmpSlot(f)
+                agStSlot(g, 0, bslot4)
             if bt4 == "<error>":
                 return
             var sx4 = stFind(g.st, bt4)
@@ -775,6 +963,37 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             if vt4 != want4:
                 agErr(g, "codegen: cannot assign " + vt4 + " to field " + g.ast.nx[tgt - 1] + " of " + bt4 + " on linux_arm64", line)
                 return
+            if g.memLaw != 0 and agSlManaged(g, want4):
+                // Container slot overwrite: park new and old, skip on
+                // self-assign, else retain new, store, release old.
+                // Stack on entry: [sp]=base, value in x0.
+                aPush16(g.code, 0)
+                aLdrImm(g.code, 9, 31, 16)
+                aLdrImm(g.code, 9, 9, 16)
+                aLdrImm(g.code, 10, 9, fi4 * 8)
+                aPush16(g.code, 10)
+                var fdone = agLab(g)
+                aLdrImm(g.code, 9, 31, 16)
+                aCmpReg(g.code, 9, 10)
+                if not agSlTransferExpr(g, f, g.ast.nb[id - 1]):
+                    agEmitBcond(g, g.code, 0, fdone)
+                aMovReg(g.code, 0, 9)
+                agSlRetainReg(g, want4, 0)
+                agSlStoreConvert(g, f, g.ast.nb[id - 1], want4)
+                aLdrImm(g.code, 9, 31, 32)
+                aLdrImm(g.code, 9, 9, 16)
+                aLdrImm(g.code, 0, 31, 16)
+                aStrImm(g.code, 0, 9, fi4 * 8)
+                aLdrImm(g.code, 0, 31, 0)
+                agSlCallRelease(g, want4, 0)
+                if agSlTransferExpr(g, f, g.ast.nb[id - 1]):
+                    aLdrImm(g.code, 0, 31, 16)
+                    agSlCallRelease(g, want4, 0)
+                agSet(g, fdone)
+                aAddImm(g.code, 31, 31, 48)
+                if bkind4 >= 0:
+                    agSlReleaseParked(g, bslot4, bt4, bkind4)
+                return
             aMovReg(g.code, 2, 0)
             agRawStoreTop(g, fi4 * 8)
             // agRawStoreTop reads the box from [sp] without popping;
@@ -783,6 +1002,8 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             // leaks 16 bytes of stack (StrBuilder loop: 48 B/iteration
             // across flush/total updates until the guard panics).
             aPop16(g.code, 9)
+            if bkind4 >= 0:
+                agSlReleaseParked(g, bslot4, bt4, bkind4)
             return
         if tgt == 0 or g.ast.ntag[tgt - 1] != N_ID:
             agErr(g, "codegen: only name, index, and field assignment are supported on linux_arm64", line)
@@ -804,7 +1025,12 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
                 accGlob = 1
         if accTy == "Str":
             var accRight = agAccShape(g, id, accName)
-            if accRight != 0 and agAccEligible(g, f, accName, accGlob):
+            // SpaceLaw: a global slot is counted and a counted/borrow
+            // alias must not append in place (the marker must never
+            // replace a lease); only an owner local appends, the rest
+            // go through generic cat plus mode/container release.
+            var accLawOk = g.memLaw == 0 or (accGlob == 0 and agSlLocalMode(f, accName) == 0)
+            if accRight != 0 and accLawOk and agAccEligible(g, f, accName, accGlob):
                 if accSlot > 0:
                     agLdSlot(g, 0, accSlot)
                 else:
@@ -859,13 +1085,159 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agAccClearTransfer(g, f, g.ast.nb[id - 1], vt2)
         if vt2 == "<error>":
             return
+        if g.memLaw != 0 and isFnTy(vt2):
+            // Closure local overwrite by layout/mode, mirroring the
+            // scan: a literal binds owner, an alias binds counted and
+            // converts its source; the old record releases by its
+            // old layout. Parameters never reach here (scan rejects
+            // managed parameter overwrite; closures cannot be
+            // parameters in the subset at all).
+            var cname2 = g.ast.nx[tgt - 1]
+            var cli2 = agLocalIdx(f, cname2)
+            if cli2 >= 0 and agSlLocalMode(f, cname2) != 5:
+                var crhs = g.ast.nb[id - 1]
+                var coldMode = agSlLocalMode(f, cname2)
+                var coldLayout = agSlLocalLayout(f, cname2)
+                var cnewMode = 0
+                var cnewLayout = ""
+                var cnewLam = 0
+                var csrc = ""
+                if g.ast.ntag[crhs - 1] == N_FN:
+                    cnewLayout = agSlClosureTyOfNode(g, crhs)
+                    cnewLam = crhs
+                elif g.ast.ntag[crhs - 1] == N_ID:
+                    csrc = g.ast.nx[crhs - 1]
+                    cnewLayout = agSlLocalLayout(f, csrc)
+                    cnewLam = agSlLocalLam(f, csrc)
+                    if csrc != cname2:
+                        cnewMode = 2
+                    else:
+                        cnewMode = coldMode
+                aPush16(g.code, 0)
+                agLdSlot(g, 0, f.vs[cli2])
+                aPush16(g.code, 0)
+                var cdone = agLab(g)
+                aLdrImm(g.code, 9, 31, 16)
+                aCmpReg(g.code, 9, 0)
+                if coldMode == cnewMode and csrc == cname2:
+                    agEmitBcond(g, g.code, 0, cdone)
+                if cnewMode != 0:
+                    aMovReg(g.code, 0, 9)
+                    agSlRetainReg(g, cnewLayout, 0)
+                    if csrc != "" and csrc != cname2 and agSlLocalMode(f, csrc) == 0:
+                        agSlRetainReg(g, cnewLayout, 0)
+                        agSlSetLocalMode(f, csrc, 2)
+                aLdrImm(g.code, 0, 31, 16)
+                agStSlot(g, 0, f.vs[cli2])
+                aLdrImm(g.code, 0, 31, 0)
+                if coldMode == 0:
+                    agSlCallRelease(g, coldLayout, 1)
+                elif coldMode == 2:
+                    agSlCallRelease(g, coldLayout, 0)
+                agSet(g, cdone)
+                aAddImm(g.code, 31, 31, 32)
+                agSlSetLocalMode(f, cname2, cnewMode)
+                agSlSetLocalLayout(f, cname2, cnewLayout, cnewLam)
+                if cli2 < len(f.vslAlias):
+                    f.vslAlias[cli2] = ""
+                return
+        if g.memLaw != 0 and agSlManaged(g, vt2):
+            var tname2 = g.ast.nx[tgt - 1]
+            var tli = agLocalIdx(f, tname2)
+            if tli >= 0 and agSlLocalMode(f, tname2) != 5:
+                // Local overwrite by ownership mode: retain the new
+                // value for a counted/borrow target (plus the source
+                // slot when an owner local converts to counted), store,
+                // then release the old value by the old mode. Park new
+                // and old; self-assign (same graph, same mode
+                // transition) nets to zero and is skipped at runtime
+                // only when the mode does not change.
+                var rhsId = g.ast.nb[id - 1]
+                var oldMode = agSlLocalMode(f, tname2)
+                var newMode = agSlRhsMode(g, f, rhsId)
+                if oldMode == 2:
+                    // Assigning into a counted local keeps it counted
+                    // (see scan), accumulator or not.
+                    newMode = 2
+                var srcName2 = agSlRhsSrcName(g, f, rhsId)
+                if srcName2 == tname2:
+                    srcName2 = ""
+                    newMode = oldMode
+                aPush16(g.code, 0)
+                agLdSlot(g, 0, f.vs[tli])
+                aPush16(g.code, 0)
+                var ldone = agLab(g)
+                aLdrImm(g.code, 9, 31, 16)
+                aCmpReg(g.code, 9, 0)
+                if oldMode == newMode and srcName2 == "" and not agSlTransferExpr(g, f, rhsId):
+                    agEmitBcond(g, g.code, 0, ldone)
+                if newMode != 0 and not agSlTransferExpr(g, f, rhsId):
+                    aMovReg(g.code, 0, 9)
+                    agSlRetainReg(g, vt2, 0)
+                    if srcName2 != "":
+                        agSlGuardOrConvert(g, f, srcName2, vt2)
+                    if newMode == 2 and srcName2 == "":
+                        var bname2 = agSlRhsLocalName(g, f, rhsId)
+                        if bname2 != "" and bname2 != tname2 and (agSlLocalMode(f, bname2) == 1 or agSlLocalMode(f, bname2) == 5):
+                            agSlGuardRetain(g, f, bname2, vt2)
+                aLdrImm(g.code, 0, 31, 16)
+                agStSlot(g, 0, f.vs[tli])
+                aLdrImm(g.code, 0, 31, 0)
+                if oldMode == 0:
+                    agSlCallRelease(g, vt2, 1)
+                elif oldMode == 1:
+                    // Counted-or-owner: first overwrite releases the
+                    // borrowed graph (guard-init retain keeps it
+                    // alive), later loop iterations release the
+                    // fresh owner / counted graph from the previous
+                    // assign. A plain borrow release would leak the
+                    // intermediate accumulator graphs.
+                    agSlCallRelease(g, vt2, 5)
+                elif oldMode == 2:
+                    agSlCallRelease(g, vt2, 0)
+                agSet(g, ldone)
+                aAddImm(g.code, 31, 31, 32)
+                agSlSetLocalMode(f, tname2, newMode)
+                if tli < len(f.vslAlias):
+                    if newMode == 1:
+                        f.vslAlias[tli] = agSlRhsLocalName(g, f, rhsId)
+                    else:
+                        f.vslAlias[tli] = ""
+                return
+            if tli < 0:
+                var tgi = agGlobFind(g, tname2)
+                if tgi >= 0:
+                    // Global container slot overwrite: retain new, store,
+                    // release old; skip on self-assign.
+                    aPush16(g.code, 0)
+                    agAddrGlob(g, 9, tgi)
+                    aLdrImm(g.code, 0, 9, 0)
+                    aPush16(g.code, 0)
+                    var gdone = agLab(g)
+                    aLdrImm(g.code, 9, 31, 16)
+                    aCmpReg(g.code, 9, 0)
+                    if not agSlTransferExpr(g, f, g.ast.nb[id - 1]):
+                        agEmitBcond(g, g.code, 0, gdone)
+                    aMovReg(g.code, 0, 9)
+                    agSlRetainReg(g, vt2, 0)
+                    agSlStoreConvert(g, f, g.ast.nb[id - 1], vt2)
+                    agAddrGlob(g, 9, tgi)
+                    aStrImm(g.code, 0, 9, 0)
+                    aLdrImm(g.code, 0, 31, 0)
+                    agSlCallRelease(g, vt2, 0)
+                    if agSlTransferExpr(g, f, g.ast.nb[id - 1]):
+                        aLdrImm(g.code, 0, 31, 16)
+                        agSlCallRelease(g, vt2, 0)
+                    agSet(g, gdone)
+                    aAddImm(g.code, 31, 31, 32)
+                    return
         agStoreName(g, f, g.ast.nx[tgt - 1], line)
         return
     if tag == N_EXPR or tag == N_DISCARD:
         var se = g.ast.na[id - 1]
         var scp = 0
         var sfold = 0
-        if g.threaded != 0:
+        if g.threaded != 0 or g.memLaw != 0:
             sfold = 1
         if len(f.loopCp) > 0:
             if f.loopCp[len(f.loopCp) - 1] > 0:
@@ -886,6 +1258,12 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
                 agCpRestore(g, scp)
                 g.cpDepth = g.cpDepth - 1
             return
+        // SpaceLaw: a discarded owned temporary graph dies here by
+        // its kind instead of leaking.
+        if g.memLaw != 0 and g.slNoDiscard == 0 and isFnTy(seTy) and g.ast.ntag[se - 1] == N_FN:
+            agSlCallRelease(g, agSlClosureTyOfNode(g, se), 1)
+        elif g.memLaw != 0 and g.slNoDiscard == 0 and agSlManaged(g, seTy) and agSlOwnedKind(g, f, se, seTy) >= 0:
+            agSlCallRelease(g, seTy, agSlOwnedKind(g, f, se, seTy))
         if scp > 0:
             agCpRestore(g, scp)
             g.cpDepth = g.cpDepth - 1
@@ -949,11 +1327,13 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         push(f.loopEnd, lend2)
         push(f.loopClDepth, len(g.clScopes))
         push(f.loopCp, cpSlotW)
+        push(f.loopDepth, f.depth)
         agBlock(g, f, g.ast.nb[id - 1])
         pop(f.loopTop)
         pop(f.loopEnd)
         pop(f.loopClDepth)
         pop(f.loopCp)
+        pop(f.loopDepth)
         if cpSlotW > 0:
             agLivePop()
             agLiveRestore(g, f, cpSlotW, liveNamesW, liveTysW, liveSlotsW)
@@ -979,9 +1359,28 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             if collEt == "":
                 agErr(g, "codegen: for-in currently requires an array or Str, got " + collTy, line)
                 return
+            // For-in over an owned temporary subject (for x in mk(),
+            // for c in "x" + s) releases the subject graph at the
+            // loop end; break/return unwinding releases it through
+            // the hidden mode-7 entry and lands past that release.
+            var subjKind = agSlOwnedKind(g, f, rng, collTy)
             agPushScope(f)
             var arrSl = agDeclare(g, f, "", collTy)
             agStSlot(g, 0, arrSl)
+            if subjKind >= 0:
+                var subjSl = agDeclare(g, f, "@slforsubj_" + str(id), collTy)
+                // The hidden entry shares the subject slot; its
+                // depth is one past the enclosing depth so break/
+                // return unwinding (deeper than the loop depth)
+                // releases it, while the body block exit (exactly
+                // its own depth) does not.
+                f.vs[len(f.vs) - 1] = arrSl
+                f.vd[len(f.vd) - 1] = f.depth + 1
+                f.vown[len(f.vown) - 1] = 7
+                if subjKind == 1:
+                    f.vslAlias[len(f.vslAlias) - 1] = "@forsubj1"
+                else:
+                    f.vslAlias[len(f.vslAlias) - 1] = "@forsubj0"
             var lenSl = agDeclare(g, f, "", "Int")
             agLdSlot(g, 0, arrSl)
             aLdrImm(g.code, 0, 0, 0)
@@ -991,6 +1390,8 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agStSlot(g, 0, idxSl)
             agPushScope(f)
             var varSl2 = agDeclare(g, f, g.ast.nx[id - 1], collEt)
+            f.vown[len(f.vown) - 1] = 3
+            f.vd[len(f.vd) - 1] = f.depth + 1
             var liveNamesC = make_array(0, "")
             var liveTysC = make_array(0, "")
             var cpOkC = agLoopLiveInfo(g, f, g.ast.nc[id - 1], g.ast.nx[id - 1], agCpIsFresh(g, f, rng, make_array(0, ""), make_array(0, ""), make_array(0, "")), rng, 2, liveNamesC, liveTysC)
@@ -1013,6 +1414,7 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             var ltopC = agLab(g)
             var lcontC = agLab(g)
             var lendC = agLabSet(g, ltopC)
+            var lbreakC = agLab(g)
             agLdSlot(g, 0, idxSl)
             agLdSlot(g, 9, lenSl)
             aCmpReg(g.code, 0, 9)
@@ -1032,16 +1434,26 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
                 aAddReg(g.code, 0, 0, 9)
                 aLdrImm(g.code, 0, 0, 0)
             agStSlot(g, 0, varSl2)
+            if g.memLaw != 0 and agSlManaged(g, collEt):
+                // The loop variable holds its own counted slot for
+                // the iteration, so overwriting the array element
+                // inside the body cannot kill the graph under it.
+                agSlRetainReg(g, collEt, 0)
             push(f.loopTop, lcontC)
-            push(f.loopEnd, lendC)
+            push(f.loopEnd, lbreakC)
             push(f.loopClDepth, len(g.clScopes))
             push(f.loopCp, cpSlotC)
+            push(f.loopDepth, f.depth)
             agBlock(g, f, g.ast.nc[id - 1])
             pop(f.loopTop)
             pop(f.loopEnd)
             pop(f.loopClDepth)
             pop(f.loopCp)
+            pop(f.loopDepth)
             agSet(g, lcontC)
+            if g.memLaw != 0 and agSlManaged(g, collEt):
+                agLdSlot(g, 0, varSl2)
+                agSlCallRelease(g, collEt, 0)
             if cpSlotC > 0:
                 agLivePop()
                 agLiveRestore(g, f, cpSlotC, liveNamesC, liveTysC, liveSlotsC)
@@ -1050,6 +1462,10 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agStSlot(g, 0, idxSl)
             agEmitB(g, g.code, ltopC)
             agSet(g, lendC)
+            if subjKind >= 0:
+                agLdSlot(g, 0, arrSl)
+                agSlCallRelease(g, collTy, subjKind)
+            agSet(g, lbreakC)
             agPopScope(f)
             agPopScope(f)
             return
@@ -1101,11 +1517,13 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         push(f.loopEnd, lend3)
         push(f.loopClDepth, len(g.clScopes))
         push(f.loopCp, cpSlotR)
+        push(f.loopDepth, f.depth)
         agBlock(g, f, g.ast.nc[id - 1])
         pop(f.loopTop)
         pop(f.loopEnd)
         pop(f.loopClDepth)
         pop(f.loopCp)
+        pop(f.loopDepth)
         agSet(g, lcont)
         if cpSlotR > 0:
             agLivePop()
@@ -1123,18 +1541,35 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agErr(g, "codegen: return outside a function on linux_arm64", line)
             return
         if g.ast.na[id - 1] != 0:
-            if agTailCall(g, f, g.ast.na[id - 1]) == 1:
+            // SpaceLaw: no tail call, the frame's managed locals must
+            // be released on the way out.
+            if g.memLaw == 0 and agTailCall(g, f, g.ast.na[id - 1]) == 1:
                 return
             var rt5 = agExpr(g, f, g.ast.na[id - 1])
             if rt5 == "<error>":
                 return
             if f.ret == "Str":
                 agAccClearTransfer(g, f, g.ast.na[id - 1], rt5)
+            if g.memLaw != 0 and agSlManaged(g, f.ret) and f.fidx >= 0 and f.fidx < len(g.slRetAlias) and g.slRetAlias[f.fidx] != 0 and not agSlTransferExpr(g, f, g.ast.na[id - 1]):
+                // Counted-transfer return: retain so the caller owns
+                // one counted slot on every path. Returning a counted
+                // or borrow alias local transfers its existing slot
+                // instead (exceptSlot below skips its release).
+                var retMode = 0 - 1
+                if g.ast.ntag[g.ast.na[id - 1] - 1] == N_ID:
+                    retMode = agSlLocalMode(f, g.ast.nx[g.ast.na[id - 1] - 1])
+                if retMode != 1 and retMode != 2:
+                    agSlRetainReg(g, f.ret, 0)
             aPush16(g.code, 0)
             agCleanupsFrom(g, f, 0)
+            var exceptSlot = 0 - 1
+            if g.ast.ntag[g.ast.na[id - 1] - 1] == N_ID:
+                exceptSlot = agLocalFind(f, g.ast.nx[g.ast.na[id - 1] - 1])
+            agSlScopeRelease(g, f, 0, 1, exceptSlot, 1)
             aPop16(g.code, 0)
         else:
             agCleanupsFrom(g, f, 0)
+            agSlScopeRelease(g, f, 0, 1, 0 - 1, 1)
         agEmitB(g, g.code, f.epiLab)
         return
     if tag == N_BREAK:
@@ -1142,6 +1577,7 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agErr(g, "codegen: break outside a loop on linux_arm64", line)
             return
         agCleanupsFrom(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
+        agSlScopeRelease(g, f, f.loopDepth[len(f.loopDepth) - 1], 1, 0 - 1, 1)
         agRegionRestoreTo(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
         if f.loopCp[len(f.loopCp) - 1] > 0:
             agLiveRestoreTop(g, f, f.loopCp[len(f.loopCp) - 1])
@@ -1152,6 +1588,7 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
             agErr(g, "codegen: continue outside a loop on linux_arm64", line)
             return
         agCleanupsFrom(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
+        agSlScopeRelease(g, f, f.loopDepth[len(f.loopDepth) - 1], 1, 0 - 1, 0)
         agRegionRestoreTo(g, f, f.loopClDepth[len(f.loopClDepth) - 1])
         if f.loopCp[len(f.loopCp) - 1] > 0:
             agLiveRestoreTop(g, f, f.loopCp[len(f.loopCp) - 1])
@@ -1166,8 +1603,8 @@ dfn agStmt(g: AGCg, f: AGFn, id: Int) -> Unit:
         var rcp = 0
         var folded = 0
         // Rollback is only sound single-threaded (frame and loop checkpoints
-        // already follow this rule).
-        if g.threaded != 0:
+        // already follow this rule), and never under SpaceLaw.
+        if g.threaded != 0 or g.memLaw != 0:
             folded = 1
         if len(f.loopCp) > 0:
             if f.loopCp[len(f.loopCp) - 1] > 0:

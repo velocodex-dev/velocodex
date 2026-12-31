@@ -2,6 +2,7 @@
 
 import "../../common/runtime.velo"
 import "../cg/state.velo"
+import "../cg/spacelaw.velo"
 import "../isa.velo"
 import "layout.velo"
 import "core.velo"
@@ -198,14 +199,18 @@ dfn agEmitRtFloat(g: AGCg) -> Unit:
     aLdrImm(x, 9, 31, 56)
     aAddReg(x, 21, 21, 9)
     aMovReg(x, 0, 21)
-    aAddImm(x, 0, 0, 15)
-    aMovImm(x, 9, -8)
-    aAndReg(x, 0, 0, 9)
-    aAddImm(x, 0, 0, 16)
-    agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 24, 0)
-    aStrImm(x, 31, 24, 0)
-    aAddImm(x, 24, 24, 8)
+    if g.memLaw != 0:
+        agEmitBl(g, x, g.slStrAllocLab)
+        aMovReg(x, 24, 0)
+    else:
+        aAddImm(x, 0, 0, 15)
+        aMovImm(x, 9, -8)
+        aAndReg(x, 0, 0, 9)
+        aAddImm(x, 0, 0, 16)
+        agEmitBl(g, x, g.rtBump)
+        aMovReg(x, 24, 0)
+        aStrImm(x, 31, 24, 0)
+        aAddImm(x, 24, 24, 8)
     aStrImm(x, 21, 24, 0)
     aAddImm(x, 25, 24, 8)
     var lNoMinus = agLab(g)
@@ -229,6 +234,15 @@ dfn agEmitRtFloat(g: AGCg) -> Unit:
     aSubImm(x, 27, 27, 1)
     agEmitB(g, x, lCpI)
     agSet(g, lCpID)
+    if g.memLaw != 0:
+        // The integer-part string is a temporary: hole it after the
+        // copy (plain lease-0 header, bucket in its high word).
+        aLdrImm(x, 2, 31, 24)
+        aLdUn(x, 9, 2, 0 - 8)
+        aLsrImm(x, 1, 9, 32)
+        aMovImm(x, 9, 0 - 1)
+        aStUn(x, 9, 2, 0 - 8)
+        agSlStrHolePush(g, 2, 1)
     aMovImm(x, 9, 46)
     aStrbImm(x, 9, 25, 0)
     aAddImm(x, 25, 25, 1)

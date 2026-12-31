@@ -87,6 +87,10 @@ dfn emitArgs(g: Cg) -> Unit:
     iStoreByteRdiZero(g.code)
     iLoadRbpRax(g.code, 0 - 64)
     cgArenaMeta(g)
+    if g.memLaw != 0:
+        // args() elements are immortal under SpaceLaw: the array slots
+        // never retained them, so retain/release must be no-ops.
+        iMovQwordRaxNeg24Imm(g.code, 0 - 2)
     iLoadRbpRdx(g.code, 0 - 56)
     iStoreRdxRaxNeg16(g.code)
     iMovRcxRdx(g.code)

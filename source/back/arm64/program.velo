@@ -33,10 +33,11 @@ dfn agAstUsesArrays(a: Ast) -> Int:
         i = i + 1
     return 0
 
-dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int) -> AGCg:
+dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int, memLaw: Int) -> AGCg:
     var g = agBegin(p)
     g.checkMem = checkMem
     g.interp = interp
+    g.memLaw = memLaw
     agCollect(g)
     // Threaded programs never checkpoint (x64 cgProgram parity): the
     // bump itself is exclusive-safe, but a checkpoint save/restore pair
@@ -56,8 +57,12 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int) -> A
             if tnm == "thread_spawn" or tnm == "thread_create":
                 g.threaded = 1
         tnode = tnode + 1
-    if g.threaded == 0 and agAstUsesArrays(g.ast) != 0:
+    if g.threaded == 0 and g.memLaw == 0 and agAstUsesArrays(g.ast) != 0:
         g.hasArr = 1
+    // SpaceLaw: no checkpoint rollback, so no buffer tracking, and the
+    // eligibility scan runs before any emission (fail-closed).
+    if g.memLaw != 0 and not agSlCheck(g, dfeSeen):
+        return g
     // The entry builds the args() array only when some node can call
     // args()/@args (whole-AST scan, dead code included: conservative).
     var anode = 1
@@ -76,7 +81,7 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int) -> A
     g.fnFlow = make_array(len(g.fnName), 0)
     g.fnRetAlias = make_array(len(g.fnName), 0)
     g.fnFlowMut = make_array(len(g.fnName), 0)
-    if g.threaded == 0 and g.ast.nnode <= RC_SUM_CAP:
+    if g.threaded == 0 and g.memLaw == 0 and g.ast.nnode <= RC_SUM_CAP:
         agSumLiteCompute(g)
     var i = 0
     while i < len(g.fnName):
@@ -94,6 +99,9 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int) -> A
     if g.fail != 0:
         return g
     g.inHelper = 1
+    // SpaceLaw release helpers sit between user code and the runtime
+    // helpers so stripping keeps them (see cg/spacelaw.velo).
+    agSlEmitRt(g)
     agEmitRt(g)
     g.inHelper = 0
     if g.fail != 0:

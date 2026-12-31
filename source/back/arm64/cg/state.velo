@@ -230,6 +230,37 @@ struct AGCg:
     rtHReg: Int
     rtHResolve: Int
     rtHUnreg: Int
+    // --mem=spacelaw (cg/spacelaw.velo): memLaw gates every hook so the
+    // default tier emits byte-identical code. slRelTy registers each
+    // managed type that needs a typed helper; slRelLab/slUniLab/
+    // slBorLab/slRetLab/slSlcLab hold its container/unique/borrow/
+    // retain/slice-retain entry labels (allocated at the first call
+    // site, emitted after the top level, before the runtime helpers,
+    // so helper stripping keeps them with user code). slStrAllocLab
+    // is the Str bucket-hole allocator entry the Str creators call
+    // under the flag.
+    memLaw: Int
+    slRelTy: [Str]
+    slRelLab: [Int]
+    slUniLab: [Int]
+    slBorLab: [Int]
+    slRetLab: [Int]
+    slSlcLab: [Int]
+    slStrAllocLab: Int
+    // Ownership summaries from the common SpaceLaw scan
+    // (back/common/spacelaw.velo): slRetAlias[fi] marks functions
+    // whose managed return hands the caller one counted slot;
+    // slParStore holds "fi:idx" parameter-store keys and
+    // "bc:fi:name" branch-counted local keys.
+    slRetAlias: [Int]
+    slParStore: [Str]
+    // slOwnLab: counted-or-owner release entry per helper type
+    // (kind 5 in agSlCallRelease).
+    slOwnLab: [Int]
+    // slNoDiscard suppresses the discard-statement owned release
+    // while emitting a match-expression arm's result statement
+    // (the value is the match result, not a discard).
+    slNoDiscard: Int
 
 struct AGFn:
     ret: Str
@@ -295,9 +326,34 @@ struct AGFn:
     pnStubLab: [Int]
     pnStubTgt: [Int]
     pnStubLine: [Int]
+    // SpaceLaw scope tracking: vd[i] is the block depth at which vn[i]
+    // was declared (parameters/captures 0, function-body locals 1, loop
+    // variables the enclosing depth), parallel to vn/vt/vs and popped
+    // with them; loopDepth[k] is the enclosing depth of loop k, so
+    // break/continue release exactly the locals deeper than it. Both
+    // are only read under --mem=spacelaw.
+    vd: [Int]
+    loopDepth: [Int]
+    // SpaceLaw ownership mode per vn entry (cg/spacelaw.velo): 0 owner
+    // (unique release), 1 borrow guard (dec, never dies), 2 counted
+    // alias (container release), 3 for-in element, 5 parameter,
+    // 6 inline binding. Parallel to vn/vt/vs/vd, popped with them;
+    // only read under --mem=spacelaw.
+    vown: [Int]
+    // SpaceLaw per-entry layout/alias tracking, parallel to vn:
+    // vslTy is the closure capture layout type ("" when vt is the
+    // release type), vslLam the lambda node id for closure locals,
+    // vslAlias the alias source name (or "@borrowinit"/"@forsubj0"/
+    // "@forsubj1" markers). fidx is this function's index in the
+    // function table (-1 at top level) for branch-counted keys.
+    // Only read under --mem=spacelaw.
+    vslTy: [Str]
+    vslLam: [Int]
+    vslAlias: [Str]
+    fidx: Int
 
 dfn agBegin(p: Parse) -> AGCg:
-    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0)
+    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), 0)
     stReg(g.st, p.ast)
     cgEnReg(g.en, p.ast)
     g.rtExit = agLab(g)
@@ -396,6 +452,10 @@ dfn agBegin(p: Parse) -> AGCg:
     g.rtPanicCallData = agLab(g)
     g.rtLabLo = g.rtExit
     g.rtLabHi = g.rtPanicCallData
+    // Outside the runtime-helper label range on purpose: the SpaceLaw
+    // Str allocator is emitted with the release helpers before the
+    // runtime helpers, so stripping keeps it with user code.
+    g.slStrAllocLab = agLab(g)
     g.startLab = agLab(g)
     return g
 
@@ -591,7 +651,12 @@ dfn agStrLit(g: AGCg, text: Str) -> Int:
     // strings and literals; growable magic+capacity for accumulator
     // blocks, see rtStrAppend). The returned offset points at the
     // length word, so all [len][payload] readers are unchanged.
-    bqword(g.ro, 0)
+    // SpaceLaw literals are immortal: header -2 makes retain/release
+    // no-ops, since the header lives in read-only rodata.
+    if g.memLaw != 0:
+        bqword(g.ro, 0 - 2)
+    else:
+        bqword(g.ro, 0)
     var off = bcur(g.ro)
     bqword(g.ro, len(text))
     var k = 0
@@ -942,7 +1007,31 @@ dfn agAccClearX0(g: AGCg) -> Unit:
     aMovImm(g.code, 10, RT_STR_GROW_MAGIC)
     aCmpReg(g.code, 11, 10)
     agEmitBcond(g, g.code, 1, lskip)
-    aStUn(g.code, 31, 0, 0 - 8)
+    if g.memLaw != 0:
+        // SpaceLaw: the marker converts to a plain lease-0 header
+        // carrying the capacity bucket (floor bucket of the marker
+        // capacity, capped at bucket 20) instead of 0, so the death
+        // hole still names a bin the block can serve. x9 = header,
+        // capacity in its high word; x12 = bucket, x13 = 16<<bucket.
+        aLsrImm(g.code, 9, 9, 32)
+        aMovImm(g.code, 12, 0)
+        aMovImm(g.code, 13, 16)
+        var ltop = agLab(g)
+        var ldone = agLab(g)
+        agSet(g, ltop)
+        aCmpImm(g.code, 12, 20)
+        agEmitBcond(g, g.code, 10, ldone)
+        aAddReg(g.code, 10, 13, 13)
+        aCmpReg(g.code, 10, 9)
+        agEmitBcond(g, g.code, 8, ldone)
+        aMovReg(g.code, 13, 10)
+        aAddImm(g.code, 12, 12, 1)
+        agEmitB(g, g.code, ltop)
+        agSet(g, ldone)
+        aLslImm(g.code, 12, 12, 32)
+        aStUn(g.code, 12, 0, 0 - 8)
+    else:
+        aStUn(g.code, 31, 0, 0 - 8)
     agSet(g, lskip)
 
 // agAccClearTransfer emits the marker clear when expression e -- just
@@ -1028,6 +1117,11 @@ dfn agGpPromTy(g: AGCg, ty: Str) -> Bool:
 dfn agDeclare(g: AGCg, f: AGFn, name: Str, ty: Str) -> Int:
     push(f.vn, name)
     push(f.vt, ty)
+    push(f.vd, f.depth)
+    push(f.vown, 0)
+    push(f.vslTy, "")
+    push(f.vslLam, 0)
+    push(f.vslAlias, "")
     // Lazy hash index, mirroring x64 cgDeclare: built only past 128
     // declarations so ordinary functions keep the reverse scan and do
     // not pay an 8192-bucket allocation each.
@@ -1157,6 +1251,11 @@ dfn agPopScope(f: AGFn) -> Unit:
         pop(f.vn)
         pop(f.vt)
         pop(f.vs)
+        pop(f.vd)
+        pop(f.vown)
+        pop(f.vslTy)
+        pop(f.vslLam)
+        pop(f.vslAlias)
     f.nloc = ncMark
     // Promoted locals declared inside the popped scope lose their
     // register mapping; the register is free for a sibling declaration.

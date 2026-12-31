@@ -1,0 +1,49 @@
+// SpaceLaw Str lease fixture: Str as struct field, [Str] element, and
+// global, overwritten every frame. Run with --mem=spacelaw and a frame
+// count; peak RSS must stay flat as frames grow, and the checksum must
+// match the default build.
+struct Doc:
+    title: Str
+    tags: [Str]
+    body: Str
+
+dfn make_doc(i: Int) -> Doc:
+    var t = "title-" + str(i)
+    var tags = make_array(0, "")
+    push(tags, t)
+    push(tags, "fixed-tag")
+    return Doc(tags[0], tags, "body-" + str(i) + "-0123456789abcdef")
+
+dfn frame_step(i: Int) -> Int:
+    var d = make_doc(i)
+    var keep = d
+    d = make_doc(i + 100000)
+    return len(keep.title) + len(keep.tags[0]) + len(keep.tags[1]) + len(d.body)
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var gdoc = make_doc(0)
+var gtitle = "global-0"
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    var a0 = a[0]
+    frames = atoi(a0)
+var sum = 0
+var frame = 0
+while frame < frames:
+    sum = sum + frame_step(frame)
+    gdoc = make_doc(frame)
+    gtitle = "global-" + str(frame)
+    frame = frame + 1
+var line = "mode=str frames=" + str(frames) + " sum=" + str(sum)
+println(line)
+println(gtitle)
+println(gdoc.title)
+println(gdoc.tags[1])

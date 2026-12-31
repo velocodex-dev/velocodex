@@ -460,6 +460,8 @@ dfn agLiveRestoreTop(g: AGCg, f: AGFn, cpSlot: Int) -> Unit:
 // managed return must be compactable; fnEsc == 0 proves no fresh value
 // lands in caller-owned memory.
 dfn agFrameOk(g: AGCg, idx: Int) -> Bool:
+    if g.memLaw != 0:
+        return false
     return rcFrameOk(agCtxNoFn(g), idx)
 
 dfn agArenaPtrTy(g: AGCg, t: Str, depth: Int) -> Bool:
@@ -508,7 +510,7 @@ dfn agCpAnyAllocBlock(g: AGCg, f: AGFn, bid: Int) -> Bool:
 // for-in subject (2), or range bounds (3)). Verdict and list are
 // memoized per loop-body node id.
 dfn agLoopLiveInfo(g: AGCg, f: AGFn, bodyId: Int, varName: Str, varFresh: Bool, extraId: Int, extraKind: Int, outNames: [Str], outTys: [Str]) -> Bool:
-    if g.threaded != 0:
+    if g.threaded != 0 or g.memLaw != 0:
         return false
     if bodyId <= 0:
         return false

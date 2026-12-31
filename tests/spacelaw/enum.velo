@@ -1,0 +1,91 @@
+// SpaceLaw enum/match fixture: thin enums are scalar words, fat
+// enums are [tag, payload] lease records whose payload slot is a
+// counted container slot, and match binders are counted slots. Run
+// with --mem=spacelaw and a frame count; the checksum must match the
+// default build and peak RSS must stay flat.
+enum Color:
+    Red
+    Green
+    Blue
+
+enum Value:
+    Num(Int)
+    Text(Str)
+    Items([Int])
+    Pair((Str, Int))
+    Empty
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+dfn describe(v: Value) -> Str:
+    match v:
+        case Value.Text(t):
+            return t
+        case Value.Num(n):
+            return "n" + str(n)
+        case Value.Items(xs):
+            return "items" + str(len(xs))
+        case Value.Pair(p):
+            return p.0
+        case Value.Empty:
+            return "empty"
+    return "?"
+
+dfn pick(i: Int) -> Value:
+    if i % 4 == 0:
+        return Value.Text("text-" + str(i) + "-0123456789abcdef")
+    if i % 4 == 1:
+        return Value.Items([i, i + 1, i + 2, i + 3])
+    if i % 4 == 2:
+        return Value.Pair(("pair-" + str(i), i))
+    return Value.Num(i)
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    frames = atoi(a[0])
+
+var sum = 0
+var i = 0
+while i < frames:
+    var c = Color.Green
+    if i % 3 == 0:
+        c = Color.Red
+    elif i % 3 == 1:
+        c = Color.Blue
+    sum = sum + int(c)
+    if c == Color.Green:
+        sum = sum + 10
+    var label = match c:
+        case Color.Red:
+            "red"
+        case Color.Green:
+            "green-" + str(i)
+        case Color.Blue:
+            "blue"
+    sum = sum + len(label)
+    var v = pick(i)
+    sum = sum + len(describe(v)) + len(describe(pick(i + 1)))
+    match v:
+        case Value.Text(t):
+            sum = sum + len(t)
+        case Value.Items(xs):
+            sum = sum + xs[0] % 7
+        case other:
+            sum = sum + int(other)
+    var held = [pick(i), Value.Text("held-" + str(i)), Value.Empty]
+    sum = sum + len(describe(held[0])) + len(describe(held[1]))
+    if equal(pick(i), pick(i)):
+        sum = sum + 1
+    sum = sum + len(str(pick(i)))
+    i = i + 1
+
+println("mode=enum frames=" + str(frames) + " sum=" + str(sum))
+var shown = show(Value.Text("shown"))
+println(describe(shown) + " " + describe(Value.Empty))

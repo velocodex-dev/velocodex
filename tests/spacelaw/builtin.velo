@@ -1,0 +1,51 @@
+// SpaceLaw file/str builtin fixture: fresh Str/array results are
+// owner temporaries, managed arguments are borrows, and an owned
+// temporary argument releases after use in read positions. Run with
+// --mem=spacelaw and a frame count; the checksum must match the
+// default build and peak RSS must stay flat. Run in an empty
+// directory: the fixture creates and removes its own files there.
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    frames = atoi(a[0])
+
+var sum = 0
+var i = 0
+while i < frames:
+    var path = "sl-builtin-" + str(i % 4) + ".tmp"
+    write_file(path, "alpha-" + str(i) + "-0123456789abcdef")
+    var body = read_file(path)
+    sum = sum + len(body) + len(read_file(path))
+    if file_exists(path):
+        sum = sum + 1
+    sum = sum + len(str_upper(body)) + len(str_lower("AbC-" + str(i)))
+    var parts = str_split("x-" + str(i) + "-y-z", "-")
+    sum = sum + len(parts) + len(parts[1])
+    sum = sum + len(str_join(parts, "+")) + len(str_join(str_split(body, "-"), "_"))
+    var bytes = [104, 105, 45, 48 + i % 10]
+    sum = sum + len(str_from_bytes(bytes))
+    var buf: [Int] = []
+    str_buf_append(buf, "buf-")
+    str_buf_append(buf, str(i))
+    str_buf_append_byte(buf, 33)
+    sum = sum + len(str_buf_str(buf))
+    sum = sum + len(env("SL_BUILTIN_MISSING")) + len(cwd())
+    var entries = list_dir(".")
+    sum = sum + len(entries)
+    var moved = "sl-builtin-moved.tmp"
+    if rename_file(path, moved):
+        sum = sum + len(read_file(moved))
+    if remove_file(moved):
+        sum = sum + 1
+    i = i + 1
+
+println("mode=builtin frames=" + str(frames) + " sum=" + str(sum))
+println(str_upper("done") + " " + str_join(str_split("a,b,c", ","), "/"))

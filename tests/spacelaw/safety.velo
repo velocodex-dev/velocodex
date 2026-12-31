@@ -1,0 +1,64 @@
+// SpaceLaw stage-1 safety fixture: alias held by a container survives
+// overwrite, self-assign never frees, a cycle leaks instead of corrupting,
+// and make_array(0, managed) frees its dummy fill.
+//   velocodex build tests/spacelaw/safety.velo -o safety --mem=spacelaw
+struct Holder:
+    rows: [[Int]]
+    n: Int
+struct Link:
+    next: [Link]
+    v: Int
+
+dfn build_rows(frame: Int) -> [[Int]]:
+    var out = make_array(0, make_array(0, 0))
+    var r = 0
+    while r < 4:
+        var row = make_array(3, 0)
+        var c = 0
+        while c < 3:
+            row[c] = frame + r * 3 + c
+            c = c + 1
+        push(out, row)
+        r = r + 1
+    return out
+
+var ok = 1
+var holder = Holder(build_rows(100), 0)
+var keep = Holder(holder.rows, 1)
+var frame = 0
+while frame < 50000:
+    holder.rows = build_rows(frame)
+    holder.rows = holder.rows
+    frame = frame + 1
+if keep.rows[3][2] != 111:
+    ok = 0
+if holder.rows[3][2] != 50010:
+    ok = 0
+var root = build_rows(7)
+root = root
+if root[0][0] != 7:
+    ok = 0
+var i = 0
+while i < 50000:
+    var empty = make_array(0, build_rows(i))
+    if len(empty) != 0:
+        ok = 0
+    i = i + 1
+var kids: [Link]
+var a = Link(kids, 42)
+push(a.next, a)
+if a.next[0].v != 42:
+    ok = 0
+a = Link(kids, 1)
+if a.v != 1:
+    ok = 0
+var gxs = make_array(2, 0)
+gxs[0] = 1
+var gys = gxs
+var gi = 0
+while gi < 50000:
+    gxs = make_array(2, gi)
+    gi = gi + 1
+if gys[0] != 1 or gxs[0] != 49999:
+    ok = 0
+println("safety ok=" + str(ok))

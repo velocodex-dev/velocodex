@@ -1,0 +1,70 @@
+// SpaceLaw cooperative task/chan fixture: managed graph churn stays in
+// the main flow while each frame spawns a task with a flat Job struct;
+// the worker only touches Ptr/Int words and sends an Int result back
+// through a channel. Managed graphs do not cross into the task.
+//   velocodex build tests/spacelaw/thread.velo -o thread
+//   velocodex build tests/spacelaw/thread.velo -o thread-sl --mem=spacelaw
+// Checksums must match and peak RSS must stay flat as frames grow.
+import "std:task" as task
+import "std:chan" as chan
+import "std:map" as map
+
+struct Job:
+    ch: Ptr
+    n: Int
+
+dfn worker(arg: Ptr) -> Unit:
+    var ch: Ptr
+    var n = 0
+    [unlock-memory-partial]:
+        ch = @pfrombits(@load_u64(arg))
+        n = @load_u64(@pfrombits(@pbits(arg) + 8))
+    var i = 0
+    var s = 0
+    while i < n:
+        s = s + i
+        i = i + 1
+    chan.chan_send(ch, s)
+    return
+
+dfn frame_step(i: Int) -> Int:
+    var rows = make_array(0, make_array(0, 0))
+    var r = 0
+    while r < 4:
+        var row = make_array(4, i + r)
+        push(rows, row)
+        r = r + 1
+    var label = "frame-" + str(i)
+    var m = map.new()
+    var key = "key-" + str(i)
+    map.put(m, key, rows[3][3] + len(label) + len(key))
+    var ch = chan.chan_new(1)
+    var job = Job(ch, 32)
+    var h = task.spawn(worker, job)
+    var v = chan.chan_recv(ch)
+    task.task_join(h)
+    task.task_free(h)
+    chan.chan_close(ch)
+    chan.chan_free(ch)
+    return map.get(m, key, 0) + v + rows[0][0]
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    var a0 = a[0]
+    frames = atoi(a0)
+var sum = 0
+var frame = 0
+while frame < frames:
+    sum = sum + frame_step(frame)
+    frame = frame + 1
+var line = "mode=thread frames=" + str(frames) + " sum=" + str(sum)
+println(line)

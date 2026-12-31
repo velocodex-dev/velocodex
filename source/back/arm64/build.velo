@@ -16,7 +16,7 @@ import "report.velo"
 import "sidecar.velo"
 
 dfn agBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t4: Int) -> Unit:
-    var ag = agProgram(p, bo.exe, bo.checkMem, bo.interp, bo.runMemBase)
+    var ag = agProgram(p, bo.exe, bo.checkMem, bo.interp, bo.runMemBase, bo.memLaw)
     if ag.fail != 0:
         die(ag.diag)
     if bo.runMem != 0:

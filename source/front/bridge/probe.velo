@@ -108,14 +108,14 @@ dfn bOwnExe() -> Str:
     if p != "" and file_exists(p):
         return p
     if @platform() == "windows":
-        if file_exists("assets/velocodex-windows-x64.exe"):
-            return "./assets/velocodex-windows-x64.exe"
+        if file_exists("selfhost/velocodex.exe"):
+            return "./selfhost/velocodex.exe"
         return "velocodex.exe"
     if hostIsArm64() != 0:
-        if file_exists("assets/velocodex-linux-arm64"):
-            return "./assets/velocodex-linux-arm64"
-    if file_exists("assets/velocodex-linux-x64"):
-        return "./assets/velocodex-linux-x64"
+        if file_exists("selfhost/velocodex-linux-arm64"):
+            return "./selfhost/velocodex-linux-arm64"
+    if file_exists("selfhost/velocodex-linux-x64"):
+        return "./selfhost/velocodex-linux-x64"
     return "velocodex"
 
 // bProbeOne builds and runs one probe binary. Returns 1 on success,

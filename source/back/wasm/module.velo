@@ -6,6 +6,7 @@ import "isa.velo"
 import "expr.velo"
 import "stmt.velo"
 import "agg.velo"
+import "spacelaw.velo"
 import "../../front/ast/tags.velo"
 import "../../front/parse/cursor.velo"
 import "../common/reclaim.velo"
@@ -173,10 +174,14 @@ dfn wgCompileUser(g: WG, fi: Int) -> Unit:
     wrStackEnter(g)
     var lam = g.fnLam[fi]
     if lam > 0:
-        wgDeclareTy(g, "@env", "Ptr")
+        var envDecl = wgDeclareTy(g, "@env", "Ptr")
+        g.locKind[envDecl] = 1
+        g.locOwn[envDecl] = 5
     var pr = g.fnPar[fi]
     while pr != 0:
-        wgDeclareTy(g, g.ast.nx[pr - 1], g.ast.nt[pr - 1])
+        var parDecl = wgDeclareTy(g, g.ast.nx[pr - 1], g.ast.nt[pr - 1])
+        g.locKind[parDecl] = 1
+        g.locOwn[parDecl] = 5
         pr = g.ast.nn[pr - 1]
     if lam > 0:
         var capE = g.ast.nd[lam - 1]
@@ -185,6 +190,8 @@ dfn wgCompileUser(g: WG, fi: Int) -> Unit:
         while capE != 0:
             var capIdx = capE - 1
             var cl = wgDeclareTy(g, g.ast.capName[capIdx], g.ast.capTy[capIdx])
+            g.locKind[cl] = 1
+            g.locOwn[cl] = 5
             wrLGet(g, envSlot)
             wrI64(g, ci * 8)
             push(g.code, 124)
@@ -193,13 +200,32 @@ dfn wgCompileUser(g: WG, fi: Int) -> Unit:
             wrLSet(g, cl)
             capE = g.ast.capNext[capIdx]
             ci = ci + 1
+    if g.memLaw != 0:
+        // Hidden guard slot per managed parameter (captures need
+        // none: their env slot is already counted): storing the
+        // parameter retain-guards it once, released at return and
+        // on fall-through below.
+        var gpr = g.fnPar[fi]
+        while gpr != 0:
+            var gpt = g.ast.nt[gpr - 1]
+            if wslManaged(g, gpt):
+                var pslot = wgFind(g, g.ast.nx[gpr - 1])
+                var gs = wgDeclareTy(g, "@wslguard_" + g.ast.nx[gpr - 1], gpt)
+                g.locKind[gs] = 0
+                g.locOwn[gs] = 1
+                if pslot >= 0:
+                    g.locGuard[pslot] = gs
+                wrI64(g, 0)
+                wrLSet(g, gs)
+            gpr = g.ast.nn[gpr - 1]
     g.fnCp = 0 - 1
     g.fnManaged = 0
     g.fnRestore = 0
     g.curRetTy = g.fnRet[fi]
     var frt = g.curRetTy
     var fman = wgIsManagedTy(g, frt)
-    if not wgEscNode(g, g.fnBody[fi]):
+    // SpaceLaw: no frame checkpoint rollback under the flag.
+    if g.memLaw == 0 and not wgEscNode(g, g.fnBody[fi]):
         if frt == "Int" or frt == "Bool" or frt == "Float" or frt == "Unit":
             g.fnCp = wrCursorSave(g)
             g.fnRestore = 1
@@ -221,6 +247,10 @@ dfn wgCompileUser(g: WG, fi: Int) -> Unit:
     wgBlock(g, g.fnBody[fi])
     if g.fail != 0:
         return
+    // Fall-through: release parameter guard slots (body locals were
+    // released at block exit; explicit returns released everything
+    // and exited by opcode, so this never double-runs).
+    wslScopeRelease(g, 0, 0 - 1, 0)
     push(g.code, 12)
     uleb(1, g.code)
     push(g.code, 11)
@@ -282,6 +312,11 @@ dfn wgCompileHelper(g: WG, fi: Int) -> Unit:
         wrI64(g, 0)
     elif nm == "#rt_stackpanic":
         wrStackPanicBody(g)
+    elif nm == "#sl_release":
+        var sp0 = wgDeclareTy(g, "ptr", "Int")
+        var sd0 = wgDeclareTy(g, "desc", "Int")
+        var sm0 = wgDeclareTy(g, "mode", "Int")
+        wslReleaseBody(g, fi, sp0, sd0, sm0)
     if nm != "#rt_stackpanic":
         // The helper result is on the stack; park it across the leave
         // call, which returns its own dummy i64.
@@ -300,6 +335,7 @@ dfn wgCompileEntry(g: WG) -> Unit:
     wgResetFn(g)
     g.curFn = 0 - 1
     g.fnCp = 0 - 1
+    push(g.clScopes, make_array(0, 0))
     var it = g.ast.ihead
     while it != 0:
         var t = g.ast.ntag[it - 1]
@@ -313,7 +349,19 @@ dfn wgCompileEntry(g: WG) -> Unit:
             wgExpr(g, g.ast.nb[it - 1])
             if g.ast.ntag[g.ast.nb[it - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[it - 1] - 1] != g.ast.nx[it - 1]:
                 wrAccClearTransfer(g, g.ast.nb[it - 1], wgTypeOf(g, g.ast.nb[it - 1]))
-            if gi >= 0:
+            if gi >= 0 and g.memLaw != 0 and wslManaged(g, g.glType[gi]):
+                // SpaceLaw: a global initializer is a container
+                // store (retain, store-convert the source, then
+                // container-release a counted-transfer initializer).
+                var gslot = wgTmp(g)
+                wrLSet(g, gslot)
+                wslRetainSlot(g, g.glType[gi], gslot)
+                wslStoreConvert(g, g.ast.nb[it - 1], g.glType[gi], gslot)
+                wrLGet(g, gslot)
+                wrGlobSet(g, gi)
+                if wslTransferExpr(g, g.ast.nb[it - 1]):
+                    wslReleaseSlot(g, g.glType[gi], gslot, 0)
+            elif gi >= 0:
                 wrGlobSet(g, gi)
             else:
                 push(g.code, 26)
@@ -324,15 +372,18 @@ dfn wgCompileEntry(g: WG) -> Unit:
             if g.fail != 0:
                 return
         it = g.ast.nn[it - 1]
+    wgCleanupsFrom(g, 0)
+    wslScopeRelease(g, 0, 0 - 1, 1)
     push(g.code, 11)    // end of the entry function
     g.entryLocals = g.maxLocals
     g.entryOff = len(g.out)
     append(g.out, g.code)
     g.entryLen = len(g.out) - g.entryOff
 
-dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
+dfn wgProgram(p: Parse, out: Str, cm: Int, memLaw: Int) -> Int:
     var g = wgNew(p)
     g.checkMem = cm
+    g.memLaw = memLaw
     // Pass 1: collect top-level user functions (forward refs and recursion).
     var it = g.ast.ihead
     while it != 0:
@@ -419,6 +470,7 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
     push(hNames, "#rt_append")
     push(hNames, "#rt_accclear")
     push(hNames, "#rt_stackpanic")
+    push(hNames, "#sl_release")
     var hArity: [Int] = make_array(0, 0)
     push(hArity, 1)
     push(hArity, 2)
@@ -429,6 +481,7 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
     push(hArity, 2)
     push(hArity, 1)
     push(hArity, 0)
+    push(hArity, 3)
     var hi = 0
     while hi < len(hNames):
         push(g.fnName, hNames[hi])
@@ -442,6 +495,10 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
         push(g.fnLam, 0)
         hi = hi + 1
     var nfn = len(g.fnName)
+    // SpaceLaw eligibility is fail-closed and runs before any
+    // emission, exactly like the x64 stage-1 scan.
+    if g.memLaw != 0 and not wslCheckProgram(g):
+        return g.fail
     // Escape summaries for the checkpoint proof (wgEscIn), computed
     // once over the full function table exactly like the native
     // backends: the fixpoint is capped at RC_SUM_CAP AST nodes and every
@@ -457,7 +514,7 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
     g.sumMut = make_array(nfn, 0)
     g.sumStrMut = make_array(nfn, 0 - 1)
     g.sumGlob = make_array(nfn, 1)
-    if g.ast.nnode <= RC_SUM_CAP:
+    if g.memLaw == 0 and g.ast.nnode <= RC_SUM_CAP:
         var sumSt = newStructs()
         stReg(sumSt, g.ast)
         var sumEn = newEnums()
@@ -698,7 +755,12 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
     // needs no base indirection, and is outside the arena so
     // checkpoint restores can never rewind over it.
     var gs: [Int] = make_array(0, 0)
-    wvec(len(g.glName) + 1, gs)
+    if g.memLaw != 0:
+        // One extra mutable i64 after the guard global holds the
+        // SpaceLaw death-hole table base (index guardGlob + 1).
+        wvec(len(g.glName) + 2, gs)
+    else:
+        wvec(len(g.glName) + 1, gs)
     var gi2 = 0
     while gi2 < len(g.glName):
         push(gs, 126)   // i64
@@ -712,6 +774,12 @@ dfn wgProgram(p: Parse, out: Str, cm: Int) -> Int:
     push(gs, 65)    // i32.const
     push(gs, 0)
     push(gs, 11)    // end
+    if g.memLaw != 0:
+        push(gs, 126)   // i64 death-hole table base
+        push(gs, 1)     // mutable
+        push(gs, 66)    // i64.const
+        push(gs, 0)
+        push(gs, 11)    // end
     wsection(6, gs, m)
     // exports: memory, _start, and every alive named user function
     // (helpers and lambdas are internal and no longer exported)

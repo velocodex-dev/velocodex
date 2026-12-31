@@ -1,0 +1,1543 @@
+// linux_arm64 SpaceLaw emission (--mem=spacelaw). The store law and
+// the fail-closed eligibility scan are shared in
+// back/common/spacelaw.velo (sl* over an SlCtx view); this module is
+// the ARM64 codegen: lease retain/release, guard slots, owned
+// temporaries, counted-transfer returns, and the typed release
+// helpers. The scan level this backend implements is 2 (core:
+// Str/array/struct/Map, alias owner/counted/borrow, pop/slice/
+// arr_extend, owned temporaries, guard slots, non-escaping closures);
+// shapes above it reject VLE4903 in the scan instead of being guessed
+// at. The default tier emits byte-identical code (every hook gates on
+// memLaw).
+//
+// Box layout under the flag: the unified 24-byte record box
+// {len, cap, data} widens to 32 bytes with the lease word at +24, for
+// array handles (rtMakeArr) and record boxes (rtMakeRec: struct,
+// tuple, fat enum, closure). The default tier keeps the 24-byte box.
+// Death holes live in the manual-memory bins (globals slots
+// heapIdx+H_SLOT_BIN_BASE..+127), which the subset excludes from user
+// programs: bin 0 holds dead 32-byte boxes (link in the dead len word
+// at +0, so the -1 lease sentinel at +24 stays readable through a
+// dangling alias), bin n (1..56) holds dead record data blocks of n
+// words (link in word 0), bins 64..84 hold dead Str blocks by
+// capacity bucket. Array element buffers recycle through the
+// exact-size free list in rtBumpBuf/rtBufFree instead of the
+// checkpoint buffer list, which is off under the flag (hasArr = 0).
+//
+// Str layout is unchanged (ptr -> [len][payload], header at ptr-8);
+// under the flag the header word encodes the lease: immortal -2
+// (literals, args() elements and the args cache), dead -1, growable
+// accumulator (capacity << 32) | RT_STR_GROW_MAGIC (capacity rounded
+// to a bucket power of two), or plain (bucket << 32) | lease with
+// bucket the power-of-two capacity class (16<<bucket payload, bucket
+// 0..20; bucket 21 means too large to hole and leaks on death). The
+// first retain converts a grow marker to lease 1 (or the retain
+// count) with its floor bucket; the accumulator clear converts it to
+// lease 0 with the same bucket. Dead Str blocks link through the
+// len word, keeping the -1 sentinel in the header.
+//
+// Release helpers use only caller-saved registers and frame slots, so
+// GP-promoted locals in x19-x26 and Float-promoted d8-d15 survive a
+// release call without a save wrapper.
+
+import "state.velo"
+import "types.velo"
+import "../../common/spacelaw.velo"
+import "../../common/tables.velo"
+import "../../common/runtime.velo"
+import "../../../front/ast/arena.velo"
+import "../../../front/ast/tags.velo"
+import "../../../front/tokens.velo"
+import "../isa.velo"
+import "../rt/layout.velo"
+
+// Str death-hole bins: bucket i (capacity 16<<i, i in 0..20) lives in
+// bin AG_SL_STR_BIN + i, above the box/record-data bins 0..56.
+const AG_SL_STR_BIN = 64
+const AG_SL_STR_BUCKET_MAX = 20
+
+// The widening stage this backend's emission implements (see the
+// level table in back/common/spacelaw.velo).
+const AG_SL_LEVEL = 6
+
+// agSlCtxOf adapts ARM64 codegen state to the shared scan context.
+// Constant kinds convert from cIsStr (0 Int, 1 Str, 2 Float) to the
+// scan encoding (1 Int, 2 Str, 3 Float).
+dfn agSlCtxOf(g: AGCg) -> SlCtx:
+    var cnk = make_array(len(g.cIsStr), 0)
+    var i = 0
+    while i < len(g.cIsStr):
+        cnk[i] = g.cIsStr[i] + 1
+        i = i + 1
+    return SlCtx(g.ast, g.st, g.en, g.fnName, g.fnRet, g.fnPar, g.fnBody, g.fnExt, g.fnLine, g.gName, g.gType, g.cName, cnk, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, "", 1, make_array(0, 0), make_array(0, ""), AG_SL_LEVEL)
+
+// agSlCtxLite is the emission-side context for the shared predicates
+// that only read the AST, struct/enum tables, and function table
+// (managed/fresh/layout classification); the tables they do not read
+// stay empty.
+dfn agSlCtxLite(g: AGCg) -> SlCtx:
+    return SlCtx(g.ast, g.st, g.en, g.fnName, g.fnRet, g.fnPar, g.fnBody, g.fnExt, g.fnLine, make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), g.fnHashHead, g.fnHashNext, make_array(0, 0), make_array(0, 0), "", 1, make_array(0, 0), make_array(0, ""), AG_SL_LEVEL)
+
+// agSlManaged reports whether values of ty carry a lease.
+dfn agSlManaged(g: AGCg, ty: Str) -> Bool:
+    return slcManaged(agSlCtxLite(g), ty)
+
+dfn agSlIsFatEnum(g: AGCg, ty: Str) -> Bool:
+    return slcIsFatEnum(agSlCtxLite(g), ty)
+
+// agSlClosureTyOfNode builds the capture-layout release type for the
+// lambda at AST node id.
+dfn agSlClosureTyOfNode(g: AGCg, id: Int) -> Str:
+    return slcClosureTyOfNode(agSlCtxLite(g), id)
+
+dfn agSlIsInl(name: Str) -> Bool:
+    return slcIsInl(name)
+
+// agSlInferTy is a small type inference for top-level declarations
+// whose global type agGuess left empty (struct constructors above
+// all). It runs only under the flag, before the scan, so the scan and
+// the assign hooks see the real global type; the default tier keeps
+// agGuess exactly as before.
+dfn agSlInferTy(g: AGCg, id: Int, depth: Int) -> Str:
+    if id == 0 or depth > 64:
+        return ""
+    var tag = g.ast.ntag[id - 1]
+    if tag == N_INT:
+        return "Int"
+    if tag == N_STR:
+        return "Str"
+    if tag == N_BOOL:
+        return "Bool"
+    if tag == N_FLOAT:
+        return "Float"
+    if tag == N_ID:
+        var ci = agConstFind(g, g.ast.nx[id - 1])
+        if ci >= 0:
+            if g.cIsStr[ci] == 1:
+                return "Str"
+            if g.cIsStr[ci] == 2:
+                return "Float"
+            return "Int"
+        var gi = agGlobFind(g, g.ast.nx[id - 1])
+        if gi >= 0:
+            return g.gType[gi]
+        return ""
+    if tag == N_ARRAY:
+        var en = g.ast.na[id - 1]
+        if en != 0:
+            var et = agSlInferTy(g, g.ast.na[en - 1], depth + 1)
+            if et != "":
+                return "[" + et + "]"
+        return ""
+    if tag == N_TUPLE:
+        var cnt = g.ast.nb[id - 1]
+        if cnt == 0:
+            return "Unit"
+        var ty = "("
+        var e = g.ast.na[id - 1]
+        var idx = 0
+        while e != 0:
+            var et = agSlInferTy(g, g.ast.na[e - 1], depth + 1)
+            if et == "":
+                return ""
+            if idx > 0:
+                ty = ty + ", "
+            ty = ty + et
+            idx = idx + 1
+            e = g.ast.nb[e - 1]
+        return ty + ")"
+    if tag == N_FIELD:
+        var bt = agSlInferTy(g, g.ast.na[id - 1], depth + 1)
+        var sx = stFind(g.st, bt)
+        if sx < 0:
+            return ""
+        var fi = stField(g.st, sx, g.ast.nx[id - 1])
+        if fi < 0:
+            return ""
+        return stFieldTy(g.st, sx, fi)
+    if tag == N_INDEX:
+        var bt2 = agSlInferTy(g, g.ast.na[id - 1], depth + 1)
+        if bt2 == "Str":
+            return "Int"
+        return agElemType(bt2)
+    if tag == N_UNARY:
+        if g.ast.nd[id - 1] == T_NOT:
+            return "Bool"
+        return agSlInferTy(g, g.ast.na[id - 1], depth + 1)
+    if tag == N_BIN:
+        var op = g.ast.nd[id - 1]
+        if op == T_EQ or op == T_NE or op == T_LT or op == T_LE or op == T_GT or op == T_GE or op == T_AND or op == T_OR:
+            return "Bool"
+        var lt = agSlInferTy(g, g.ast.nb[id - 1], depth + 1)
+        var rt = agSlInferTy(g, g.ast.nc[id - 1], depth + 1)
+        if lt == "Str" and rt == "Str" and op == T_PLUS:
+            return "Str"
+        if lt == "Float" or rt == "Float":
+            return "Float"
+        return "Int"
+    if tag == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee == 0 or g.ast.ntag[callee - 1] != N_ID:
+            return ""
+        var name = g.ast.nx[callee - 1]
+        var argv = agArgv(g, g.ast.nc[id - 1])
+        if stFind(g.st, name) >= 0:
+            return name
+        if name == "make_array" and len(argv) == 2:
+            var ft = agSlInferTy(g, argv[1], depth + 1)
+            if ft != "":
+                return "[" + ft + "]"
+            return ""
+        if name == "push" and len(argv) == 2:
+            return agSlInferTy(g, argv[0], depth + 1)
+        if name == "arr_extend" and len(argv) == 3:
+            return agSlInferTy(g, argv[0], depth + 1)
+        if name == "args":
+            return "[Str]"
+        if name == "len" or name == "int":
+            return "Int"
+        if name == "float":
+            return "Float"
+        if name == "str":
+            return "Str"
+        if name == "show" and len(argv) == 1:
+            return agSlInferTy(g, argv[0], depth + 1)
+        if name == "pop" and len(argv) == 1:
+            return agElemType(agSlInferTy(g, argv[0], depth + 1))
+        if name == "slice" and len(argv) == 3:
+            return agSlInferTy(g, argv[0], depth + 1)
+        var fi2 = agFnFind(g, name)
+        if fi2 >= 0:
+            return g.fnRet[fi2]
+        return ""
+    return ""
+
+dfn agSlFillGlobalTys(g: AGCg) -> Unit:
+    var id = g.ast.ihead
+    while id != 0:
+        var tag = g.ast.ntag[id - 1]
+        if tag == N_LET or tag == N_VAR:
+            var gi = agGlobFind(g, g.ast.nx[id - 1])
+            if gi >= 0 and g.gType[gi] == "":
+                var ty = g.ast.nt[id - 1]
+                if ty == "":
+                    ty = agSlInferTy(g, g.ast.nb[id - 1], 0)
+                if ty != "":
+                    g.gType[gi] = ty
+        id = g.ast.nn[id - 1]
+
+// agSlCheck runs the shared eligibility scan before any emission
+// (fail-closed) and keeps its ownership summaries for emission.
+// Returns false with the VLE4903 diagnostic set.
+dfn agSlCheck(g: AGCg, dfeSeen: [Int]) -> Bool:
+    if g.memLaw == 0:
+        return true
+    agSlFillGlobalTys(g)
+    var cx = agSlCtxOf(g)
+    if slcCheckProgram(cx, dfeSeen):
+        g.slRetAlias = cx.slRetAlias
+        g.slParStore = cx.slParStore
+        return true
+    g.fail = 1
+    g.diag.failed = 1
+    g.diag.code = "VLE4903"
+    g.diag.msg = cx.err
+    g.diag.line = cx.errLine
+    return false
+
+// agSlTmpSlot reserves a hidden frame slot for an owned-temporary
+// park (same monotonic allocation as agTmpSlot in emit.velo; kept
+// here so this module needs no import cycle). Parks never cross a
+// scope pop before use, so the monotonic slot is safe.
+dfn agSlTmpSlot(f: AGFn) -> Int:
+    f.nloc = f.nloc + 1
+    if f.nloc > f.maxloc:
+        f.maxloc = f.nloc
+    return f.nloc
+
+// agSlFresh reports whether evaluating node id produces a unique
+// lease-0 (or immortal) managed graph (shared predicate).
+dfn agSlFresh(g: AGCg, id: Int) -> Bool:
+    return slcFreshCall(agSlCtxLite(g), id)
+
+// agSlNodeTyApprox is a shallow type lookup for freshness
+// classification: str(x) is fresh only when x is not a Str (identity
+// otherwise), and the AST alone does not say which. Unknown shapes
+// return "".
+dfn agSlNodeTyApprox(g: AGCg, f: AGFn, id: Int) -> Str:
+    if id == 0:
+        return ""
+    var t = g.ast.ntag[id - 1]
+    if t == N_INT:
+        return "Int"
+    if t == N_FLOAT:
+        return "Float"
+    if t == N_BOOL:
+        return "Bool"
+    if t == N_STR:
+        return "Str"
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        var li = agLocalIdx(f, name)
+        if li >= 0:
+            return f.vt[li]
+        var gi = agGlobFind(g, name)
+        if gi >= 0:
+            return g.gType[gi]
+        var ci = agConstFind(g, name)
+        if ci >= 0 and g.cIsStr[ci] == 1:
+            return "Str"
+        if ci >= 0 and g.cIsStr[ci] == 2:
+            return "Float"
+        if ci >= 0:
+            return "Int"
+        return ""
+    if t == N_FIELD:
+        var fbase = g.ast.na[id - 1]
+        if fbase != 0 and g.ast.ntag[fbase - 1] == N_ID and cgEnFind(g.en, g.ast.nx[fbase - 1]) >= 0:
+            return g.ast.nx[fbase - 1]
+        var bt = agSlNodeTyApprox(g, f, g.ast.na[id - 1])
+        if isTuple(bt):
+            var tparts = tupleTyParts(bt)
+            var tix = decInt(g.ast.nx[id - 1])
+            if tix >= 0 and tix < len(tparts):
+                return tparts[tix]
+            return ""
+        if agSlIsFatEnum(g, bt):
+            var bei = cgEnFind(g.en, bt)
+            var bord = cgEnOrd(g.en, bei, g.ast.nx[id - 1])
+            if bord >= 0:
+                return cgEnPayTy(g.en, bei, bord)
+            return ""
+        var sx = stFind(g.st, bt)
+        if sx >= 0:
+            var fi = stField(g.st, sx, g.ast.nx[id - 1])
+            if fi >= 0:
+                return stFieldTy(g.st, sx, fi)
+        return ""
+    if t == N_TUPLE:
+        var tty = "("
+        var tidx = 0
+        var te = g.ast.na[id - 1]
+        while te != 0:
+            var xt = agSlNodeTyApprox(g, f, g.ast.na[te - 1])
+            if xt == "":
+                return ""
+            if tidx > 0:
+                tty = tty + ", "
+            tty = tty + xt
+            tidx = tidx + 1
+            te = g.ast.nb[te - 1]
+        return tty + ")"
+    if t == N_MATCH:
+        return g.ast.nt[id - 1]
+    if t == N_INDEX:
+        var bt2 = agSlNodeTyApprox(g, f, g.ast.na[id - 1])
+        if agIsArr(bt2):
+            return agElemType(bt2)
+        if bt2 == "Str":
+            return "Int"
+        return ""
+    if t == N_BIN:
+        var lt = agSlNodeTyApprox(g, f, g.ast.nb[id - 1])
+        if lt == "Str":
+            return "Str"
+        return lt
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_FIELD:
+            var fb = g.ast.na[callee - 1]
+            if fb != 0 and g.ast.ntag[fb - 1] == N_ID and cgEnFind(g.en, g.ast.nx[fb - 1]) >= 0:
+                return g.ast.nx[fb - 1]
+            return ""
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cname = g.ast.nx[callee - 1]
+            if cname == "read_file" or cname == "env" or cname == "cwd" or cname == "str_from_bytes" or cname == "str_join" or cname == "str_upper" or cname == "str_lower" or cname == "str_buf_str" or cname == "str":
+                return "Str"
+            if cname == "list_dir" or cname == "str_split":
+                return "[Str]"
+            // Scalar builtin results: str(len(xs)) is a fresh Str,
+            // not the identity, so the owned-kind classification
+            // must see the argument as Int (a shadowed name falls
+            // through to the user-function lookup below).
+            if agLocalIdx(f, cname) < 0 and agFnFind(g, cname) < 0 and stFind(g.st, cname) < 0:
+                if cname == "len" or cname == "int" or cname == "file_exists" or cname == "run_wait" or cname == "run_wait_max":
+                    return "Int"
+                if cname == "float":
+                    return "Float"
+                if cname == "equal" or cname == "same":
+                    return "Bool"
+            var fi2 = agFnFind(g, cname)
+            if fi2 >= 0:
+                return g.fnRet[fi2]
+        return ""
+    return ""
+
+// agSlFreshExprF reports whether evaluating node id produces a fresh
+// managed value of type ty (concat, pop/slice transfer, str of a
+// scalar, show of a fresh value, ...), with the Fn in scope so
+// str/show classify by the argument's actual type.
+dfn agSlFreshExprF(g: AGCg, f: AGFn, id: Int, ty: Str) -> Bool:
+    if id != 0 and g.ast.ntag[id - 1] == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var name = g.ast.nx[callee - 1]
+            var argv = agArgv(g, g.ast.nc[id - 1])
+            if name == "str" and len(argv) == 1:
+                var at = agSlNodeTyApprox(g, f, argv[0])
+                if at != "" and at != "Str":
+                    return true
+                return agSlFreshExprF(g, f, argv[0], "Str")
+            if name == "show" and len(argv) == 1:
+                return agSlFreshExprF(g, f, argv[0], ty)
+    if ty == "Str" and id != 0 and g.ast.ntag[id - 1] == N_BIN and g.ast.nd[id - 1] == T_PLUS:
+        return true
+    return agSlFresh(g, id)
+
+// agSlLocalMode returns the ownership mode of the visible local
+// `name` (AGFn.vown), or -1 when it is not a local.
+dfn agSlLocalMode(f: AGFn, name: Str) -> Int:
+    var i = agLocalIdx(f, name)
+    if i < 0 or i >= len(f.vown):
+        return 0 - 1
+    return f.vown[i]
+
+// agSlSetLocalMode records the ownership mode of the visible local.
+dfn agSlSetLocalMode(f: AGFn, name: Str, mode: Int) -> Unit:
+    var i = agLocalIdx(f, name)
+    if i >= 0 and i < len(f.vown):
+        f.vown[i] = mode
+
+// agSlLocalAlias / agSlLocalLayout / agSlLocalLam read a borrow
+// local's alias source and a closure local's capture layout and
+// lambda node; agSlSetLocalLayout records the latter pair.
+dfn agSlLocalAlias(f: AGFn, name: Str) -> Str:
+    var i = agLocalIdx(f, name)
+    if i < 0 or i >= len(f.vslAlias):
+        return ""
+    return f.vslAlias[i]
+
+dfn agSlLocalLayout(f: AGFn, name: Str) -> Str:
+    var i = agLocalIdx(f, name)
+    if i < 0 or i >= len(f.vslTy):
+        return ""
+    return f.vslTy[i]
+
+dfn agSlLocalLam(f: AGFn, name: Str) -> Int:
+    var i = agLocalIdx(f, name)
+    if i < 0 or i >= len(f.vslLam):
+        return 0
+    return f.vslLam[i]
+
+dfn agSlSetLocalLayout(f: AGFn, name: Str, layout: Str, lam: Int) -> Unit:
+    var i = agLocalIdx(f, name)
+    if i >= 0 and i < len(f.vslTy):
+        f.vslTy[i] = layout
+        f.vslLam[i] = lam
+
+// agSlCallFiEmission returns the function index a call node invokes
+// when it is a direct user call or a closure call through a local or
+// literal with a known capture layout, else -1.
+dfn agSlCallFiEmission(g: AGCg, f: AGFn, id: Int) -> Int:
+    if id == 0 or g.ast.ntag[id - 1] != N_CALL:
+        return 0 - 1
+    var callee = g.ast.na[id - 1]
+    if callee == 0:
+        return 0 - 1
+    if g.ast.ntag[callee - 1] == N_FN:
+        return agFnFind(g, agLamName(callee))
+    if g.ast.ntag[callee - 1] != N_ID:
+        return 0 - 1
+    var name = g.ast.nx[callee - 1]
+    var li = agLocalIdx(f, name)
+    if li >= 0:
+        if li < len(f.vslLam) and f.vslLam[li] > 0:
+            return agFnFind(g, agLamName(f.vslLam[li]))
+        return 0 - 1
+    return agFnFind(g, name)
+
+// agSlTransferExpr reports whether evaluating id yields a counted
+// transfer: a retAlias call result, a field/index read on an owned
+// temporary base (emission retains the read value and releases the
+// base graph), or push/arr_extend on a transfer subject, through
+// show/str identity. The caller already owns one counted slot and
+// must not retain again on bind, and must container-release it after
+// a store/discard/argument use that takes its own count. Callers gate
+// on a managed result type, so a scalar field/index read on an owned
+// base (whose base release emission already emitted) is never
+// mistaken for a transfer slot here.
+dfn agSlTransferExpr(g: AGCg, f: AGFn, id: Int) -> Bool:
+    if g.memLaw == 0 or id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_MATCH:
+        // A managed match-expression result is normalized to a
+        // counted transfer at the arm exit (callers gate on managed).
+        return true
+    if t == N_FIELD or t == N_INDEX:
+        // An enum-variant constructor read is fresh, not a transfer.
+        if t == N_FIELD and agSlFresh(g, id):
+            return false
+        return agSlOwnedKindRaw(g, f, g.ast.na[id - 1]) >= 0
+    if t != N_CALL:
+        return false
+    var callee = g.ast.na[id - 1]
+    if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+        var nm = g.ast.nx[callee - 1]
+        var argv = agArgv(g, g.ast.nc[id - 1])
+        if (nm == "show" or nm == "str") and agLocalIdx(f, nm) < 0 and len(argv) == 1:
+            return agSlTransferExpr(g, f, argv[0])
+        if (nm == "push" or nm == "arr_extend") and agLocalIdx(f, nm) < 0 and len(argv) >= 1:
+            return agSlTransferExpr(g, f, argv[0])
+    var fi = agSlCallFiEmission(g, f, id)
+    return fi >= 0 and fi < len(g.slRetAlias) and g.slRetAlias[fi] != 0
+
+// agSlOwnedKindRaw classifies an expression that evaluates to an
+// owned temporary graph the evaluating context must release after a
+// read-only use (print/len/convert/compare/field-index base/pop/
+// slice subject/for-in subject): 0 counted transfer (container
+// release), 1 fresh unique (unique release), -1 not owned (alias/
+// place/scalar). Structural only; agSlOwnedKind adds the managed-type
+// gate. A field/index read on an owned base is a transfer (see
+// agSlTransferExpr); push/arr_extend inherit the subject kind because
+// the result handle is the subject handle; show/str are identity on
+// a managed argument.
+dfn agSlOwnedKindRaw(g: AGCg, f: AGFn, id: Int) -> Int:
+    if g.memLaw == 0 or id == 0:
+        return 0 - 1
+    if agSlTransferExpr(g, f, id):
+        return 0
+    var t = g.ast.ntag[id - 1]
+    if t == N_ARRAY or t == N_STR or t == N_FN:
+        return 1
+    if t == N_TUPLE or t == N_FIELD:
+        if agSlFresh(g, id):
+            return 1
+        return 0 - 1
+    if t == N_BIN and g.ast.nd[id - 1] == T_PLUS:
+        // Str concatenation (the managed-type gate in agSlOwnedKind
+        // keeps Int addition out).
+        return 1
+    if t == N_INTRINSIC and g.ast.nx[id - 1] == "exe_path":
+        return 1
+    if t != N_CALL:
+        return 0 - 1
+    var callee = g.ast.na[id - 1]
+    if callee == 0 or g.ast.ntag[callee - 1] != N_ID:
+        // Closure call: fresh result unless retAlias (handled above).
+        if agSlCallFiEmission(g, f, id) >= 0:
+            return 1
+        return 0 - 1
+    var nm = g.ast.nx[callee - 1]
+    var argv = agArgv(g, g.ast.nc[id - 1])
+    if agLocalIdx(f, nm) < 0 and len(argv) >= 1:
+        if nm == "push" or nm == "arr_extend":
+            return agSlOwnedKindRaw(g, f, argv[0])
+        if nm == "show" and agFnFind(g, nm) < 0 and stFind(g.st, nm) < 0:
+            return agSlOwnedKindRaw(g, f, argv[0])
+        if nm == "str":
+            var at = agSlNodeTyApprox(g, f, argv[0])
+            if at != "" and at != "Str":
+                return 1
+            return agSlOwnedKindRaw(g, f, argv[0])
+    if agLocalIdx(f, nm) >= 0 and agSlCallFiEmission(g, f, id) >= 0:
+        // Closure call through a local: fresh result.
+        return 1
+    if agSlFresh(g, id):
+        return 1
+    return 0 - 1
+
+// agSlOwnedKind is agSlOwnedKindRaw gated on a managed result type.
+dfn agSlOwnedKind(g: AGCg, f: AGFn, id: Int, ty: Str) -> Int:
+    if g.memLaw == 0 or not agSlManaged(g, ty):
+        return 0 - 1
+    return agSlOwnedKindRaw(g, f, id)
+
+// agSlReleaseParked releases the owned temporary handle parked in
+// frame slot `slot` by its owned kind (0 container, 1 unique). The
+// caller parks anything live (usually the read result) first; x0 is
+// clobbered.
+dfn agSlReleaseParked(g: AGCg, slot: Int, ty: Str, kind: Int) -> Unit:
+    if kind < 0:
+        return
+    agLdSlot(g, 0, slot)
+    agSlCallRelease(g, ty, kind)
+
+// agSlReleaseOwnedAfter releases the owned temporary parked in
+// frame slot `slot` after a read-only use, preserving the read
+// result in x0 across the release.
+dfn agSlReleaseOwnedAfter(g: AGCg, slot: Int, ty: Str, kind: Int) -> Unit:
+    if kind < 0:
+        return
+    aPush16(g.code, 0)
+    agSlReleaseParked(g, slot, ty, kind)
+    aPop16(g.code, 0)
+
+// agSlParkOwned parks the just-evaluated builtin argument in x0
+// when it is an owned temporary (fresh/transfer), returning its
+// frame slot, or -1 when the argument is a named place the builtin
+// merely borrows. Pair with agSlReleaseOwnedAfter after the call:
+// file/str builtin arguments are borrows, so an owned temporary
+// argument releases after use instead of leaking per call.
+dfn agSlParkOwned(g: AGCg, f: AGFn, id: Int, ty: Str) -> Int:
+    if agSlOwnedKind(g, f, id, ty) < 0:
+        return 0 - 1
+    var slot = agSlTmpSlot(f)
+    agStSlot(g, 0, slot)
+    return slot
+
+// agSlFinishOwnedRead completes a field/index read on an owned
+// temporary base: the read result is in x0 with type ft, the base
+// graph (type bt, owned kind) is parked in slot pbase, and pbase+1
+// is a free result park (reserved by the caller). A managed result
+// retains first, so it survives the base release as the caller's
+// counted transfer slot; a scalar result just parks across the
+// release. Result ends in x0.
+dfn agSlFinishOwnedRead(g: AGCg, pbase: Int, bt: Str, kind: Int, ft: Str) -> Unit:
+    if agSlManaged(g, ft):
+        agSlRetainReg(g, ft, 0)
+    agStSlot(g, 0, pbase + 1)
+    agSlReleaseParked(g, pbase, bt, kind)
+    agLdSlot(g, 0, pbase + 1)
+
+// agSlGuardExpr reports whether id reads a managed value out of a
+// counted slot (field/index/global, through show/str identity): as a
+// call argument it is retained before the call and container-released
+// after, so the callee overwriting the source slot cannot kill it.
+dfn agSlGuardExpr(g: AGCg, f: AGFn, id: Int) -> Bool:
+    if id == 0:
+        return false
+    var t = g.ast.ntag[id - 1]
+    if t == N_FIELD or t == N_INDEX:
+        return true
+    if t == N_ID:
+        return agLocalIdx(f, g.ast.nx[id - 1]) < 0 and agGlobFind(g, g.ast.nx[id - 1]) >= 0
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var nm = g.ast.nx[callee - 1]
+            if (nm == "show" or nm == "str") and agLocalIdx(f, nm) < 0:
+                var argv = agArgv(g, g.ast.nc[id - 1])
+                if len(argv) == 1:
+                    return agSlGuardExpr(g, f, argv[0])
+    return false
+
+// agSlBranchCounted reports whether local `name` in function f
+// starts counted from its declaration because the scan found a
+// branch/loop alias assignment into it (bc: keys in the summary).
+dfn agSlBranchCounted(g: AGCg, f: AGFn, name: Str) -> Bool:
+    if g.memLaw == 0:
+        return false
+    var key = "bc:" + str(f.fidx) + ":" + name
+    var i = 0
+    while i < len(g.slParStore):
+        if g.slParStore[i] == key:
+            return true
+        i = i + 1
+    return false
+
+dfn agSlParStored(g: AGCg, fi: Int, idx: Int) -> Bool:
+    var key = str(fi) + ":" + str(idx)
+    var i = 0
+    while i < len(g.slParStore):
+        if g.slParStore[i] == key:
+            return true
+        i = i + 1
+    return false
+
+// agSlParamSrcName returns the parameter name when node id is a bare
+// managed parameter (through show/str identity) that carries a hidden
+// guard slot, else "". Captures also carry mode 5 but have no guard
+// slot: their counted env slot already protects the graph.
+dfn agSlParamSrcName(g: AGCg, f: AGFn, id: Int) -> Str:
+    if id == 0:
+        return ""
+    var t = g.ast.ntag[id - 1]
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        if agSlLocalMode(f, name) == 5 and agLocalFind(f, "@slguard_" + name) > 0:
+            return name
+        return ""
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var nm = g.ast.nx[callee - 1]
+            var argv = agArgv(g, g.ast.nc[id - 1])
+            if (nm == "show" or nm == "str") and agLocalIdx(f, nm) < 0 and len(argv) == 1:
+                return agSlParamSrcName(g, f, argv[0])
+    return ""
+
+// agSlGuardRetain retain-guards the managed value in x0 into the
+// hidden borrow slot of local/parameter `name`, once per frame: the
+// first store (or pass to a storing callee) retains and records the
+// value, later stores see the slot non-zero and skip. Scope release
+// borrow-releases the slot, so the graph cannot die under the local
+// inside the frame and the count balances at exit. x0 is preserved;
+// the value parks on the stack, never in a frame temporary, because
+// store sites keep live parks whose slots this helper cannot know.
+dfn agSlGuardRetain(g: AGCg, f: AGFn, name: Str, ty: Str) -> Unit:
+    if g.memLaw == 0 or not agSlManaged(g, ty):
+        return
+    var slot = agLocalFind(f, "@slguard_" + name)
+    if slot <= 0:
+        return
+    aPush16(g.code, 0)
+    agLdSlot(g, 10, slot)
+    var ldone = agLab(g)
+    agEmitCbnz(g, g.code, 10, ldone)
+    aLdrImm(g.code, 0, 31, 0)
+    agSlRetainReg(g, ty, 0)
+    agStSlot(g, 0, slot)
+    agSet(g, ldone)
+    aPop16(g.code, 0)
+
+// agSlGuardOrConvert emits the extra retain that protects an owner
+// local's graph when another counted slot takes a reference to it
+// (alias bind, closure capture, container store, storing call): the
+// local's hidden guard slot retain-guards it once (borrow release at
+// scope exit), which is exact even when the taking site is inside a
+// branch or loop -- if the site never runs, the guard stays zero and
+// the owner release still dies unique. Locals without a guard slot
+// (closure locals) convert to counted instead. x0 holds the value
+// and is preserved.
+dfn agSlGuardOrConvert(g: AGCg, f: AGFn, name: Str, ty: Str) -> Unit:
+    if agLocalFind(f, "@slguard_" + name) > 0:
+        agSlGuardRetain(g, f, name, ty)
+        return
+    agSlRetainReg(g, ty, 0)
+    agSlSetLocalMode(f, name, 2)
+
+// agSlRhsLocalName returns the local whose graph node id aliases
+// (direct id, push/arr_extend subject, show/str identity), or "".
+dfn agSlRhsLocalName(g: AGCg, f: AGFn, id: Int) -> Str:
+    if id == 0:
+        return ""
+    var t = g.ast.ntag[id - 1]
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        if agSlLocalMode(f, name) >= 0:
+            return name
+        return ""
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var nm = g.ast.nx[callee - 1]
+            var argv = agArgv(g, g.ast.nc[id - 1])
+            if (nm == "push" or nm == "arr_extend") and len(argv) >= 1:
+                return agSlRhsLocalName(g, f, argv[0])
+            if (nm == "show" or nm == "str") and agLocalIdx(f, nm) < 0 and len(argv) == 1:
+                return agSlRhsLocalName(g, f, argv[0])
+    return ""
+
+// agSlStoreConvert emits the extra retain for a value being stored
+// into a container/global slot (x0 = value, already retained for the
+// container slot): an owner source local gains its own counted slot
+// so the graph cannot die under it when the container later
+// releases, and a bare parameter retain-guards once into its hidden
+// borrow slot for the same reason.
+dfn agSlStoreConvert(g: AGCg, f: AGFn, id: Int, ty: Str) -> Unit:
+    if g.memLaw == 0 or not agSlManaged(g, ty):
+        return
+    var src = agSlRhsSrcName(g, f, id)
+    if src != "":
+        agSlGuardOrConvert(g, f, src, ty)
+        return
+    var psrc = agSlParamSrcName(g, f, id)
+    if psrc != "":
+        agSlGuardRetain(g, f, psrc, ty)
+        return
+    // Borrow alias stored into a container: an inline parameter
+    // binding retain-guards once into its hidden guard slot (exact
+    // inside a branch/loop, where converting the ultimate owner
+    // local would be conditional); any other borrow alias converts
+    // or guards the ultimate owner/parameter so the graph cannot
+    // die under it after the borrow scope exits.
+    var bname = agSlRhsLocalName(g, f, id)
+    var hops = 0
+    while bname != "" and agSlLocalMode(f, bname) == 1 and hops < 64:
+        if agLocalFind(f, "@slguard_" + bname) > 0:
+            agSlGuardRetain(g, f, bname, ty)
+            return
+        var nxt = agSlLocalAlias(f, bname)
+        if nxt == "" or nxt == bname:
+            return
+        bname = nxt
+        hops = hops + 1
+    if bname != "" and agSlLocalMode(f, bname) == 0:
+        agSlGuardOrConvert(g, f, bname, ty)
+    elif bname != "" and agSlLocalMode(f, bname) == 5 and agLocalFind(f, "@slguard_" + bname) > 0:
+        agSlGuardRetain(g, f, bname, ty)
+
+// agSlArgKind classifies a managed call argument for emission:
+// 0 none, 1 fresh (unique release after the call), 2 guard (retain
+// before, container release after), 3 counted transfer (container
+// release after), 4 owner local to a storing parameter (guard or
+// convert once at the call site), 5 parameter to a storing
+// parameter (retain once into its hidden guard slot), 6 borrow alias
+// to a storing parameter (convert/guard ultimate).
+dfn agSlArgKind(g: AGCg, f: AGFn, fi: Int, idx: Int, id: Int, ty: Str) -> Int:
+    if g.memLaw == 0 or not agSlManaged(g, ty):
+        return 0
+    if agSlTransferExpr(g, f, id):
+        return 3
+    if agSlGuardExpr(g, f, id):
+        return 2
+    if agSlOwnedKind(g, f, id, ty) == 1:
+        return 1
+    if fi >= 0 and agSlParStored(g, fi, idx) and agSlRhsSrcName(g, f, id) != "":
+        if agSlIsInl(agSlRhsSrcName(g, f, id)):
+            return 6
+        return 4
+    if fi >= 0 and agSlParStored(g, fi, idx) and agSlParamSrcName(g, f, id) != "":
+        return 5
+    if fi >= 0 and agSlParStored(g, fi, idx):
+        var bname = agSlRhsLocalName(g, f, id)
+        if bname != "" and agSlLocalMode(f, bname) == 1:
+            return 6
+    return 0
+
+// agSlRhsMode classifies the ownership a managed local/target
+// acquires from evaluating node id: 0 owner (fresh), 1 borrow
+// (parameter alias), 2 counted (container/global/field/index/for
+// alias, transfer, or owner-local alias). The scan rejects shapes
+// this cannot classify, so the fallback is owner.
+dfn agSlRhsMode(g: AGCg, f: AGFn, id: Int) -> Int:
+    if id == 0:
+        return 0
+    var t = g.ast.ntag[id - 1]
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        var mode = agSlLocalMode(f, name)
+        if mode >= 0:
+            if mode == 5:
+                return 1
+            return 2
+        if agGlobFind(g, name) >= 0:
+            return 2
+        return 0
+    if t == N_MATCH:
+        return 2
+    if t == N_FIELD or t == N_INDEX:
+        if agSlFresh(g, id):
+            return 0
+        return 2
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cname = g.ast.nx[callee - 1]
+            var argv = agArgv(g, g.ast.nc[id - 1])
+            if (cname == "push" or cname == "arr_extend") and len(argv) >= 1:
+                return agSlRhsMode(g, f, argv[0])
+            if (cname == "show" or cname == "str") and len(argv) == 1:
+                var inner = argv[0]
+                if g.ast.ntag[inner - 1] == N_ID or g.ast.ntag[inner - 1] == N_FIELD or g.ast.ntag[inner - 1] == N_INDEX:
+                    return agSlRhsMode(g, f, inner)
+                if agSlTransferExpr(g, f, inner):
+                    return 2
+                return 0
+        if agSlTransferExpr(g, f, id):
+            return 2
+    return 0
+
+// agSlRhsSrcName returns the owner local that an alias RHS guards or
+// converts (direct id, push/arr_extend subject, show/str identity),
+// or "" when no conversion applies.
+dfn agSlRhsSrcName(g: AGCg, f: AGFn, id: Int) -> Str:
+    if id == 0:
+        return ""
+    var t = g.ast.ntag[id - 1]
+    if t == N_ID:
+        var name = g.ast.nx[id - 1]
+        if agSlLocalMode(f, name) == 0:
+            return name
+        return ""
+    if t == N_CALL:
+        var callee = g.ast.na[id - 1]
+        if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+            var cname = g.ast.nx[callee - 1]
+            var argv = agArgv(g, g.ast.nc[id - 1])
+            if (cname == "push" or cname == "arr_extend") and len(argv) >= 1:
+                return agSlRhsSrcName(g, f, argv[0])
+            if (cname == "show" or cname == "str") and len(argv) == 1:
+                return agSlRhsSrcName(g, f, argv[0])
+    return ""
+
+// agSlBucketFloor emits bucket = floor bucket of the capacity in
+// capReg (largest i <= 20 with 16<<i <= cap; 0 when cap < 16) into
+// outReg. Clobbers x10, x11 and flags; capReg/outReg must not be
+// x10/x11, and outReg may equal capReg.
+dfn agSlBucketFloor(g: AGCg, capReg: Int, outReg: Int) -> Unit:
+    var x = g.code
+    aMovImm(x, outReg, 0)
+    aMovImm(x, 11, 16)
+    var ltop = agLab(g)
+    var ldone = agLab(g)
+    agSet(g, ltop)
+    aCmpImm(x, outReg, AG_SL_STR_BUCKET_MAX)
+    agEmitBcond(g, x, 10, ldone)
+    aAddReg(x, 10, 11, 11)
+    aCmpReg(x, 10, capReg)
+    agEmitBcond(g, x, 8, ldone)
+    aMovReg(x, 11, 10)
+    aAddImm(x, outReg, outReg, 1)
+    agEmitB(g, x, ltop)
+    agSet(g, ldone)
+
+// agSlStrHolePush emits the dead-Str hole push: ptrReg is the Str
+// pointer (len word), bucketReg its capacity bucket; the header must
+// already carry the -1 death sentinel. Buckets above the max leak
+// instead of holing. The link lives in the len word. Clobbers
+// x9-x12 and flags; ptrReg/bucketReg are preserved (neither may be
+// x9-x12).
+dfn agSlStrHolePush(g: AGCg, ptrReg: Int, bucketReg: Int) -> Unit:
+    var x = g.code
+    var lskip = agLab(g)
+    aCmpImm(x, bucketReg, AG_SL_STR_BUCKET_MAX)
+    agEmitBcond(g, x, 8, lskip)
+    agAddrGlob(g, 9, g.heapIdx + H_SLOT_BIN_BASE + AG_SL_STR_BIN)
+    aLslImm(x, 10, bucketReg, 3)
+    aAddReg(x, 9, 9, 10)
+    aLdrImm(x, 10, 9, 0)
+    aStrImm(x, 10, ptrReg, 0)
+    aStrImm(x, ptrReg, 9, 0)
+    agSet(g, lskip)
+
+// agSlRetainReg emits lease += 1 for the managed value in reg
+// (null-safe; reg preserved, x9-x13 and flags clobbered). A Str
+// accumulator block still carrying the grow marker converts to
+// lease 1 with its floor bucket (the marker meant a unique owner,
+// so this retain is the first counted slot); immortal (-2) and dead
+// (-1) values never retain.
+dfn agSlRetainReg(g: AGCg, ty: Str, reg: Int) -> Unit:
+    if g.memLaw == 0 or not agSlManaged(g, ty):
+        return
+    var x = g.code
+    var lskip = agLab(g)
+    agEmitCbz(g, x, reg, lskip)
+    if ty == "Str":
+        aLdUn(x, 9, reg, 0 - 8)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, lskip)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        var linc = agLab(g)
+        agEmitBcond(g, x, 1, linc)
+        aLsrImm(x, 9, 9, 32)
+        agSlBucketFloor(g, 9, 12)
+        aLslImm(x, 12, 12, 32)
+        aAddImm(x, 12, 12, 1)
+        aStUn(x, 12, reg, 0 - 8)
+        agEmitB(g, x, lskip)
+        agSet(g, linc)
+        aAddImm(x, 9, 9, 1)
+        aStUn(x, 9, reg, 0 - 8)
+        agSet(g, lskip)
+        return
+    aLdrImm(x, 9, reg, 24)
+    aCmpImm(x, 9, 0)
+    agEmitBcond(g, x, 11, lskip)
+    aAddImm(x, 9, 9, 1)
+    aStrImm(x, 9, reg, 24)
+    agSet(g, lskip)
+
+// agSlRetainCount emits lease += x0 for the make_array fill in x1
+// (one retain per filled slot; x0/x1 preserved, x9-x13 clobbered).
+// A Str grow marker converts to lease = count with its floor bucket.
+dfn agSlRetainCount(g: AGCg, ty: Str) -> Unit:
+    if g.memLaw == 0 or not agSlManaged(g, ty):
+        return
+    var x = g.code
+    var lskip = agLab(g)
+    agEmitCbz(g, x, 1, lskip)
+    if ty == "Str":
+        aLdUn(x, 9, 1, 0 - 8)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, lskip)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        var ladd = agLab(g)
+        agEmitBcond(g, x, 1, ladd)
+        aLsrImm(x, 9, 9, 32)
+        agSlBucketFloor(g, 9, 12)
+        aLslImm(x, 12, 12, 32)
+        aAddReg(x, 12, 12, 0)
+        aStUn(x, 12, 1, 0 - 8)
+        agEmitB(g, x, lskip)
+        agSet(g, ladd)
+        aAddReg(x, 9, 9, 0)
+        aStUn(x, 9, 1, 0 - 8)
+        agSet(g, lskip)
+        return
+    aLdrImm(x, 9, 1, 24)
+    aCmpImm(x, 9, 0)
+    agEmitBcond(g, x, 11, lskip)
+    aAddReg(x, 9, 9, 0)
+    aStrImm(x, 9, 1, 24)
+    agSet(g, lskip)
+
+// agSlRelIdx registers ty for a typed helper, once per type,
+// allocating its entry labels at the first call site.
+dfn agSlRelIdx(g: AGCg, ty: Str) -> Int:
+    var i = 0
+    while i < len(g.slRelTy):
+        if g.slRelTy[i] == ty:
+            return i
+        i = i + 1
+    push(g.slRelTy, ty)
+    push(g.slRelLab, agLab(g))
+    push(g.slUniLab, agLab(g))
+    push(g.slBorLab, agLab(g))
+    push(g.slRetLab, agLab(g))
+    push(g.slSlcLab, agLab(g))
+    push(g.slOwnLab, agLab(g))
+    return len(g.slRelTy) - 1
+
+// agSlCallRelease emits a call to ty's typed helper with the handle
+// in x0. Kind 0 is the container release (decrement, die at zero),
+// kind 1 the unique release (die only at lease 0), kind 2 the borrow
+// release (decrement, never die; also the pop transfer), kind 3 the
+// slice element retain (ty is the array type), kind 4 a plain
+// retain, kind 5 the counted-or-owner release (decrement a
+// positive lease and die at zero, die at lease 0 / grow marker,
+// no-op on the immortal/dead sentinel): the overwrite release of
+// a borrow local, whose slot holds the borrowed graph (protected
+// by its guard-init retain, so the decrement cannot kill it) on
+// the first assign and a fresh owner or counted graph on later
+// loop iterations. The helper clobbers caller-saved registers, so callers
+// park anything live on the stack or in frame slots first.
+dfn agSlCallRelease(g: AGCg, ty: Str, kind: Int) -> Unit:
+    if g.memLaw == 0 or not agSlManaged(g, ty):
+        return
+    var ti = agSlRelIdx(g, ty)
+    if kind == 0:
+        agEmitBl(g, g.code, g.slRelLab[ti])
+    elif kind == 1:
+        agEmitBl(g, g.code, g.slUniLab[ti])
+    elif kind == 2:
+        agEmitBl(g, g.code, g.slBorLab[ti])
+    elif kind == 3:
+        agEmitBl(g, g.code, g.slSlcLab[ti])
+    elif kind == 5:
+        agEmitBl(g, g.code, g.slOwnLab[ti])
+    else:
+        agEmitBl(g, g.code, g.slRetLab[ti])
+
+// agSlScopeRelease emits releases for managed locals declared at
+// exactly `depth` (block exit), or deeper than `depth` when deep
+// != 0 (break/continue/return unwinding), innermost first, by
+// ownership mode: owner unique, borrow decrement-only, counted
+// container, closure locals by their capture layout. Parameters and
+// captures (mode 5) are never released here; for-in elements (mode
+// 3, retained per iteration) and owned for-in subjects (mode 7) are
+// released only when forRel != 0 (break/return unwinding -- continue
+// and fall-through release at the loop's continue/end labels).
+dfn agSlScopeRelease(g: AGCg, f: AGFn, depth: Int, deep: Int, exceptSlot: Int, forRel: Int) -> Unit:
+    if g.memLaw == 0:
+        return
+    var i = len(f.vn) - 1
+    while i >= 0:
+        var take = false
+        if deep != 0:
+            take = f.vd[i] > depth
+        else:
+            take = f.vd[i] == depth
+        var mode = 0
+        if i < len(f.vown):
+            mode = f.vown[i]
+        var relTy = f.vt[i]
+        if i < len(f.vslTy) and f.vslTy[i] != "":
+            relTy = f.vslTy[i]
+        if take and f.vs[i] != exceptSlot and (mode <= 3 or mode == 7) and (mode != 3 or forRel != 0) and (mode != 7 or forRel != 0) and agSlManaged(g, relTy):
+            agLdSlot(g, 0, f.vs[i])
+            if mode == 0:
+                // A borrow local whose guard slot was initialized
+                // with the borrowed graph at bind may have become
+                // owner through a conditional assign/accumulator:
+                // if it still holds the borrowed graph, the assign
+                // never ran and this slot releases borrow (the
+                // guard slot borrow-releases right after); a
+                // different graph is a true owner value.
+                var borrowInit = false
+                var gslot = 0 - 1
+                var gi = 0
+                while gi < len(f.vn):
+                    if f.vn[gi] == "@slguard_" + f.vn[i] and gi < len(f.vslAlias) and f.vslAlias[gi] == "@borrowinit":
+                        borrowInit = true
+                        gslot = f.vs[gi]
+                    gi = gi + 1
+                if borrowInit:
+                    agLdSlot(g, 10, gslot)
+                    aCmpReg(g.code, 0, 10)
+                    var lBorrow = agLab(g)
+                    var lDone = agLab(g)
+                    agEmitBcond(g, g.code, 0, lBorrow)
+                    agLdSlot(g, 0, f.vs[i])
+                    agSlCallRelease(g, relTy, 1)
+                    agEmitB(g, g.code, lDone)
+                    agSet(g, lBorrow)
+                    agLdSlot(g, 0, f.vs[i])
+                    agSlCallRelease(g, relTy, 2)
+                    agSet(g, lDone)
+                else:
+                    agSlCallRelease(g, relTy, 1)
+            elif mode == 1:
+                if i < len(f.vslAlias) and f.vslAlias[i] == "@ownerguard":
+                    agSlCallRelease(g, relTy, 0)
+                else:
+                    agSlCallRelease(g, relTy, 2)
+            elif mode == 7:
+                // Owned for-in subject unwound by break/return:
+                // kind recorded in the alias marker at declare.
+                if i < len(f.vslAlias) and f.vslAlias[i] == "@forsubj1":
+                    agSlCallRelease(g, relTy, 1)
+                else:
+                    agSlCallRelease(g, relTy, 0)
+            else:
+                agSlCallRelease(g, relTy, 0)
+        i = i - 1
+
+// agSlBoxAlloc emits the widened-box allocation in rtMakeArr/rtMakeRec:
+// pop a dead 32-byte box from bin 0, else bump-allocate 32 bytes; the
+// lease word at +24 is zeroed either way. Result in dest; clobbers
+// x0, x9, x10 (x19-x24 helper state is preserved).
+dfn agSlBoxAlloc(g: AGCg, dest: Int) -> Unit:
+    var lbump = agLab(g)
+    var lhave = agLab(g)
+    agAddrGlob(g, 9, g.heapIdx + H_SLOT_BIN_BASE)
+    aLdrImm(g.code, dest, 9, 0)
+    agEmitCbz(g, g.code, dest, lbump)
+    aLdrImm(g.code, 10, dest, 0)
+    aStrImm(g.code, 10, 9, 0)
+    agEmitB(g, g.code, lhave)
+    agSet(g, lbump)
+    aMovImm(g.code, 0, 32)
+    agEmitBl(g, g.code, g.rtBump)
+    aMovReg(g.code, dest, 0)
+    agSet(g, lhave)
+    aStrImm(g.code, 31, dest, 24)
+
+// agSlDataAlloc emits the struct-data allocation in rtMakeRec: pop a
+// dead data block of exactly count words from bin count (1..56), else
+// bump-allocate count*8 bytes. Count in x19, result in x21; clobbers
+// x0, x9, x10.
+dfn agSlDataAlloc(g: AGCg) -> Unit:
+    var lbump = agLab(g)
+    var lhave = agLab(g)
+    aCmpImm(g.code, 19, 1)
+    agEmitBcond(g, g.code, 11, lbump)
+    aCmpImm(g.code, 19, 56)
+    agEmitBcond(g, g.code, 12, lbump)
+    agAddrGlob(g, 10, g.heapIdx + H_SLOT_BIN_BASE)
+    aLslImm(g.code, 9, 19, 3)
+    aAddReg(g.code, 9, 10, 9)
+    aLdrImm(g.code, 21, 9, 0)
+    agEmitCbz(g, g.code, 21, lbump)
+    aLdrImm(g.code, 10, 21, 0)
+    aStrImm(g.code, 10, 9, 0)
+    agEmitB(g, g.code, lhave)
+    agSet(g, lbump)
+    aLslImm(g.code, 0, 19, 3)
+    agEmitBl(g, g.code, g.rtBump)
+    aMovReg(g.code, 21, 0)
+    agSet(g, lhave)
+
+// agSlEmitStrAlloc emits the Str bucket-hole allocator the Str
+// creators call under the flag: x0 = payload length in, x0 = Str
+// pointer out (len word; the creator stores the length and payload).
+// A dead block of the length's capacity bucket is claimed first;
+// on a miss the bump request is the bucket size (capacity + 24), so
+// the block's death bucket names the same bin. Lengths above the
+// 16MiB bucket cap bump exactly and carry bucket 21 (leak on death
+// rather than hole). The header is set to bucket << 32 (lease 0).
+// Only caller-saved registers and frame slots are used, so creator
+// state in x19-x27 survives.
+dfn agSlEmitStrAlloc(g: AGCg) -> Unit:
+    var x = g.code
+    agSet(g, g.slStrAllocLab)
+    agEnterFrame(g, 48)
+    aStrImm(x, 0, 31, 0)
+    // bucket x9 / capacity x10: smallest 16<<i >= len, i <= 20.
+    aMovImm(x, 9, 0)
+    aMovImm(x, 10, 16)
+    var ltop = agLab(g)
+    var lhave = agLab(g)
+    var lbig = agLab(g)
+    agSet(g, ltop)
+    aCmpReg(x, 10, 0)
+    agEmitBcond(g, x, 10, lhave)
+    aCmpImm(x, 9, AG_SL_STR_BUCKET_MAX)
+    agEmitBcond(g, x, 10, lbig)
+    aAddReg(x, 10, 10, 10)
+    aAddImm(x, 9, 9, 1)
+    agEmitB(g, x, ltop)
+    agSet(g, lbig)
+    // Above the bucket cap: exact bump, bucket 21.
+    aMovImm(x, 9, AG_SL_STR_BUCKET_MAX + 1)
+    aStrImm(x, 9, 31, 8)
+    aLdrImm(x, 0, 31, 0)
+    aAddImm(x, 0, 0, 24)
+    aMovImm(x, 3, -8)
+    aAndReg(x, 0, 0, 3)
+    agEmitBl(g, x, g.rtBump)
+    aAddImm(x, 0, 0, 8)
+    aLdrImm(x, 9, 31, 8)
+    aLslImm(x, 9, 9, 32)
+    aStUn(x, 9, 0, 0 - 8)
+    agLeaveFrame(g)
+    aRet(x)
+    agSet(g, lhave)
+    aStrImm(x, 9, 31, 8)
+    aStrImm(x, 10, 31, 16)
+    agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE + AG_SL_STR_BIN)
+    aLslImm(x, 12, 9, 3)
+    aAddReg(x, 11, 11, 12)
+    aLdrImm(x, 0, 11, 0)
+    var lbump = agLab(g)
+    agEmitCbz(g, x, 0, lbump)
+    aLdrImm(x, 12, 0, 0)
+    aStrImm(x, 12, 11, 0)
+    aLdrImm(x, 9, 31, 8)
+    aLslImm(x, 9, 9, 32)
+    aStUn(x, 9, 0, 0 - 8)
+    agLeaveFrame(g)
+    aRet(x)
+    agSet(g, lbump)
+    aLdrImm(x, 0, 31, 16)
+    aAddImm(x, 0, 0, 24)
+    agEmitBl(g, x, g.rtBump)
+    aAddImm(x, 0, 0, 8)
+    aLdrImm(x, 9, 31, 8)
+    aLslImm(x, 9, 9, 32)
+    aStUn(x, 9, 0, 0 - 8)
+    agLeaveFrame(g)
+    aRet(x)
+
+// agSlEmitRt emits the Str allocator and one typed helper per
+// registered type. It runs after the top level and before the
+// runtime helpers, so helper stripping keeps them with user code and
+// their rtBufFree patch sites keep that helper live.
+dfn agSlEmitRt(g: AGCg) -> Unit:
+    if g.memLaw == 0:
+        return
+    agSlEmitStrAlloc(g)
+    var ti = 0
+    while ti < len(g.slRelTy):
+        agSlEmitRelease(g, ti)
+        ti = ti + 1
+
+// agSlEmitRelease emits one type's helper entries sharing the
+// free-graph tail: mark the lease -1 first (cycle/dangling guard),
+// release children container-style, recycle the element buffer
+// (arrays) or data block (structs), and push the block onto its
+// death hole (Str: capacity bucket bin). Only caller-saved registers
+// and frame slots are used.
+dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
+    var x = g.code
+    var ty = g.slRelTy[ti]
+    var lret = agLab(g)
+    var lfree = agLab(g)
+    if ty == "Str":
+        // Container entry: decrement a positive lease, die at zero.
+        // Immortal/dead headers and a grow marker here (a counted
+        // slot was bypassed) leak rather than corrupt.
+        agSet(g, g.slRelLab[ti])
+        agEmitCbz(g, x, 0, lret)
+        aLdUn(x, 9, 0, 0 - 8)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, lret)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        agEmitBcond(g, x, 0, lret)
+        aCmpImm(x, 11, 0)
+        agEmitBcond(g, x, 0, lret)
+        aSubImm(x, 9, 9, 1)
+        aStUn(x, 9, 0, 0 - 8)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        agEmitCbnz(g, x, 11, lret)
+        agEmitB(g, x, lfree)
+        // Unique entry: die only at lease 0 or a grow marker.
+        agSet(g, g.slUniLab[ti])
+        agEmitCbz(g, x, 0, lret)
+        aLdUn(x, 9, 0, 0 - 8)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, lret)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        agEmitBcond(g, x, 0, lfree)
+        aCmpImm(x, 11, 0)
+        agEmitBcond(g, x, 1, lret)
+        agSet(g, lfree)
+        // Free tail: bucket from the header (floor bucket of the
+        // marker capacity, else the plain bucket word), sentinel
+        // -1, then hole by bucket. Frame: [sp]=ptr, [sp+8]=bucket.
+        agEnterFrame(g, 48)
+        aStrImm(x, 0, 31, 0)
+        aLdUn(x, 9, 0, 0 - 8)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        var lplain = agLab(g)
+        agEmitBcond(g, x, 1, lplain)
+        aLsrImm(x, 9, 9, 32)
+        agSlBucketFloor(g, 9, 12)
+        aStrImm(x, 12, 31, 8)
+        var lhole = agLab(g)
+        agEmitB(g, x, lhole)
+        agSet(g, lplain)
+        aLsrImm(x, 9, 9, 32)
+        aStrImm(x, 9, 31, 8)
+        agSet(g, lhole)
+        aLdrImm(x, 0, 31, 0)
+        aMovImm(x, 9, 0 - 1)
+        aStUn(x, 9, 0, 0 - 8)
+        aLdrImm(x, 1, 31, 8)
+        agSlStrHolePush(g, 0, 1)
+        agLeaveFrame(g)
+        agEmitB(g, x, lret)
+        // Counted-or-owner entry (kind 5): grow marker or lease 0
+        // dies, a positive lease decrements and dies at zero.
+        agSet(g, g.slOwnLab[ti])
+        agEmitCbz(g, x, 0, lret)
+        aLdUn(x, 9, 0, 0 - 8)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, lret)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        agEmitBcond(g, x, 0, lfree)
+        aCmpImm(x, 11, 0)
+        agEmitBcond(g, x, 0, lfree)
+        aSubImm(x, 9, 9, 1)
+        aStUn(x, 9, 0, 0 - 8)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        agEmitCbnz(g, x, 11, lret)
+        agEmitB(g, x, lfree)
+        // Borrow entry: decrement a positive lease, never die.
+        agSet(g, g.slBorLab[ti])
+        agEmitCbz(g, x, 0, lret)
+        aLdUn(x, 9, 0, 0 - 8)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, lret)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        agEmitBcond(g, x, 0, lret)
+        aCmpImm(x, 11, 0)
+        agEmitBcond(g, x, 0, lret)
+        aSubImm(x, 9, 9, 1)
+        aStUn(x, 9, 0, 0 - 8)
+        agEmitB(g, x, lret)
+        // Retain entry.
+        agSet(g, g.slRetLab[ti])
+        agSlRetainReg(g, ty, 0)
+        agEmitB(g, x, lret)
+        // Slice entry: Str slices are fresh owners, nothing to retain.
+        agSet(g, g.slSlcLab[ti])
+        agSet(g, lret)
+        aRet(x)
+        return
+    // Container entry: decrement a positive lease, die at zero. A lease
+    // at or below zero here means the slot did not own the value (or
+    // it is already dead/immortal); leak rather than corrupt.
+    agSet(g, g.slRelLab[ti])
+    agEmitCbz(g, x, 0, lret)
+    aLdrImm(x, 9, 0, 24)
+    aCmpImm(x, 9, 0)
+    agEmitBcond(g, x, 13, lret)
+    aSubImm(x, 9, 9, 1)
+    aStrImm(x, 9, 0, 24)
+    agEmitCbnz(g, x, 9, lret)
+    agEmitB(g, x, lfree)
+    // Unique entry: die only when no container/global slot holds the
+    // value (lease 0). Positive means a container owns it; negative is
+    // the death/immortal sentinel.
+    agSet(g, g.slUniLab[ti])
+    agEmitCbz(g, x, 0, lret)
+    aLdrImm(x, 9, 0, 24)
+    agEmitCbnz(g, x, 9, lret)
+    agSet(g, lfree)
+    agEnterFrame(g, 48)
+    aStrImm(x, 0, 31, 0)
+    aMovImm(x, 9, 0 - 1)
+    aStrImm(x, 9, 0, 24)
+    if agIsArr(ty):
+        var et = agElemType(ty)
+        if agSlManaged(g, et):
+            aLdrImm(x, 9, 31, 0)
+            aLdrImm(x, 10, 9, 0)
+            aStrImm(x, 10, 31, 16)
+            aLdrImm(x, 10, 9, 16)
+            aStrImm(x, 10, 31, 24)
+            aStrImm(x, 31, 31, 8)
+            var ltop = agLab(g)
+            var lend = agLab(g)
+            agSet(g, ltop)
+            aLdrImm(x, 9, 31, 8)
+            aLdrImm(x, 10, 31, 16)
+            aCmpReg(x, 9, 10)
+            agEmitBcond(g, x, 2, lend)
+            aLdrImm(x, 10, 31, 24)
+            aLdrRegLsl3(x, 0, 10, 9)
+            agSlCallRelease(g, et, 0)
+            aLdrImm(x, 9, 31, 8)
+            aAddImm(x, 9, 9, 1)
+            aStrImm(x, 9, 31, 8)
+            agEmitB(g, x, ltop)
+            agSet(g, lend)
+        // Element buffer back to the exact-size free list (or munmap
+        // for an mmap block) through rtBufFree. Block base is data-48.
+        aLdrImm(x, 9, 31, 0)
+        aLdrImm(x, 0, 9, 16)
+        aSubImm(x, 0, 0, 48)
+        agEmitBl(g, x, g.rtBufFree)
+    else:
+        // Record types share the box+data layout: a struct's fields
+        // are data words 0.., a closure's captures are data words
+        // 1.. (word 0 is the function pointer), a tuple's elements
+        // are data words 0.., a fat enum is [tag, payload] with the
+        // payload type dispatched on the tag.
+        var words = 0
+        if slcIsClosureTy(ty):
+            var caps = slcClosureCaps(ty)
+            words = len(caps) + 1
+            var ci2 = 0
+            while ci2 < len(caps):
+                if agSlManaged(g, caps[ci2]):
+                    aLdrImm(x, 9, 31, 0)
+                    aLdrImm(x, 9, 9, 16)
+                    aLdrImm(x, 0, 9, (ci2 + 1) * 8)
+                    agSlCallRelease(g, caps[ci2], 0)
+                ci2 = ci2 + 1
+        elif isTuple(ty):
+            var parts = tupleTyParts(ty)
+            words = len(parts)
+            var pi2 = 0
+            while pi2 < len(parts):
+                if agSlManaged(g, parts[pi2]):
+                    aLdrImm(x, 9, 31, 0)
+                    aLdrImm(x, 9, 9, 16)
+                    aLdrImm(x, 0, 9, pi2 * 8)
+                    agSlCallRelease(g, parts[pi2], 0)
+                pi2 = pi2 + 1
+        elif agSlIsFatEnum(g, ty):
+            words = 2
+            var ei3 = cgEnFind(g.en, ty)
+            var lEnumDone = agLab(g)
+            var vi2 = 0
+            while vi2 < g.en.ec[ei3]:
+                var pty3 = cgEnPayTy(g.en, ei3, vi2)
+                if pty3 != "" and agSlManaged(g, pty3):
+                    var lNext = agLab(g)
+                    aLdrImm(x, 9, 31, 0)
+                    aLdrImm(x, 9, 9, 16)
+                    aLdrImm(x, 9, 9, 0)
+                    aCmpImm(x, 9, vi2)
+                    agEmitBcond(g, x, 1, lNext)
+                    aLdrImm(x, 9, 31, 0)
+                    aLdrImm(x, 9, 9, 16)
+                    aLdrImm(x, 0, 9, 8)
+                    agSlCallRelease(g, pty3, 0)
+                    agEmitB(g, x, lEnumDone)
+                    agSet(g, lNext)
+                vi2 = vi2 + 1
+            agSet(g, lEnumDone)
+        else:
+            var sx = stFind(g.st, ty)
+            words = g.st.sc[sx]
+            var fi = 0
+            while fi < g.st.sc[sx]:
+                var ft = stFieldTy(g.st, sx, fi)
+                if agSlManaged(g, ft):
+                    aLdrImm(x, 9, 31, 0)
+                    aLdrImm(x, 9, 9, 16)
+                    aLdrImm(x, 0, 9, fi * 8)
+                    agSlCallRelease(g, ft, 0)
+                fi = fi + 1
+        if words > 0:
+            // Dead data block onto bin words (link in data word 0).
+            aLdrImm(x, 9, 31, 0)
+            aLdrImm(x, 10, 9, 16)
+            agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE + words)
+            aLdrImm(x, 12, 11, 0)
+            aStrImm(x, 12, 10, 0)
+            aStrImm(x, 10, 11, 0)
+    // Dead box onto bin 0 (link in the len word; lease stays -1).
+    aLdrImm(x, 10, 31, 0)
+    agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
+    aLdrImm(x, 12, 11, 0)
+    aStrImm(x, 12, 10, 0)
+    aStrImm(x, 10, 11, 0)
+    agLeaveFrame(g)
+    agEmitB(g, x, lret)
+    // Counted-or-owner entry (kind 5): lease 0 dies, a positive
+    // lease decrements and dies at zero, sentinel no-ops.
+    agSet(g, g.slOwnLab[ti])
+    agEmitCbz(g, x, 0, lret)
+    aLdrImm(x, 9, 0, 24)
+    aCmpImm(x, 9, 0)
+    agEmitBcond(g, x, 11, lret)
+    agEmitCbz(g, x, 9, lfree)
+    aSubImm(x, 9, 9, 1)
+    aStrImm(x, 9, 0, 24)
+    agEmitCbnz(g, x, 9, lret)
+    agEmitB(g, x, lfree)
+    // Borrow entry: decrement a positive lease, never die. The slot
+    // was a borrow guard (parameter alias) or a pop transfer, so an
+    // uncounted owner may still hold the graph at lease 0.
+    agSet(g, g.slBorLab[ti])
+    agEmitCbz(g, x, 0, lret)
+    aLdrImm(x, 9, 0, 24)
+    aCmpImm(x, 9, 0)
+    agEmitBcond(g, x, 13, lret)
+    aSubImm(x, 9, 9, 1)
+    aStrImm(x, 9, 0, 24)
+    agEmitB(g, x, lret)
+    // Retain entry.
+    agSet(g, g.slRetLab[ti])
+    agSlRetainReg(g, ty, 0)
+    agEmitB(g, x, lret)
+    // Slice entry (array types): retain every element of the fresh
+    // slice in x0, whose element words were copied without retaining.
+    // x0 is preserved for the caller.
+    agSet(g, g.slSlcLab[ti])
+    if agIsArr(ty) and agSlManaged(g, agElemType(ty)):
+        var et2 = agElemType(ty)
+        agEnterFrame(g, 48)
+        aStrImm(x, 0, 31, 0)
+        aLdrImm(x, 10, 0, 0)
+        aStrImm(x, 10, 31, 16)
+        aLdrImm(x, 10, 0, 16)
+        aStrImm(x, 10, 31, 24)
+        aStrImm(x, 31, 31, 8)
+        var ltop2 = agLab(g)
+        var lend2 = agLab(g)
+        agSet(g, ltop2)
+        aLdrImm(x, 9, 31, 8)
+        aLdrImm(x, 10, 31, 16)
+        aCmpReg(x, 9, 10)
+        agEmitBcond(g, x, 2, lend2)
+        aLdrImm(x, 10, 31, 24)
+        aLdrRegLsl3(x, 0, 10, 9)
+        agSlCallRelease(g, et2, 4)
+        aLdrImm(x, 9, 31, 8)
+        aAddImm(x, 9, 9, 1)
+        aStrImm(x, 9, 31, 8)
+        agEmitB(g, x, ltop2)
+        agSet(g, lend2)
+        aLdrImm(x, 0, 31, 0)
+        agLeaveFrame(g)
+    agSet(g, lret)
+    aRet(x)

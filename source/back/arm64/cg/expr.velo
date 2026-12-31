@@ -3,6 +3,7 @@
 
 import "state.velo"
 import "types.velo"
+import "spacelaw.velo"
 import "equal.velo"
 import "../../common/tables.velo"
 import "../../../core/f128.velo"
@@ -512,10 +513,42 @@ dfn agFloatMod(g: AGCg) -> Unit:
     aMovReg(g.code, 0, 11)
     agSet(g, lout)
 
-// agBinApply emits the operator once both operands are loaded (left in
-// x9, right in x0). Split out of agBin so a long left-deep spine can be
-// emitted iteratively (see agBinSpine).
+// agBinApply wraps the operator emission with SpaceLaw owned-operand
+// release: an owned Str/fat-enum operand (fresh concat/str()/slice/
+// pop/call result, or a counted transfer) is copied or compared by
+// the operator and then released by its kind, so "title-" + str(i)
+// does not leak the temporary. Immortal literals release as a
+// no-op. Default codegen is untouched (memLaw == 0).
 dfn agBinApply(g: AGCg, f: AGFn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
+    if g.memLaw == 0 or lt != rt or (lt != "Str" and not agSlIsFatEnum(g, lt)):
+        return agBinApplyInner(g, f, id, op, lt, rt)
+    var lKind = agSlOwnedKind(g, f, g.ast.nb[id - 1], lt)
+    var rKind = agSlOwnedKind(g, f, g.ast.nc[id - 1], rt)
+    if lKind < 0 and rKind < 0:
+        return agBinApplyInner(g, f, id, op, lt, rt)
+    // Park owned operands (left x9, right x0) under the result.
+    if lKind >= 0:
+        aPush16(g.code, 9)
+    if rKind >= 0:
+        aPush16(g.code, 0)
+    var res = agBinApplyInner(g, f, id, op, lt, rt)
+    if res == "<error>":
+        return res
+    aPush16(g.code, 0)
+    var off = 16
+    if rKind >= 0:
+        aLdrImm(g.code, 0, 31, off)
+        agSlCallRelease(g, rt, rKind)
+        off = off + 16
+    if lKind >= 0:
+        aLdrImm(g.code, 0, 31, off)
+        agSlCallRelease(g, lt, lKind)
+        off = off + 16
+    aPop16(g.code, 0)
+    aAddImm(g.code, 31, 31, off - 16)
+    return res
+
+dfn agBinApplyInner(g: AGCg, f: AGFn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
     var line = g.ast.nl[id - 1]
     var rid = g.ast.nc[id - 1]
     var isStr = lt == "Str" or rt == "Str"
@@ -686,6 +719,21 @@ dfn agBinStep(g: AGCg, f: AGFn, id: Int, lt: Str, owned: Int) -> Str:
         if arty != "Str":
             agErr(g, "codegen: cannot combine Str with " + arty + " on linux_arm64", g.ast.nl[id - 1])
             return "<error>"
+        var spineKind = agSlOwnedKind(g, f, rid, "Str")
+        if spineKind >= 0:
+            // Owned rhs copied by the append, then released by kind.
+            // Stack: [sp]=rhs, [sp+16]=owned left.
+            aPush16(g.code, 0)
+            aMovReg(g.code, 1, 0)
+            aLdrImm(g.code, 0, 31, 16)
+            agSite(g, f, 77)
+            agEmitBl(g, g.code, g.rtStrAppend)
+            aPush16(g.code, 0)
+            aLdrImm(g.code, 0, 31, 16)
+            agSlCallRelease(g, "Str", spineKind)
+            aPop16(g.code, 0)
+            aAddImm(g.code, 31, 31, 32)
+            return "Str"
         aMovReg(g.code, 1, 0)
         aPop16(g.code, 0)
         agSite(g, f, 77)
@@ -796,21 +844,41 @@ dfn agPostSpine(g: AGCg, f: AGFn, id: Int) -> Str:
     var i = len(spine) - 1
     var bt = ""
     var bottom = spine[i]
+    var okind = 0 - 1
     if g.ast.ntag[bottom - 1] == N_FIELD and cur != 0 and g.ast.ntag[cur - 1] == N_ID and cgEnFind(g.en, g.ast.nx[cur - 1]) >= 0:
         bt = agField(g, f, bottom)
         i = i - 1
     else:
         bt = agExpr(g, f, cur)
+        if bt != "<error>":
+            okind = agSlOwnedKind(g, f, cur, bt)
     if bt == "<error>":
         return "<error>"
+    // Owned temporary spine bottom: each step retains a managed
+    // result and releases the previous graph, so the spine value is
+    // a counted transfer after the first step and no intermediate
+    // graph leaks or dangles.
+    var pbase = 0 - 1
+    if okind >= 0:
+        pbase = agSlTmpSlot(f)
+        var pres2 = agSlTmpSlot(f)
     while i >= 0:
         var node = spine[i]
+        var prevTy = bt
+        if okind >= 0:
+            agStSlot(g, 0, pbase)
         if g.ast.ntag[node - 1] == N_INDEX:
             bt = agIndexStep(g, f, node, bt)
         else:
             bt = agFieldApply(g, f, node, bt)
         if bt == "<error>":
             return "<error>"
+        if okind >= 0:
+            agSlFinishOwnedRead(g, pbase, prevTy, okind, bt)
+            if agSlManaged(g, bt):
+                okind = 0
+            else:
+                okind = 0 - 1
         i = i - 1
     return bt
 
@@ -903,6 +971,16 @@ dfn agExpr(g: AGCg, f: AGFn, id: Int) -> Str:
         var bt = agExpr(g, f, g.ast.na[id - 1])
         if bt == "<error>":
             return "<error>"
+        // A read on an owned temporary base (mk().xs[2],
+        // ["aa", "bbb"][i]) retains a managed result and releases
+        // the base graph; the result is the caller's counted
+        // transfer slot.
+        var bkind = agSlOwnedKind(g, f, g.ast.na[id - 1], bt)
+        var pbase = 0 - 1
+        if bkind >= 0:
+            pbase = agSlTmpSlot(f)
+            var pres = agSlTmpSlot(f)
+            agStSlot(g, 0, pbase)
         if bt != "Str":
             var et6 = agElemType(bt)
             if et6 == "":
@@ -914,6 +992,8 @@ dfn agExpr(g: AGCg, f: AGFn, id: Int) -> Str:
                 return "<error>"
             aPop16(g.code, 1)
             agEmitBl(g, g.code, g.rtArrGet)
+            if bkind >= 0:
+                agSlFinishOwnedRead(g, pbase, bt, bkind, et6)
             return et6
         aPush16(g.code, 0)
         var it = agExpr(g, f, g.ast.nb[id - 1])
@@ -929,6 +1009,8 @@ dfn agExpr(g: AGCg, f: AGFn, id: Int) -> Str:
         agEmitBcond(g, g.code, 10, agPnBranch(g, f, g.rtPanicIdx))
         aAddImm(g.code, 9, 9, 8)
         aLdrbReg(g.code, 0, 9, 0)
+        if bkind >= 0:
+            agSlFinishOwnedRead(g, pbase, bt, bkind, "Int")
         return "Int"
     if tag == N_ARRAY:
         var cnt2 = g.ast.nb[id - 1]
@@ -942,6 +1024,16 @@ dfn agExpr(g: AGCg, f: AGFn, id: Int) -> Str:
         while en != 0:
             var ety2 = agExpr(g, f, g.ast.na[en - 1])
             agAccClearTransfer(g, f, g.ast.na[en - 1], ety2)
+            // SpaceLaw: storing into a literal slot retains, an
+            // owner/parameter/borrow element guards or converts,
+            // and a counted-transfer element releases its transfer
+            // slot after the store.
+            agSlRetainReg(g, ety2, 0)
+            agSlStoreConvert(g, f, g.ast.na[en - 1], ety2)
+            if g.memLaw != 0 and agSlManaged(g, ety2) and agSlTransferExpr(g, f, g.ast.na[en - 1]):
+                aPush16(g.code, 0)
+                agSlCallRelease(g, ety2, 0)
+                aPop16(g.code, 0)
             if ety2 == "<error>":
                 return "<error>"
             if ei == 0:
@@ -1003,11 +1095,30 @@ dfn agLamLit(g: AGCg, f: AGFn, id: Int) -> Str:
         var cslot = agLocalFind(f, cname)
         if cslot > 0:
             agLdSlot(g, 2, cslot)
+            if g.memLaw != 0 and agSlManaged(g, g.ast.capTy[capIdx]):
+                // The capture slot is a counted container slot:
+                // retain, and an owner source local guard-retains
+                // once so the graph cannot die under it when the
+                // closure record releases. x2 parks on the stack
+                // across the retain (x0 is the record box there).
+                aPush16(g.code, 2)
+                aMovReg(g.code, 0, 2)
+                agSlRetainReg(g, g.ast.capTy[capIdx], 0)
+                if agSlLocalMode(f, cname) == 0:
+                    agSlGuardOrConvert(g, f, cname, g.ast.capTy[capIdx])
+                elif agSlLocalMode(f, cname) == 1 or agSlLocalMode(f, cname) == 5:
+                    agSlGuardRetain(g, f, cname, g.ast.capTy[capIdx])
+                aPop16(g.code, 2)
         else:
             var gi = agGlobFind(g, cname)
             if gi >= 0:
                 agAddrGlob(g, 2, gi)
                 aLdrImm(g.code, 2, 2, 0)
+                if g.memLaw != 0 and agSlManaged(g, g.ast.capTy[capIdx]):
+                    aPush16(g.code, 2)
+                    aMovReg(g.code, 0, 2)
+                    agSlRetainReg(g, g.ast.capTy[capIdx], 0)
+                    aPop16(g.code, 2)
             else:
                 agErr(g, "codegen: captured name " + cname + " is not a local or global on linux_arm64", line)
                 return "<error>"
@@ -1030,6 +1141,14 @@ dfn agStructLit(g: AGCg, f: AGFn, sx: Int, argv: [Int], line: Int) -> Str:
     while i < cnt:
         var at = agExpr(g, f, argv[i])
         agAccClearTransfer(g, f, argv[i], at)
+        // SpaceLaw: storing into a ctor slot retains (see the
+        // array-literal element rule).
+        agSlRetainReg(g, at, 0)
+        agSlStoreConvert(g, f, argv[i], at)
+        if g.memLaw != 0 and agSlManaged(g, at) and agSlTransferExpr(g, f, argv[i]):
+            aPush16(g.code, 0)
+            agSlCallRelease(g, at, 0)
+            aPop16(g.code, 0)
         if at == "<error>":
             return "<error>"
         var want = stFieldTy(g.st, sx, i)
@@ -1075,6 +1194,9 @@ dfn agEnumCtor(g: AGCg, f: AGFn, ei: Int, vname: Str, argv: [Int], line: Int) ->
     if aty != pty:
         agErr(g, "codegen: payload of " + en + "." + vname + " must be " + pty + ", got " + aty + " on linux_arm64", g.ast.nl[argv[0] - 1])
         return "<error>"
+    // SpaceLaw: the payload slot is a counted container slot.
+    agSlRetainReg(g, aty, 0)
+    agSlStoreConvert(g, f, argv[0], aty)
     aPush16(g.code, 0)
     agSite(g, f, 10)
     agAllocWords(g, 2)
@@ -1085,6 +1207,11 @@ dfn agEnumCtor(g: AGCg, f: AGFn, ei: Int, vname: Str, argv: [Int], line: Int) ->
     agRawStoreTop(g, 8)
     aPop16(g.code, 0)
     aPop16(g.code, 9)
+    if g.memLaw != 0 and agSlManaged(g, aty) and agSlTransferExpr(g, f, argv[0]):
+        aPush16(g.code, 0)
+        aMovReg(g.code, 0, 9)
+        agSlCallRelease(g, aty, 0)
+        aPop16(g.code, 0)
     return en
 
 dfn agEnumVariant(g: AGCg, f: AGFn, ei: Int, id: Int) -> Str:
@@ -1108,7 +1235,21 @@ dfn agField(g: AGCg, f: AGFn, id: Int) -> Str:
     var bt = agExpr(g, f, base)
     if bt == "<error>":
         return "<error>"
-    return agFieldApply(g, f, id, bt)
+    var bkind = agSlOwnedKind(g, f, base, bt)
+    if bkind < 0:
+        return agFieldApply(g, f, id, bt)
+    // Field read on an owned temporary base (mk().name): park the
+    // base graph, read the field, retain a managed result so it
+    // survives as the caller's counted transfer slot, then release
+    // the base.
+    var pbase = agSlTmpSlot(f)
+    var pres3 = agSlTmpSlot(f)
+    agStSlot(g, 0, pbase)
+    var ft = agFieldApply(g, f, id, bt)
+    if ft == "<error>":
+        return ft
+    agSlFinishOwnedRead(g, pbase, bt, bkind, ft)
+    return ft
 
 dfn agFieldApply(g: AGCg, f: AGFn, id: Int, bt: Str) -> Str:
     var line = g.ast.nl[id - 1]
@@ -1163,6 +1304,14 @@ dfn agTupleLitExpr(g: AGCg, f: AGFn, id: Int) -> Str:
         agAccClearTransfer(g, f, g.ast.na[e - 1], et)
         if et == "<error>":
             return "<error>"
+        // SpaceLaw: storing into a tuple slot retains (see the
+        // array-literal element rule).
+        agSlRetainReg(g, et, 0)
+        agSlStoreConvert(g, f, g.ast.na[e - 1], et)
+        if g.memLaw != 0 and agSlManaged(g, et) and agSlTransferExpr(g, f, g.ast.na[e - 1]):
+            aPush16(g.code, 0)
+            agSlCallRelease(g, et, 0)
+            aPop16(g.code, 0)
         if idx > 0:
             ty = ty + ", "
         ty = ty + et
@@ -1186,12 +1335,26 @@ dfn agTupleBind(g: AGCg, f: AGFn, id: Int) -> Unit:
     if len(names) != len(tupleTyParts(tt)):
         agErr(g, "codegen: tuple binding arity mismatch on linux_arm64", line)
         return
+    var tkind = agSlOwnedKind(g, f, g.ast.nb[id - 1], tt)
+    var tslot = 0 - 1
+    if tkind >= 0:
+        tslot = agSlTmpSlot(f)
+        agStSlot(g, 0, tslot)
     aPush16(g.code, 0)
     var i = 0
     while i < len(names):
         aLdrImm(g.code, 0, 31, 0)
         agRawLoadTop(g, i * 8)
+        // SpaceLaw: a managed element binds counted (retain out of
+        // the tuple slot; container release at scope exit).
+        agSlRetainReg(g, tupleTyParts(tt)[i], 0)
         var slot = agDeclare(g, f, names[i], tupleTyParts(tt)[i])
+        if g.memLaw != 0 and agSlManaged(g, tupleTyParts(tt)[i]):
+            f.vown[len(f.vown) - 1] = 2
         agStSlot(g, 0, slot)
         i = i + 1
     aPop16(g.code, 9)
+    if tkind >= 0:
+        // An owned temporary tuple releases after the binds; its
+        // element container releases net against the counted binds.
+        agSlReleaseParked(g, tslot, tt, tkind)

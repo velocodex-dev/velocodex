@@ -2315,6 +2315,7 @@ if av[0] == "build":
     var bytesOut = ""
     var asmOut = ""
     var memRegion = 0
+    var memLaw = 0
     var checkMem = 0
     var trace = 0
     var unlockSafety = 0
@@ -2379,9 +2380,11 @@ if av[0] == "build":
                                         exit(1)
                                     i = i + 1
                                 else:
-                                    if av[i] == "--mem=auto" or av[i] == "--mem=region" or av[i] == "--check-mem" or av[i] == "--trace":
+                                    if av[i] == "--mem=auto" or av[i] == "--mem=region" or av[i] == "--mem=spacelaw" or av[i] == "--check-mem" or av[i] == "--trace":
                                         if av[i] == "--mem=region":
                                             memRegion = 1
+                                        if av[i] == "--mem=spacelaw":
+                                            memLaw = 1
                                         if av[i] == "--check-mem":
                                             checkMem = 1
                                         if av[i] == "--trace":
@@ -2458,7 +2461,7 @@ if av[0] == "build":
     // phase clocks (and LIR records, which never change emitted bytes),
     // and profiling an edit build is exactly when the cache must stay on
     // or the numbers describe a different build than the user ran.
-    if len(bytesOut) == 0 and len(asmOut) == 0 and memRegion == 0 and checkMem == 0 and trace == 0 and explain == 0 and (stats == 0 or stats == 3):
+    if len(bytesOut) == 0 and len(asmOut) == 0 and memRegion == 0 and memLaw == 0 and checkMem == 0 and trace == 0 and explain == 0 and (stats == 0 or stats == 3):
         incEnabled = 1
     if len(env("VELOCODEX_NO_CACHE")) > 0:
         incEnabled = 0
@@ -2477,6 +2480,7 @@ if av[0] == "build":
     bo.bytes = bytesOut
     bo.asm = asmOut
     bo.memRegion = memRegion
+    bo.memLaw = memLaw
     bo.checkMem = checkMem
     bo.trace = trace
     bo.unlockSafety = unlockSafety
@@ -2488,6 +2492,12 @@ if av[0] == "build":
     bo.needExplain = explain
     if stats == 1 or stats == 2 or explain != 0 or memRegion != 0:
         bo.needCensus = 1
+    if memLaw != 0 and memRegion != 0:
+        eprintln("velocodex: build: --mem=spacelaw and --mem=region cannot be combined")
+        exit(1)
+    if memLaw != 0 and checkMem != 0:
+        eprintln("velocodex: build: --mem=spacelaw and --check-mem cannot be combined (stage 1 has no checkpoint to poison)")
+        exit(1)
     var buildT0 = @time_ns()
     buildFileOut(srcFile, bo)
     var buildMs = @time_ns() - buildT0

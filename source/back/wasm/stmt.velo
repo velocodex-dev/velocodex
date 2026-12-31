@@ -4,6 +4,7 @@ import "bytes.velo"
 import "isa.velo"
 import "expr.velo"
 import "agg.velo"
+import "spacelaw.velo"
 import "../../front/ast/tags.velo"
 import "../../front/tokens.velo"
 import "../common/reclaim.velo"
@@ -235,6 +236,10 @@ dfn wgPrint(g: WG, id: Int, newline: Int) -> Unit:
     wgExpr(g, e)
     wrLSet(g, slot)
     wgPrintValue(g, wgTypeOf(g, e), slot, newline)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, e)) and wslOwnedKind(g, e, wgTypeOf(g, e)) >= 0:
+        // Owned temporary argument (fresh/transfer Str or enum):
+        // released after the write.
+        wslReleaseSlot(g, wgTypeOf(g, e), slot, wslOwnedKind(g, e, wgTypeOf(g, e)))
 
 // wgPrintValue prints the already-evaluated value in slot, exactly like
 // println. show(x) evaluates x once into a slot, prints it through here,
@@ -273,6 +278,10 @@ dfn wgPrintValue(g: WG, ety: Str, slot: Int, newline: Int) -> Unit:
             wrFloatToStrSlot(g, slot)
         wrLSet(g, fp)
         wgPrintStrSlot(g, fp, newline, nlOff)
+        if g.memLaw != 0:
+            // The formatting temporary is a fresh Str: release it
+            // after the write instead of leaking per printed Float.
+            wslReleaseSlot(g, "Str", fp, 1)
         return
     var val = slot
     if wgEnFind(g, ety) >= 0:
@@ -360,6 +369,76 @@ dfn wgAccEligible(g: WG, name: Str, isGlobal: Int) -> Bool:
     push(g.accVal, verdict)
     return verdict != 0
 
+// wgDeclareGuard declares the hidden guard slot for owner/borrow
+// local `name` (slot ownerSlot, value in valSlot, ownership mode
+// mode): a borrow local's guard starts holding the borrowed graph
+// (retained, "@borrowinit"), an owner local's guard starts zero and
+// the first counted taking site retain-guards into it. The guard
+// local itself is mode 1 (borrow release at scope exit).
+dfn wgDeclareGuard(g: WG, name: Str, ty: Str, mode: Int, ownerSlot: Int, valSlot: Int) -> Unit:
+    var gs = wgDeclareTy(g, "@wslguard_" + name, ty)
+    g.locKind[gs] = 0
+    // An owner local's guard slot container-releases: its retained
+    // count is the last counted slot once aliases and the owner
+    // unique release have run, so the graph dies exactly there
+    // (borrow release would strand it at lease 0 after an alias
+    // bind plus overwrite). A borrow local's guard borrow-releases:
+    // the graph belongs to the caller's owner slot.
+    if mode == 1:
+        g.locOwn[gs] = 1
+    else:
+        g.locOwn[gs] = 2
+    g.locGuard[ownerSlot] = gs
+    if mode == 1:
+        g.locAlias[ownerSlot] = "@borrowinit"
+        wslRetainSlot(g, ty, valSlot)
+        wrLGet(g, valSlot)
+        wrLSet(g, gs)
+    else:
+        wrI64(g, 0)
+        wrLSet(g, gs)
+
+// wgCleanupAction emits one cleanup action: evaluate it, then
+// release a discarded owned temporary result (fresh unique, transfer
+// container, closure literal by layout); anything else drops.
+dfn wgCleanupAction(g: WG, act: Int) -> Unit:
+    var aty = wgTypeOf(g, act)
+    var slot = wgTmp(g)
+    wgExpr(g, act)
+    wrLSet(g, slot)
+    if g.memLaw != 0 and g.ast.ntag[act - 1] == N_FN:
+        wslReleaseSlot(g, wslClosureTyOfNode(g, act), slot, 1)
+    elif g.memLaw != 0 and wslManaged(g, aty) and wslOwnedKind(g, act, aty) >= 0:
+        wslReleaseSlot(g, aty, slot, wslOwnedKind(g, act, aty))
+
+// wgCleanupsFrom emits cleanup actions for scopes at depth >=
+// `depth`, innermost scope first, LIFO within a scope. Actions read
+// the scope's locals alive, so callers emit this before the matching
+// scope release on every exit path.
+dfn wgCleanupsFrom(g: WG, depth: Int) -> Unit:
+    var s = len(g.clScopes) - 1
+    while s >= depth:
+        var acts = g.clScopes[s]
+        var i = len(acts) - 1
+        while i >= 0:
+            wgCleanupAction(g, acts[i])
+            i = i - 1
+        s = s - 1
+
+// wgBreakRelease releases body locals (forRel=1: nested for elements
+// and owned subjects included), then the target loop's own for-in
+// element and owned subject, which sit below loopLoc.
+dfn wgBreakRelease(g: WG) -> Unit:
+    var li = len(g.loopBr) - 1
+    wgCleanupsFrom(g, g.loopCl[li])
+    wslScopeRelease(g, g.loopLoc[li], 0 - 1, 1)
+    if g.memLaw != 0 and g.loopFor[li] >= 0:
+        var fv = g.loopFor[li]
+        if wslManaged(g, g.locType[fv]):
+            wslReleaseSlot(g, g.locType[fv], fv, 0)
+    if g.memLaw != 0 and g.loopSubj[li] >= 0:
+        wslReleaseSlot(g, g.loopSubjTy[li], g.loopSubj[li], g.loopSubjKind[li])
+
 dfn wgStmt(g: WG, id: Int) -> Unit:
     var t = g.ast.ntag[id - 1]
     if t == N_LET or t == N_VAR:
@@ -373,14 +452,81 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         // Evaluate the initializer before declaring the name, so
         // `let g = g + 1` reads the outer local/global g (x64 semantics),
         // not the uninitialised new slot.
+        var init = g.ast.nb[id - 1]
         var lv = wgTmp(g)
-        wgExpr(g, g.ast.nb[id - 1])
-        if g.ast.ntag[g.ast.nb[id - 1] - 1] != N_ID or g.ast.nx[g.ast.nb[id - 1] - 1] != nm:
-            wrAccClearTransfer(g, g.ast.nb[id - 1], lty)
+        wgExpr(g, init)
+        if g.ast.ntag[init - 1] != N_ID or g.ast.nx[init - 1] != nm:
+            wrAccClearTransfer(g, init, lty)
         wgLSet(g, lv)
+        // SpaceLaw bind law (mirrors x64 cgLet): a counted/borrow
+        // local retains on bind and an owner source retain-guards
+        // once; a counted-transfer result already carries its slot
+        // and binds counted without retaining; an inline binding
+        // mirrors a callee parameter (owner/borrow/parameter
+        // argument binds borrow, only a store inside the inline body
+        // guards the ultimate source); a closure literal binds owner
+        // with its capture layout, a closure alias binds counted and
+        // converts its source.
+        var slMode = 0
+        var slLayout = ""
+        var slLam = 0
+        var slAlias = ""
+        if g.memLaw != 0 and wslIsFnTy(lty):
+            if g.ast.ntag[init - 1] == N_FN:
+                slLayout = wslClosureTyOfNode(g, init)
+                slLam = init
+                slMode = 0
+            elif g.ast.ntag[init - 1] == N_ID:
+                var srcClosure = g.ast.nx[init - 1]
+                slLayout = wslLocalLayout(g, srcClosure)
+                slLam = wslLocalLam(g, srcClosure)
+                slMode = 2
+                wslRetainSlot(g, slLayout, lv)
+                if wslLocalMode(g, srcClosure) == 0:
+                    wslRetainSlot(g, slLayout, lv)
+                    wslSetLocalMode(g, srcClosure, 2)
+        elif g.memLaw != 0 and wslManaged(g, lty):
+            if wslTransferExpr(g, init):
+                slMode = 2
+            elif wslIsInl(nm) and wslRhsLocalName(g, init) != "":
+                slAlias = wslRhsLocalName(g, init)
+                var smode = wslLocalMode(g, slAlias)
+                if smode == 2 or smode == 3:
+                    slMode = 2
+                else:
+                    slMode = 1
+                wslRetainSlot(g, lty, lv)
+            else:
+                slMode = wslRhsMode(g, init)
+                if slMode != 0:
+                    wslRetainSlot(g, lty, lv)
+                    var srcName = wslRhsSrcName(g, init)
+                    if srcName != "":
+                        wslGuardOrConvert(g, srcName, lty, lv)
+                    slAlias = wslRhsLocalName(g, init)
+                elif wslBranchCounted(g, nm):
+                    // Branch alias assignment into this owner local:
+                    // it starts counted so the conditional assign and
+                    // the scope release are exact on either path.
+                    wslRetainSlot(g, lty, lv)
+                    slMode = 2
         var l2 = wgDeclareTy(g, nm, lty)
+        if wslIsInl(nm):
+            g.locKind[l2] = 2
+        else:
+            g.locKind[l2] = 0
+        if g.memLaw != 0 and (wslManaged(g, lty) or wslIsFnTy(lty)):
+            g.locOwn[l2] = slMode
+            g.locLayout[l2] = slLayout
+            g.locLam[l2] = slLam
+            g.locAlias[l2] = slAlias
         wgLGet(g, lv)
         wgLSet(g, l2)
+        if g.memLaw != 0 and wslManaged(g, lty) and not wslIsFnTy(lty) and (slMode == 0 or slMode == 1):
+            // Hidden guard slot for every owner/borrow managed local
+            // (inline bindings included): the first counted taking
+            // site retain-guards once, exact inside a branch/loop.
+            wgDeclareGuard(g, nm, lty, slMode, l2, lv)
         return
     if t == N_ASSIGN:
         var tgt = g.ast.na[id - 1]
@@ -408,7 +554,16 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         var accGlob = 0
         if wgFind(g, tnm) < 0:
             accGlob = 1
-        if wgTypeOf(g, tgt) == "Str" and wrShadowAny(g, tnm) < 0:
+        // SpaceLaw: only an owner local may append in place; a
+        // counted/borrow alias or a global slot (counted) goes
+        // through generic concat plus the mode overwrite law below,
+        // so the accumulator marker never replaces a lease.
+        var accOwner = true
+        if g.memLaw != 0:
+            var accLoc = wgFind(g, tnm)
+            if accLoc < 0 or g.locOwn[accLoc] != 0:
+                accOwner = false
+        if wgTypeOf(g, tgt) == "Str" and wrShadowAny(g, tnm) < 0 and accOwner:
             var accRight = wgAccShape(g, id, tnm)
             if accRight != 0 and wgAccEligible(g, tnm, accGlob):
                 var cur = wgTmp(g)
@@ -426,7 +581,166 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
                     wrStrAppendSlots(g, cur, rv2)
                 var av2 = wgTmp(g)
                 wrLSet(g, av2)
+                if g.memLaw != 0 and wslOwnedKind(g, accRight, "Str") >= 0:
+                    // An owned rhs (s = s + str(i)) is copied by the
+                    // append, then released instead of leaking.
+                    wslReleaseSlot(g, "Str", rv2, wslOwnedKind(g, accRight, "Str"))
                 wrVarWriteSlot(g, tnm, av2)
+                return
+        if g.memLaw != 0 and wrShadowAny(g, tnm) < 0:
+            // SpaceLaw overwrite law (mirrors x64 cgAssign): a local
+            // retains the new graph for a counted/borrow target (an
+            // owner source retain-guards; a borrow/parameter source
+            // of a counted target retain-guards too), stores, then
+            // releases the old graph by its old mode. A transfer rhs
+            // binds its counted slot directly into a counted local,
+            // and into a global it retains for the container slot
+            // then container-releases the transfer. A closure local
+            // overwrites by capture layout. Self-assign with no mode
+            // change never frees.
+            var aty = wgTypeOf(g, tgt)
+            var aloc = wgFind(g, tnm)
+            var aglob = wgGlobFind(g, tnm)
+            var aowned = aloc >= 0 and g.locKind[aloc] == 0
+            var rhsId = g.ast.nb[id - 1]
+            if wslIsFnTy(aty) and aowned:
+                var coldMode = g.locOwn[aloc]
+                var coldLayout = g.locLayout[aloc]
+                var cnewMode = 0
+                var cnewLayout = ""
+                var cnewLam = 0
+                var csrc = ""
+                if g.ast.ntag[rhsId - 1] == N_FN:
+                    cnewLayout = wslClosureTyOfNode(g, rhsId)
+                    cnewLam = rhsId
+                elif g.ast.ntag[rhsId - 1] == N_ID:
+                    csrc = g.ast.nx[rhsId - 1]
+                    cnewLayout = wslLocalLayout(g, csrc)
+                    cnewLam = wslLocalLam(g, csrc)
+                    if csrc != tnm:
+                        cnewMode = 2
+                    else:
+                        cnewMode = coldMode
+                var cnav = wgTmp(g)
+                wgExpr(g, rhsId)
+                wgLSet(g, cnav)
+                var caold = wgTmp(g)
+                wrLGet(g, aloc)
+                wgLSet(g, caold)
+                wrLGet(g, caold)
+                wrLGet(g, cnav)
+                push(g.code, 82)
+                if not (coldMode == cnewMode and csrc == tnm):
+                    wrI32(g, 1)
+                    push(g.code, 114)
+                push(g.code, 4)
+                push(g.code, 64)
+                g.ctl = g.ctl + 1
+                if cnewMode != 0:
+                    wslRetainSlot(g, cnewLayout, cnav)
+                    if csrc != "" and csrc != tnm and wslLocalMode(g, csrc) == 0:
+                        wslRetainSlot(g, cnewLayout, cnav)
+                        wslSetLocalMode(g, csrc, 2)
+                wrLGet(g, cnav)
+                wgLSet(g, aloc)
+                if coldMode == 0:
+                    wslReleaseSlot(g, coldLayout, caold, 1)
+                elif coldMode == 2:
+                    wslReleaseSlot(g, coldLayout, caold, 0)
+                push(g.code, 11)
+                g.ctl = g.ctl - 1
+                g.locOwn[aloc] = cnewMode
+                g.locLayout[aloc] = cnewLayout
+                g.locLam[aloc] = cnewLam
+                g.locAlias[aloc] = ""
+                return
+            if wslManaged(g, aty) and (aowned or (aloc < 0 and aglob >= 0)):
+                var oldMode = 0
+                var newMode = 0
+                var srcName2 = ""
+                if aowned:
+                    oldMode = g.locOwn[aloc]
+                    newMode = wslRhsMode(g, rhsId)
+                    if oldMode == 2:
+                        // Assigning into a counted local keeps it
+                        // counted (see scan), accumulator or not.
+                        newMode = 2
+                    srcName2 = wslRhsSrcName(g, rhsId)
+                    if srcName2 == tnm:
+                        srcName2 = ""
+                        newMode = oldMode
+                var nav = wgTmp(g)
+                wgExpr(g, rhsId)
+                if g.ast.ntag[rhsId - 1] != N_ID or g.ast.nx[rhsId - 1] != tnm:
+                    wrAccClearTransfer(g, rhsId, wgTypeOf(g, rhsId))
+                wgLSet(g, nav)
+                var aold = wgTmp(g)
+                if aowned:
+                    wrLGet(g, aloc)
+                else:
+                    wrGlobGet(g, aglob)
+                wgLSet(g, aold)
+                // Apply the law unless this is a same-graph,
+                // same-mode self-assign (which nets to zero).
+                wrLGet(g, aold)
+                wrLGet(g, nav)
+                push(g.code, 82)
+                if not (aowned and oldMode == newMode and srcName2 == "" and not wslTransferExpr(g, rhsId)):
+                    wrI32(g, 1)
+                    push(g.code, 114)
+                push(g.code, 4)
+                push(g.code, 64)
+                g.ctl = g.ctl + 1
+                if aowned:
+                    if newMode != 0 and not wslTransferExpr(g, rhsId):
+                        wslRetainSlot(g, aty, nav)
+                        if srcName2 != "":
+                            wslGuardOrConvert(g, srcName2, aty, nav)
+                        if newMode == 2 and srcName2 == "":
+                            var bname = wslRhsLocalName(g, rhsId)
+                            if bname != "" and bname != tnm and (wslLocalMode(g, bname) == 1 or wslLocalMode(g, bname) == 5):
+                                wslGuardRetainSlot(g, bname, aty, nav)
+                    wrLGet(g, nav)
+                    wgLSet(g, aloc)
+                    if oldMode == 1 and g.locAlias[aloc] == "@borrowinit" and g.locGuard[aloc] >= 0:
+                        // Borrow local overwritten in a loop: the
+                        // first iteration releases the borrowed graph
+                        // borrow-style, later iterations release the
+                        // previous owner graph unique-style. The
+                        // guard slot still names the borrowed graph.
+                        wrLGet(g, aold)
+                        wrLGet(g, g.locGuard[aloc])
+                        push(g.code, 81)
+                        push(g.code, 4)
+                        push(g.code, 64)
+                        g.ctl = g.ctl + 1
+                        wslReleaseSlot(g, aty, aold, 2)
+                        push(g.code, 5)
+                        wslReleaseSlot(g, aty, aold, 1)
+                        push(g.code, 11)
+                        g.ctl = g.ctl - 1
+                    elif oldMode == 0:
+                        wslReleaseSlot(g, aty, aold, 1)
+                    elif oldMode == 1:
+                        wslReleaseSlot(g, aty, aold, 2)
+                    elif oldMode == 2:
+                        wslReleaseSlot(g, aty, aold, 0)
+                else:
+                    wslRetainSlot(g, aty, nav)
+                    wslStoreConvert(g, rhsId, aty, nav)
+                    wrLGet(g, nav)
+                    wrGlobSet(g, aglob)
+                    wslReleaseSlot(g, aty, aold, 0)
+                    if wslTransferExpr(g, rhsId):
+                        wslReleaseSlot(g, aty, nav, 0)
+                push(g.code, 11)
+                g.ctl = g.ctl - 1
+                if aowned:
+                    g.locOwn[aloc] = newMode
+                    if newMode == 1:
+                        g.locAlias[aloc] = wslRhsLocalName(g, rhsId)
+                    elif g.locAlias[aloc] != "@borrowinit":
+                        g.locAlias[aloc] = ""
                 return
         var av = wgTmp(g)
         wgExpr(g, g.ast.nb[id - 1])
@@ -441,6 +755,8 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
             if re0 != 0:
                 wgExpr(g, re0)
                 push(g.code, 26)
+            wgCleanupsFrom(g, 0)
+            wslScopeRelease(g, 0, 0 - 1, 1)
             push(g.code, 15)   // return (entry is ()->())
             return
         var re = g.ast.na[id - 1]
@@ -451,7 +767,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         // A parameter or local shadowing the function name, a closure
         // (no self name), or an arity mismatch falls through to the
         // ordinary call path.
-        if re != 0 and g.fnLam[g.curFn] == 0 and g.ast.ntag[re - 1] == N_CALL:
+        if re != 0 and g.memLaw == 0 and g.fnLam[g.curFn] == 0 and g.ast.ntag[re - 1] == N_CALL:
             var tcallee = g.ast.na[re - 1]
             if g.ast.ntag[tcallee - 1] == N_ID and g.ast.nx[tcallee - 1] == g.fnName[g.curFn] and wgFind(g, g.ast.nx[tcallee - 1]) < 0:
                 var targv: [Int] = make_array(0, 0)
@@ -483,6 +799,25 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
             append(g.code, i64const(0))
         wgLSet(g, rv)
         var rout = rv
+        if g.memLaw != 0 and re != 0 and wslManaged(g, g.curRetTy) and g.curFn >= 0 and g.curFn < len(g.slRetAlias) and g.slRetAlias[g.curFn] != 0 and not wslTransferExpr(g, re):
+            // Counted-transfer return: retain so the caller owns one
+            // counted slot on every path. Returning a counted or
+            // borrow alias local transfers its existing slot instead
+            // (exceptSlot below skips its release).
+            var retMode = 0 - 1
+            if g.ast.ntag[re - 1] == N_ID:
+                retMode = wslLocalMode(g, g.ast.nx[re - 1])
+            if retMode != 1 and retMode != 2:
+                wslRetainSlot(g, g.curRetTy, rv)
+        wgCleanupsFrom(g, 0)
+        if g.memLaw != 0:
+            // Scope-exit release for every owned local except the
+            // returned one (its graph transfers to the caller);
+            // parameter guard slots release here too.
+            var exceptSlot = 0 - 1
+            if re != 0 and g.ast.ntag[re - 1] == N_ID:
+                exceptSlot = wgFind(g, g.ast.nx[re - 1])
+            wslScopeRelease(g, 0, exceptSlot, 1)
         if g.fnRestore != 0 and g.fnCp >= 0:
             wrCursorRestore(g, g.fnCp)
         elif g.fnManaged != 0 and g.fnCp >= 0:
@@ -496,6 +831,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         if len(g.loopBr) == 0:
             wgErr(g, "wasm: break outside loop", g.ast.nl[id - 1])
             return
+        wgBreakRelease(g)
         if len(g.loopCp) > 0:
             var rb0 = g.loopReg[len(g.loopReg) - 1]
             var rj0 = len(g.regCp) - 1
@@ -515,6 +851,8 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         if len(g.loopCont) == 0:
             wgErr(g, "wasm: continue outside loop", g.ast.nl[id - 1])
             return
+        wgCleanupsFrom(g, g.loopCl[len(g.loopCl) - 1])
+        wslScopeRelease(g, g.loopLoc[len(g.loopLoc) - 1], 0 - 1, 1)
         if len(g.loopCp) > 0:
             var rb1 = g.loopReg[len(g.loopReg) - 1]
             var rj1 = len(g.regCp) - 1
@@ -580,6 +918,21 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
                     push(g.code, 0)
                     push(g.code, 15)
                     return
+        if g.memLaw != 0 and g.ast.ntag[e2 - 1] == N_FN:
+            var cslot = wgTmp(g)
+            wgExpr(g, e2)
+            wgLSet(g, cslot)
+            wslReleaseSlot(g, wslClosureTyOfNode(g, e2), cslot, 1)
+            return
+        if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, e2)) and wslOwnedKind(g, e2, wgTypeOf(g, e2)) >= 0:
+            // Discarded owned temporary graph (fresh unique or
+            // counted transfer, push of an owned subject included):
+            // release it instead of dropping the only reference.
+            var dslot = wgTmp(g)
+            wgExpr(g, e2)
+            wgLSet(g, dslot)
+            wslReleaseSlot(g, wgTypeOf(g, e2), dslot, wslOwnedKind(g, e2, wgTypeOf(g, e2)))
+            return
         wgExpr(g, e2)
         push(g.code, 26)
         return
@@ -604,7 +957,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         var wcp = 0 - 1
         var liveNamesW = make_array(0, "")
         var liveTysW = make_array(0, "")
-        var liveOkW = wgLoopEsc(g, g.ast.nb[id - 1], "", false, g.ast.na[id - 1], 1, liveNamesW, liveTysW)
+        var liveOkW = g.memLaw == 0 and wgLoopEsc(g, g.ast.nb[id - 1], "", false, g.ast.na[id - 1], 1, liveNamesW, liveTysW)
         var liveEncW = wgLiveResolve(g, liveNamesW)
         if not wgLiveEncOk(liveEncW):
             liveOkW = false
@@ -619,10 +972,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         push(g.code, 3)
         push(g.code, 64)
         g.ctl = g.ctl + 1
-        push(g.loopBr, wb)
-        push(g.loopCp, wcp)
-        push(g.loopReg, len(g.regCp))
-        push(g.loopCont, wb + 3)
+        wgLoopPush(g, wb, wb + 3, wcp)
         wgCond(g, g.ast.na[id - 1])
         push(g.code, 69)    // i32.eqz
         push(g.code, 13)    // br_if exit block (depth 1)
@@ -631,10 +981,7 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         push(g.code, 64)
         g.ctl = g.ctl + 1
         wgBlock(g, g.ast.nb[id - 1])
-        pop(g.loopBr)
-        pop(g.loopCont)
-        pop(g.loopCp)
-        pop(g.loopReg)
+        wgLoopPop(g)
         push(g.code, 11)
         g.ctl = g.ctl - 1
         if wcp >= 0:
@@ -677,11 +1024,13 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         var fsvLoc = len(g.locName)
         var fsvSh = len(g.shName)
         var fv = wgDeclare(g, g.ast.nx[id - 1])
+        g.locKind[fv] = 2
+        g.locOwn[fv] = 3
         var fb = g.ctl
         var fcp = 0 - 1
         var liveNamesR = make_array(0, "")
         var liveTysR = make_array(0, "")
-        var liveOkR = wgLoopEsc(g, g.ast.nc[id - 1], g.ast.nx[id - 1], true, it, 3, liveNamesR, liveTysR)
+        var liveOkR = g.memLaw == 0 and wgLoopEsc(g, g.ast.nc[id - 1], g.ast.nx[id - 1], true, it, 3, liveNamesR, liveTysR)
         var liveEncR = wgLiveResolve(g, liveNamesR)
         if not wgLiveEncOk(liveEncR):
             liveOkR = false
@@ -709,15 +1058,9 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         push(g.code, 2)
         push(g.code, 64)
         g.ctl = g.ctl + 1
-        push(g.loopBr, fb)
-        push(g.loopCont, fb + 3)
-        push(g.loopCp, fcp)
-        push(g.loopReg, len(g.regCp))
+        wgLoopPush(g, fb, fb + 3, fcp)
         wgBlock(g, g.ast.nc[id - 1])
-        pop(g.loopBr)
-        pop(g.loopCont)
-        pop(g.loopCp)
-        pop(g.loopReg)
+        wgLoopPop(g)
         push(g.code, 11)
         g.ctl = g.ctl - 1
         if fcp >= 0:
@@ -736,13 +1079,19 @@ dfn wgStmt(g: WG, id: Int) -> Unit:
         wgScopeRestore(g, fsvLoc, fsvSh)
         return
     if t == N_CLEANUP:
+        // Register the action in the innermost cleanup scope; it
+        // runs LIFO at scope exit (block end, break/continue,
+        // return), before the scope's local releases, with the
+        // scope's locals alive. Outside any block (entry top level)
+        // the entry cleanup scope catches it.
+        if len(g.clScopes) == 0:
+            push(g.clScopes, make_array(0, 0))
         if g.ast.na[id - 1] != 0:
-            wgExpr(g, g.ast.na[id - 1])
-            push(g.code, 26)
+            push(g.clScopes[len(g.clScopes) - 1], g.ast.na[id - 1])
         return
     if t == N_REGION:
         var rb = g.ast.na[id - 1]
-        if not wgEscNode(g, rb):
+        if g.memLaw == 0 and not wgEscNode(g, rb):
             var rcp = wrCursorSave(g)
             push(g.regCp, rcp)
             wgBlock(g, rb)
@@ -775,13 +1124,20 @@ dfn wgBlock(g: WG, id: Int) -> Unit:
     // cease to exist at block exit (slot indices are then reused).
     var svLoc = len(g.locName)
     var svSh = len(g.shName)
+    push(g.clScopes, make_array(0, 0))
     var s = g.ast.na[id - 1]
     while s != 0:
         wgStmt(g, s)
         if g.fail != 0:
+            pop(g.clScopes)
             wgScopeRestore(g, svLoc, svSh)
             return
         s = g.ast.nn[s - 1]
+    // Cleanup actions first (locals alive), then SpaceLaw scope
+    // exit release for locals declared in this block.
+    wgCleanupsFrom(g, len(g.clScopes) - 1)
+    pop(g.clScopes)
+    wslScopeRelease(g, svLoc, 0 - 1, 0)
     wgScopeRestore(g, svLoc, svSh)
 
 // ---- module -----------------------------------------------------------------

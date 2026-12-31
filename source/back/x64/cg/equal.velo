@@ -12,6 +12,7 @@ import "../isa/str.velo"
 import "../rt/task.velo"
 import "arr.velo"
 import "enum.velo"
+import "spacelaw.velo"
 import "state.velo"
 import "types.velo"
 import "str.velo"
@@ -90,12 +91,18 @@ dfn x64MatchLoadStr(g: Cg, slot: Int, text: Str) -> Unit:
 
 dfn x64MatchDeclareBind(g: Cg, f: Fn, name: Str, pty: Str, slot: Int, line: Int) -> Unit:
     iLoadRax(g.code, 0 - 8 * slot)
+    // SpaceLaw: a managed binder is a counted slot (retain on bind,
+    // container release at the case exit or during unwinding), exact
+    // for every subject provenance.
+    slRetainRax(g, pty)
     f.nloc = f.nloc + 1
     if f.nloc > f.maxloc:
         cgerr(g, "VLE8002", "codegen: local slot budget exceeded", line)
         return
     cgStoreVar(g, f, f.nloc)
     cgDeclare(g, f, name, pty)
+    if g.memLaw != 0 and slManaged(g, pty):
+        f.vown[f.nvn - 1] = 2
 
 // A case is its own scope (the checker pushScope/popScope pair in
 // checkMatch/checkMatchExpr): the binder is declared at the case depth
@@ -109,7 +116,11 @@ dfn x64MatchCaseBegin(f: Fn) -> Unit:
     push(f.caseChain, f.caseId)
     f.depth = f.depth + 1
 
-dfn x64MatchCaseEnd(f: Fn) -> Unit:
+dfn x64MatchCaseEnd(g: Cg, f: Fn) -> Unit:
+    // SpaceLaw: release the case binder (declared at this depth) on
+    // the fall-through path; break/continue/return unwinding releases
+    // it through slScopeRelease instead.
+    slScopeRelease(g, f, f.depth, 0, 0 - 1, 0)
     cgPopScope(f)
     f.depth = f.depth - 1
     pop(f.caseChain)
@@ -156,7 +167,7 @@ dfn x64ValOps(g: Cg, f: Fn) -> ValOps:
     let matchBlock = dfn(id: Int) -> Unit = cgBlock(g, f, id)
     let matchExprBlock = dfn(id: Int, res: Int) -> Unit = x64MatchExprBlock(g, f, id, res)
     let caseBegin = dfn() -> Unit = x64MatchCaseBegin(f)
-    let caseEnd = dfn() -> Unit = x64MatchCaseEnd(f)
+    let caseEnd = dfn() -> Unit = x64MatchCaseEnd(g, f)
     let matchErrSubject = dfn(ln: Int) -> Unit = x64MatchErrSubject(g, ln)
     let matchErrUnknown = dfn(pat: Int) -> Unit = x64MatchErrUnknown(g, pat)
     let matchErrBind = dfn(pat: Int) -> Unit = x64MatchErrBind(g, pat)
@@ -167,14 +178,138 @@ dfn x64MatchExprBlock(g: Cg, f: Fn, id: Int, res: Int) -> Unit:
     cgBlock(g, f, id)
     iStoreRax(g.code, cgSlot(res))
 
+// SpaceLaw match lowering: replicates valMatch/valMatchExpr with
+// subject ownership. An owned temporary subject (fresh or counted
+// transfer) releases once, at the taken arm's body entry after the
+// binder retain, or after the last pattern test when no arm is taken;
+// a runtime flag slot makes the two paths exclusive, and break/
+// continue/return inside an arm therefore never skip or repeat it.
+// A managed match-expression arm result retains unless it already is
+// a counted transfer, normalizing the result to one counted slot.
+dfn slMatchSubjRelease(g: Cg, subj: Int, flag: Int, st: Str, kind: Int) -> Unit:
+    if kind < 0:
+        return
+    var lskip = cgLab(g)
+    iLoadRax(g.code, 0 - 8 * flag)
+    iTestRax(g.code)
+    cgPatch(g, iJz(g.code), lskip)
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 8 * flag)
+    iLoadRax(g.code, 0 - 8 * subj)
+    slCallRelease(g, st, kind)
+    cgSet(g, lskip)
+
+dfn slMatchLaw(g: Cg, f: Fn, id: Int, isExpr: Bool) -> Str:
+    var o = x64ChanOps(g)
+    var v = x64ValOps(g, f)
+    var st = v.evalExpr(g.ast.na[id - 1])
+    if st == "<error>":
+        return "<error>"
+    if st != "Int" and st != "Bool" and st != "Str" and v.enumFind(st) < 0:
+        v.matchErrSubject(g.ast.nl[id - 1])
+        return "<error>"
+    var kind = slOwnedKind(g, f, g.ast.na[id - 1], st)
+    var subj = v.newSlot()
+    v.storeResult(subj)
+    var flag = v.newSlot()
+    if kind >= 0:
+        iMovRax(g.code, 1)
+    else:
+        iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 8 * flag)
+    var res = v.newSlot()
+    var lend = o.newLab()
+    var rt = g.ast.nt[id - 1]
+    var c = g.ast.nb[id - 1]
+    while c != 0:
+        var pat = g.ast.na[c - 1]
+        var nxt = o.newLab()
+        var body = o.newLab()
+        v.caseBegin()
+        var ok = valMatchPat(o, v, g.ast, pat, subj, st, body, nxt, c)
+        if not ok:
+            v.caseEnd()
+            return "<error>"
+        o.jump(nxt)
+        o.setLab(body)
+        slMatchSubjRelease(g, subj, flag, st, kind)
+        if isExpr:
+            cgBlock(g, f, g.ast.nb[c - 1])
+            if slManaged(g, rt):
+                var last = g.ast.na[g.ast.nb[c - 1] - 1]
+                var lastExpr = 0
+                while last != 0:
+                    if g.ast.ntag[last - 1] == N_EXPR or g.ast.ntag[last - 1] == N_DISCARD:
+                        lastExpr = g.ast.na[last - 1]
+                    last = g.ast.nn[last - 1]
+                if lastExpr == 0 or not slTransferExpr(g, f, lastExpr):
+                    slRetainRax(g, rt)
+            iStoreRax(g.code, cgSlot(res))
+        else:
+            v.matchBlock(g.ast.nb[c - 1])
+        v.caseEnd()
+        if v.hasFail():
+            return "<error>"
+        o.jump(lend)
+        o.setLab(nxt)
+        c = g.ast.nn[c - 1]
+    slMatchSubjRelease(g, subj, flag, st, kind)
+    o.setLab(lend)
+    if isExpr:
+        v.loadResult(res)
+        return rt
+    return "Unit"
+
 dfn cgMatchExpr(g: Cg, f: Fn, id: Int) -> Str:
+    if g.memLaw != 0:
+        return slMatchLaw(g, f, id, true)
     valMatchExpr(x64ChanOps(g), x64ValOps(g, f), g.ast, id)
     return g.ast.nt[id - 1]
 dfn cgEqualCall(g: Cg, f: Fn, argv: [Int], same: Bool) -> Str:
     var line = 1
     if len(argv) > 0:
         line = g.ast.nl[argv[0] - 1]
-    return valEqCall(x64ChanOps(g), x64ValOps(g, f), argv, same, line)
+    if g.memLaw == 0 or len(argv) != 2:
+        return valEqCall(x64ChanOps(g), x64ValOps(g, f), argv, same, line)
+    // SpaceLaw: equal/same over managed values only reads both
+    // graphs. Replicate valEqCall with known operand slots so owned
+    // temporary operands (equal([1, 2], xs), equal(mk().name, s))
+    // release after the compare; alias operands release nothing.
+    var o = x64ChanOps(g)
+    var v = x64ValOps(g, f)
+    var mark = v.markSlots()
+    var sa = v.newSlot()
+    var sb = v.newSlot()
+    var res = v.newSlot()
+    var lt = v.evalExpr(argv[0])
+    if lt == "<error>":
+        v.releaseSlots(mark)
+        return "<error>"
+    v.storeResult(sa)
+    var rt = v.evalExpr(argv[1])
+    if rt == "<error>":
+        v.releaseSlots(mark)
+        return "<error>"
+    if rt != lt:
+        v.sameTypeErr(line)
+        v.releaseSlots(mark)
+        return "<error>"
+    v.storeResult(sb)
+    if same:
+        v.cmpWord(res, sa, sb)
+    else:
+        valEqSlots(o, v, lt, sa, sb, res)
+    var k0 = slOwnedKind(g, f, argv[0], lt)
+    var k1 = slOwnedKind(g, f, argv[1], rt)
+    if k0 >= 0:
+        iLoadRax(g.code, 0 - 8 * sa)
+        slCallRelease(g, lt, k0)
+    if k1 >= 0:
+        iLoadRax(g.code, 0 - 8 * sb)
+        slCallRelease(g, rt, k1)
+    v.loadResult(res)
+    v.releaseSlots(mark)
+    return "Bool"
 
 dfn cgEqFatCall(g: Cg, f: Fn, ei: Int, op: Int) -> Str:
     var o = x64ChanOps(g)

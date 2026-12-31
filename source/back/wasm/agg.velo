@@ -4,6 +4,7 @@ import "state.velo"
 import "bytes.velo"
 import "isa.velo"
 import "rt.velo"
+import "spacelaw.velo"
 import "../../front/ast/tags.velo"
 import "../../front/tokens.velo"
 
@@ -168,12 +169,36 @@ dfn wrArrAlloc(g: WG, capSlot: Int, outSlot: Int) -> Unit:
     wrPanicIf(g, "panic: out of memory\n")
     wrI64(g, 16)
     wrLSet(g, sz)
-    wrAlloc(g, sz, hd)
+    if g.memLaw != 0:
+        // SpaceLaw: claim the handle death hole (lease zeroed by the
+        // pop) and the exact-capacity element-buffer hole first.
+        wrSlHolePopImm(g, WSL_HANDLE_CLASS, hd, 12)
+        wrLGet(g, hd)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, sz, hd)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, sz, hd)
     wrLGet(g, capSlot)
     wrI64(g, 8)
     push(g.code, 126)
     wrLSet(g, sz)
-    wrAlloc(g, sz, data)
+    if g.memLaw != 0:
+        wrSlWordPop(g, capSlot, data)
+        wrLGet(g, data)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, sz, data)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, sz, data)
     wrLGet(g, hd)
     wrWrap(g)
     wrI32(g, 0)
@@ -280,9 +305,13 @@ dfn wrArrayLiteral(g: WG, id: Int) -> Unit:
         wgExpr(g, g.ast.na[elt - 1])
         wrAccClearTransfer(g, g.ast.na[elt - 1], wgTypeOf(g, g.ast.na[elt - 1]))
         wrLSet(g, val)
+        wslRetainSlot(g, wgTypeOf(g, g.ast.na[elt - 1]), val)
+        wslStoreConvert(g, g.ast.na[elt - 1], wgTypeOf(g, g.ast.na[elt - 1]), val)
         wrI64(g, i)
         wrLSet(g, idx)
         wrArrSetIdx(g, arr, idx, val)
+        if g.memLaw != 0 and wslTransferExpr(g, g.ast.na[elt - 1]):
+            wslReleaseSlot(g, wgTypeOf(g, g.ast.na[elt - 1]), val, 0)
         elt = g.ast.nb[elt - 1]
         i = i + 1
     wrLGet(g, arr)
@@ -296,6 +325,11 @@ dfn wrArrayGet(g: WG, id: Int) -> Unit:
     wrLSet(g, idx)
     wrArrBounds(g, arr, idx)
     wrArrGetIdx(g, arr, idx)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, g.ast.na[id - 1])) and wslOwnedKind(g, g.ast.na[id - 1], wgTypeOf(g, g.ast.na[id - 1])) >= 0:
+        var res = wgTmp(g)
+        wrLSet(g, res)
+        wslFinishOwnedRead(g, arr, wgTypeOf(g, g.ast.na[id - 1]), wslOwnedKind(g, g.ast.na[id - 1], wgTypeOf(g, g.ast.na[id - 1])), wgTypeOf(g, id), res)
+        wrLGet(g, res)
 
 dfn wrArraySet(g: WG, id: Int) -> Unit:
     var arr = wgTmp(g)
@@ -309,7 +343,33 @@ dfn wrArraySet(g: WG, id: Int) -> Unit:
     wrAccClearTransfer(g, g.ast.nb[id - 1], wgTypeOf(g, g.ast.nb[id - 1]))
     wrLSet(g, val)
     wrArrBounds(g, arr, idx)
+    var ety = wgArrElemTy(wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1]))
+    if g.memLaw != 0 and wslManaged(g, ety):
+        // Container slot overwrite: skip on self-assign, else retain
+        // the new graph, store, then release the old graph.
+        var old = wgTmp(g)
+        wrArrGetIdx(g, arr, idx)
+        wrLSet(g, old)
+        wrLGet(g, old)
+        wrLGet(g, val)
+        push(g.code, 82)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wslRetainSlot(g, ety, val)
+        wslStoreConvert(g, g.ast.nb[id - 1], ety, val)
+        wrArrSetIdx(g, arr, idx, val)
+        wslReleaseSlot(g, ety, old, 0)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        if wslTransferExpr(g, g.ast.nb[id - 1]):
+            wslReleaseSlot(g, ety, val, 0)
+        if wslManaged(g, wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1])) and wslOwnedKind(g, g.ast.na[g.ast.na[id - 1] - 1], wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1])) >= 0:
+            wslReleaseSlot(g, wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1]), arr, wslOwnedKind(g, g.ast.na[g.ast.na[id - 1] - 1], wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1])))
+        return
     wrArrSetIdx(g, arr, idx, val)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1])) and wslOwnedKind(g, g.ast.na[g.ast.na[id - 1] - 1], wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1])) >= 0:
+        wslReleaseSlot(g, wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1]), arr, wslOwnedKind(g, g.ast.na[g.ast.na[id - 1] - 1], wgTypeOf(g, g.ast.na[g.ast.na[id - 1] - 1])))
 
 dfn wrArgList(g: WG, head: Int) -> [Int]:
     var out: [Int] = make_array(0, 0)
@@ -318,6 +378,13 @@ dfn wrArgList(g: WG, head: Int) -> [Int]:
         push(out, a)
         a = g.ast.nn[a - 1]
     return out
+// wrReleaseOwnedArg releases a builtin argument that was an owned
+// temporary (fresh unique or counted transfer) after the builtin has
+// read it. Named places and borrows are untouched.
+dfn wrReleaseOwnedArg(g: WG, node: Int, slot: Int) -> Unit:
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, node)) and wslOwnedKind(g, node, wgTypeOf(g, node)) >= 0:
+        wslReleaseSlot(g, wgTypeOf(g, node), slot, wslOwnedKind(g, node, wgTypeOf(g, node)))
+
 dfn wrMakeArray(g: WG, callId: Int) -> Unit:
     var args = wrArgList(g, g.ast.nc[callId - 1])
     var cap = wgTmp(g)
@@ -339,6 +406,9 @@ dfn wrMakeArray(g: WG, callId: Int) -> Unit:
     wrLGet(g, cap)
     wrWrap(g)
     wrStore32(g, 0)
+    // SpaceLaw: one retain per filled slot (none at count 0).
+    wslRetainCountSlot(g, wgTypeOf(g, args[1]), val, cap)
+    wslStoreConvert(g, args[1], wgTypeOf(g, args[1]), val)
     wrI64(g, 0)
     wrLSet(g, idx)
     var b = g.ctl
@@ -364,6 +434,18 @@ dfn wrMakeArray(g: WG, callId: Int) -> Unit:
     g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, args[1])) and wslTransferExpr(g, args[1]):
+        wslReleaseSlot(g, wgTypeOf(g, args[1]), val, 0)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, args[1])) and wslFreshExprF(g, args[1], wgTypeOf(g, args[1])):
+        // A zero-count fill dummy was never stored: release it unique.
+        wrLGet(g, cap)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wslReleaseSlot(g, wgTypeOf(g, args[1]), val, 1)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
     wrLGet(g, arr)
 
 dfn wrArrayPush(g: WG, callId: Int) -> Unit:
@@ -386,6 +468,9 @@ dfn wrArrayPush(g: WG, callId: Int) -> Unit:
     wgExpr(g, args[1])
     wrAccClearTransfer(g, args[1], wgTypeOf(g, args[1]))
     wrLSet(g, val)
+    // SpaceLaw: the push slot is a container slot, so it retains.
+    wslRetainSlot(g, wgTypeOf(g, args[1]), val)
+    wslStoreConvert(g, args[1], wgTypeOf(g, args[1]), val)
     wrArrLen64(g, arr)
     wrLSet(g, curLen)
     wrLGet(g, arr)
@@ -431,7 +516,22 @@ dfn wrArrayPush(g: WG, callId: Int) -> Unit:
     wrI64(g, 8)
     push(g.code, 126)
     wrLSet(g, size)
-    wrAlloc(g, size, ndata)
+    if g.memLaw != 0:
+        // SpaceLaw grow: claim the exact-capacity hole for the new
+        // buffer and hole the old buffer after the copy, so push-grow
+        // intermediates recycle deterministically instead of stranding
+        // on the bump heap.
+        wrSlWordPop(g, ncap, ndata)
+        wrLGet(g, ndata)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, size, ndata)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, size, ndata)
     wrArrData(g, arr)
     wrLSet(g, odata)
     wrLGet(g, curLen)
@@ -449,6 +549,8 @@ dfn wrArrayPush(g: WG, callId: Int) -> Unit:
     wrLGet(g, ndata)
     wrWrap(g)
     wrStore32(g, 8)
+    if g.memLaw != 0:
+        wrSlWordPush(g, cap, odata)
     push(g.code, 11)
     g.ctl = g.ctl - 1
     // data[len] = val, len++
@@ -467,7 +569,14 @@ dfn wrArrayPush(g: WG, callId: Int) -> Unit:
     push(g.code, 124)
     wrWrap(g)
     wrStore32(g, 0)
-    wrLGet(g, val)
+    // Record the subject for a discarded push of a fresh subject.
+    // The push result is the subject array handle (checker and x64
+    // semantics), an alias of the subject, never released itself.
+    if g.memLaw != 0 and wslTransferExpr(g, args[1]):
+        wslReleaseSlot(g, wgTypeOf(g, args[1]), val, 0)
+    g.slPushSubj = arr
+    g.slPushTy = wgTypeOf(g, args[0])
+    wrLGet(g, arr)
 
 
 // wrArrayExtend appends count copies of value in one grow+fill,
@@ -508,6 +617,9 @@ dfn wrArrayExtend(g: WG, callId: Int) -> Unit:
     wrPanicRaw(g, "panic: index out of bounds\n")
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    // SpaceLaw: one retain per added slot (none at count 0).
+    wslRetainCountSlot(g, wgTypeOf(g, args[2]), val, cnt)
+    wslStoreConvert(g, args[2], wgTypeOf(g, args[2]), val)
     wrArrLen64(g, arr)
     wrLSet(g, curLen)
     wrLGet(g, arr)
@@ -566,7 +678,20 @@ dfn wrArrayExtend(g: WG, callId: Int) -> Unit:
     wrI64(g, 8)
     push(g.code, 126)
     wrLSet(g, size)
-    wrAlloc(g, size, ndata)
+    if g.memLaw != 0:
+        // SpaceLaw grow: claim the exact-capacity hole and hole the
+        // old buffer after the copy, like push grow.
+        wrSlWordPop(g, ncap, ndata)
+        wrLGet(g, ndata)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, size, ndata)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, size, ndata)
     wrArrData(g, arr)
     wrLSet(g, odata)
     wrLGet(g, curLen)
@@ -584,6 +709,8 @@ dfn wrArrayExtend(g: WG, callId: Int) -> Unit:
     wrLGet(g, ndata)
     wrWrap(g)
     wrStore32(g, 8)
+    if g.memLaw != 0:
+        wrSlWordPush(g, cap, odata)
     push(g.code, 11)
     g.ctl = g.ctl - 1
     // fill [len, need) with value, then len = need
@@ -617,6 +744,20 @@ dfn wrArrayExtend(g: WG, callId: Int) -> Unit:
     wrLGet(g, need)
     wrWrap(g)
     wrStore32(g, 0)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, args[2])) and wslTransferExpr(g, args[2]):
+        wslReleaseSlot(g, wgTypeOf(g, args[2]), val, 0)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, args[2])) and wslFreshExprF(g, args[2], wgTypeOf(g, args[2])):
+        // A zero-count fill dummy was never stored: release unique.
+        wrLGet(g, cnt)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wslReleaseSlot(g, wgTypeOf(g, args[2]), val, 1)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    g.slPushSubj = arr
+    g.slPushTy = wgTypeOf(g, args[0])
     wrLGet(g, arr)
 
 dfn wrArrayPop(g: WG, callId: Int) -> Unit:
@@ -650,6 +791,19 @@ dfn wrArrayPop(g: WG, callId: Int) -> Unit:
     wrWrap(g)
     wrStore32(g, 0)
     wrArrGetIdx(g, arr, nl)
+    if g.memLaw != 0 and wslManaged(g, wgArrElemTy(wgTypeOf(g, args[0]))):
+        // Ownership transfer: the element slot's counted lease moves
+        // to the result, so decrement without dying. The result is a
+        // fresh owner local at the bind site.
+        var pval = wgTmp(g)
+        wrLSet(g, pval)
+        wslReleaseSlot(g, wgArrElemTy(wgTypeOf(g, args[0])), pval, 2)
+        wrLGet(g, pval)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, args[0])) and wslOwnedKind(g, args[0], wgTypeOf(g, args[0])) >= 0:
+        var pres = wgTmp(g)
+        wrLSet(g, pres)
+        wslReleaseSlot(g, wgTypeOf(g, args[0]), arr, wslOwnedKind(g, args[0], wgTypeOf(g, args[0])))
+        wrLGet(g, pres)
     push(g.code, 11)
     g.ctl = g.ctl - 1
 
@@ -719,6 +873,40 @@ dfn wrArraySlice(g: WG, callId: Int) -> Unit:
     push(g.code, 126)
     wrLSet(g, blen)
     wrCopy(g, ddata, 0, sdata, 0, blen)
+    if g.memLaw != 0 and wslManaged(g, wgArrElemTy(wgTypeOf(g, args[0]))):
+        // The slice copied element words without retaining them:
+        // retain every element for its new container slot.
+        var ridx = wgTmp(g)
+        var rval = wgTmp(g)
+        wrI64(g, 0)
+        wrLSet(g, ridx)
+        var rb = g.ctl
+        push(g.code, 2)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        push(g.code, 3)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrLGet(g, ridx)
+        wrLGet(g, cnt)
+        push(g.code, 89)
+        push(g.code, 13)
+        uleb(g.ctl - rb - 1, g.code)
+        wrArrGetIdx(g, narr, ridx)
+        wrLSet(g, rval)
+        wslRetainSlot(g, wgArrElemTy(wgTypeOf(g, args[0])), rval)
+        wrLGet(g, ridx)
+        wrI64(g, 1)
+        push(g.code, 124)
+        wrLSet(g, ridx)
+        push(g.code, 12)
+        uleb(0, g.code)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, args[0])) and wslOwnedKind(g, args[0], wgTypeOf(g, args[0])) >= 0:
+        wslReleaseSlot(g, wgTypeOf(g, args[0]), arr, wslOwnedKind(g, args[0], wgTypeOf(g, args[0])))
     wrLGet(g, narr)
 
 dfn wgParseDigits(s: Str) -> Int:
@@ -736,9 +924,26 @@ dfn wrStructNew(g: WG, si: Int, callId: Int) -> Unit:
     var p = wgTmp(g)
     var sz = wgTmp(g)
     var val = wgTmp(g)
-    wrI64(g, cnt * 8)
+    var slHole = g.memLaw != 0 and wslManaged(g, g.stName[si])
+    if slHole and cnt == 0:
+        // A zero-field block still needs one payload word for the
+        // death-hole link (the lease word at ptr-8 stays the sentinel).
+        wrI64(g, 8)
+    else:
+        wrI64(g, cnt * 8)
     wrLSet(g, sz)
-    wrAlloc(g, sz, p)
+    if slHole:
+        wrSlHolePopImm(g, cnt, p, 0)
+        wrLGet(g, p)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, sz, p)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, sz, p)
     var args = wrArgList(g, g.ast.nc[callId - 1])
     var i = 0
     while i < cnt:
@@ -748,12 +953,17 @@ dfn wrStructNew(g: WG, si: Int, callId: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, val)
+        wslRetainSlot(g, wgFieldTypeAt(g, si, i), val)
+        if i < len(args):
+            wslStoreConvert(g, args[i], wgFieldTypeAt(g, si, i), val)
         wrLGet(g, p)
         wrI64(g, i * 8)
         push(g.code, 124)
         wrWrap(g)
         wrLGet(g, val)
         wgStore64(g, 0)
+        if i < len(args) and g.memLaw != 0 and wslTransferExpr(g, args[i]):
+            wslReleaseSlot(g, wgFieldTypeAt(g, si, i), val, 0)
         i = i + 1
     wrLGet(g, p)
 
@@ -767,19 +977,34 @@ dfn wrTupleLit(g: WG, id: Int) -> Unit:
     var val = wgTmp(g)
     wrI64(g, cnt * 8)
     wrLSet(g, sz)
-    wrAlloc(g, sz, p)
+    if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, id)):
+        wrSlHolePopImm(g, cnt, p, 0)
+        wrLGet(g, p)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, sz, p)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, sz, p)
     var elt = g.ast.na[id - 1]
     var i = 0
     while elt != 0:
         wgExpr(g, g.ast.na[elt - 1])
         wrAccClearTransfer(g, g.ast.na[elt - 1], wgTypeOf(g, g.ast.na[elt - 1]))
         wrLSet(g, val)
+        wslRetainSlot(g, wgTypeOf(g, g.ast.na[elt - 1]), val)
+        wslStoreConvert(g, g.ast.na[elt - 1], wgTypeOf(g, g.ast.na[elt - 1]), val)
         wrLGet(g, p)
         wrI64(g, i * 8)
         push(g.code, 124)
         wrWrap(g)
         wrLGet(g, val)
         wgStore64(g, 0)
+        if g.memLaw != 0 and wslTransferExpr(g, g.ast.na[elt - 1]):
+            wslReleaseSlot(g, wgTypeOf(g, g.ast.na[elt - 1]), val, 0)
         elt = g.ast.nb[elt - 1]
         i = i + 1
     wrLGet(g, p)
@@ -813,15 +1038,24 @@ dfn wrTupleSplit(g: WG, id: Int) -> Unit:
         wrWrap(g)
         wgLoad64(g, 0)
         wrLSet(g, val)
+        if g.memLaw != 0 and wslManaged(g, ety):
+            // Destructured elements bind as counted slots.
+            g.locKind[l] = 2
+            g.locOwn[l] = 2
+            wslRetainSlot(g, ety, val)
         wrLGet(g, val)
         wrLSet(g, l)
         i = i + 1
+    if g.memLaw != 0 and wslManaged(g, ty) and wslOwnedKind(g, init, ty) >= 0:
+        wslReleaseSlot(g, ty, p, wslOwnedKind(g, init, ty))
 
 dfn wrFieldRead(g: WG, id: Int) -> Unit:
     var base = g.ast.na[id - 1]
     var bt = wgTypeOf(g, base)
     var off = 0
-    if wgIsTupleTy(bt):
+    if wgEnFind(g, bt) >= 0:
+        off = 8
+    elif wgIsTupleTy(bt):
         off = wgParseDigits(g.ast.nx[id - 1]) * 8
     else:
         var si = wgStFind(g, bt)
@@ -841,6 +1075,11 @@ dfn wrFieldRead(g: WG, id: Int) -> Unit:
     push(g.code, 124)
     wrWrap(g)
     wgLoad64(g, 0)
+    if g.memLaw != 0 and wslManaged(g, bt) and wslOwnedKind(g, base, bt) >= 0:
+        var res = wgTmp(g)
+        wrLSet(g, res)
+        wslFinishOwnedRead(g, p, bt, wslOwnedKind(g, base, bt), wgTypeOf(g, id), res)
+        wrLGet(g, res)
 
 dfn wrFieldWrite(g: WG, id: Int) -> Unit:
     var tgt = g.ast.na[id - 1]
@@ -866,12 +1105,47 @@ dfn wrFieldWrite(g: WG, id: Int) -> Unit:
     wgExpr(g, g.ast.nb[id - 1])
     wrAccClearTransfer(g, g.ast.nb[id - 1], wgTypeOf(g, g.ast.nb[id - 1]))
     wrLSet(g, val)
+    var fty = wgTypeOf(g, tgt)
+    if g.memLaw != 0 and wslManaged(g, fty):
+        // Container slot overwrite: skip on self-assign, else retain
+        // the new graph, store, then release the old graph.
+        var old = wgTmp(g)
+        wrLGet(g, p)
+        wrI64(g, off)
+        push(g.code, 124)
+        wrWrap(g)
+        wgLoad64(g, 0)
+        wrLSet(g, old)
+        wrLGet(g, old)
+        wrLGet(g, val)
+        push(g.code, 82)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wslRetainSlot(g, fty, val)
+        wslStoreConvert(g, g.ast.nb[id - 1], fty, val)
+        wrLGet(g, p)
+        wrI64(g, off)
+        push(g.code, 124)
+        wrWrap(g)
+        wrLGet(g, val)
+        wgStore64(g, 0)
+        wslReleaseSlot(g, fty, old, 0)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+        if wslTransferExpr(g, g.ast.nb[id - 1]):
+            wslReleaseSlot(g, fty, val, 0)
+        if wslManaged(g, bt) and wslOwnedKind(g, base, bt) >= 0:
+            wslReleaseSlot(g, bt, p, wslOwnedKind(g, base, bt))
+        return
     wrLGet(g, p)
     wrI64(g, off)
     push(g.code, 124)
     wrWrap(g)
     wrLGet(g, val)
     wgStore64(g, 0)
+    if g.memLaw != 0 and wslManaged(g, bt) and wslOwnedKind(g, base, bt) >= 0:
+        wslReleaseSlot(g, bt, p, wslOwnedKind(g, base, bt))
 
 dfn wrEnumMake(g: WG, ei: Int, tag: Int, payExpr: Int) -> Unit:
     var p = wgTmp(g)
@@ -879,7 +1153,18 @@ dfn wrEnumMake(g: WG, ei: Int, tag: Int, payExpr: Int) -> Unit:
     var val = wgTmp(g)
     wrI64(g, 16)
     wrLSet(g, sz)
-    wrAlloc(g, sz, p)
+    if g.memLaw != 0 and wslManaged(g, g.enName[ei]):
+        wrSlHolePopImm(g, 2, p, 0)
+        wrLGet(g, p)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, sz, p)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, sz, p)
     wrLGet(g, p)
     wrWrap(g)
     wrI64(g, tag)
@@ -890,10 +1175,15 @@ dfn wrEnumMake(g: WG, ei: Int, tag: Int, payExpr: Int) -> Unit:
     else:
         wrI64(g, 0)
     wrLSet(g, val)
+    if payExpr != 0:
+        wslRetainSlot(g, wgTypeOf(g, payExpr), val)
+        wslStoreConvert(g, payExpr, wgTypeOf(g, payExpr), val)
     wrLGet(g, p)
     wrWrap(g)
     wrLGet(g, val)
     wgStore64(g, 8)
+    if payExpr != 0 and g.memLaw != 0 and wslTransferExpr(g, payExpr):
+        wslReleaseSlot(g, wgTypeOf(g, payExpr), val, 0)
     wrLGet(g, p)
 
 dfn wrEnumAccess(g: WG, id: Int) -> Unit:
@@ -939,6 +1229,14 @@ dfn wrEnumCompare(g: WG, e1: Int, e2: Int, neq: Int) -> Unit:
     if neq != 0:
         push(g.code, 69)
     push(g.code, 173)
+    if g.memLaw != 0 and (wslOwnedKind(g, e1, wgTypeOf(g, e1)) >= 0 or wslOwnedKind(g, e2, wgTypeOf(g, e2)) >= 0):
+        var cres = wgTmp(g)
+        wrLSet(g, cres)
+        if wslOwnedKind(g, e1, wgTypeOf(g, e1)) >= 0:
+            wslReleaseSlot(g, wgTypeOf(g, e1), p1, wslOwnedKind(g, e1, wgTypeOf(g, e1)))
+        if wslOwnedKind(g, e2, wgTypeOf(g, e2)) >= 0:
+            wslReleaseSlot(g, wgTypeOf(g, e2), p2, wslOwnedKind(g, e2, wgTypeOf(g, e2)))
+        wrLGet(g, cres)
 
 // ---- equal/same ------------------------------------------------------------
 // Deep equality mirroring back/common/valir.velo (valEqSlots) on the wasm
@@ -1172,6 +1470,11 @@ dfn wrEqualCall(g: WG, callId: Int, same: Int) -> Unit:
         wrLSet(g, res)
     else:
         wrEqSlots(g, ty, sa, sb, res)
+    if g.memLaw != 0 and wslManaged(g, ty):
+        if wslOwnedKind(g, args[0], wgTypeOf(g, args[0])) >= 0:
+            wslReleaseSlot(g, ty, sa, wslOwnedKind(g, args[0], wgTypeOf(g, args[0])))
+        if wslOwnedKind(g, args[1], wgTypeOf(g, args[1])) >= 0:
+            wslReleaseSlot(g, ty, sb, wslOwnedKind(g, args[1], wgTypeOf(g, args[1])))
     wrLGet(g, res)
 dfn wgForArray(g: WG, id: Int) -> Unit:
     var iter = g.ast.nb[id - 1]
@@ -1189,12 +1492,26 @@ dfn wgForArray(g: WG, id: Int) -> Unit:
     wrLSet(g, idx)
     var fsvLoc = len(g.locName)
     var fsvSh = len(g.shName)
+    var subjKind = 0 - 1
+    if g.memLaw != 0 and wslManaged(g, ty):
+        subjKind = wslOwnedKind(g, iter, ty)
+    if subjKind >= 0:
+        var subjEntry = wgDeclareTy(g, "@forsubj", ty)
+        g.locKind[subjEntry] = 0
+        g.locOwn[subjEntry] = 7
+        g.locAlias[subjEntry] = "@forsubj" + str(subjKind)
+        wrLGet(g, arr)
+        wrLSet(g, subjEntry)
     var fv = wgDeclareTy(g, g.ast.nx[id - 1], ety)
+    g.locKind[fv] = 2
+    g.locOwn[fv] = 3
     var b = g.ctl
     var fcp = 0 - 1
     var liveNamesA = make_array(0, "")
     var liveTysA = make_array(0, "")
-    var liveOkA = wgLoopEsc(g, g.ast.nc[id - 1], g.ast.nx[id - 1], not wgEscMayAlias(g, iter, make_array(0, "")), iter, 2, liveNamesA, liveTysA)
+    // SpaceLaw: no checkpoint rollback (it would rewind over holed
+    // blocks and double-free with the lease law).
+    var liveOkA = g.memLaw == 0 and wgLoopEsc(g, g.ast.nc[id - 1], g.ast.nx[id - 1], not wgEscMayAlias(g, iter, make_array(0, "")), iter, 2, liveNamesA, liveTysA)
     var liveEncA = wgLiveResolve(g, liveNamesA)
     if not wgLiveEncOk(liveEncA):
         liveOkA = false
@@ -1218,20 +1535,23 @@ dfn wgForArray(g: WG, id: Int) -> Unit:
     wrLSet(g, val)
     wrLGet(g, val)
     wrLSet(g, fv)
+    if g.memLaw != 0:
+        wslRetainSlot(g, ety, fv)
     push(g.code, 2)
     push(g.code, 64)
     g.ctl = g.ctl + 1
-    push(g.loopBr, b)
-    push(g.loopCont, b + 3)
-    push(g.loopCp, fcp)
-    push(g.loopReg, len(g.regCp))
+    wgLoopPush(g, b, b + 3, fcp)
+    g.loopFor[len(g.loopFor) - 1] = fv
+    if subjKind >= 0:
+        g.loopSubj[len(g.loopSubj) - 1] = arr
+        g.loopSubjKind[len(g.loopSubjKind) - 1] = subjKind
+        g.loopSubjTy[len(g.loopSubjTy) - 1] = ty
     wgBlock(g, g.ast.nc[id - 1])
-    pop(g.loopBr)
-    pop(g.loopCont)
-    pop(g.loopCp)
-    pop(g.loopReg)
+    wgLoopPop(g)
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    if g.memLaw != 0 and wslManaged(g, ety):
+        wslReleaseSlot(g, ety, fv, 0)
     if fcp >= 0:
         wgLivePop()
         wrLiveRestore(g, fcp, liveNamesA, liveTysA, liveEncA)
@@ -1245,15 +1565,62 @@ dfn wgForArray(g: WG, id: Int) -> Unit:
     g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    if subjKind >= 0:
+        wslReleaseSlot(g, ty, arr, subjKind)
     wgScopeRestore(g, fsvLoc, fsvSh)
 
-dfn wgEmitMatch(g: WG, id: Int) -> Unit:
+// wgMatchSubjRelease emits: if the owned-subject flag is set,
+// release the subject once and clear the flag.
+dfn wgMatchSubjRelease(g: WG, subj: Int, styp: Str, subjKind: Int, flag: Int) -> Unit:
+    if subjKind < 0:
+        return
+    wrLGet(g, flag)
+    push(g.code, 80)
+    push(g.code, 69)
+    push(g.code, 4)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wslReleaseSlot(g, styp, subj, subjKind)
+    wrI64(g, 0)
+    wrLSet(g, flag)
+    push(g.code, 11)
+    g.ctl = g.ctl - 1
+
+// wgEmitMatchCore emits a match statement (resultSlot < 0) or match
+// expression (resultSlot >= 0, result type resultTy). SpaceLaw: a
+// managed binder binds counted (retain on bind, container-release at
+// arm exit; break/continue/return unwinding releases it through the
+// scope range), and an owned temporary subject releases once at the
+// taken arm's entry after the binder retain, or after the match when
+// no arm is taken; a runtime flag plus a mode-8 hidden entry guard
+// the break/continue/return paths. A managed match-expression result
+// is a counted transfer: the arm result retains unless it already is
+// a transfer.
+dfn wgEmitMatchCore(g: WG, id: Int, resultSlot: Int, resultTy: Str) -> Unit:
     var subj = wgTmp(g)
     var sid = g.ast.na[id - 1]
     var styp = wgTypeOf(g, sid)
     var eni = wgEnFind(g, styp)
     wgExpr(g, sid)
     wrLSet(g, subj)
+    var subjKind = 0 - 1
+    var flag = 0 - 1
+    if g.memLaw != 0:
+        flag = wgTmp(g)
+        wrI64(g, 0)
+        wrLSet(g, flag)
+    if g.memLaw != 0 and wslManaged(g, styp):
+        subjKind = wslOwnedKind(g, sid, styp)
+    if subjKind >= 0:
+        wrI64(g, 1)
+        wrLSet(g, flag)
+        var sentry = wgDeclareTy(g, "@matchsubj", styp)
+        g.locKind[sentry] = 0
+        g.locOwn[sentry] = 8
+        g.locAlias[sentry] = "@forsubj" + str(subjKind)
+        g.locGuard[sentry] = flag
+        wrLGet(g, subj)
+        wrLSet(g, sentry)
     var b = g.ctl
     push(g.code, 2)
     push(g.code, 64)
@@ -1266,15 +1633,21 @@ dfn wgEmitMatch(g: WG, id: Int) -> Unit:
         var pt = g.ast.ntag[pat - 1]
         var pen = 0 - 1
         var ptag = 0
+        var binderSlot = 0 - 1
+        var binderTy = ""
         if pt == PAT_NAME:
             wrI32(g, 1)
             if g.ast.nx[pat - 1] != "_":
                 var bnm = g.ast.nx[pat - 1]
-                var bslot = wgDeclareTy(g, bnm, styp)
+                binderTy = styp
+                binderSlot = wgDeclareTy(g, bnm, styp)
+                if g.memLaw != 0 and wslManaged(g, styp):
+                    g.locKind[binderSlot] = 2
+                    g.locOwn[binderSlot] = 2
                 wrLGet(g, subj)
                 if styp == "Str":
                     wrAccClearStack(g)
-                wrLSet(g, bslot)
+                wrLSet(g, binderSlot)
         elif pt == PAT_LIT:
             if g.ast.nd[pat - 1] == 1:
                 var lptr = wgTmp(g)
@@ -1315,19 +1688,62 @@ dfn wgEmitMatch(g: WG, id: Int) -> Unit:
         push(g.code, 4)
         push(g.code, 64)
         g.ctl = g.ctl + 1
+        if pt == PAT_NAME and binderSlot >= 0 and g.memLaw != 0 and wslManaged(g, binderTy):
+            wslRetainSlot(g, binderTy, binderSlot)
         if pt == PAT_QUAL and pen >= 0 and ptag >= 0:
             var bn = g.ast.nd[c - 1]
             if bn != 0:
-                var pty = wgVariantPayload(g, pen, ptag)
-                var bl = wgDeclareTy(g, g.ast.nx[bn - 1], pty)
+                binderTy = wgVariantPayload(g, pen, ptag)
+                binderSlot = wgDeclareTy(g, g.ast.nx[bn - 1], binderTy)
+                if g.memLaw != 0 and wslManaged(g, binderTy):
+                    g.locKind[binderSlot] = 2
+                    g.locOwn[binderSlot] = 2
                 var pay = wgTmp(g)
                 wrLGet(g, subj)
                 wrWrap(g)
                 wgLoad64(g, 8)
                 wrLSet(g, pay)
+                if g.memLaw != 0 and wslManaged(g, binderTy):
+                    wslRetainSlot(g, binderTy, pay)
                 wrLGet(g, pay)
-                wrLSet(g, bl)
-        wgBlock(g, g.ast.nb[c - 1])
+                wrLSet(g, binderSlot)
+        wgMatchSubjRelease(g, subj, styp, subjKind, flag)
+        if resultSlot < 0:
+            wgBlock(g, g.ast.nb[c - 1])
+        else:
+            // Match expression arm: statements except the last run
+            // as a block; a trailing expression/discard statement
+            // produces the result value.
+            var arm = g.ast.nb[c - 1]
+            if arm != 0 and g.ast.ntag[arm - 1] == N_BLOCK:
+                var svLoc2 = len(g.locName)
+                var svSh2 = len(g.shName)
+                push(g.clScopes, make_array(0, 0))
+                var st = g.ast.na[arm - 1]
+                var lastSt = 0
+                var walk = st
+                while walk != 0:
+                    lastSt = walk
+                    walk = g.ast.nn[walk - 1]
+                while st != 0 and st != lastSt:
+                    wgStmt(g, st)
+                    st = g.ast.nn[st - 1]
+                if lastSt != 0 and (g.ast.ntag[lastSt - 1] == N_EXPR or g.ast.ntag[lastSt - 1] == N_DISCARD):
+                    var rexpr = g.ast.na[lastSt - 1]
+                    wgExpr(g, rexpr)
+                    wrLSet(g, resultSlot)
+                    if g.memLaw != 0 and wslManaged(g, resultTy) and not wslTransferExpr(g, rexpr):
+                        wslRetainSlot(g, resultTy, resultSlot)
+                elif lastSt != 0:
+                    wgStmt(g, lastSt)
+                wgCleanupsFrom(g, len(g.clScopes) - 1)
+                pop(g.clScopes)
+                wslScopeRelease(g, svLoc2, 0 - 1, 0)
+                wgScopeRestore(g, svLoc2, svSh2)
+            elif arm != 0:
+                wgStmt(g, arm)
+        if binderSlot >= 0 and g.memLaw != 0 and wslManaged(g, binderTy):
+            wslReleaseSlot(g, binderTy, binderSlot, 0)
         push(g.code, 12)
         uleb(g.ctl - b - 1, g.code)
         push(g.code, 11)
@@ -1336,6 +1752,18 @@ dfn wgEmitMatch(g: WG, id: Int) -> Unit:
         c = g.ast.nn[c - 1]
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    wgMatchSubjRelease(g, subj, styp, subjKind, flag)
+
+dfn wgEmitMatch(g: WG, id: Int) -> Unit:
+    wgEmitMatchCore(g, id, 0 - 1, "")
+
+dfn wgMatchExpr(g: WG, id: Int) -> Unit:
+    var resultSlot = wgTmp(g)
+    wrI64(g, 0)
+    wrLSet(g, resultSlot)
+    wgEmitMatchCore(g, id, resultSlot, g.ast.nt[id - 1])
+    wrLGet(g, resultSlot)
+
 dfn wgIsFnTy(ty: Str) -> Bool:
     if ty == "Fn":
         return true
@@ -1373,7 +1801,21 @@ dfn wrClosureMake(g: WG, lamNode: Int) -> Unit:
     if ncap > 0:
         wrI64(g, ncap * 8)
         wrLSet(g, sz)
-        wrAlloc(g, sz, env)
+        if g.memLaw != 0:
+            var ncapSlot = wgTmp(g)
+            wrI64(g, ncap)
+            wrLSet(g, ncapSlot)
+            wrSlWordPop(g, ncapSlot, env)
+            wrLGet(g, env)
+            push(g.code, 80)
+            push(g.code, 4)
+            push(g.code, 64)
+            g.ctl = g.ctl + 1
+            wrAlloc(g, sz, env)
+            push(g.code, 11)
+            g.ctl = g.ctl - 1
+        else:
+            wrAlloc(g, sz, env)
     else:
         wrI64(g, 0)
         wrLSet(g, env)
@@ -1391,6 +1833,12 @@ dfn wrClosureMake(g: WG, lamNode: Int) -> Unit:
         if g.ast.capTy[capIdx] == "Str":
             wrAccClearStack(g)
         wrLSet(g, val)
+        if g.memLaw != 0 and wslManaged(g, g.ast.capTy[capIdx]):
+            // Each capture is a counted env slot; capturing an owner
+            // local retain-guards the source once.
+            wslRetainSlot(g, g.ast.capTy[capIdx], val)
+            if cl >= 0 and wslLocalMode(g, g.ast.capName[capIdx]) == 0:
+                wslGuardOrConvert(g, g.ast.capName[capIdx], g.ast.capTy[capIdx], val)
         wrLGet(g, env)
         wrI64(g, ci * 8)
         push(g.code, 124)
@@ -1401,7 +1849,18 @@ dfn wrClosureMake(g: WG, lamNode: Int) -> Unit:
         ci = ci + 1
     wrI64(g, 16)
     wrLSet(g, sz)
-    wrAlloc(g, sz, rec)
+    if g.memLaw != 0:
+        wrSlHolePopImm(g, 2, rec, 0)
+        wrLGet(g, rec)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, sz, rec)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, sz, rec)
     wrLGet(g, rec)
     wrWrap(g)
     wgFnVal(g, fi, 1)
@@ -1428,7 +1887,7 @@ dfn wrClosureMakeFn(g: WG, fi: Int) -> Unit:
     wgStore64(g, 8)
     wrLGet(g, rec)
 
-dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
+dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int, lamFi: Int, paramTys: [Str]) -> Unit:
     var rec = wgTmp(g)
     var rfi = wgTmp(g)
     var env = wgTmp(g)
@@ -1490,6 +1949,35 @@ dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
     wrWrap(g)
     wgLoad64(g, 8)
     wrLSet(g, env)
+    var argv: [Int] = make_array(0, 0)
+    var aq = headArgs
+    while aq != 0 and len(argv) < ac:
+        push(argv, aq)
+        aq = g.ast.nn[aq - 1]
+    var slKind: [Int] = make_array(len(argv), 0)
+    var slKindTy: [Str] = make_array(len(argv), "")
+    if g.memLaw != 0:
+        var ki = 0
+        var converted: [Str] = make_array(0, "")
+        while ki < len(argv):
+            var pty = wgTypeOf(g, argv[ki])
+            if ki < len(paramTys):
+                pty = paramTys[ki]
+            slKind[ki] = wslArgKind(g, lamFi, ki, argv[ki], pty)
+            slKindTy[ki] = pty
+            if slKind[ki] == 4:
+                var csrcName = wslRhsSrcName(g, argv[ki])
+                var dup = false
+                var di = 0
+                while di < len(converted):
+                    if converted[di] == csrcName:
+                        dup = true
+                    di = di + 1
+                if dup:
+                    slKind[ki] = 0
+                else:
+                    push(converted, csrcName)
+            ki = ki + 1
     var a = headArgs
     var ai = 0
     while a != 0 and ai < ac:
@@ -1497,6 +1985,14 @@ dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
         wgExpr(g, a)
         wrAccClearTransfer(g, a, wgTypeOf(g, a))
         wrLSet(g, sl)
+        if slKind[ai] == 2:
+            wslRetainSlot(g, slKindTy[ai], sl)
+        if slKind[ai] == 4:
+            wslGuardOrConvert(g, wslRhsSrcName(g, a), slKindTy[ai], sl)
+        if slKind[ai] == 5:
+            wslGuardRetainSlot(g, wslParamSrcName(g, a), slKindTy[ai], sl)
+        if slKind[ai] == 6:
+            wslStoreConvert(g, a, slKindTy[ai], sl)
         push(argSlots, sl)
         a = g.ast.nn[a - 1]
         ai = ai + 1
@@ -1566,6 +2062,26 @@ dfn wrCallIndirect(g: WG, callee: Int, headArgs: Int, ac: Int) -> Unit:
         wrI64(g, 0)
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    if g.memLaw != 0:
+        var needAfter = g.ast.ntag[callee - 1] == N_FN
+        var ri = 0
+        while ri < len(argv):
+            if slKind[ri] >= 1 and slKind[ri] <= 3:
+                needAfter = true
+            ri = ri + 1
+        if needAfter:
+            var rslot = wgTmp(g)
+            wrLSet(g, rslot)
+            if g.ast.ntag[callee - 1] == N_FN:
+                wslReleaseSlot(g, wslClosureTyOfNode(g, callee), rec, 1)
+            var ri2 = 0
+            while ri2 < len(argv):
+                if slKind[ri2] == 1:
+                    wslReleaseSlot(g, slKindTy[ri2], argSlots[ri2], 1)
+                elif slKind[ri2] == 2 or slKind[ri2] == 3:
+                    wslReleaseSlot(g, slKindTy[ri2], argSlots[ri2], 0)
+                ri2 = ri2 + 1
+            wrLGet(g, rslot)
 // Manual allocation layout: [capacity i64][free-next i64][payload],
 // with a live/freed magic word in the allocation header at payload-8
 // (the word wrAlloc zeroes for managed blocks). @free validates the
@@ -2732,7 +3248,7 @@ dfn wrIntrinsic(g: WG, id: Int) -> Unit:
         var head = g.ast.na[id - 1]
         var nxt = g.ast.nn[head - 1]
         var acp = len(args) - 1
-        wrCallIndirect(g, head, nxt, acp)
+        wrCallIndirect(g, head, nxt, acp, 0 - 1, make_array(0, ""))
         return
     if nm == "copysign":
         if len(args) > 0:
@@ -6736,7 +7252,7 @@ dfn wrReadFile(g: WG, callId: Int) -> Unit:
     push(g.code, 124)
     var tsz = wgTmp(g)
     wrLSet(g, tsz)
-    wrAlloc(g, tsz, sp)
+    wrSlStrAllocSize(g, tsz, sp)
     wrI64(g, 0)
     wrLSet(g, off)
     wrLGet(g, sz)
@@ -6805,6 +7321,7 @@ dfn wrReadFile(g: WG, callId: Int) -> Unit:
     wrLGet(g, off)
     wrWrap(g)
     wrStore32(g, 0)
+    wrReleaseOwnedArg(g, args[0], pp)
     wrLGet(g, sp)
 
 
@@ -6857,6 +7374,8 @@ dfn wrWriteFile(g: WG, callId: Int) -> Unit:
     wrWrap(g)
     wrWasiCall(g, 3)
     push(g.code, 26)
+    wrReleaseOwnedArg(g, args[0], pp)
+    wrReleaseOwnedArg(g, args[1], cp)
     wrI64(g, 0)
 
 dfn wrFileExists(g: WG, callId: Int) -> Unit:
@@ -6875,6 +7394,11 @@ dfn wrFileExists(g: WG, callId: Int) -> Unit:
     wrWasiCall(g, 5)
     push(g.code, 69)
     wrExtend(g)
+    if g.memLaw != 0 and wslOwnedKind(g, args[0], "Str") >= 0:
+        var rslot = wgTmp(g)
+        wrLSet(g, rslot)
+        wrReleaseOwnedArg(g, args[0], pp)
+        wrLGet(g, rslot)
 
 dfn wrRemoveFile(g: WG, callId: Int) -> Unit:
     var args = wrArgList(g, g.ast.nc[callId - 1])
@@ -6890,6 +7414,11 @@ dfn wrRemoveFile(g: WG, callId: Int) -> Unit:
     wrWasiCall(g, 6)
     push(g.code, 69)
     wrExtend(g)
+    if g.memLaw != 0 and wslOwnedKind(g, args[0], "Str") >= 0:
+        var rslot = wgTmp(g)
+        wrLSet(g, rslot)
+        wrReleaseOwnedArg(g, args[0], pp)
+        wrLGet(g, rslot)
 
 dfn wrRenameFile(g: WG, callId: Int) -> Unit:
     var args = wrArgList(g, g.ast.nc[callId - 1])
@@ -6911,6 +7440,12 @@ dfn wrRenameFile(g: WG, callId: Int) -> Unit:
     wrWasiCall(g, 7)
     push(g.code, 69)
     wrExtend(g)
+    if g.memLaw != 0 and (wslOwnedKind(g, args[0], "Str") >= 0 or wslOwnedKind(g, args[1], "Str") >= 0):
+        var rslot = wgTmp(g)
+        wrLSet(g, rslot)
+        wrReleaseOwnedArg(g, args[0], p1)
+        wrReleaseOwnedArg(g, args[1], p2)
+        wrLGet(g, rslot)
 
 dfn wrCwd(g: WG) -> Unit:
     var sp = wgTmp(g)
@@ -6928,7 +7463,7 @@ dfn wrCwd(g: WG) -> Unit:
     push(g.code, 124)
     var tsz = wgTmp(g)
     wrLSet(g, tsz)
-    wrAlloc(g, tsz, sp)
+    wrSlStrAllocSize(g, tsz, sp)
     wrLGet(g, sp)
     wrWrap(g)
     wrLGet(g, sz)
@@ -6964,7 +7499,7 @@ dfn wrStrFromBytes(g: WG, callId: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, tsz)
-    wrAlloc(g, tsz, sp)
+    wrSlStrAllocSize(g, tsz, sp)
     wrLGet(g, sp)
     wrWrap(g)
     wrLGet(g, ln)
@@ -7005,6 +7540,7 @@ dfn wrStrFromBytes(g: WG, callId: Int) -> Unit:
     g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    wrReleaseOwnedArg(g, args[0], arr)
     wrLGet(g, sp)
 
 dfn wrWriteBytes(g: WG, callId: Int) -> Unit:
@@ -7030,7 +7566,7 @@ dfn wrWriteBytes(g: WG, callId: Int) -> Unit:
     var ssz = wgTmp(g)
     wrLGet(g, ln)
     wrLSet(g, ssz)
-    wrAlloc(g, ssz, buf)
+    wrSlScratchAlloc(g, ssz, buf)
     wrI64(g, 0)
     wrLSet(g, ix)
     var b = g.ctl
@@ -7086,7 +7622,11 @@ dfn wrWriteBytes(g: WG, callId: Int) -> Unit:
     wrWrap(g)
     wrWasiCall(g, 3)
     push(g.code, 26)
+    wrSlScratchFree(g, ssz, buf)
+    wrReleaseOwnedArg(g, args[0], pp)
+    wrReleaseOwnedArg(g, args[1], arr)
     wrI64(g, 0)
+
 dfn wrArgsBuiltin(g: WG) -> Unit:
     var argc = wgTmp(g)
     var bsz = wgTmp(g)
@@ -7117,10 +7657,10 @@ dfn wrArgsBuiltin(g: WG) -> Unit:
     wrI64(g, 4)
     push(g.code, 126)
     wrLSet(g, sz)
-    wrAlloc(g, sz, argvp)
+    wrSlScratchAlloc(g, sz, argvp)
     wrLGet(g, bsz)
     wrLSet(g, sz)
-    wrAlloc(g, sz, bufp)
+    wrSlScratchAlloc(g, sz, bufp)
     wrLGet(g, argvp)
     wrWrap(g)
     wrLGet(g, bufp)
@@ -7205,6 +7745,15 @@ dfn wrArgsBuiltin(g: WG) -> Unit:
     push(g.code, 124)
     wrLSet(g, dstp)
     wrCopy(g, dstp, 0, cptr, 0, ln)
+    if g.memLaw != 0:
+        // args() elements are immortal under SpaceLaw: the array
+        // slots never retained them, so retain/release are no-ops.
+        wrLGet(g, sp)
+        wrI64(g, 8)
+        push(g.code, 125)
+        wrWrap(g)
+        wrI64(g, 0 - 2)
+        wgStore64(g, 0)
     wrArrSetIdx(g, arr, oidx, sp)
     wrLGet(g, oidx)
     wrI64(g, 1)
@@ -7225,6 +7774,13 @@ dfn wrArgsBuiltin(g: WG) -> Unit:
     wrLGet(g, oidx)
     wrWrap(g)
     wrStore32(g, 0)
+    if g.memLaw != 0:
+        wrLGet(g, argc)
+        wrI64(g, 4)
+        push(g.code, 126)
+        wrLSet(g, sz)
+        wrSlScratchFree(g, sz, argvp)
+        wrSlScratchFree(g, bsz, bufp)
     wrLGet(g, arr)
 // wrEnvGet implements env(name) over environ_sizes_get/environ_get (imports
 // 10/11, always emitted). Native semantics: missing key and empty value
@@ -7281,12 +7837,12 @@ dfn wrEnvGet(g: WG, callId: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, sz)
-    wrAlloc(g, sz, ptrs)
+    wrSlScratchAlloc(g, sz, ptrs)
     wrLGet(g, bsz)
     wrI64(g, 1)
     push(g.code, 124)
     wrLSet(g, sz)
-    wrAlloc(g, sz, buf)
+    wrSlScratchAlloc(g, sz, buf)
     wrLGet(g, ptrs)
     wrWrap(g)
     wrLGet(g, buf)
@@ -7441,7 +7997,7 @@ dfn wrEnvGet(g: WG, callId: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, sz)
-    wrAlloc(g, sz, sp)
+    wrSlStrAllocSize(g, sz, sp)
     wrLGet(g, sp)
     wrWrap(g)
     wrLGet(g, vlen)
@@ -7474,6 +8030,20 @@ dfn wrEnvGet(g: WG, callId: Int) -> Unit:
     g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    if g.memLaw != 0:
+        wrLGet(g, cnt)
+        wrI64(g, 4)
+        push(g.code, 126)
+        wrI64(g, 4)
+        push(g.code, 124)
+        wrLSet(g, sz)
+        wrSlScratchFree(g, sz, ptrs)
+        wrLGet(g, bsz)
+        wrI64(g, 1)
+        push(g.code, 124)
+        wrLSet(g, sz)
+        wrSlScratchFree(g, sz, buf)
+    wrReleaseOwnedArg(g, args[0], pp)
     wrLGet(g, result)
 
 // wrListDir mirrors the native pattern semantics: the argument is a search
@@ -7623,7 +8193,7 @@ dfn wrListDir(g: WG, callId: Int) -> Unit:
     wrLSet(g, cnt)
     wrI64(g, 65536)
     wrLSet(g, sz)
-    wrAlloc(g, sz, buf)
+    wrSlScratchAlloc(g, sz, buf)
     // path_open(3,0,path,plen,oflags=2 directory,fd_readdir,0,0,676)
     wrI32(g, 3)
     wrI32(g, 0)
@@ -7806,6 +8376,9 @@ dfn wrListDir(g: WG, callId: Int) -> Unit:
     push(g.code, 126)
     wrLSet(g, copyLen)
     wrCopy(g, newData, 0, oldData, 0, copyLen)
+    if g.memLaw != 0:
+        wrSlWordPush(g, cap, oldData)
+        wrSlHolePushImm(g, WSL_HANDLE_CLASS, arr, 12)
     wrLGet(g, newArr)
     wrLSet(g, arr)
     wrLGet(g, newCap)
@@ -7816,7 +8389,7 @@ dfn wrListDir(g: WG, callId: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, sz)
-    wrAlloc(g, sz, sp)
+    wrSlStrAllocSize(g, sz, sp)
     wrLGet(g, sp)
     wrWrap(g)
     wrLGet(g, nl)
@@ -7833,6 +8406,7 @@ dfn wrListDir(g: WG, callId: Int) -> Unit:
     push(g.code, 124)
     wrLSet(g, src)
     wrCopy(g, dst, 0, src, 0, nl)
+    wslRetainSlot(g, "Str", sp)
     wrArrSetIdx(g, arr, cnt, sp)
     wrLGet(g, cnt)
     wrI64(g, 1)
@@ -7876,6 +8450,10 @@ dfn wrListDir(g: WG, callId: Int) -> Unit:
     wrLGet(g, cnt)
     wrWrap(g)
     wrStore32(g, 0)
+    wrI64(g, 65536)
+    wrLSet(g, sz)
+    wrSlScratchFree(g, sz, buf)
+    wrReleaseOwnedArg(g, args[0], pp)
     wrLGet(g, arr)
 
 dfn wrStrIndex(g: WG, id: Int) -> Unit:
@@ -7897,6 +8475,11 @@ dfn wrStrIndex(g: WG, id: Int) -> Unit:
     wrWrap(g)
     wrLoad8(g, 0)
     wrExtend(g)
+    if g.memLaw != 0 and wslOwnedKind(g, g.ast.na[id - 1], "Str") >= 0:
+        var rslot = wgTmp(g)
+        wrLSet(g, rslot)
+        wrReleaseOwnedArg(g, g.ast.na[id - 1], p)
+        wrLGet(g, rslot)
 
 dfn wgForStr(g: WG, id: Int) -> Unit:
     var s = wgTmp(g)
@@ -7911,7 +8494,19 @@ dfn wgForStr(g: WG, id: Int) -> Unit:
     wrLSet(g, ix)
     var fsvLoc = len(g.locName)
     var fsvSh = len(g.shName)
+    var subjKind = 0 - 1
+    if g.memLaw != 0:
+        subjKind = wslOwnedKind(g, g.ast.nb[id - 1], "Str")
+    if subjKind >= 0:
+        var subjEntry = wgDeclareTy(g, "@forsubj", "Str")
+        g.locKind[subjEntry] = 0
+        g.locOwn[subjEntry] = 7
+        g.locAlias[subjEntry] = "@forsubj" + str(subjKind)
+        wrLGet(g, s)
+        wrLSet(g, subjEntry)
     var fv = wgDeclareTy(g, g.ast.nx[id - 1], "Int")
+    g.locKind[fv] = 2
+    g.locOwn[fv] = 3
     var b = g.ctl
     push(g.code, 2)
     push(g.code, 64)
@@ -7938,15 +8533,13 @@ dfn wgForStr(g: WG, id: Int) -> Unit:
     push(g.code, 2)
     push(g.code, 64)
     g.ctl = g.ctl + 1
-    push(g.loopBr, b)
-    push(g.loopCont, b + 3)
-    push(g.loopCp, 0 - 1)
-    push(g.loopReg, len(g.regCp))
+    wgLoopPush(g, b, b + 3, 0 - 1)
+    if subjKind >= 0:
+        g.loopSubj[len(g.loopSubj) - 1] = s
+        g.loopSubjKind[len(g.loopSubjKind) - 1] = subjKind
+        g.loopSubjTy[len(g.loopSubjTy) - 1] = "Str"
     wgBlock(g, g.ast.nc[id - 1])
-    pop(g.loopBr)
-    pop(g.loopCont)
-    pop(g.loopCp)
-    pop(g.loopReg)
+    wgLoopPop(g)
     push(g.code, 11)
     g.ctl = g.ctl - 1
     wrLGet(g, ix)
@@ -7959,7 +8552,10 @@ dfn wgForStr(g: WG, id: Int) -> Unit:
     g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    if subjKind >= 0:
+        wslReleaseSlot(g, "Str", s, subjKind)
     wgScopeRestore(g, fsvLoc, fsvSh)
+
 dfn wrStrSlice(g: WG, callId: Int) -> Unit:
     var args = wrArgList(g, g.ast.nc[callId - 1])
     var sp = wgTmp(g)
@@ -7982,6 +8578,11 @@ dfn wrStrSlice(g: WG, callId: Int) -> Unit:
         wgCallDef(g, fi)
     else:
         wrStrSliceSlots(g, sp, st, en)
+    if g.memLaw != 0 and wslOwnedKind(g, args[0], "Str") >= 0:
+        var rslot = wgTmp(g)
+        wrLSet(g, rslot)
+        wrReleaseOwnedArg(g, args[0], sp)
+        wrLGet(g, rslot)
 
 dfn wrStrSliceSlots(g: WG, sp: Int, st: Int, en: Int) -> Unit:
     var ln = wgTmp(g)
@@ -8010,7 +8611,7 @@ dfn wrStrSliceSlots(g: WG, sp: Int, st: Int, en: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, tsz)
-    wrAlloc(g, tsz, out)
+    wrSlStrAllocSize(g, tsz, out)
     wrLGet(g, out)
     wrWrap(g)
     wrLGet(g, ln)
@@ -8109,7 +8710,7 @@ dfn wrStrJoin(g: WG, callId: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, sz)
-    wrAlloc(g, sz, out)
+    wrSlStrAllocSize(g, sz, out)
     wrLGet(g, out)
     wrWrap(g)
     wrLGet(g, total)
@@ -8165,6 +8766,8 @@ dfn wrStrJoin(g: WG, callId: Int) -> Unit:
     g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    wrReleaseOwnedArg(g, args[0], parts)
+    wrReleaseOwnedArg(g, args[1], sep)
     wrLGet(g, out)
     return
 
@@ -8220,7 +8823,7 @@ dfn wrStrBuf(g: WG, callId: Int, mode: Int) -> Unit:
         wrI64(g, 4)
         push(g.code, 124)
         wrLSet(g, sz)
-        wrAlloc(g, sz, out)
+        wrSlStrAllocSize(g, sz, out)
         wrLGet(g, out)
         wrWrap(g)
         wrLGet(g, n)
@@ -8237,6 +8840,7 @@ dfn wrStrBuf(g: WG, callId: Int, mode: Int) -> Unit:
         wrCopy(g, out, 4, data, 8, n)
         push(g.code, 11)
         g.ctl = g.ctl - 1
+        wrReleaseOwnedArg(g, args[0], buf)
         wrLGet(g, out)
         return
     if mode == 1:
@@ -8308,7 +8912,18 @@ dfn wrStrBuf(g: WG, callId: Int, mode: Int) -> Unit:
     wrI64(g, 8)
     push(g.code, 126)
     wrLSet(g, sz)
-    wrAlloc(g, sz, ndata)
+    if g.memLaw != 0:
+        wrSlWordPop(g, ncap, ndata)
+        wrLGet(g, ndata)
+        push(g.code, 80)
+        push(g.code, 4)
+        push(g.code, 64)
+        g.ctl = g.ctl + 1
+        wrAlloc(g, sz, ndata)
+        push(g.code, 11)
+        g.ctl = g.ctl - 1
+    else:
+        wrAlloc(g, sz, ndata)
     wrArrData(g, buf)
     wrLSet(g, data)
     wrLGet(g, ln)
@@ -8326,6 +8941,8 @@ dfn wrStrBuf(g: WG, callId: Int, mode: Int) -> Unit:
     wrLGet(g, ndata)
     wrWrap(g)
     wrStore32(g, 8)
+    if g.memLaw != 0:
+        wrSlWordPush(g, cap, data)
     push(g.code, 11)
     g.ctl = g.ctl - 1
     wrLGet(g, buf)
@@ -8353,6 +8970,8 @@ dfn wrStrBuf(g: WG, callId: Int, mode: Int) -> Unit:
     wrWrap(g)
     wrLGet(g, newn)
     wgStore64(g, 0)
+    if mode == 0 and len(args) >= 2:
+        wrReleaseOwnedArg(g, args[1], arg)
     wrLGet(g, buf)
     return
 
@@ -8378,7 +8997,7 @@ dfn wrStrCase(g: WG, callId: Int, upper: Int) -> Unit:
     wrI64(g, 4)
     push(g.code, 124)
     wrLSet(g, sz)
-    wrAlloc(g, sz, out)
+    wrSlStrAllocSize(g, sz, out)
     wrLGet(g, out)
     wrWrap(g)
     wrLGet(g, ln)
@@ -8447,6 +9066,7 @@ dfn wrStrCase(g: WG, callId: Int, upper: Int) -> Unit:
     g.ctl = g.ctl - 1
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    wrReleaseOwnedArg(g, args[0], subj)
     wrLGet(g, out)
     return
 
@@ -8508,6 +9128,7 @@ dfn wrSplitMatch(g: WG, subj: Int, sep: Int, seplen: Int, i: Int, j: Int, mflag:
 dfn wrSplitSeg(g: WG, subj: Int, arr: Int, k: Int, start: Int, pos: Int, seplen: Int, seg: Int) -> Unit:
     wrStrSliceSlots(g, subj, start, pos)
     wrLSet(g, seg)
+    wslRetainSlot(g, "Str", seg)
     wrArrSetIdx(g, arr, k, seg)
     wrLGet(g, k)
     wrI64(g, 1)
@@ -8563,6 +9184,7 @@ dfn wrStrSplit(g: WG, callId: Int) -> Unit:
     wrStore32(g, 0)
     wrI64(g, 0)
     wrLSet(g, k)
+    wslRetainSlot(g, "Str", subj)
     wrArrSetIdx(g, arr, k, subj)
     wrLGet(g, arr)
     push(g.code, 5)
@@ -8666,4 +9288,10 @@ dfn wrStrSplit(g: WG, callId: Int) -> Unit:
     wrLGet(g, arr)
     push(g.code, 11)
     g.ctl = g.ctl - 1
+    if g.memLaw != 0 and (wslOwnedKind(g, args[0], "Str") >= 0 or wslOwnedKind(g, args[1], "Str") >= 0):
+        var rslot = wgTmp(g)
+        wrLSet(g, rslot)
+        wrReleaseOwnedArg(g, args[0], subj)
+        wrReleaseOwnedArg(g, args[1], sep)
+        wrLGet(g, rslot)
     return
