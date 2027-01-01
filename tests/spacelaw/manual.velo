@@ -1,0 +1,47 @@
+// SpaceLaw intrinsic/extern/region/manual fixture: manual
+// intrinsics are the explicit-manual exception, an owned temporary
+// intrinsic argument (@str_ptr(slice(...))) is deferred until the
+// outermost intrinsic completes, a region block is a scoped block,
+// and a bare str_from_bytes([Int]) call resolves to the builtin
+// even though std:bridge exports a same-named function.
+//   velocodex build tests/spacelaw/manual.velo -t wasm32 -o manual.wasm
+//   velocodex build tests/spacelaw/manual.velo -t wasm32 --mem=spacelaw -o manual-sl.wasm
+// Checksums must match and wasm memory pages must stay flat.
+import "std:bridge" as bridge
+
+struct Holder:
+    s: Str
+
+dfn frame(i: Int) -> Int:
+    var s = "hello-" + str(i)
+    var total = 0
+    [unlock-memory-partial]:
+        var p = @alloc(64)
+        @store_u64(p, i + len(s))
+        total = @load_u64(p)
+        @free(p)
+        var q = @str_ptr(slice(s, 0, 5))
+        total = total + @load_u8(q)
+    region:
+        var xs = make_array(3, i)
+        var r = "r" + str(i)
+        total = total + xs[2] + len(r)
+    var bytes = make_array(0, 0)
+    push(bytes, 97)
+    push(bytes, 98)
+    push(bytes, 48 + (i % 10))
+    var h = Holder(str_from_bytes(bytes))
+    var parts = str_split("x-y-" + str(i), "-")
+    var joined = str_join(parts, "+")
+    return total + len(h.s) + h.s[2] + len(joined)
+
+var frames = 2000
+var a = args()
+if len(a) > 0:
+    frames = int(a[0])
+var sum = 0
+var i = 0
+while i < frames:
+    sum = sum + frame(i)
+    i = i + 1
+println("mode=manual frames=" + str(frames) + " sum=" + str(sum))

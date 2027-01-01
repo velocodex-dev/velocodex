@@ -298,33 +298,6 @@ dfn pkgParseString(st: PkgState, v: Str, line: Int) -> Str:
 // pkgTablePath extracts path = "..." or github = "..." from an inline
 // table value such as { path = "../lib" } or { github = "o/r@ref" }.
 // Returns "" when there is no usable entry.
-dfn pkgTablePath(st: PkgState, v: Str, line: Int) -> Str:
-    var eq = -1
-    var i = 1
-    while i < len(v):
-        if v[i] == 61:
-            eq = i
-            break
-        i = i + 1
-    if eq < 0:
-        st.errLine = line
-        st.errMsg = "dependency table needs a path or github entry"
-        return ""
-    var key = pkgTrim(slice(v, 1, eq))
-    if key != "path" and key != "github":
-        st.errLine = line
-        st.errMsg = "dependency table needs a path or github entry"
-        return ""
-    var rest = pkgTrim(slice(v, eq + 1, len(v)))
-    var got = pkgParseString(st, rest, line)
-    if len(st.errMsg) > 0:
-        return ""
-    if key == "github":
-        return "github:" + got
-    return got
-
-// pkgParseStringArray reads ["a", "b"] into a comma-joined string.
-// Returns "" for an empty array; malformed input records an error.
 dfn pkgParseStringArray(st: PkgState, v: Str, line: Int) -> Str:
     var t = pkgTrim(v)
     if len(t) < 2 or t[0] != 91 or t[len(t) - 1] != 93:
@@ -1943,12 +1916,6 @@ dfn pkgEnsureForFile(path: Str) -> Unit:
 dfn pkgRegistryResolve(alias: Str) -> Str:
     return registryResolve(alias)
 
-dfn pkgRegistrySearch(query: Str) -> [Str]:
-    return registrySearch(query)
-
-// pkgAddDepLine inserts `name = "spec"` under the given section header
-// header (creating the section at EOF when absent). Returns the new
-// manifest text.
 dfn pkgAddDepLine(text: Str, name: Str, spec: Str, section: Str) -> Str:
     var ins = name + " = \"" + spec + "\"\n"
     var insertAt = -1

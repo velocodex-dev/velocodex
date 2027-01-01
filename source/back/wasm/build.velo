@@ -7,7 +7,7 @@ import "../common/report.velo"
 import "module.velo"
 
 dfn wgBuildBackend(p: Parse, bo: BuildOut) -> Unit:
-    var wr = wgProgram(p, bo.exe, bo.checkMem, bo.memLaw)
+    var wr = wgProgram(p, bo.exe)
     if wr != 0:
         die(p.diag)
     bo.report = reportNew()

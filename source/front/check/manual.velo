@@ -569,14 +569,6 @@ dfn manParamBit(m: Man, aid: Int) -> Int:
         i = i + 1
     return 0
 
-dfn manParamIdxOfAid(m: Man, aid: Int) -> Int:
-    var pa = m.sum.curParamAids
-    var i = 0
-    while i < len(pa):
-        if pa[i] == aid:
-            return m.sum.curParamIdx[i]
-        i = i + 1
-    return 0 - 1
 
 dfn manMergeState(sa: Int, sb: Int) -> Int:
     if sa == 0:

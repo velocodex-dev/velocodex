@@ -39,10 +39,7 @@ dfn cgLit(g: Cg, text: Str) -> Int:
         e = g.roHashNext[e]
     // SpaceLaw literals are immortal: metadata -2 makes retain/release
     // no-ops, since the header lives in read-only .rdata.
-    if g.memLaw != 0:
-        bqword(g.ro, 0 - 2)
-    else:
-        bqword(g.ro, 0)
+    bqword(g.ro, 0 - 2)
     bqword(g.ro, len(text))
     bqword(g.ro, len(text))
     var k = 0

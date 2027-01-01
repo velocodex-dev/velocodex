@@ -92,8 +92,8 @@ const IAT_GETMOD = 584
 // MoveFileExA: rename_file on PE (replaces an existing destination file).
 const IAT_MOVEFILE = 592
 
-// HeapFree: checkpoint rollback and the task reap pass hand back element
-// buffers of arrays (rt/arr.velo threads them through the buffer/task lists).
+// HeapFree: the task reap pass and SpaceLaw buffer release hand back
+// element buffers of arrays.
 // ELF's bump heap implements the same slot as a free list.
 const IAT_HEAPFREE = 600
 
@@ -258,11 +258,9 @@ const TASK_MAIN_OFF = 2275
 
 // Head of the tracked array element-buffer list at task struct field 200
 // (rt/arr.velo links every heap buffer allocated inside a spawned task so
-// the reap pass can free it with the task arena). Field 208 is the
-// checkpoint-reclaimed array-handle list head.
+// the reap pass can free it with the task arena). Field 208 is unused
+// (the task struct size and field offsets are layout, kept stable).
 const TK_HEAP_HEAD = 200
-
-const TK_ARR_HEAD = 208
 
 // Two more scheduler cells live inside the static main-task struct's
 // unused fields (the scheduler never reads fields 136/144 of main:
@@ -274,20 +272,17 @@ const TASK_VF_OFF = 2411
 
 const TASK_REAP_OFF = 2419
 
-// Main-flow checkpoint array-buffer list head (rt/arr.velo); the matching
-// per-task head lives at task struct field TK_ARR_HEAD. ARR_SEQ_OFF is the
-// monotonic buffer-lifetime sequence counter saved by checkpoints.
-const MAIN_ARR_HEAD_OFF = 2451
-
-const ARR_SEQ_OFF = 2459
+// The two cells at 2451/2459 are unused holes (the old checkpoint
+// array-buffer list head and sequence counter); later offsets keep
+// their values so the .bss layout does not shift.
 
 // Generation-tagged handle registry cells (rt/task.velo): table base,
 // slot capacity, free-list head (slot index + 1, 0 = none) and the
 // high-water slot count. Channel/task handles resolve through this
 // table so chan_free/task_free can invalidate every copy of a handle.
 // They sit after the full 224-byte main-task struct: fields +192
-// (selwake), +200/+208 (tracked-buffer heads) and +216 (flags) of
-// main are live, so the cells must not alias them.
+// (selwake), +200 (tracked-buffer head) and +216 (flags) of main
+// are live, so the cells must not alias them.
 const HTAB_BASE_OFF = 2499
 
 const HTAB_CAP_OFF = 2507
@@ -322,17 +317,13 @@ const ELF_GOT_RESERVE = 64
 // 2 GiB so the bump limit compares against a positive imm32.
 const ARENA_VIRT_SIZE = 2130706432
 
-// layoutValidate guards the invariant that the static main-task struct's
-// saved nonvolatile slots (+160/+168) never overlap the checkpoint cells that
-// follow it. A violation must fail the compile instead of silently producing
-// a binary whose task switch corrupts the array-buffer list head.
+// layoutValidate guards the invariant that the static main-task struct
+// (224 bytes) never overlaps the handle-registry cells that follow it.
+// A violation must fail the compile instead of silently producing a
+// binary whose task switch corrupts the registry.
 dfn layoutValidate() -> Str:
-    if TASK_MAIN_OFF + 176 > MAIN_ARR_HEAD_OFF:
-        return "TASK_MAIN slots overlap MAIN_ARR_HEAD_OFF"
-    if MAIN_ARR_HEAD_OFF + 8 > ARR_SEQ_OFF:
-        return "MAIN_ARR_HEAD_OFF overlaps ARR_SEQ_OFF"
-    if ARR_SEQ_OFF + 8 > HTAB_BASE_OFF:
-        return "ARR_SEQ_OFF overlaps HTAB_BASE_OFF"
+    if TASK_MAIN_OFF + 224 > HTAB_BASE_OFF:
+        return "TASK_MAIN struct overlaps HTAB_BASE_OFF"
     if HTAB_USED_OFF + 8 > EXT_SLOT_OFF:
         return "HTAB cells overlap EXT_SLOT_OFF"
     if GLOB_OFF < EXT_SLOT_OFF or GLOB_OFF >= ARENA_BASE:

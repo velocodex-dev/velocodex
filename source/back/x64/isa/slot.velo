@@ -214,8 +214,7 @@ dfn iMovRcxR11(x: Bytes) -> Unit:
 
 // inc r11
 dfn iMovR8dImm(x: Bytes, v: Int) -> Unit:
-    bseq2(x, 65, 184)
-    bdword(x, v)
+    bpack(x, 65 + (184 << 8) + (v << 16), 6)
 
 // mov byte [r10], cl
 dfn iStoreByteR10Cl(x: Bytes) -> Unit:
@@ -269,8 +268,7 @@ dfn iCallR10(x: Bytes) -> Unit:
 
 // mov r10d, imm32.
 dfn iMovR10Imm(x: Bytes, v: Int) -> Unit:
-    bseq2(x, 65, 186)
-    bdword(x, v)
+    bpack(x, 65 + (186 << 8) + (v << 16), 6)
 
 // cmp r8, imm8 / cmp rdx, imm8 / sub rax, imm8 / inc rdx.
 dfn iCmpR8Imm8(x: Bytes, v: Int) -> Unit:

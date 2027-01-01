@@ -225,8 +225,7 @@ dfn emitListDir(g: Cg) -> Unit:
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
-    if g.memLaw != 0:
-        slRoundCapRcx(g)
+    slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLeaRsiRbpD(g.code, 0 - 340)
@@ -235,11 +234,10 @@ dfn emitListDir(g: Cg) -> Unit:
     iLoadRbpRcx(g.code, 0 - 24)
     iLoadRbpRax(g.code, 0 - 40)
     cgFix(g, 11)
-    if g.memLaw != 0:
-        // The array slot is a counted container slot for the entry.
-        iLoadRbpRax(g.code, 0 - 40)
-        bseq3(g.code, 72, 255, 64)
-        bbyte(g.code, 232)
+    // The array slot is a counted container slot for the entry.
+    iLoadRbpRax(g.code, 0 - 40)
+    bseq3(g.code, 72, 255, 64)
+    bbyte(g.code, 232)
     cgSet(g, next)
     iLoadRbpRcx(g.code, 0 - 16)
     iLeaRdxRbpD(g.code, 0 - 384)
@@ -382,8 +380,7 @@ dfn emitListDirElf(g: Cg) -> Unit:
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
-    if g.memLaw != 0:
-        slRoundCapRcx(g)
+    slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iLoadRbpRdi(g.code, 0 - 96)
     iAddRdiImm(g.code, 19)
@@ -394,11 +391,10 @@ dfn emitListDirElf(g: Cg) -> Unit:
     iLoadRbpRcx(g.code, 0 - 24)
     iLoadRbpRax(g.code, 0 - 40)
     cgFix(g, 11)
-    if g.memLaw != 0:
-        // The array slot is a counted container slot for the entry.
-        iLoadRbpRax(g.code, 0 - 40)
-        bseq3(g.code, 72, 255, 64)
-        bbyte(g.code, 232)
+    // The array slot is a counted container slot for the entry.
+    iLoadRbpRax(g.code, 0 - 40)
+    bseq3(g.code, 72, 255, 64)
+    bbyte(g.code, 232)
     cgSet(g, lAdvance)
     iLoadRbpRax(g.code, 0 - 64)
     iLoadRbpRcx(g.code, 0 - 80)
@@ -610,10 +606,15 @@ dfn emitReadFile(g: Cg) -> Unit:
     cgArenaMeta(g)
     iLoadRbpRdx(g.code, 0 - 48)
     iStoreRdxRaxNeg16(g.code)
+    // Capacity is round(len), like every other Str creator: the
+    // allocation above requested size + 1, so the block's bucket is
+    // round(size). Rounding len + 1 instead records the next bucket
+    // up for an exact-power-of-two file, and its death then holes a
+    // block half the recorded capacity for a larger claim to
+    // overflow (the 4096-byte hello binary read by the benchmark
+    // harness, claimed by the ~4900-byte report string).
     iMovRcxRdx(g.code)
-    iIncRcx(g.code)
-    if g.memLaw != 0:
-        slRoundCapRcx(g)
+    slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLoadRbpRcx(g.code, 0 - 48)
@@ -736,8 +737,7 @@ dfn emitCwd(g: Cg) -> Unit:
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
-    if g.memLaw != 0:
-        slRoundCapRcx(g)
+    slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLeaRsiRbpD(g.code, 0 - 4224)
@@ -800,8 +800,7 @@ dfn emitExePath(g: Cg) -> Unit:
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
-    if g.memLaw != 0:
-        slRoundCapRcx(g)
+    slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLeaRsiRbpD(g.code, 0 - 4224)
@@ -919,8 +918,7 @@ dfn emitEnv(g: Cg) -> Unit:
     cgArenaMeta(g)
     iLoadRbpRcx(g.code, 0 - 32)
     iStoreRcxRaxNeg16(g.code)
-    if g.memLaw != 0:
-        slRoundCapRcx(g)
+    slRoundCapRcx(g)
     iStoreRcxRaxNeg8(g.code)
     iMovRdiRax(g.code)
     iLoadRbpRsi(g.code, 0 - 48)

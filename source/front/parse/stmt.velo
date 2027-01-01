@@ -169,7 +169,7 @@ dfn ppatBound(p: Parse) -> Int:
   padv(p)
  if p.cur != T_INT:
   pfail(p, "VLE2005", "pattern bound needs an integer literal")
- var v = pint(p.lex.tv[p.lex.pos])
+ var v = pint(lexText(p.lex, p.lex.pos))
  padv(p)
  if neg:
   return 0 - v
@@ -198,7 +198,7 @@ dfn ppat(p: Parse, c: Int) -> [Int]:
  if k == T_STR:
   var s = nnode(p.ast, PAT_LIT, line, col)
   p.ast.nd[s - 1] = 1
-  p.ast.nx[s - 1] = p.lex.tv[p.lex.pos]
+  p.ast.nx[s - 1] = lexText(p.lex, p.lex.pos)
   padv(p)
   return [s, 0]
  if k == T_TRUE or k == T_FALSE:
@@ -209,7 +209,7 @@ dfn ppat(p: Parse, c: Int) -> [Int]:
   padv(p)
   return [b, 0]
  if k == T_ID:
-  var nm = p.lex.tv[p.lex.pos]
+  var nm = lexText(p.lex, p.lex.pos)
   padv(p)
   if p.cur == T_DOT:
    padv(p)
@@ -217,7 +217,7 @@ dfn ppat(p: Parse, c: Int) -> [Int]:
     pfail(p, "VLE2005", "expected variant name")
    var q = nnode(p.ast, PAT_QUAL, line, col)
    p.ast.nx[q - 1] = nm
-   p.ast.nt[q - 1] = p.lex.tv[p.lex.pos]
+   p.ast.nt[q - 1] = lexText(p.lex, p.lex.pos)
    padv(p)
    // A payload pattern binds the payload to a fresh name kept in na; codegen
    // turns that N_VAR into a real local so the case body can read it.
@@ -226,7 +226,7 @@ dfn ppat(p: Parse, c: Int) -> [Int]:
     if p.cur != T_ID:
      pfail(p, "VLE2005", "expected payload binding name")
     var bn = nnode(p.ast, N_VAR, p.lex.tl[p.lex.pos], p.lex.tc[p.lex.pos])
-    p.ast.nx[bn - 1] = p.lex.tv[p.lex.pos]
+    p.ast.nx[bn - 1] = lexText(p.lex, p.lex.pos)
     padv(p)
     pexpect(p, T_RPAREN, "expected ) after payload binding")
     return [q, bn]
@@ -246,7 +246,7 @@ dfn ptupnames(p: Parse) -> Str:
    pfail(p, "VLE2001", "expected name in tuple pattern")
   if n > 0:
    s = s + ","
-  s = s + p.lex.tv[p.lex.pos]
+  s = s + lexText(p.lex, p.lex.pos)
   n = n + 1
   padv(p)
   if not paccept(p, T_COMMA):
@@ -338,7 +338,7 @@ dfn pstmt(p: Parse) -> Int:
    return bnode
   if p.cur != T_ID:
    pfail(p, "VLE2001", "expected variable name")
-  var name = p.lex.tv[p.lex.pos]
+  var name = lexText(p.lex, p.lex.pos)
   var namecol = p.lex.tc[p.lex.pos]
   padv(p)
   var ty = ""
@@ -376,7 +376,7 @@ dfn pstmt(p: Parse) -> Int:
   padv(p)
   if p.cur != T_ID:
    pfail(p, "VLE2001", "expected loop variable")
-  var lname = p.lex.tv[p.lex.pos]
+  var lname = lexText(p.lex, p.lex.pos)
   padv(p)
   pexpect(p, T_IN, "expected in after loop variable")
   var iter = pexpr(p)

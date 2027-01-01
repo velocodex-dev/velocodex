@@ -14,12 +14,10 @@ struct BuildOut:
     src: Str
     bytes: Str
     asm: Str
-    memRegion: Int
     unlockSafety: Int
     interp: Str
     tgt: Int
     statsTime: Int
-    checkMem: Int
     trace: Int
     manualMode: Int
     needExplain: Int
@@ -41,18 +39,23 @@ struct BuildOut:
     // writing a file. Both stay zero/empty on every other path.
     runMemBase: Int
     runMemImage: [Int]
-    // --mem=spacelaw (x64 ELF+PE, linux_arm64, wasm32): container-lease
-    // store law instead of AutoTier checkpoints. Off by default; every
-    // adapter is a consumer and runs its own eligibility scan.
-    memLaw: Int
+    // SpaceLaw (x64 ELF+PE, linux_arm64, wasm32): container-lease store
+    // law instead of AutoTier checkpoints. ON by default (buildOutNew);
+    // --mem=auto/--mem=region/--check-mem explicitly select the legacy
+    // AutoTier modes and clear it. Every adapter is a consumer and runs
+    // its own eligibility scan when set.
 
 // buildOutNew starts a build request with no sidecar outputs requested. The
 // target defaults to this host; cmdBuild overrides it when -t/--elf is given.
 // manualMode defaults to 2 (manual-memory safety errors, leak warnings) so
 // every build path -- build, run, mem, extension -- is protected unless a
-// verb explicitly passes --check-manual=off|warn.
+// verb explicitly passes --check-manual=off|warn. memLaw defaults to 1:
+// SpaceLaw is the default memory law on every path that builds code
+// (build, run, project, extension native/inmemory-aot, mem, unitobjs);
+// only an explicit legacy flag (--mem=auto, --mem=region, --check-mem)
+// clears it, in the verb that accepts those flags.
 dfn buildOutNew(exe: Str) -> BuildOut:
-    return BuildOut(0, exe, "", "", "", "", 0, 0, "", targetHostDefault(), 0, 0, 0, 2, 0, reportNew(), 0, 0, "", "", 0, "", "", make_array(0, ""), 0, 0, make_array(0, 0), 0)
+    return BuildOut(0, exe, "", "", "", "", 0, "", targetHostDefault(), 0, 0, 2, 0, reportNew(), 0, 0, "", "", 0, "", "", make_array(0, ""), 0, 0, make_array(0, 0))
 
 dfn sidecarWanted(path: Str) -> Int:
     if len(path) > 0:

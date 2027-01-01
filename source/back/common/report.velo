@@ -16,6 +16,11 @@ struct BuildReport:
     files: [Str]
     funcs: [Str]
     proofs: [Int]
+    // cpOk/nStmt/nRegion/frames/loops are retained zero counters:
+    // removing them (7-field BuildReport) segfaults the ARM64
+    // compiler at exit after a self-host build (QEMU, 2027-01-01),
+    // while the 12-field layout is fixpoint-clean. Layout stays
+    // until that ARM64 SpaceLaw bug is root-caused.
     cpOk: [Int]
     verdicts: [Str]
     nStmt: Int
@@ -32,11 +37,9 @@ dfn reportBuildMemory(r: BuildReport) -> Unit:
 dfn reportBuildAlloc(r: BuildReport) -> Unit:
     reportAllocSites(r.kinds, r.lines, r.files, r.funcs)
 
-dfn reportBuildUnproven(r: BuildReport) -> Int:
-    return reportUnproven(r.proofs)
 
 dfn reportBuildExplain(json: Int, r: BuildReport) -> Unit:
-    reportExplain(json, r.fnName, r.verdicts, len(r.kinds), r.frames, r.loops, r.nStmt, r.nRegion)
+    reportExplain(json, r.fnName, r.verdicts, len(r.kinds))
 
 dfn reportKindCounts(kinds: [Int]) -> [Int]:
     var uniq: [Int] = make_array(0, 0)
@@ -88,20 +91,9 @@ dfn reportAllocSites(kinds: [Int], lines: [Int], files: [Str], funcs: [Str]) -> 
         println("site " + str(i) + " kind=" + allocKindName(kinds[i]) + " " + files[i] + ":" + str(lines[i]) + " " + funcs[i])
         i = i + 1
 
-// reportUnproven counts allocation sites without an enclosing reclaim
-// checkpoint (the --mem=region verdict).
-dfn reportUnproven(proofs: [Int]) -> Int:
-    var bad = 0
-    var i = 0
-    while i < len(proofs):
-        if proofs[i] == 0:
-            bad = bad + 1
-        i = i + 1
-    return bad
-
-dfn reportExplain(json: Int, fnName: [Str], verdicts: [Str], sites: Int, frames: Int, loops: Int, stmts: Int, regions: Int) -> Unit:
+dfn reportExplain(json: Int, fnName: [Str], verdicts: [Str], sites: Int) -> Unit:
     if json != 0:
-        var fj = "{\"kind\":\"summary\",\"sites\":" + str(sites) + ",\"frames\":" + str(frames) + ",\"loops\":" + str(loops) + ",\"stmts\":" + str(stmts) + ",\"regions\":" + str(regions) + ",\"funcs\":["
+        var fj = "{\"kind\":\"summary\",\"sites\":" + str(sites) + ",\"law\":\"spacelaw\",\"funcs\":["
         var fi = 0
         while fi < len(fnName):
             if fi > 0:
@@ -111,7 +103,7 @@ dfn reportExplain(json: Int, fnName: [Str], verdicts: [Str], sites: Int, frames:
         fj = fj + "]}"
         println(fj)
         return
-    println("explain: sites=" + str(sites) + " frames=" + str(frames) + " loops=" + str(loops) + " stmts=" + str(stmts) + " regions=" + str(regions))
+    println("explain: sites=" + str(sites) + " law=spacelaw")
     var i = 0
     while i < len(fnName):
         println("dfn " + fnName[i] + ": " + verdicts[i])

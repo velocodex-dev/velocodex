@@ -142,6 +142,10 @@ dfn wgTypeOf(g: WG, id: Int) -> Str:
     if t == N_STR:
         return "Str"
     if t == N_FN:
+        // SpaceLaw needs the real signature: "dfn(?)" fails the
+        // subset type check, which would skip the retain and
+        // the descriptor child for a stored closure literal.
+        return wslNodeTyApprox(g, id)
         if len(g.ast.nt[id - 1]) > 0:
             return "dfn(?) -> " + g.ast.nt[id - 1]
         return "Fn"
@@ -533,20 +537,19 @@ dfn wgBinStep(g: WG, id: Int, lt: Str, owned: Int) -> Str:
         if owned == 1 and op2 == T_PLUS:
             appendMode = 1
         wgStrBinSlots(g, op2, p1, p2, appendMode)
-        if g.memLaw != 0:
-            // Fresh Str operands are copied/compared, then released
-            // unique; an owned spine accumulator (owned == 1) is
-            // consumed by the append helper itself, and a fresh
-            // spine base (owned == 2) is released after the copy.
-            var rslot = wgTmp(g)
-            wrLSet(g, rslot)
-            if owned == 2:
-                wslReleaseSlot(g, "Str", p1, 1)
-            if owned == 3:
-                wslReleaseSlot(g, "Str", p1, 0)
-            if wslOwnedKind(g, rid, "Str") >= 0:
-                wslReleaseSlot(g, "Str", p2, wslOwnedKind(g, rid, "Str"))
-            wrLGet(g, rslot)
+        // Fresh Str operands are copied/compared, then released
+        // unique; an owned spine accumulator (owned == 1) is
+        // consumed by the append helper itself, and a fresh
+        // spine base (owned == 2) is released after the copy.
+        var rslot = wgTmp(g)
+        wrLSet(g, rslot)
+        if owned == 2:
+            wslReleaseSlot(g, "Str", p1, 1)
+        if owned == 3:
+            wslReleaseSlot(g, "Str", p1, 0)
+        if wslOwnedKind(g, rid, "Str") >= 0:
+            wslReleaseSlot(g, "Str", p2, wslOwnedKind(g, rid, "Str"))
+        wrLGet(g, rslot)
         if op2 == T_PLUS:
             return "Str"
         return "Bool"
@@ -574,7 +577,7 @@ dfn wgBinStep(g: WG, id: Int, lt: Str, owned: Int) -> Str:
         if op2 == T_NE:
             push(g.code, 69)
         push(g.code, 173)
-        if g.memLaw != 0 and (owned >= 2 or wslOwnedKind(g, rid, rty) >= 0):
+        if (owned >= 2 or wslOwnedKind(g, rid, rty) >= 0):
             var rslot2 = wgTmp(g)
             wrLSet(g, rslot2)
             if owned == 2:
@@ -645,7 +648,7 @@ dfn wgBinSpine(g: WG, id: Int) -> Int:
     var lt = wgTypeOf(g, cur)
     var i = len(spine) - 1
     var owned = 0
-    if g.memLaw != 0 and wslManaged(g, lt) and wslOwnedKind(g, cur, lt) >= 0:
+    if wslManaged(g, lt) and wslOwnedKind(g, cur, lt) >= 0:
         owned = 2 + (1 - wslOwnedKind(g, cur, lt))
     // Step temporaries die at the end of each step (the accumulated
     // value rides the operand stack), so their slots are reused:
@@ -730,17 +733,17 @@ dfn wgPostSpine(g: WG, id: Int) -> Int:
     if g.ast.ntag[bottom - 1] == N_FIELD and cur != 0 and g.ast.ntag[cur - 1] == N_ID and wgFind(g, g.ast.nx[cur - 1]) < 0 and wgGlobFind(g, g.ast.nx[cur - 1]) < 0 and wgEnFind(g, g.ast.nx[cur - 1]) >= 0:
         wgExpr(g, bottom)
         bt = wgTypeOf(g, bottom)
-        if g.memLaw != 0 and wslManaged(g, bt):
+        if wslManaged(g, bt):
             baseKind = 1
         i = i - 1
     else:
         wgExpr(g, cur)
         bt = wgTypeOf(g, cur)
-        if g.memLaw != 0 and wslManaged(g, bt):
+        if wslManaged(g, bt):
             baseKind = wslOwnedKind(g, cur, bt)
     while i >= 0:
         var node = spine[i]
-        if g.memLaw != 0 and baseKind >= 0:
+        if baseKind >= 0:
             // Owned base: retain a managed result, release the base,
             // and continue as a counted-transfer temporary.
             var baseSlot = wgTmp(g)
@@ -887,17 +890,16 @@ dfn wgExpr(g: WG, id: Int) -> Int:
             wgExpr(g, g.ast.nc[id - 1])
             wrLSet(g, bp2)
             wgStrBinSlots(g, op2, bp1, bp2, 0)
-            if g.memLaw != 0:
-                // Fresh Str operands are released after the
-                // copy/compare so "title-" + str(i) does not leak
-                // the temporary; immortal literals release as no-ops.
-                var brslot = wgTmp(g)
-                wrLSet(g, brslot)
-                if wslOwnedKind(g, g.ast.nb[id - 1], "Str") >= 0:
-                    wslReleaseSlot(g, "Str", bp1, wslOwnedKind(g, g.ast.nb[id - 1], "Str"))
-                if wslOwnedKind(g, g.ast.nc[id - 1], "Str") >= 0:
-                    wslReleaseSlot(g, "Str", bp2, wslOwnedKind(g, g.ast.nc[id - 1], "Str"))
-                wrLGet(g, brslot)
+            // Fresh Str operands are released after the
+            // copy/compare so "title-" + str(i) does not leak
+            // the temporary; immortal literals release as no-ops.
+            var brslot = wgTmp(g)
+            wrLSet(g, brslot)
+            if wslOwnedKind(g, g.ast.nb[id - 1], "Str") >= 0:
+                wslReleaseSlot(g, "Str", bp1, wslOwnedKind(g, g.ast.nb[id - 1], "Str"))
+            if wslOwnedKind(g, g.ast.nc[id - 1], "Str") >= 0:
+                wslReleaseSlot(g, "Str", bp2, wslOwnedKind(g, g.ast.nc[id - 1], "Str"))
+            wrLGet(g, brslot)
             return 1
         if (op2 == T_EQ or op2 == T_NE) and wgEnFind(g, lty) >= 0 and wgEnFind(g, rty) >= 0:
             var eneq = 0
@@ -1068,7 +1070,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
         if nm == "run_wait" or nm == "run_wait_max":
             var rwa = g.ast.nc[id - 1]
             while rwa != 0:
-                if g.memLaw != 0 and wslManaged(g, wgTypeOf(g, rwa)) and wslOwnedKind(g, rwa, wgTypeOf(g, rwa)) >= 0:
+                if wslManaged(g, wgTypeOf(g, rwa)) and wslOwnedKind(g, rwa, wgTypeOf(g, rwa)) >= 0:
                     var rwslot = wgTmp(g)
                     wgExpr(g, rwa)
                     wrLSet(g, rwslot)
@@ -1117,7 +1119,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                 wrWrap(g)
                 wgLoad64(g, 0)
                 wrLSet(g, etag)
-                if g.memLaw != 0 and wslOwnedKind(g, sa, sty) >= 0:
+                if wslOwnedKind(g, sa, sty) >= 0:
                     wslReleaseSlot(g, sty, esp, wslOwnedKind(g, sa, sty))
                 wrIntValToStr(g, etag)
             else:
@@ -1131,7 +1133,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                     wgExpr(g, la)
                     wrLSet(g, lp)
                     wrLoadLen64(g, lp)
-                    if g.memLaw != 0 and wslOwnedKind(g, la, "Str") >= 0:
+                    if wslOwnedKind(g, la, "Str") >= 0:
                         var lres = wgTmp(g)
                         wrLSet(g, lres)
                         wslReleaseSlot(g, "Str", lp, wslOwnedKind(g, la, "Str"))
@@ -1142,7 +1144,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                     wgExpr(g, la)
                     wrLSet(g, lap)
                     wrArrLen64(g, lap)
-                    if g.memLaw != 0 and wslOwnedKind(g, la, wgTypeOf(g, la)) >= 0:
+                    if wslOwnedKind(g, la, wgTypeOf(g, la)) >= 0:
                         var lres2 = wgTmp(g)
                         wrLSet(g, lres2)
                         wslReleaseSlot(g, wgTypeOf(g, la), lap, wslOwnedKind(g, la, wgTypeOf(g, la)))
@@ -1162,7 +1164,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                 wgExpr(g, fa)
                 return 1
             if fa != 0 and wgTypeOf(g, fa) == "Str":
-                if g.memLaw != 0 and wslOwnedKind(g, fa, "Str") >= 0:
+                if wslOwnedKind(g, fa, "Str") >= 0:
                     var fp2 = wgTmp(g)
                     wgExpr(g, fa)
                     wrLSet(g, fp2)
@@ -1185,7 +1187,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                 push(g.code, 176)   // i64.trunc_f64_s
                 return 1
             if ia != 0 and wgTypeOf(g, ia) == "Str":
-                if g.memLaw != 0 and wslOwnedKind(g, ia, "Str") >= 0:
+                if wslOwnedKind(g, ia, "Str") >= 0:
                     var ip2 = wgTmp(g)
                     wgExpr(g, ia)
                     wrLSet(g, ip2)
@@ -1207,7 +1209,7 @@ dfn wgExpr(g: WG, id: Int) -> Int:
                 wrLGet(g, eip)
                 wrWrap(g)
                 wgLoad64(g, 0)
-                if g.memLaw != 0 and wslOwnedKind(g, ia, wgTypeOf(g, ia)) >= 0:
+                if wslOwnedKind(g, ia, wgTypeOf(g, ia)) >= 0:
                     var eires = wgTmp(g)
                     wrLSet(g, eires)
                     wslReleaseSlot(g, wgTypeOf(g, ia), eip, wslOwnedKind(g, ia, wgTypeOf(g, ia)))
@@ -1255,29 +1257,28 @@ dfn wgExpr(g: WG, id: Int) -> Int:
         var slKind: [Int] = make_array(len(argv), 0)
         var slKindTy: [Str] = make_array(len(argv), "")
         var slAny = 0
-        if g.memLaw != 0:
-            var prs = g.fnPar[fi]
-            var ai3 = 0
-            var converted: [Str] = make_array(0, "")
-            while ai3 < len(argv) and prs != 0:
-                slKind[ai3] = wslArgKind(g, fi, ai3, argv[ai3], g.ast.nt[prs - 1])
-                slKindTy[ai3] = g.ast.nt[prs - 1]
-                if slKind[ai3] == 4:
-                    var csrcName = wslRhsSrcName(g, argv[ai3])
-                    var dup = false
-                    var di = 0
-                    while di < len(converted):
-                        if converted[di] == csrcName:
-                            dup = true
-                        di = di + 1
-                    if dup:
-                        slKind[ai3] = 0
-                    else:
-                        push(converted, csrcName)
-                if slKind[ai3] != 0:
-                    slAny = 1
-                prs = g.ast.nn[prs - 1]
-                ai3 = ai3 + 1
+        var prs = g.fnPar[fi]
+        var ai3 = 0
+        var converted: [Str] = make_array(0, "")
+        while ai3 < len(argv) and prs != 0:
+            slKind[ai3] = wslArgKind(g, fi, ai3, argv[ai3], g.ast.nt[prs - 1])
+            slKindTy[ai3] = g.ast.nt[prs - 1]
+            if slKind[ai3] == 4:
+                var csrcName = wslRhsSrcName(g, argv[ai3])
+                var dup = false
+                var di = 0
+                while di < len(converted):
+                    if converted[di] == csrcName:
+                        dup = true
+                    di = di + 1
+                if dup:
+                    slKind[ai3] = 0
+                else:
+                    push(converted, csrcName)
+            if slKind[ai3] != 0:
+                slAny = 1
+            prs = g.ast.nn[prs - 1]
+            ai3 = ai3 + 1
         if slAny != 0:
             var aslots: [Int] = make_array(0, 0)
             var ai4 = 0

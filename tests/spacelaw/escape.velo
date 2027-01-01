@@ -1,0 +1,41 @@
+// SpaceLaw escaping-closure fixture: closures escape through a
+// return, a struct field, an array element, a global, and a call
+// argument; the record header descriptor carries the capture
+// layout so every release is exact. Capture of a closure, a
+// global, and a for-in element is exercised in frame_step.
+//   velocodex build tests/spacelaw/escape.velo -t wasm32 -o escape.wasm
+//   velocodex build tests/spacelaw/escape.velo -t wasm32 --mem=spacelaw -o escape-sl.wasm
+// Checksums must match and wasm memory pages must stay flat.
+
+struct Box:
+    f: dfn(Int) -> Int
+var g: dfn(Int) -> Int = dfn(x: Int) -> Int = x + 1
+var gname = "global-name"
+dfn mk(n: Int) -> dfn(Int) -> Int:
+    var xs = make_array(2, n)
+    return dfn(x: Int) -> Int = x + xs[0] + xs[1]
+dfn apply(f: dfn(Int) -> Int, v: Int) -> Int:
+    return f(v)
+var frames = 2000
+var a = args()
+if len(a) > 0:
+    frames = int(a[0])
+var sum = 0
+var i = 0
+while i < frames:
+    var f = mk(i)
+    var b = Box(f)
+    var arr = make_array(1, f)
+    push(arr, mk(i + 1))
+    g = mk(i + 2)
+    var inner = dfn(x: Int) -> Int = x + i
+    var outer = dfn(x: Int) -> Int = inner(x) + len(gname)
+    var caps = make_array(1, outer)
+    var words = make_array(0, "")
+    push(words, "w" + str(i))
+    for w in words:
+        var wc = dfn() -> Int = len(w)
+        push(caps, dfn(x: Int) -> Int = x + wc())
+    sum = sum + apply(b.f, 1) + arr[0](2) + arr[1](3) + g(4) + caps[0](5) + caps[1](6)
+    i = i + 1
+println("mode=escape frames=" + str(frames) + " sum=" + str(sum))

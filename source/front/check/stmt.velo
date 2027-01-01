@@ -61,8 +61,8 @@ dfn checkAssign(k: Chk, id: Int) -> Unit:
             cerr(k, "VLE4001", "array index must be Int", nodeLine(k, left))
         var rt = checkExpr(k, k.ast.nb[id - 1])
         if isArr(bt):
-            if rt != elemOf(bt):
-                cerr(k, "VLE4001", "array element type mismatch: expected " + elemOf(bt) + ", got " + rt, line)
+            if rt != tyElemOf(bt):
+                cerr(k, "VLE4001", "array element type mismatch: expected " + tyElemOf(bt) + ", got " + rt, line)
         return
     if lt == N_FIELD:
         var bt2 = checkExpr(k, k.ast.na[left - 1])
@@ -205,7 +205,7 @@ dfn checkStmt(k: Chk, id: Int) -> Unit:
                 cerr(k, "VLE4001", "for-in requires an array, Str, or Int range, got " + it, line)
             return
         pushScope(k)
-        var ety = elemOf(it)
+        var ety = tyElemOf(it)
         if it == "Str":
             ety = "Int"
         varDecl(k, k.ast.nx[id - 1], ety, line)
@@ -464,6 +464,8 @@ dfn regGlobals(k: Chk) -> Unit:
         it = k.ast.nn[it - 1]
 
 dfn check(k: Chk) -> Unit:
+    chkResCacheReset()
+    chkFldCacheReset()
     var _ct0 = @time_ns()
     // Per-module check cache: decide replay vs full check before any
     // registration, so capture contexts and dispatch below are exact.
@@ -484,6 +486,7 @@ dfn check(k: Chk) -> Unit:
     regFuncs(k)
     regConsts(k)
     regGlobals(k)
+    chkResCacheEnable()
     // Top-level let/var are globals now (see regGlobals); tuple bindings stay
     // entry-script locals. The old topNames note becomes inert for single names.
     // cannot see them; remembering their names lets that rejection say why

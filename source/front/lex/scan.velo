@@ -7,14 +7,24 @@ import "../../core/diag.velo"
 import "../../core/str.velo"
 import "../tokens.velo"
 
+// Token text is not stored per token: toff/tlen locate the raw
+// bytes in src (identifiers, numbers, punctuation, plain strings),
+// and only decoded text (escaped/f-string literals, normalized
+// floats) lands in the tstr side table, encoded as tlen = -(idx+1).
+// A [Str] column cost a slice allocation per identifier/keyword at
+// lex time plus a per-element release walk over the whole capacity
+// when the module's Lex died -- the dominant parse cost of a
+// SpaceLaw-built compiler. lexText materializes on parser demand.
 struct Lex:
     src: Str
     pos: Int
     ntok: Int
     tk: [Int]
-    tv: [Str]
+    toff: [Int]
+    tlen: [Int]
     tl: [Int]
     tc: [Int]
+    tstr: [Str]
     diag: Diag
     base: Int
     tok: Int
@@ -22,7 +32,17 @@ struct Lex:
     depth: Int
 
 dfn newLex(d: Diag) -> Lex:
-    return Lex("", 0, 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), d, 0, 0, 0, 0)
+    return Lex("", 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), d, 0, 0, 0, 0)
+
+dfn lexText(l: Lex, at: Int) -> Str:
+    if at < 0 or at >= l.ntok:
+        return ""
+    var tl = l.tlen[at]
+    if tl > 0:
+        return slice(l.src, l.toff[at], l.toff[at] + tl)
+    if tl < 0:
+        return l.tstr[0 - tl - 1]
+    return ""
 dfn isDigit(ch: Int) -> Bool:
     return ch >= 48 and ch <= 57
 
@@ -38,32 +58,43 @@ dfn isAlnum(ch: Int) -> Bool:
         return true
     return isAlpha(ch)
 
-dfn emit(l: Lex, k: Int, text: Str, line: Int) -> Unit:
+dfn emitCore(l: Lex, k: Int, off: Int, tlen: Int, line: Int) -> Unit:
     // Token arrays are pre-sized from the source length in lexInner and
-    // filled by index: four pushes per token cost more than the scan
+    // filled by index: pushes per token cost more than the scan
     // itself. ntok is authoritative; len(tk) is capacity. The grow path
     // only runs on token-dense inputs past the estimate.
     if l.ntok >= len(l.tk):
         var ncap = len(l.tk) * 2 + 64
         var ntk = make_array(ncap, 0)
-        var ntv = make_array(ncap, "")
+        var noff = make_array(ncap, 0)
+        var nlen = make_array(ncap, 0)
         var ntl = make_array(ncap, 0)
         var ntc = make_array(ncap, 0)
         var gi = 0
         while gi < l.ntok:
             ntk[gi] = l.tk[gi]
-            ntv[gi] = l.tv[gi]
+            noff[gi] = l.toff[gi]
+            nlen[gi] = l.tlen[gi]
             ntl[gi] = l.tl[gi]
             ntc[gi] = l.tc[gi]
             gi = gi + 1
         l.tk = ntk
-        l.tv = ntv
+        l.toff = noff
+        l.tlen = nlen
         l.tl = ntl
         l.tc = ntc
     var at = l.ntok
-    l.tk[at] = k
-    l.tv[at] = text
-    l.tl[at] = line + l.base
+    // Hoist the token arrays: emit runs per token, and field loads
+    // through the Lex record cannot be CSE'd across the stores.
+    var tk = l.tk
+    var toff = l.toff
+    var tln = l.tlen
+    var tl = l.tl
+    var tc = l.tc
+    tk[at] = k
+    toff[at] = off
+    tln[at] = tlen
+    tl[at] = line + l.base
     // Column of the token start, derived from byte offsets the lex loop
     // maintains (tok = offset of the current token, ls = offset of the
     // current line's first byte). Tabs inside a line count as one column,
@@ -71,90 +102,111 @@ dfn emit(l: Lex, k: Int, text: Str, line: Int) -> Unit:
     var c = l.tok - l.ls + 1
     if c < 1:
         c = 1
-    l.tc[at] = c
+    tc[at] = c
     l.ntok = at + 1
 
-dfn kwKind(s: Str) -> Int:
+// emit records decoded text (or "" for textless tokens) in the
+// tstr side table; emitRaw records a raw src byte range.
+dfn emit(l: Lex, k: Int, text: Str, line: Int) -> Unit:
+    if len(text) == 0:
+        emitCore(l, k, 0, 0, line)
+        return
+    push(l.tstr, text)
+    emitCore(l, k, 0, 0 - len(l.tstr), line)
+
+dfn emitRaw(l: Lex, k: Int, off: Int, tlen: Int, line: Int) -> Unit:
+    emitCore(l, k, off, tlen, line)
+
+dfn wordEq(src: Str, off: Int, n: Int, kw: Str) -> Bool:
+    if n != len(kw):
+        return false
+    var i = 0
+    while i < n:
+        if src[off + i] != kw[i]:
+            return false
+        i = i + 1
+    return true
+
+dfn kwKindAt(src: Str, off: Int, n: Int) -> Int:
     // dfn is the language's only function spelling; the old `fn` alias is
     // retired and rejected by name in the scan loop below. Dispatch on
     // length first: identifiers are the lexer's most common token, and a
     // flat chain of string compares costs one call per keyword per name.
-    var n = len(s)
     if n == 2:
-        if s == "if":
+        if wordEq(src, off, n, "if"):
             return T_IF
-        if s == "in":
+        if wordEq(src, off, n, "in"):
             return T_IN
-        if s == "or":
+        if wordEq(src, off, n, "or"):
             return T_OR
         return T_ID
     if n == 3:
-        if s == "dfn":
+        if wordEq(src, off, n, "dfn"):
             return T_FN
-        if s == "let":
+        if wordEq(src, off, n, "let"):
             return T_LET
-        if s == "var":
+        if wordEq(src, off, n, "var"):
             return T_VAR
-        if s == "for":
+        if wordEq(src, off, n, "for"):
             return T_FOR
-        if s == "Int":
+        if wordEq(src, off, n, "Int"):
             return T_INT_T
-        if s == "Str":
+        if wordEq(src, off, n, "Str"):
             return T_STR_T
-        if s == "not":
+        if wordEq(src, off, n, "not"):
             return T_NOT
-        if s == "and":
+        if wordEq(src, off, n, "and"):
             return T_AND
-        if s == "pub":
+        if wordEq(src, off, n, "pub"):
             return T_PUB
         return T_ID
     if n == 4:
-        if s == "else":
+        if wordEq(src, off, n, "else"):
             return T_ELSE
-        if s == "elif":
+        if wordEq(src, off, n, "elif"):
             return T_ELIF
-        if s == "true":
+        if wordEq(src, off, n, "true"):
             return T_TRUE
-        if s == "Bool":
+        if wordEq(src, off, n, "Bool"):
             return T_BOOL_T
-        if s == "Unit":
+        if wordEq(src, off, n, "Unit"):
             return T_UNIT_T
-        if s == "enum":
+        if wordEq(src, off, n, "enum"):
             return T_ENUM
-        if s == "case":
+        if wordEq(src, off, n, "case"):
             return T_CASE
         return T_ID
     if n == 5:
-        if s == "const":
+        if wordEq(src, off, n, "const"):
             return T_CONST
-        if s == "match":
+        if wordEq(src, off, n, "match"):
             return T_MATCH
-        if s == "while":
+        if wordEq(src, off, n, "while"):
             return T_WHILE
-        if s == "false":
+        if wordEq(src, off, n, "false"):
             return T_FALSE
-        if s == "break":
+        if wordEq(src, off, n, "break"):
             return T_BREAK
         return T_ID
     if n == 6:
-        if s == "struct":
+        if wordEq(src, off, n, "struct"):
             return T_STRUCT
-        if s == "return":
+        if wordEq(src, off, n, "return"):
             return T_RETURN
-        if s == "import":
+        if wordEq(src, off, n, "import"):
             return T_IMPORT
-        if s == "region":
+        if wordEq(src, off, n, "region"):
             return T_REGION
-        if s == "extern":
+        if wordEq(src, off, n, "extern"):
             return T_EXTERN
         return T_ID
     if n == 7:
-        if s == "cleanup":
+        if wordEq(src, off, n, "cleanup"):
             return T_CLEANUP
-        if s == "discard":
+        if wordEq(src, off, n, "discard"):
             return T_DISCARD
         return T_ID
-    if n == 8 and s == "continue":
+    if n == 8 and wordEq(src, off, n, "continue"):
         return T_CONTINUE
     return T_ID
 
@@ -224,7 +276,7 @@ dfn scanStrTok(l: Lex, i0: Int, line: Int, isF: Int) -> Int:
         while j < n:
             var cj = l.src[j]
             if cj == 34:
-                emit(l, T_STR, slice(l.src, i, j), line)
+                emitRaw(l, T_STR, i, j - i, line)
                 return j + 1
             if cj == 92 or cj == 10 or cj == 13:
                 break
@@ -359,11 +411,12 @@ dfn lexInner(src: Str, base: Int) -> Lex:
     l.base = base
     var tcap = len(src) / 3 + 64
     l.tk = make_array(tcap, 0)
-    l.tv = make_array(tcap, "")
+    l.toff = make_array(tcap, 0)
+    l.tlen = make_array(tcap, 0)
     l.tl = make_array(tcap, 0)
     l.tc = make_array(tcap, 0)
     var i = 0
-    var n = len(l.src)
+    var n = len(src)
     var line = 1
     var col = 1
     var inds = make_array(1, 0)
@@ -373,16 +426,16 @@ dfn lexInner(src: Str, base: Int) -> Lex:
     while i < n:
         if lineStart:
             var sp = 0
-            while i < n and l.src[i] == 32:
+            while i < n and src[i] == 32:
                 i = i + 1
                 sp = sp + 1
-            if i < n and chAt(l.src, i) == 9:
+            if i < n and chAt(src, i) == 9:
                 lexErr(l, "VLE1010", "tab in indentation", line)
                 return l
-            if i < n and chAt(l.src, i) == 13:
+            if i < n and chAt(src, i) == 13:
                 i = i + 1
                 continue
-            if i < n and chAt(l.src, i) == 10:
+            if i < n and chAt(src, i) == 10:
                 i = i + 1
                 line = line + 1
                 l.ls = i
@@ -391,26 +444,26 @@ dfn lexInner(src: Str, base: Int) -> Lex:
             // are skipped to end of line. `#!` makes a script runnable as
             // ./script.velo, and `[GUI-APP]` asks the linker for the windows
             // GUI subsystem (no console window).
-            if (line == 1 or line == 2) and i == l.ls and chAt(l.src, i) == 35:
-                while i < n and l.src[i] != 10:
+            if (line == 1 or line == 2) and i == l.ls and chAt(src, i) == 35:
+                while i < n and src[i] != 10:
                     i = i + 1
                 continue
-            if (line == 1 or line == 2) and chAt(l.src, i) == 91:
-                if i + 8 < n and slice(l.src, i, i + 9) == "[GUI-APP]":
-                    while i < n and l.src[i] != 10:
+            if (line == 1 or line == 2) and chAt(src, i) == 91:
+                if i + 8 < n and slice(src, i, i + 9) == "[GUI-APP]":
+                    while i < n and src[i] != 10:
                         i = i + 1
                     continue
                 // Module-level manual memory header. The loader reads the same
                 // first line (srcUnlocked), so it never reaches the parser.
-                if i + 15 <= n and slice(l.src, i, i + 15) == "[unlock-memory]":
-                    while i < n and l.src[i] != 10:
+                if i + 15 <= n and slice(src, i, i + 15) == "[unlock-memory]":
+                    while i < n and src[i] != 10:
                         i = i + 1
                     continue
-            if i + 1 < n and chAt(l.src, i) == 47 and chAt(l.src, i + 1) == 47:
-                while i < n and l.src[i] != 10:
+            if i + 1 < n and chAt(src, i) == 47 and chAt(src, i + 1) == 47:
+                while i < n and src[i] != 10:
                     i = i + 1
                 continue
-            if i + 1 < n and chAt(l.src, i) == 47 and chAt(l.src, i + 1) == 42:
+            if i + 1 < n and chAt(src, i) == 47 and chAt(src, i + 1) == 42:
                 lexErr(l, "VLE1011", "block comments are not supported", line)
                 return l
             if i >= n:
@@ -434,7 +487,7 @@ dfn lexInner(src: Str, base: Int) -> Lex:
             lineStart = false
             col = sp + 1
         else:
-            var ch = l.src[i]
+            var ch = src[i]
             if ch == 32 or ch == 9 or ch == 13:
                 i = i + 1
                 col = col + 1
@@ -452,11 +505,11 @@ dfn lexInner(src: Str, base: Int) -> Lex:
                 l.ls = i
                 col = 1
                 continue
-            if ch == 47 and chAt(l.src, i + 1) == 47:
-                while i < n and l.src[i] != 10:
+            if ch == 47 and chAt(src, i + 1) == 47:
+                while i < n and src[i] != 10:
                     i = i + 1
                 continue
-            if ch == 47 and chAt(l.src, i + 1) == 42:
+            if ch == 47 and chAt(src, i + 1) == 42:
                 lexErr(l, "VLE1011", "block comments are not supported", line)
                 return l
             if ch == 59:
@@ -470,16 +523,16 @@ dfn lexInner(src: Str, base: Int) -> Lex:
                 var ns = scanStrTok(l, i, line, 0)
                 if ns == 0:
                     return l
-                line = line + countNl(l.src, i, ns)
+                line = line + countNl(src, i, ns)
                 i = ns
                 lineHas = true
                 col = col + 1
                 continue
-            if ch == 102 and chAt(l.src, i + 1) == 34:
+            if ch == 102 and chAt(src, i + 1) == 34:
                 var nf = scanStrTok(l, i + 1, line, 1)
                 if nf == 0:
                     return l
-                line = line + countNl(l.src, i, nf)
+                line = line + countNl(src, i, nf)
                 i = nf
                 lineHas = true
                 col = col + 1
@@ -492,13 +545,13 @@ dfn lexInner(src: Str, base: Int) -> Lex:
                 // prefix is VLE1004, exactly like the seed's scanNumber;
                 // without this the digit run stops at the prefix letter and
                 // the remainder lexes as a second token the parser accepts.
-                if ch == 48 and i + 1 < n and (chAt(l.src, i + 1) == 120 or chAt(l.src, i + 1) == 88 or chAt(l.src, i + 1) == 98 or chAt(l.src, i + 1) == 66 or chAt(l.src, i + 1) == 111 or chAt(l.src, i + 1) == 79):
-                    var pfx = chAt(l.src, i + 1)
+                if ch == 48 and i + 1 < n and (chAt(src, i + 1) == 120 or chAt(src, i + 1) == 88 or chAt(src, i + 1) == 98 or chAt(src, i + 1) == 66 or chAt(src, i + 1) == 111 or chAt(src, i + 1) == 79):
+                    var pfx = chAt(src, i + 1)
                     var j = i + 2
                     var digits = 0
                     var stop = false
                     while j < n and not stop:
-                        var dc = chAt(l.src, j)
+                        var dc = chAt(src, j)
                         var okd = false
                         if pfx == 120 or pfx == 88:
                             okd = hexVal(dc) >= 0
@@ -520,77 +573,77 @@ dfn lexInner(src: Str, base: Int) -> Lex:
                             what = "octal"
                         lexErr(l, "VLE1004", "empty " + what + " literal", line)
                         return l
-                    if chAt(l.src, j - 1) == 95:
+                    if chAt(src, j - 1) == 95:
                         lexErr(l, "VLE1004", "trailing underscore in number", line)
                         return l
-                    emit(l, T_INT, slice(l.src, st2, j), line)
+                    emitRaw(l, T_INT, st2, j - st2, line)
                     i = j
                     lineHas = true
                     col = col + 1
                     continue
-                while i < n and ((l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                while i < n and ((src[i] >= 48 and src[i] <= 57) or src[i] == 95):
                     i = i + 1
-                if i > st2 and chAt(l.src, i - 1) == 95:
+                if i > st2 and chAt(src, i - 1) == 95:
                     lexErr(l, "VLE1004", "trailing underscore in number", line)
                     return l
                 var nk = T_INT
                 // A '.' only starts a fraction when a digit follows it, so
                 // 0..9 stays a range and 1.x stays a field access.
-                if i + 1 < n and chAt(l.src, i) == 46 and chAt(l.src, i + 1) != 46 and isDigit(chAt(l.src, i + 1)):
+                if i + 1 < n and chAt(src, i) == 46 and chAt(src, i + 1) != 46 and isDigit(chAt(src, i + 1)):
                     nk = T_FLOAT
                     i = i + 1
-                    while i < n and ((l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                    while i < n and ((src[i] >= 48 and src[i] <= 57) or src[i] == 95):
                         i = i + 1
-                    if chAt(l.src, i - 1) == 95:
+                    if chAt(src, i - 1) == 95:
                         lexErr(l, "VLE1004", "trailing underscore in number", line)
                         return l
-                if i < n and (chAt(l.src, i) == 101 or chAt(l.src, i) == 69):
+                if i < n and (chAt(src, i) == 101 or chAt(src, i) == 69):
                     nk = T_FLOAT
                     i = i + 1
-                    if i < n and (chAt(l.src, i) == 43 or chAt(l.src, i) == 45):
+                    if i < n and (chAt(src, i) == 43 or chAt(src, i) == 45):
                         i = i + 1
-                    if i >= n or not isDigit(chAt(l.src, i)):
+                    if i >= n or not isDigit(chAt(src, i)):
                         lexErr(l, "VLE1004", "malformed exponent", line)
                         return l
-                    while i < n and ((l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                    while i < n and ((src[i] >= 48 and src[i] <= 57) or src[i] == 95):
                         i = i + 1
-                    if chAt(l.src, i - 1) == 95:
+                    if chAt(src, i - 1) == 95:
                         lexErr(l, "VLE1004", "trailing underscore in number", line)
                         return l
                 if nk == T_FLOAT:
                     var fb = make_array(0, 0)
                     var fi = st2
                     while fi < i:
-                        if chAt(l.src, fi) != 95:
-                            push(fb, chAt(l.src, fi))
+                        if chAt(src, fi) != 95:
+                            push(fb, chAt(src, fi))
                         fi = fi + 1
                     emit(l, nk, str_from_bytes(fb), line)
                 else:
-                    emit(l, nk, slice(l.src, st2, i), line)
+                    emitRaw(l, nk, st2, i - st2, line)
                 lineHas = true
                 col = col + 1
                 continue
             if isAlpha(ch):
                 var st3 = i
-                while i < n and ((l.src[i] >= 65 and l.src[i] <= 90) or (l.src[i] >= 97 and l.src[i] <= 122) or (l.src[i] >= 48 and l.src[i] <= 57) or l.src[i] == 95):
+                while i < n and ((src[i] >= 65 and src[i] <= 90) or (src[i] >= 97 and src[i] <= 122) or (src[i] >= 48 and src[i] <= 57) or src[i] == 95):
                     i = i + 1
-                var w = slice(l.src, st3, i)
-                if len(w) == 2 and w == "do":
+                var wn = i - st3
+                if wordEq(src, st3, wn, "do"):
                     lexErr(l, "VLE2003", "do is not used; indent the block", line)
                     return l
 
-                if len(w) == 2 and w == "fn":
+                if wordEq(src, st3, wn, "fn"):
                     lexErr(l, "VLE2003", "fn is not used; write dfn", line)
                     return l
 
-                if len(w) == 6 and w == "unsafe":
+                if wordEq(src, st3, wn, "unsafe"):
                     lexErr(l, "VLE2003", "unsafe is not used; write [unlock-memory-partial]:", line)
                     return l
 
-                if (len(w) == 5 and (w == "async" or w == "await" or w == "yield" or w == "trait" or w == "macro" or w == "defer")) or (len(w) == 3 and (w == "use" or w == "nil")) or (len(w) == 4 and (w == "impl" or w == "type")):
-                    lexErr(l, "VLE1009", "'" + w + "' is a reserved keyword and is not implemented yet", line)
+                if wordEq(src, st3, wn, "async") or wordEq(src, st3, wn, "await") or wordEq(src, st3, wn, "yield") or wordEq(src, st3, wn, "trait") or wordEq(src, st3, wn, "macro") or wordEq(src, st3, wn, "defer") or wordEq(src, st3, wn, "use") or wordEq(src, st3, wn, "nil") or wordEq(src, st3, wn, "impl") or wordEq(src, st3, wn, "type"):
+                    lexErr(l, "VLE1009", "'" + slice(src, st3, i) + "' is a reserved keyword and is not implemented yet", line)
                     return l
-                emit(l, kwKind(w), w, line)
+                emitRaw(l, kwKindAt(src, st3, wn), st3, wn, line)
                 lineHas = true
                 col = col + 1
                 continue
@@ -599,12 +652,12 @@ dfn lexInner(src: Str, base: Int) -> Lex:
             // stays a separate token, mirroring [unlock-memory-partial]:.
             // First-token-only keeps a return type like `-> [Int]:` an
             // ordinary array type, never a platform header.
-            if ch == 91 and not lineHas and isAlpha(chAt(l.src, i + 1)):
+            if ch == 91 and not lineHas and isAlpha(chAt(src, i + 1)):
                 var pj = i + 1
-                while pj < n and isAlnum(chAt(l.src, pj)):
+                while pj < n and isAlnum(chAt(src, pj)):
                     pj = pj + 1
-                if chAt(l.src, pj) == 93 and chAt(l.src, pj + 1) == 58:
-                    emit(l, T_PLATFORM, slice(l.src, i + 1, pj), line)
+                if chAt(src, pj) == 93 and chAt(src, pj + 1) == 58:
+                    emitRaw(l, T_PLATFORM, i + 1, pj - i - 1, line)
                     col = col + (pj - i + 1)
                     i = pj + 1
                     lineHas = true
@@ -613,51 +666,51 @@ dfn lexInner(src: Str, base: Int) -> Lex:
             // marks the rest of its block. It is one token, not an array
             // literal, so the parser can recognize it at statement position.
             if ch == 91 and i + 23 <= n:
-                if slice(l.src, i, i + 23) == "[unlock-memory-partial]":
+                if slice(src, i, i + 23) == "[unlock-memory-partial]":
                     emit(l, T_UNLOCKPART, "", line)
                     i = i + 23
                     lineHas = true
                     col = col + 23
                     continue
-            var two = chAt(l.src, i + 1)
+            var two = chAt(src, i + 1)
             if ch == 45 and two == 62:
-                emit(l, T_ARROW, "->", line)
+                emitRaw(l, T_ARROW, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
                 continue
             if ch == 60 and two == 60:
-                emit(l, T_SHL, "<<", line)
+                emitRaw(l, T_SHL, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
                 continue
             if ch == 62 and two == 62:
-                emit(l, T_SHR, ">>", line)
+                emitRaw(l, T_SHR, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
                 continue
             if ch == 60 and two == 61:
-                emit(l, T_LE, "<=", line)
+                emitRaw(l, T_LE, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
                 continue
             if ch == 62 and two == 61:
-                emit(l, T_GE, ">=", line)
+                emitRaw(l, T_GE, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
                 continue
             if ch == 61 and two == 61:
-                emit(l, T_EQ, "==", line)
+                emitRaw(l, T_EQ, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
                 continue
             if ch == 33 and two == 61:
-                emit(l, T_NE, "!=", line)
+                emitRaw(l, T_NE, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
@@ -665,88 +718,88 @@ dfn lexInner(src: Str, base: Int) -> Lex:
             // `..` and `..<` must be taken before the single `.` in the punt
             // chain below, or `0..3` lexes as `0.` `.3`.
             if ch == 46 and two == 46:
-                if chAt(l.src, i + 2) == 60:
-                    emit(l, T_DOTDOTLT, "..<", line)
+                if chAt(src, i + 2) == 60:
+                    emitRaw(l, T_DOTDOTLT, i, 3, line)
                     i = i + 3
                     lineHas = true
                     col = col + 3
                     continue
-                emit(l, T_DOTDOT, "..", line)
+                emitRaw(l, T_DOTDOT, i, 2, line)
                 i = i + 2
                 lineHas = true
                 col = col + 2
                 continue
             if ch == 126:
-                emit(l, T_TILDE, "~", line)
+                emitRaw(l, T_TILDE, i, 1, line)
                 i = i + 1
                 lineHas = true
                 col = col + 1
                 continue
             if ch == 64:
-                emit(l, T_AT, "@", line)
+                emitRaw(l, T_AT, i, 1, line)
                 i = i + 1
                 lineHas = true
                 col = col + 1
                 continue
             if ch == 43:
-                emit(l, T_PLUS, "+", line)
+                emitRaw(l, T_PLUS, i, 1, line)
             else:
                 if ch == 45:
-                    emit(l, T_MINUS, "-", line)
+                    emitRaw(l, T_MINUS, i, 1, line)
                 else:
                     if ch == 42:
-                        emit(l, T_STAR, "*", line)
+                        emitRaw(l, T_STAR, i, 1, line)
                     else:
                         if ch == 47:
-                            emit(l, T_SLASH, "/", line)
+                            emitRaw(l, T_SLASH, i, 1, line)
                         else:
                             if ch == 37:
-                                emit(l, T_PCT, "%", line)
+                                emitRaw(l, T_PCT, i, 1, line)
                             else:
                                 if ch == 38:
-                                    emit(l, T_AMP, "&", line)
+                                    emitRaw(l, T_AMP, i, 1, line)
                                 else:
                                     if ch == 124:
-                                        emit(l, T_PIPE, "|", line)
+                                        emitRaw(l, T_PIPE, i, 1, line)
                                     else:
                                         if ch == 94:
-                                            emit(l, T_CARET, "^", line)
+                                            emitRaw(l, T_CARET, i, 1, line)
                                         else:
                                             if ch == 60:
-                                                emit(l, T_LT, "<", line)
+                                                emitRaw(l, T_LT, i, 1, line)
                                             else:
                                                 if ch == 62:
-                                                    emit(l, T_GT, ">", line)
+                                                    emitRaw(l, T_GT, i, 1, line)
                                                 else:
                                                     if ch == 61:
-                                                        emit(l, T_ASSIGN, "=", line)
+                                                        emitRaw(l, T_ASSIGN, i, 1, line)
                                                     else:
                                                         if ch == 40:
-                                                            emit(l, T_LPAREN, "(", line)
+                                                            emitRaw(l, T_LPAREN, i, 1, line)
                                                             l.depth = l.depth + 1
                                                         else:
                                                             if ch == 41:
-                                                                emit(l, T_RPAREN, ")", line)
+                                                                emitRaw(l, T_RPAREN, i, 1, line)
                                                                 if l.depth > 0:
                                                                     l.depth = l.depth - 1
                                                             else:
                                                                 if ch == 91:
-                                                                    emit(l, T_LBRACK, "[", line)
+                                                                    emitRaw(l, T_LBRACK, i, 1, line)
                                                                     l.depth = l.depth + 1
                                                                 else:
                                                                     if ch == 93:
-                                                                        emit(l, T_RBRACK, "]", line)
+                                                                        emitRaw(l, T_RBRACK, i, 1, line)
                                                                         if l.depth > 0:
                                                                             l.depth = l.depth - 1
                                                                     else:
                                                                         if ch == 44:
-                                                                            emit(l, T_COMMA, ",", line)
+                                                                            emitRaw(l, T_COMMA, i, 1, line)
                                                                         else:
                                                                             if ch == 58:
-                                                                                emit(l, T_COLON, ":", line)
+                                                                                emitRaw(l, T_COLON, i, 1, line)
                                                                             else:
                                                                                 if ch == 46:
-                                                                                    emit(l, T_DOT, ".", line)
+                                                                                    emitRaw(l, T_DOT, i, 1, line)
                                                                                 else:
                                                                                     if ch == 33:
                                                                                         lexErr(l, "VLE1001", "unexpected character !", line)

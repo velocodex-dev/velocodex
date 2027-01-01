@@ -1,6 +1,7 @@
 // Velocodex self-host: checker state — scopes, variable tables, and lookups.
 
 import "../../core/diag.velo"
+import "../../core/types.velo"
 import "../ast/arena.velo"
 import "../load/mod.velo"
 import "../parse/cursor.velo"
@@ -251,7 +252,7 @@ dfn symHashHook(k: Chk, kind: Int, name: Str, idx: Int) -> Unit:
     k.sym.hcHead[b] = idx
     return
 
-dfn syFind(k: Chk, name: Str) -> Int:
+dfn syFindScan(k: Chk, name: Str) -> Int:
     if len(k.sym.hsHead) == 0:
         var i = 0
         while i < k.sym.nsy:
@@ -266,7 +267,7 @@ dfn syFind(k: Chk, name: Str) -> Int:
         i = k.sym.hsNext[i]
     return 0 - 1
 
-dfn fnFind(k: Chk, name: Str) -> Int:
+dfn fnFindScan(k: Chk, name: Str) -> Int:
     if len(k.sym.hfHead) == 0:
         var i = 0
         while i < k.sym.nfn:
@@ -281,7 +282,7 @@ dfn fnFind(k: Chk, name: Str) -> Int:
         i = k.sym.hfNext[i]
     return 0 - 1
 
-dfn cnFind(k: Chk, name: Str) -> Int:
+dfn cnFindScan(k: Chk, name: Str) -> Int:
     if len(k.sym.hcHead) == 0:
         var i = 0
         while i < k.sym.ncn:
@@ -296,7 +297,7 @@ dfn cnFind(k: Chk, name: Str) -> Int:
         i = k.sym.hcNext[i]
     return 0 - 1
 
-dfn globFind(k: Chk, name: Str) -> Int:
+dfn globFindScan(k: Chk, name: Str) -> Int:
     if len(k.sym.hgHead) == 0:
         var i = 0
         while i < len(k.sym.gn):
@@ -311,6 +312,106 @@ dfn globFind(k: Chk, name: Str) -> Int:
         i = k.sym.hgNext[i]
     return 0 - 1
 
+
+// Resolution cache (compile velocity batch 8): after registration the
+// symbol tables are immutable, so sy/fn/cn/glob/en lookups memoize in
+// one direct-mapped table keyed by (kind, name). The checker asks
+// these hundreds of thousands of times on a compiler-sized program
+// (every field read, every non-local name), each time hashing the
+// name and walking a bucket chain. The cache stays off during
+// registration, when tables still grow and a cached miss would go
+// stale; check() resets it per program and enables it once
+// registration closes. A slot collision only recomputes the scan,
+// whose first-match answer is the cached value by construction.
+var _resCacheOn: Int = 0
+var _resName: [Str] = make_array(0, "")
+var _resKind: [Int] = make_array(0, 0)
+var _resVal: [Int] = make_array(0, 0)
+
+dfn chkResCacheReset() -> Unit:
+    _resCacheOn = 0
+    _resName = make_array(0, "")
+    _resKind = make_array(0, 0)
+    _resVal = make_array(0, 0)
+    _varMemoGen = _varMemoGen + 1
+    _varMemoName = ""
+    _varMemoIdx = 0 - 1
+
+dfn chkResCacheEnable() -> Unit:
+    _resName = make_array(8192, "")
+    _resKind = make_array(8192, 0 - 1)
+    _resVal = make_array(8192, 0)
+    _resCacheOn = 1
+
+// resCacheGet returns the cached index + 2 (so a cached -1 miss is 1),
+// or 0 when the slot does not hold (kind, name).
+dfn resCacheGet(kind: Int, name: Str) -> Int:
+    if _resCacheOn == 0:
+        return 0
+    var slot = (tyHash(name) + kind * 131) & 8191
+    if _resKind[slot] == kind and _resName[slot] == name:
+        return _resVal[slot]
+    return 0
+
+dfn resCachePut(kind: Int, name: Str, val: Int) -> Unit:
+    if _resCacheOn == 0:
+        return
+    var slot = (tyHash(name) + kind * 131) & 8191
+    _resName[slot] = name
+    _resKind[slot] = kind
+    _resVal[slot] = val + 2
+
+dfn syFind(k: Chk, name: Str) -> Int:
+    var c = resCacheGet(0, name)
+    if c != 0:
+        return c - 2
+    var v = syFindScan(k, name)
+    resCachePut(0, name, v)
+    return v
+
+dfn fnFind(k: Chk, name: Str) -> Int:
+    var c = resCacheGet(1, name)
+    if c != 0:
+        return c - 2
+    var v = fnFindScan(k, name)
+    resCachePut(1, name, v)
+    return v
+
+dfn cnFind(k: Chk, name: Str) -> Int:
+    var c = resCacheGet(2, name)
+    if c != 0:
+        return c - 2
+    var v = cnFindScan(k, name)
+    resCachePut(2, name, v)
+    return v
+
+dfn globFind(k: Chk, name: Str) -> Int:
+    var c = resCacheGet(3, name)
+    if c != 0:
+        return c - 2
+    var v = globFindScan(k, name)
+    resCachePut(3, name, v)
+    return v
+
+
+// One-entry varFind memo: consecutive reads of one local (g.ast.x
+// chains, assign target then value) repeat the hash walk. The
+// generation bumps on every declaration, scope pop, and reset, so a
+// memo hit is exact; shadowing declarations bump it too.
+var _varMemoName: Str = ""
+var _varMemoIdx: Int = 0 - 1
+var _varMemoGen: Int = 0
+var _varMemoAt: Int = 0 - 1
+
+dfn varFind(k: Chk, name: Str) -> Int:
+    if _varMemoAt == _varMemoGen and _varMemoName == name:
+        return _varMemoIdx
+    var v = varFindScan(k, name)
+    _varMemoName = name
+    _varMemoIdx = v
+    _varMemoAt = _varMemoGen
+    return v
+
 // varFind returns the vn index of the innermost visible declaration of
 // name, or -1. With the hash built, that is the newest live node for the
 // name: declaration events are chained newest-first, and the first live
@@ -318,7 +419,7 @@ dfn globFind(k: Chk, name: Str) -> Int:
 // reverse scan of vn[0..<nv] would return -- a slot's current occupant
 // always has the newest event for that slot, and nodes left behind by
 // scope pops (index >= nv) or slot reuse (vn[index] renamed) are stale.
-dfn varFind(k: Chk, name: Str) -> Int:
+dfn varFindScan(k: Chk, name: Str) -> Int:
     if len(k.vars.hvHead) == 0:
         var i = k.vars.nv - 1
         while i >= 0:
@@ -335,6 +436,7 @@ dfn varFind(k: Chk, name: Str) -> Int:
     return 0 - 1
 
 dfn resetVars(k: Chk) -> Unit:
+    _varMemoGen = _varMemoGen + 1
     // nv/nvb are authoritative and varsPut/pushScope index-fill within
     // capacity, so the arrays survive across functions instead of three
     // fresh allocations per function checked.
@@ -353,10 +455,12 @@ dfn pushScope(k: Chk) -> Unit:
     k.vars.nvb = k.vars.nvb + 1
 
 dfn popScope(k: Chk) -> Unit:
+    _varMemoGen = _varMemoGen + 1
     k.vars.nvb = k.vars.nvb - 1
     k.vars.nv = k.vars.vb[k.vars.nvb]
 
 dfn varsPut(k: Chk, name: Str, ty: Str) -> Unit:
+    _varMemoGen = _varMemoGen + 1
     if k.vars.nv < len(k.vars.vn):
         k.vars.vn[k.vars.nv] = name
         k.vars.vty[k.vars.nv] = ty

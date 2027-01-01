@@ -1453,24 +1453,6 @@ dfn incManifestHit(mpath: Str, tag: Str) -> Bool:
         i = i + 1
     return count > 0
 
-dfn incManifestNew(path: Str, tag: Str) -> Str:
-    pkgEnsureForFile(path)
-    let lx = lexFile(path)
-    lx.diag.path = path
-    let p = newParse(lx, lx.diag, path)
-    parse(p)
-    if p.diag.failed != 0:
-        die(p.diag)
-    let g = graphFromParse(p, 0)
-    var m = "INC2\n" + tag + "\n"
-    var i = 0
-    while i < len(g.paths):
-        m = m + g.hashes[i] + "\t" + g.paths[i] + "\n"
-        i = i + 1
-    return m
-
-// cmdRun builds one source file (or project), runs the image with the
-// remaining arguments, and preserves the child exit code.
 dfn cmdRun(avIn: [Str]) -> Unit:
     var exp = 1
     var av = make_array(0, "")
@@ -1519,10 +1501,25 @@ dfn cmdRun(avIn: [Str]) -> Unit:
             exit(66)
     var exe = path + ".run.exe"
     var unlockSafety = 0
-    if len(av) > argStart:
+    // Memory-law flags are consumed only in the flag slot immediately
+    // after the file/project (like --unlock-safety), before program
+    // arguments: SpaceLaw is the only memory law, --mem=spacelaw is
+    // its alias, and the legacy AutoTier flags are rejected. A program
+    // argument spelled the same way still passes through when it is
+    // not in this slot (put --timeout-ms first to force pass-through
+    // of a leading one).
+    var flagSlot = 1
+    while flagSlot != 0 and len(av) > argStart:
         if av[argStart] == "--unlock-safety" or av[argStart] == "-unlock-safety" or av[argStart] == "--unlock-memory" or av[argStart] == "-unlock-memory":
             unlockSafety = 1
             argStart = argStart + 1
+        elif av[argStart] == "--mem=spacelaw":
+            argStart = argStart + 1
+        elif av[argStart] == "--mem=auto" or av[argStart] == "--mem=region" or av[argStart] == "--check-mem":
+            eprintln("velocodex: run: " + av[argStart] + " was removed with the legacy AutoTier law; SpaceLaw is the only memory law")
+            exit(1)
+        else:
+            flagSlot = 0
     var budgetMs = 0 - 1
     if len(av) > argStart:
         var flag = av[argStart]
@@ -1550,8 +1547,13 @@ dfn cmdRun(avIn: [Str]) -> Unit:
     var runManual = 2
     var runExpTag = ""
     var runManifest = ""
+    // SpaceLaw stays incremental: the tag carries the memory law, so
+    // a manifest or exe-cache hit can never serve an image built
+    // under the removed legacy law, and x64 unit reuse is tagged by
+    // the ownership summary fingerprint inside the backend (ucSetTag).
+    var memTag = "spacelaw"
     if exp != 0:
-        runExpTag = "inc8|run|" + str(unlockSafety) + "|" + str(runManual)
+        runExpTag = "inc13|run|" + str(unlockSafety) + "|" + str(runManual) + "|mem=" + memTag
         var cbase = incCacheBase(path)
         var leaf = "run-" + graphHex8(graphFnv1a(path + "|" + runExpTag))
         // Per-process unique image: parallel runs of one project used
@@ -1978,7 +1980,7 @@ dfn cmdExtension(av: [Str]) -> Bool:
     bo.manualMode = 2
     if len(env("VELOCODEX_NO_CACHE")) == 0:
         bo.incMode = 1
-        bo.incTag = "inc8|extension|" + av[0] + "|" + entry + "|" + str(bo.manualMode)
+        bo.incTag = "inc13|extension|" + av[0] + "|" + entry + "|" + str(bo.manualMode) + "|mem=spacelaw"
         bo.incManifest = exe + ".veloinc"
         bo.unitCacheDir = incCacheBase(entry) + "/units"
     buildFileOut(entry, bo)
@@ -2033,6 +2035,9 @@ dfn printUsage(toErr: Int) -> Unit:
     push(lines, "       velocodex <lex|parse|check|build|run> <file.velo> [<out.exe> | -o <out.exe>] [--emit-map <out.velomap>] [--emit-src <out.velosrc>] [--emit-bytes <out.velobytes>] [--emit-asm <out.asm>]")
     push(lines, "       velocodex run <file.velo> [--timeout-ms <ms>|--timeout-ms=<ms>] [args...]   (default: hang detection kills only a silent CPU loop after 10s; --timeout-ms <ms> = hard limit, 0 = no limit)")
     push(lines, "       velocodex mem <file.velo>   (in-memory AOT: map the image and jump to entry, no file written)")
+    push(lines, "       memory: SpaceLaw is the only memory law for build/run/project/extension; --mem=spacelaw is an alias;")
+    push(lines, "       run accepts it immediately after")
+    push(lines, "       the file/project, before program arguments; extension arguments always pass through untouched")
     push(lines, "       velocodex modules <file.velo>   (print the module graph and content hashes)")
     push(lines, "       velocodex units <file.velo> [-o <dir>]   (write per-module .velounit descriptors)")
     push(lines, "       velocodex link <unit...> [-o <out.bin>]   (link VELOUNIT2 code objects)")
@@ -2314,9 +2319,9 @@ if av[0] == "build":
     var srcOut = ""
     var bytesOut = ""
     var asmOut = ""
-    var memRegion = 0
-    var memLaw = 0
-    var checkMem = 0
+    // SpaceLaw is the only memory law. --mem=spacelaw is an alias;
+    // the legacy AutoTier flags are rejected, never last-flag-wins,
+    // so a script cannot silently flip laws by appending a flag.
     var trace = 0
     var unlockSafety = 0
     var tgt = 0 - 1
@@ -2380,16 +2385,13 @@ if av[0] == "build":
                                         exit(1)
                                     i = i + 1
                                 else:
-                                    if av[i] == "--mem=auto" or av[i] == "--mem=region" or av[i] == "--mem=spacelaw" or av[i] == "--check-mem" or av[i] == "--trace":
-                                        if av[i] == "--mem=region":
-                                            memRegion = 1
-                                        if av[i] == "--mem=spacelaw":
-                                            memLaw = 1
-                                        if av[i] == "--check-mem":
-                                            checkMem = 1
+                                    if av[i] == "--mem=spacelaw" or av[i] == "--trace":
                                         if av[i] == "--trace":
                                             trace = 1
                                         i = i + 1
+                                    elif av[i] == "--mem=auto" or av[i] == "--mem=region" or av[i] == "--check-mem":
+                                        eprintln("velocodex: build: " + av[i] + " was removed with the legacy AutoTier law; SpaceLaw is the only memory law")
+                                        exit(1)
                                     else:
                                         if av[i] == "--explain-memory" or av[i] == "--explain-memory=text" or av[i] == "--memory-diagnostic" or av[i] == "--memory-diagnostic=text":
                                             explain = 1
@@ -2461,7 +2463,14 @@ if av[0] == "build":
     // phase clocks (and LIR records, which never change emitted bytes),
     // and profiling an edit build is exactly when the cache must stay on
     // or the numbers describe a different build than the user ran.
-    if len(bytesOut) == 0 and len(asmOut) == 0 and memRegion == 0 and memLaw == 0 and checkMem == 0 and trace == 0 and explain == 0 and (stats == 0 or stats == 3):
+    // SpaceLaw builds stay incremental (the default must not lose the
+    // edit-loop cache): the manifest tag below carries the memory law
+    // so hits never cross laws, AST/check records are law-independent,
+    // and x64 codegen-unit reuse is tagged by mode plus the SpaceLaw
+    // ownership-summary fingerprint in the backend (ucSetTag), since a
+    // reused module's retain/release decisions read whole-program
+    // summaries.
+    if len(bytesOut) == 0 and len(asmOut) == 0 and trace == 0 and explain == 0 and (stats == 0 or stats == 3):
         incEnabled = 1
     if len(env("VELOCODEX_NO_CACHE")) > 0:
         incEnabled = 0
@@ -2471,7 +2480,7 @@ if av[0] == "build":
         // Sidecar paths are part of the tag: a cache hit must never
         // stand in for writing a .velomap/.velosrc at a path this
         // build was asked for (buildFileOut also checks existence).
-        bo.incTag = "inc8|build|" + str(unlockSafety) + "|" + str(manualMode) + "|" + str(tgt) + "|map=" + mapOut + "|src=" + srcOut
+        bo.incTag = "inc13|build|" + str(unlockSafety) + "|" + str(manualMode) + "|" + str(tgt) + "|mem=spacelaw|map=" + mapOut + "|src=" + srcOut
         var cb = incCacheBase(srcFile)
         bo.incManifest = cb + "/build-" + graphHex8(graphFnv1a(out)) + ".veloinc"
         bo.unitCacheDir = cb + "/units"
@@ -2479,9 +2488,6 @@ if av[0] == "build":
     bo.src = srcOut
     bo.bytes = bytesOut
     bo.asm = asmOut
-    bo.memRegion = memRegion
-    bo.memLaw = memLaw
-    bo.checkMem = checkMem
     bo.trace = trace
     bo.unlockSafety = unlockSafety
     bo.manualMode = manualMode
@@ -2490,23 +2496,11 @@ if av[0] == "build":
     if stats == 3:
         bo.statsTime = 1
     bo.needExplain = explain
-    if stats == 1 or stats == 2 or explain != 0 or memRegion != 0:
+    if stats == 1 or stats == 2 or explain != 0:
         bo.needCensus = 1
-    if memLaw != 0 and memRegion != 0:
-        eprintln("velocodex: build: --mem=spacelaw and --mem=region cannot be combined")
-        exit(1)
-    if memLaw != 0 and checkMem != 0:
-        eprintln("velocodex: build: --mem=spacelaw and --check-mem cannot be combined (stage 1 has no checkpoint to poison)")
-        exit(1)
     var buildT0 = @time_ns()
     buildFileOut(srcFile, bo)
     var buildMs = @time_ns() - buildT0
-    if memRegion != 0:
-        var badSites = reportBuildUnproven(bo.report)
-        if badSites > 0:
-            remove_file(bo.exe)
-            eprintln("velocodex: --mem=region: " + str(badSites) + " allocation site(s) have no reclaim checkpoint (see --explain-memory)")
-            exit(1)
     if stats == 1:
         reportBuildMemory(bo.report)
     if stats == 2:

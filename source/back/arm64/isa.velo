@@ -271,6 +271,12 @@ dfn aStlxr(x: Bytes, rs: Int, rn: Int, rt: Int) -> Unit:
 dfn aDmbIsh(x: Bytes) -> Unit:
     bdword(x, 0xD5033BBF)
 
+dfn aClrex(x: Bytes) -> Unit:
+    bdword(x, 0xD503305F)
+
+dfn aBr(x: Bytes, rn: Int) -> Unit:
+    bdword(x, 0xD61F0000 | (rn << 5))
+
 dfn aEorReg(x: Bytes, rd: Int, rn: Int, rm: Int) -> Unit:
     bdword(x, 0xCA000000 | (rm << 16) | (rn << 5) | rd)
 

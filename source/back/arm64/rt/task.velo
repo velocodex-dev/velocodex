@@ -6,6 +6,25 @@ import "../isa.velo"
 import "layout.velo"
 import "core.velo"
 
+// agTkSlBinPurge zeroes every SpaceLaw death-hole bin head (the
+// 256-slot area at g.slBinBase, lock slot included: it is only held
+// inside a hole pop/push, never across a reap). The reap pass runs
+// it before handing a task arena back: managed work local to the
+// task may have holed blocks inside that arena, and a surviving bin
+// head would hand freed task memory to the next allocation. Holes
+// claimed from the main flow are lost to retention, bounded by the
+// bin contents. Clobbers x9/x10.
+dfn agTkSlBinPurge(g: AGCg) -> Unit:
+    var x = g.code
+    agAddrGlob(g, 9, g.slBinBase)
+    aMovImm(x, 10, 256)
+    var loop = agLab(g)
+    agSet(g, loop)
+    aSubImm(x, 10, 10, 1)
+    aStrRegLsl3(x, 31, 9, 10)
+    agEmitCbnz(g, x, 10, loop)
+    return
+
 dfn agEmitRtTask(g: AGCg) -> Unit:
     var x = g.code
     // ---- Cooperative task runtime (ADR-017 Fase B, linux_arm64) ----
@@ -207,6 +226,10 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     // rtTkFinish: current task returns; mark done, link reap, wake the
     // joiner (state/run + enqueue + nwait--), then schedule away.
     agSet(g, g.rtTkFinish)
+    // Purge death-hole bins before the joiner resumes and allocates:
+    // the reap pass that frees this arena runs later, and a bin head
+    // into this task's arena must never be claimed meanwhile.
+    agTkSlBinPurge(g)
     agTkCell(g, 9, TKC_CUR)
     aLdrImm(x, 19, 9, 0)
     aMovImm(x, 9, TK_ST_DONE)
@@ -562,6 +585,7 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     aStrImm(x, 12, 9, 0)
     agSet(g, lscUnlinked)
     aStUn(x, 12, 29, -24)
+    agTkSlBinPurge(g)
     aLdrImm(x, 0, 11, TK_OFF_STACKB)
     agEmitCbz(g, x, 0, lscReap)
     aLdrImm(x, 1, 11, TK_OFF_STACKSZ)
@@ -598,6 +622,11 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     aStUn(x, 10, 29, -8)
     aLdrImm(x, 9, 10, TK_OFF_CANCEL)
     agEmitCbz(g, x, 9, lscSwitch)
+    // The converted task never resumes: purge death-hole bins so no
+    // head points into its arena when the joiner allocates.
+    aPush16(g.code, 10)
+    agTkSlBinPurge(g)
+    aPop16(g.code, 10)
     aMovImm(x, 9, TK_ST_CANC)
     aStrImm(x, 9, 10, TK_OFF_STATE)
     agTkCell(g, 9, TKC_REAP)
@@ -618,6 +647,20 @@ dfn agEmitRtTask(g: AGCg) -> Unit:
     agEmitBl(g, x, g.rtTkEnq)
     agEmitB(g, x, lscPop)
     agSet(g, lscSwitch)
+    // Switching away from a spawned task: purge death-hole bins so
+    // the next task (or the main flow) never claims a hole into
+    // this task's arena. Switching away from the main flow keeps
+    // its holes (a task claiming a dead main block is safe).
+    var lpurgeSkip = agLab(g)
+    agTkCell(g, 9, TKC_CUR)
+    aLdrImm(x, 11, 9, 0)
+    agEmitCbz(g, x, 11, lpurgeSkip)
+    agTkCell(g, 9, TKC_MAIN)
+    aLdrImm(x, 12, 9, 0)
+    aCmpReg(x, 11, 12)
+    agEmitBcond(g, x, 0, lpurgeSkip)
+    agTkSlBinPurge(g)
+    agSet(g, lpurgeSkip)
     aLdUn(x, 13, 29, -8)
     aMovImm(x, 9, TK_ST_RUN)
     aStrImm(x, 9, 13, TK_OFF_STATE)
@@ -986,6 +1029,7 @@ dfn agEmitRtTkFree(g: AGCg) -> Unit:
     agTkCell(g, 9, TKC_REAP)
     aStrImm(x, 24, 9, 0)
     agSet(g, ldoFree)
+    agTkSlBinPurge(g)
     aLdrImm(x, 0, 20, TK_OFF_STACKB)
     aLdrImm(x, 1, 20, TK_OFF_STACKSZ)
     aMovImm(x, 8, 215)

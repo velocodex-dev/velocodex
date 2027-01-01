@@ -89,7 +89,6 @@ struct AGCg:
     rtThreadJoin: Int
     fnEsc: [Int]
     fnFlow: [Int]
-    cpOkCache: [Int]
     threaded: Int
     retHsKey: [Str]
     retHsMask: [Int]
@@ -148,16 +147,10 @@ struct AGCg:
     // in agCollect. Empty until the first global registers.
     glHashHead: [Int]
     glHashNext: [Int]
-    // --explain-memory counters and the per-site reclaim flag used by
-    // --mem=region (mirrors x64 Cg).
-    nRegion: Int
-    nStmt: Int
+    // Per-site reclaim flag for the allocation census (mirrors x64
+    // Cg); SpaceLaw sites carry no checkpoint proof, so it stays 0.
     stProof: [Int]
-    hasArr: Int
-    rtArrRollback: Int
     rtMakeRec: Int
-    cpDepth: Int
-    checkMem: Int
     // Extern (FFI) functions: fnExt[i] is extern ordinal + 1 (0 = ordinary),
     // fnLib[i] the library name from the extern block. The resolved pointer
     // lives in the global slot EXT base + ordinal.
@@ -230,16 +223,14 @@ struct AGCg:
     rtHReg: Int
     rtHResolve: Int
     rtHUnreg: Int
-    // --mem=spacelaw (cg/spacelaw.velo): memLaw gates every hook so the
-    // default tier emits byte-identical code. slRelTy registers each
-    // managed type that needs a typed helper; slRelLab/slUniLab/
+    // SpaceLaw (cg/spacelaw.velo), the only memory law. slRelTy
+    // registers each managed type that needs a typed helper;
+    // slRelLab/slUniLab/
     // slBorLab/slRetLab/slSlcLab hold its container/unique/borrow/
     // retain/slice-retain entry labels (allocated at the first call
     // site, emitted after the top level, before the runtime helpers,
     // so helper stripping keeps them with user code). slStrAllocLab
-    // is the Str bucket-hole allocator entry the Str creators call
-    // under the flag.
-    memLaw: Int
+    // is the Str bucket-hole allocator entry the Str creators call.
     slRelTy: [Str]
     slRelLab: [Int]
     slUniLab: [Int]
@@ -261,6 +252,12 @@ struct AGCg:
     // while emitting a match-expression arm's result statement
     // (the value is the match result, not a discard).
     slNoDiscard: Int
+    // Dedicated SpaceLaw death-hole area (256 slots) after the
+    // manual bins and extern/dlopen slots; slBinBase is its first
+    // global slot, computed once heapIdx and the extern count are
+    // final. slDescLab labels the closure descriptor table.
+    slBinBase: Int
+    slDescLab: Int
 
 struct AGFn:
     ret: Str
@@ -268,7 +265,7 @@ struct AGFn:
     epiLab: Int
     vn: [Str]
     vt: [Str]
-    // Slot of each visible name, parallel to vn/vt. Checkpoint slots are
+    // Slot of each visible name, parallel to vn/vt. Hidden slots are
     // reserved with nloc alone (no name), so vn index and slot number drift;
     // the map keeps reads pointing at the slot the declaration used
     // (mirrors the x64 Fn.vs).
@@ -281,19 +278,12 @@ struct AGFn:
     subAt: Int
     depth: Int
     loopClDepth: [Int]
-    loopCp: [Int]
     pnDiv: Int
     pnIdx: Int
     pnPop: Int
     pnOom: Int
     pnNull: Int
     pnFree: Int
-    // Active region checkpoints (innermost last) and the cleanup-scope depth
-    // each region was entered at, so break/continue unwind exactly the regions
-    // they leave (mirrors x64 Fn.regCp/regClDepth).
-    regCp: [Int]
-    regClDepth: [Int]
-    frameCp: Int
     // Hash index over vn for agLocalIdx (mirrors x64 Fn.vHash*): 8192-bucket
     // chains of declaration-event nodes, newest first; a node is live only
     // while its index is < len(vn) and vn[index] still holds the name, so
@@ -351,9 +341,18 @@ struct AGFn:
     vslLam: [Int]
     vslAlias: [Str]
     fidx: Int
+    // Deferred owned intrinsic arguments (cg/intrinsic.velo):
+    // slIntrDepth > 0 inside an intrinsic; owned managed argument
+    // handles park in frame slots slDeferSlot with release type
+    // slDeferTy and kind slDeferKind, released when the outermost
+    // intrinsic completes.
+    slIntrDepth: Int
+    slDeferSlot: [Int]
+    slDeferTy: [Str]
+    slDeferKind: [Int]
 
 dfn agBegin(p: Parse) -> AGCg:
-    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), 0)
+    var g = AGCg(p.ast, p.diag, 0, newBytes(), newBytes(), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), p.ast.ihead, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), newStructs(), newEnums(), 0, 0, 0, 0, make_array(0, make_array(0, 0)), 0, 0, make_array(0, 0), make_array(0, 0), 0, make_array(0, ""), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0 - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), "", 0, 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), 0, 0, newPnTab(), 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), 0, 0, 0, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, 0, 0, make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0, 0)
     stReg(g.st, p.ast)
     cgEnReg(g.en, p.ast)
     g.rtExit = agLab(g)
@@ -365,7 +364,6 @@ dfn agBegin(p: Parse) -> AGCg:
     g.rtPanicDiv = agLab(g)
     g.rtBump = agLab(g)
     g.rtBumpBuf = agLab(g)
-    g.rtArrRollback = agLab(g)
     g.rtMakeRec = agLab(g)
     g.rtCat = agLab(g)
     g.rtStrInt = agLab(g)
@@ -600,26 +598,14 @@ dfn agSite(g: AGCg, f: AGFn, kind: Int) -> Unit:
     if g.curFn >= 0 and g.curFn < len(g.fnName):
         fname = g.fnName[g.curFn]
     var inLoop = 0
-    if len(f.loopCp) > 0:
+    if len(f.loopTop) > 0:
         inLoop = 1
     var inReg = 0
     if g.regDepth > 0:
         inReg = 1
-    // An enclosing checkpoint (frame, region, or any active loop) is what
-    // --mem=region requires; syntax flags alone are not proof.
-    var proved = 0
-    if f.frameCp != 0:
-        proved = 1
-    if len(f.regCp) > 0:
-        proved = 1
-    if g.cpDepth > 0:
-        proved = 1
-    var pi = 0
-    while pi < len(f.loopCp):
-        if f.loopCp[pi] > 0:
-            proved = 1
-        pi = pi + 1
-    siteAppend(g.stKind, g.stLine, g.stFile, g.stFunc, g.stLoop, g.stReg, g.stProof, AllocSite(kind, ln, file, fname, inLoop, inReg, proved))
+    // SpaceLaw sites carry no checkpoint proof; the census proof
+    // flag stays 0.
+    siteAppend(g.stKind, g.stLine, g.stFile, g.stFunc, g.stLoop, g.stReg, g.stProof, AllocSite(kind, ln, file, fname, inLoop, inReg, 0))
 
 dfn agTextHash(s: Str) -> Int:
     var h = 5381
@@ -653,10 +639,7 @@ dfn agStrLit(g: AGCg, text: Str) -> Int:
     // length word, so all [len][payload] readers are unchanged.
     // SpaceLaw literals are immortal: header -2 makes retain/release
     // no-ops, since the header lives in read-only rodata.
-    if g.memLaw != 0:
-        bqword(g.ro, 0 - 2)
-    else:
-        bqword(g.ro, 0)
+    bqword(g.ro, 0 - 2)
     var off = bcur(g.ro)
     bqword(g.ro, len(text))
     var k = 0
@@ -1007,31 +990,28 @@ dfn agAccClearX0(g: AGCg) -> Unit:
     aMovImm(g.code, 10, RT_STR_GROW_MAGIC)
     aCmpReg(g.code, 11, 10)
     agEmitBcond(g, g.code, 1, lskip)
-    if g.memLaw != 0:
-        // SpaceLaw: the marker converts to a plain lease-0 header
-        // carrying the capacity bucket (floor bucket of the marker
-        // capacity, capped at bucket 20) instead of 0, so the death
-        // hole still names a bin the block can serve. x9 = header,
-        // capacity in its high word; x12 = bucket, x13 = 16<<bucket.
-        aLsrImm(g.code, 9, 9, 32)
-        aMovImm(g.code, 12, 0)
-        aMovImm(g.code, 13, 16)
-        var ltop = agLab(g)
-        var ldone = agLab(g)
-        agSet(g, ltop)
-        aCmpImm(g.code, 12, 20)
-        agEmitBcond(g, g.code, 10, ldone)
-        aAddReg(g.code, 10, 13, 13)
-        aCmpReg(g.code, 10, 9)
-        agEmitBcond(g, g.code, 8, ldone)
-        aMovReg(g.code, 13, 10)
-        aAddImm(g.code, 12, 12, 1)
-        agEmitB(g, g.code, ltop)
-        agSet(g, ldone)
-        aLslImm(g.code, 12, 12, 32)
-        aStUn(g.code, 12, 0, 0 - 8)
-    else:
-        aStUn(g.code, 31, 0, 0 - 8)
+    // SpaceLaw: the marker converts to a plain lease-0 header
+    // carrying the capacity bucket (floor bucket of the marker
+    // capacity, capped at bucket 20) instead of 0, so the death
+    // hole still names a bin the block can serve. x9 = header,
+    // capacity in its high word; x12 = bucket, x13 = 16<<bucket.
+    aLsrImm(g.code, 9, 9, 32)
+    aMovImm(g.code, 12, 0)
+    aMovImm(g.code, 13, 16)
+    var ltop = agLab(g)
+    var ldone = agLab(g)
+    agSet(g, ltop)
+    aCmpImm(g.code, 12, 20)
+    agEmitBcond(g, g.code, 10, ldone)
+    aAddReg(g.code, 10, 13, 13)
+    aCmpReg(g.code, 10, 9)
+    agEmitBcond(g, g.code, 8, ldone)
+    aMovReg(g.code, 13, 10)
+    aAddImm(g.code, 12, 12, 1)
+    agEmitB(g, g.code, ltop)
+    agSet(g, ldone)
+    aLslImm(g.code, 12, 12, 32)
+    aStUn(g.code, 12, 0, 0 - 8)
     agSet(g, lskip)
 
 // agAccClearTransfer emits the marker clear when expression e -- just
@@ -1061,15 +1041,6 @@ dfn agAccClearTransferCall(g: AGCg, f: AGFn, e: Int, ty: Str, fi: Int, argIdx: I
     if rcAccElideOk(g.ast.nnode, g.fnEsc, g.fnFlow, g.fnRetAlias, g.fnFlowMut, fi, argIdx):
         return
     agAccClearTransfer(g, f, e, ty)
-
-// agRelocTy reports whether a word of this type may hold an arena
-// handle compaction must deep-copy / relocate: managed types, fat
-// enums (tag+payload record), and closure pseudo-types.
-dfn agRelocTy(g: AGCg, t: Str) -> Bool:
-    if agManagedTy(g, t):
-        return true
-    var ei = cgEnFind(g.en, t)
-    return ei >= 0 and cgEnFat(g.en, ei)
 
 dfn agConstFind(g: AGCg, name: Str) -> Int:
     var i = 0
@@ -1218,13 +1189,6 @@ dfn agDeclare(g: AGCg, f: AGFn, name: Str, ty: Str) -> Int:
                     greg = greg + 1
     return f.nloc
 
-// agCpSlot reserves two adjacent hidden slots for one checkpoint: the arena
-// cursor and the checkpoint array-buffer-list head (agCpSave/agCpRestore).
-dfn agCpSlot(g: AGCg, f: AGFn) -> Int:
-    var s = agDeclare(g, f, "", "Int")
-    var s2 = agDeclare(g, f, "", "Int")
-    return s
-
 dfn agIsArr(ty: Str) -> Bool:
     return tyIsArr(ty)
 
@@ -1233,12 +1197,10 @@ dfn agElemType(ty: Str) -> Str:
         return tyElem(ty)
     return ""
 
-dfn agManagedTy(g: AGCg, t: Str) -> Bool:
-    return tyManaged(t, g.st)
 
 dfn agPushScope(f: AGFn) -> Unit:
     // Two marks per scope: the frame slot count and the visible-name count.
-    // They differ because checkpoint slots are reserved without a name.
+    // They differ because hidden slots are reserved without a name.
     push(f.marks, f.nloc)
     push(f.marks, len(f.vn))
 

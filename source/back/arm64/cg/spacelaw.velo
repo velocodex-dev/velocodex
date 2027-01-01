@@ -21,8 +21,7 @@
 // dangling alias), bin n (1..56) holds dead record data blocks of n
 // words (link in word 0), bins 64..84 hold dead Str blocks by
 // capacity bucket. Array element buffers recycle through the
-// exact-size free list in rtBumpBuf/rtBufFree instead of the
-// checkpoint buffer list, which is off under the flag (hasArr = 0).
+// exact-size free list in rtBumpBuf/rtBufFree.
 //
 // Str layout is unchanged (ptr -> [len][payload], header at ptr-8);
 // under the flag the header word encodes the lease: immortal -2
@@ -51,14 +50,20 @@ import "../../../front/tokens.velo"
 import "../isa.velo"
 import "../rt/layout.velo"
 
-// Str death-hole bins: bucket i (capacity 16<<i, i in 0..20) lives in
-// bin AG_SL_STR_BIN + i, above the box/record-data bins 0..56.
-const AG_SL_STR_BIN = 64
+// Dedicated death-hole area (256 slots at g.slBinBase, after the
+// manual bins and extern/dlopen slots): bin 0 dead 32-byte boxes,
+// bins 1..192 dead record data of exactly that many words, bins
+// 193..212 record data by power-of-two capacity bucket (256, 512,
+// ... words; allocation bumps the bucket capacity so a block always
+// holes in the bin it can be claimed from), Str bucket bins
+// 224..244, and the threaded death-hole spinlock at 245.
+const AG_SL_STR_BIN = 224
 const AG_SL_STR_BUCKET_MAX = 20
+const AG_SL_BIN_LOCK = 245
 
 // The widening stage this backend's emission implements (see the
 // level table in back/common/spacelaw.velo).
-const AG_SL_LEVEL = 6
+const AG_SL_LEVEL = 7
 
 // agSlCtxOf adapts ARM64 codegen state to the shared scan context.
 // Constant kinds convert from cIsStr (0 Int, 1 Str, 2 Float) to the
@@ -69,14 +74,14 @@ dfn agSlCtxOf(g: AGCg) -> SlCtx:
     while i < len(g.cIsStr):
         cnk[i] = g.cIsStr[i] + 1
         i = i + 1
-    return SlCtx(g.ast, g.st, g.en, g.fnName, g.fnRet, g.fnPar, g.fnBody, g.fnExt, g.fnLine, g.gName, g.gType, g.cName, cnk, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, "", 1, make_array(0, 0), make_array(0, ""), AG_SL_LEVEL)
+    return SlCtx(g.ast, g.st, g.en, g.fnName, g.fnRet, g.fnPar, g.fnBody, g.fnExt, g.fnLine, g.gName, g.gType, g.cName, cnk, g.fnHashHead, g.fnHashNext, g.glHashHead, g.glHashNext, "", 1, make_array(0, 0), make_array(0, ""), AG_SL_LEVEL, g.threaded)
 
 // agSlCtxLite is the emission-side context for the shared predicates
 // that only read the AST, struct/enum tables, and function table
 // (managed/fresh/layout classification); the tables they do not read
 // stay empty.
 dfn agSlCtxLite(g: AGCg) -> SlCtx:
-    return SlCtx(g.ast, g.st, g.en, g.fnName, g.fnRet, g.fnPar, g.fnBody, g.fnExt, g.fnLine, make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), g.fnHashHead, g.fnHashNext, make_array(0, 0), make_array(0, 0), "", 1, make_array(0, 0), make_array(0, ""), AG_SL_LEVEL)
+    return SlCtx(g.ast, g.st, g.en, g.fnName, g.fnRet, g.fnPar, g.fnBody, g.fnExt, g.fnLine, make_array(0, ""), make_array(0, ""), make_array(0, ""), make_array(0, 0), g.fnHashHead, g.fnHashNext, make_array(0, 0), make_array(0, 0), "", 1, make_array(0, 0), make_array(0, ""), AG_SL_LEVEL, g.threaded)
 
 // agSlManaged reports whether values of ty carry a lease.
 dfn agSlManaged(g: AGCg, ty: Str) -> Bool:
@@ -92,6 +97,33 @@ dfn agSlClosureTyOfNode(g: AGCg, id: Int) -> Str:
 
 dfn agSlIsInl(name: Str) -> Bool:
     return slcIsInl(name)
+
+// agSlNd0Builtin mirrors slcNd0Builtin for emission classification.
+dfn agSlNd0Builtin(g: AGCg, id: Int) -> Bool:
+    return slcNd0Builtin(agSlCtxLite(g), id)
+
+// agSlWordsBin maps a record-data word count to its death-hole bin:
+// exact bins to 192 words, then power-of-two capacity buckets.
+dfn agSlWordsBin(words: Int) -> Int:
+    if words <= 192:
+        return words
+    var cap = 256
+    var bin = 193
+    while cap < words:
+        cap = cap * 2
+        bin = bin + 1
+    return bin
+
+// agSlWordsCap is the allocation size for a record-data block of
+// `words` words: exact to 192, bucket capacity above.
+dfn agSlParamOverwrite(g: AGCg, f: AGFn, name: Str) -> Bool:
+    var key = "pw:" + str(f.fidx) + ":" + name
+    var i = 0
+    while i < len(g.slParStore):
+        if g.slParStore[i] == key:
+            return true
+        i = i + 1
+    return false
 
 // agSlInferTy is a small type inference for top-level declarations
 // whose global type agGuess left empty (struct constructors above
@@ -230,8 +262,6 @@ dfn agSlFillGlobalTys(g: AGCg) -> Unit:
 // (fail-closed) and keeps its ownership summaries for emission.
 // Returns false with the VLE4903 diagnostic set.
 dfn agSlCheck(g: AGCg, dfeSeen: [Int]) -> Bool:
-    if g.memLaw == 0:
-        return true
     agSlFillGlobalTys(g)
     var cx = agSlCtxOf(g)
     if slcCheckProgram(cx, dfeSeen):
@@ -244,6 +274,20 @@ dfn agSlCheck(g: AGCg, dfeSeen: [Int]) -> Bool:
     g.diag.msg = cx.err
     g.diag.line = cx.errLine
     return false
+
+// agSlTailOk reports whether a tail call may skip the frame's
+// scope releases: only when no visible local/parameter/capture/
+// guard slot carries a lease and no deferred intrinsic release is
+// pending. Scalar recursion keeps constant stack under the flag.
+dfn agSlTailOk(g: AGCg, f: AGFn) -> Bool:
+    if len(f.slDeferSlot) > 0:
+        return false
+    var i = 0
+    while i < len(f.vn):
+        if agSlManaged(g, f.vt[i]):
+            return false
+        i = i + 1
+    return true
 
 // agSlTmpSlot reserves a hidden frame slot for an owned-temporary
 // park (same monotonic allocation as agTmpSlot in emit.velo; kept
@@ -331,6 +375,17 @@ dfn agSlNodeTyApprox(g: AGCg, f: AGFn, id: Int) -> Str:
         return tty + ")"
     if t == N_MATCH:
         return g.ast.nt[id - 1]
+    if t == N_FN:
+        var lty = "dfn("
+        var lpr = g.ast.nc[id - 1]
+        var lfirst = true
+        while lpr != 0:
+            if not lfirst:
+                lty = lty + ", "
+            lty = lty + g.ast.nt[lpr - 1]
+            lfirst = false
+            lpr = g.ast.nn[lpr - 1]
+        return lty + ")->" + g.ast.nt[id - 1]
     if t == N_INDEX:
         var bt2 = agSlNodeTyApprox(g, f, g.ast.na[id - 1])
         if agIsArr(bt2):
@@ -367,9 +422,16 @@ dfn agSlNodeTyApprox(g: AGCg, f: AGFn, id: Int) -> Str:
                     return "Float"
                 if cname == "equal" or cname == "same":
                     return "Bool"
+            var cty = agSlNodeTyApprox(g, f, callee)
+            if isFnTy(cty):
+                return fnTyRet(cty)
             var fi2 = agFnFind(g, cname)
-            if fi2 >= 0:
+            if fi2 >= 0 and not agSlNd0Builtin(g, id):
                 return g.fnRet[fi2]
+        if callee != 0:
+            var cty2 = agSlNodeTyApprox(g, f, callee)
+            if isFnTy(cty2):
+                return fnTyRet(cty2)
         return ""
     return ""
 
@@ -446,14 +508,24 @@ dfn agSlCallFiEmission(g: AGCg, f: AGFn, id: Int) -> Int:
         return 0 - 1
     if g.ast.ntag[callee - 1] == N_FN:
         return agFnFind(g, agLamName(callee))
+    if agSlNd0Builtin(g, id):
+        return 0 - 1
     if g.ast.ntag[callee - 1] != N_ID:
+        var cty = agSlNodeTyApprox(g, f, callee)
+        if isFnTy(cty):
+            return 0 - 2
         return 0 - 1
     var name = g.ast.nx[callee - 1]
     var li = agLocalIdx(f, name)
     if li >= 0:
         if li < len(f.vslLam) and f.vslLam[li] > 0:
             return agFnFind(g, agLamName(f.vslLam[li]))
+        if isFnTy(f.vt[li]):
+            return 0 - 2
         return 0 - 1
+    var gi = agGlobFind(g, name)
+    if gi >= 0 and isFnTy(g.gType[gi]):
+        return 0 - 2
     return agFnFind(g, name)
 
 // agSlTransferExpr reports whether evaluating id yields a counted
@@ -467,7 +539,7 @@ dfn agSlCallFiEmission(g: AGCg, f: AGFn, id: Int) -> Int:
 // base (whose base release emission already emitted) is never
 // mistaken for a transfer slot here.
 dfn agSlTransferExpr(g: AGCg, f: AGFn, id: Int) -> Bool:
-    if g.memLaw == 0 or id == 0:
+    if id == 0:
         return false
     var t = g.ast.ntag[id - 1]
     if t == N_MATCH:
@@ -490,6 +562,8 @@ dfn agSlTransferExpr(g: AGCg, f: AGFn, id: Int) -> Bool:
         if (nm == "push" or nm == "arr_extend") and agLocalIdx(f, nm) < 0 and len(argv) >= 1:
             return agSlTransferExpr(g, f, argv[0])
     var fi = agSlCallFiEmission(g, f, id)
+    if fi == 0 - 2:
+        return true
     return fi >= 0 and fi < len(g.slRetAlias) and g.slRetAlias[fi] != 0
 
 // agSlOwnedKindRaw classifies an expression that evaluates to an
@@ -503,7 +577,7 @@ dfn agSlTransferExpr(g: AGCg, f: AGFn, id: Int) -> Bool:
 // the result handle is the subject handle; show/str are identity on
 // a managed argument.
 dfn agSlOwnedKindRaw(g: AGCg, f: AGFn, id: Int) -> Int:
-    if g.memLaw == 0 or id == 0:
+    if id == 0:
         return 0 - 1
     if agSlTransferExpr(g, f, id):
         return 0
@@ -549,7 +623,7 @@ dfn agSlOwnedKindRaw(g: AGCg, f: AGFn, id: Int) -> Int:
 
 // agSlOwnedKind is agSlOwnedKindRaw gated on a managed result type.
 dfn agSlOwnedKind(g: AGCg, f: AGFn, id: Int, ty: Str) -> Int:
-    if g.memLaw == 0 or not agSlManaged(g, ty):
+    if not agSlManaged(g, ty):
         return 0 - 1
     return agSlOwnedKindRaw(g, f, id)
 
@@ -626,8 +700,6 @@ dfn agSlGuardExpr(g: AGCg, f: AGFn, id: Int) -> Bool:
 // starts counted from its declaration because the scan found a
 // branch/loop alias assignment into it (bc: keys in the summary).
 dfn agSlBranchCounted(g: AGCg, f: AGFn, name: Str) -> Bool:
-    if g.memLaw == 0:
-        return false
     var key = "bc:" + str(f.fidx) + ":" + name
     var i = 0
     while i < len(g.slParStore):
@@ -667,29 +739,92 @@ dfn agSlParamSrcName(g: AGCg, f: AGFn, id: Int) -> Str:
                 return agSlParamSrcName(g, f, argv[0])
     return ""
 
+// Dominated guard-repeat elision state, mirroring x64
+// slGuardMust*: guard slots proven set on every path to the
+// current emission point, generation-stamped by frame slot.
+// agBlock wraps a conditional region (branch arm, loop body,
+// match case, plain nested block alike: marks made inside stop
+// counting at block exit, marks from before dominate inside and
+// after); short-circuit logic, cleanups, and function/top entry
+// clear the generation; a guard declaration resets its own slot
+// (loop bodies re-zero it per iteration). The kind-6 body stores
+// sentinel 1 for a null graph, so a set slot is never zero again
+// until scope exit and a dominated repeat is provably a no-op.
+var _agSlGuardMustGen: Int = 1
+var _agSlGuardMustSlot: [Int] = make_array(0, 0)
+var _agSlGuardMustStack: [Int] = make_array(512, 0)
+var _agSlGuardMustDepth: Int = 0
+var _agSlGuardGenNext: Int = 1
+
+dfn agSlGuardMustClear() -> Unit:
+    _agSlGuardGenNext = _agSlGuardGenNext + 1
+    _agSlGuardMustGen = _agSlGuardGenNext
+    _agSlGuardMustDepth = 0
+
+dfn agSlGuardRegionEnter() -> Unit:
+    if _agSlGuardMustDepth < 512:
+        _agSlGuardMustStack[_agSlGuardMustDepth] = _agSlGuardMustGen
+        _agSlGuardMustDepth = _agSlGuardMustDepth + 1
+    _agSlGuardGenNext = _agSlGuardGenNext + 1
+    _agSlGuardMustGen = _agSlGuardGenNext
+
+dfn agSlGuardRegionExit() -> Unit:
+    if _agSlGuardMustDepth > 0:
+        _agSlGuardMustDepth = _agSlGuardMustDepth - 1
+        _agSlGuardMustGen = _agSlGuardMustStack[_agSlGuardMustDepth]
+
+dfn agSlGuardMustReset(slot: Int) -> Unit:
+    if slot >= 0 and slot < len(_agSlGuardMustSlot):
+        _agSlGuardMustSlot[slot] = 0
+
+dfn agSlGuardMustMark(slot: Int) -> Unit:
+    while slot >= len(_agSlGuardMustSlot):
+        push(_agSlGuardMustSlot, 0)
+    _agSlGuardMustSlot[slot] = _agSlGuardMustGen
+
+dfn agSlGuardMustSet(slot: Int) -> Bool:
+    if slot < 0 or slot >= len(_agSlGuardMustSlot):
+        return false
+    var stamp = _agSlGuardMustSlot[slot]
+    if stamp == _agSlGuardMustGen:
+        return true
+    var i = 0
+    while i < _agSlGuardMustDepth:
+        if stamp == _agSlGuardMustStack[i]:
+            return true
+        i = i + 1
+    return false
+
 // agSlGuardRetain retain-guards the managed value in x0 into the
 // hidden borrow slot of local/parameter `name`, once per frame: the
 // first store (or pass to a storing callee) retains and records the
 // value, later stores see the slot non-zero and skip. Scope release
 // borrow-releases the slot, so the graph cannot die under the local
 // inside the frame and the count balances at exit. x0 is preserved;
-// the value parks on the stack, never in a frame temporary, because
-// store sites keep live parks whose slots this helper cannot know.
+// the outlined kind-6 helper takes the negated guard slot index in
+// x10 (already clobbered by the old inline sequence, so no caller's
+// live register contract changes), and a dominated repeat is elided
+// at emission entirely.
 dfn agSlGuardRetain(g: AGCg, f: AGFn, name: Str, ty: Str) -> Unit:
-    if g.memLaw == 0 or not agSlManaged(g, ty):
+    if not agSlManaged(g, ty):
         return
     var slot = agLocalFind(f, "@slguard_" + name)
     if slot <= 0:
         return
-    aPush16(g.code, 0)
-    agLdSlot(g, 10, slot)
+    if agSlGuardMustSet(slot):
+        return
+    agSlGuardMustMark(slot)
+    // Inline fast path: an already-set slot (the loop-push shape,
+    // where elision cannot remove the site) skips in two
+    // instructions instead of paying a call per iteration; only
+    // the first, retaining pass calls the kind-6 body. x10/x11
+    // are helper scratch, clobbered by the old inline retain too.
+    aMovImm(g.code, 10, 0 - slot)
+    aLdrRegLsl3(g.code, 11, 29, 10)
     var ldone = agLab(g)
-    agEmitCbnz(g, g.code, 10, ldone)
-    aLdrImm(g.code, 0, 31, 0)
-    agSlRetainReg(g, ty, 0)
-    agStSlot(g, 0, slot)
+    agEmitCbnz(g, g.code, 11, ldone)
+    agSlCallRelease(g, ty, 6)
     agSet(g, ldone)
-    aPop16(g.code, 0)
 
 // agSlGuardOrConvert emits the extra retain that protects an owner
 // local's graph when another counted slot takes a reference to it
@@ -736,7 +871,7 @@ dfn agSlRhsLocalName(g: AGCg, f: AGFn, id: Int) -> Str:
 // releases, and a bare parameter retain-guards once into its hidden
 // borrow slot for the same reason.
 dfn agSlStoreConvert(g: AGCg, f: AGFn, id: Int, ty: Str) -> Unit:
-    if g.memLaw == 0 or not agSlManaged(g, ty):
+    if not agSlManaged(g, ty):
         return
     var src = agSlRhsSrcName(g, f, id)
     if src != "":
@@ -775,22 +910,33 @@ dfn agSlStoreConvert(g: AGCg, f: AGFn, id: Int, ty: Str) -> Unit:
 // convert once at the call site), 5 parameter to a storing
 // parameter (retain once into its hidden guard slot), 6 borrow alias
 // to a storing parameter (convert/guard ultimate).
+// agSlGuardElide mirrors x64 slGuardElide: a global argument borrows
+// without the retain guard when the callee summary proves the
+// parameter is not retained/returned/stored/mutated and the callee
+// writes no global.
+dfn agSlGuardElide(g: AGCg, f: AGFn, fi: Int, idx: Int, id: Int) -> Bool:
+    if fi < 0 or id == 0 or g.ast.ntag[id - 1] != N_ID:
+        return false
+    if agLocalFind(f, g.ast.nx[id - 1]) >= 0 or agGlobFind(g, g.ast.nx[id - 1]) < 0:
+        return false
+    return rcAccElideOk(g.ast.nnode, g.fnEsc, g.fnFlow, g.fnRetAlias, g.fnFlowMut, fi, idx) and rcSumGlobAt(fi) == 0
+
 dfn agSlArgKind(g: AGCg, f: AGFn, fi: Int, idx: Int, id: Int, ty: Str) -> Int:
-    if g.memLaw == 0 or not agSlManaged(g, ty):
+    if not agSlManaged(g, ty):
         return 0
     if agSlTransferExpr(g, f, id):
         return 3
-    if agSlGuardExpr(g, f, id):
+    if agSlGuardExpr(g, f, id) and not agSlGuardElide(g, f, fi, idx, id):
         return 2
     if agSlOwnedKind(g, f, id, ty) == 1:
         return 1
-    if fi >= 0 and agSlParStored(g, fi, idx) and agSlRhsSrcName(g, f, id) != "":
+    if (fi == 0 - 2 or (fi >= 0 and agSlParStored(g, fi, idx))) and agSlRhsSrcName(g, f, id) != "":
         if agSlIsInl(agSlRhsSrcName(g, f, id)):
             return 6
         return 4
-    if fi >= 0 and agSlParStored(g, fi, idx) and agSlParamSrcName(g, f, id) != "":
+    if (fi == 0 - 2 or (fi >= 0 and agSlParStored(g, fi, idx))) and agSlParamSrcName(g, f, id) != "":
         return 5
-    if fi >= 0 and agSlParStored(g, fi, idx):
+    if (fi == 0 - 2 or (fi >= 0 and agSlParStored(g, fi, idx))):
         var bname = agSlRhsLocalName(g, f, id)
         if bname != "" and agSlLocalMode(f, bname) == 1:
             return 6
@@ -862,6 +1008,34 @@ dfn agSlRhsSrcName(g: AGCg, f: AGFn, id: Int) -> Str:
                 return agSlRhsSrcName(g, f, argv[0])
     return ""
 
+// agSlBinLock/agSlBinUnlock emit the threaded death-hole spinlock
+// (one lock for every bin pop/push). Only threaded programs pay;
+// single-thread and cooperative-task programs keep the plain path.
+// Clobbers x13-x15 and flags; every other register is preserved, so
+// call sites park state outside x13-x15 (box/data alloc keep theirs
+// in x19-x24, Str alloc in frame slots, release tails in slots).
+dfn agSlBinLock(g: AGCg) -> Unit:
+    if g.threaded == 0:
+        return
+    var x = g.code
+    agAddrGlob(g, 13, g.slBinBase + AG_SL_BIN_LOCK)
+    var ltop = agLab(g)
+    var ltry = agLab(g)
+    agSet(g, ltop)
+    aLdaxr(x, 14, 13)
+    agEmitCbnz(g, x, 14, ltop)
+    aMovImm(x, 15, 1)
+    aStlxr(x, 14, 13, 15)
+    agEmitCbnz(g, x, 14, ltop)
+
+dfn agSlBinUnlock(g: AGCg) -> Unit:
+    if g.threaded == 0:
+        return
+    var x = g.code
+    agAddrGlob(g, 13, g.slBinBase + AG_SL_BIN_LOCK)
+    aDmbIsh(x)
+    aStrImm(x, 31, 13, 0)
+
 // agSlBucketFloor emits bucket = floor bucket of the capacity in
 // capReg (largest i <= 20 with 16<<i <= cap; 0 when cap < 16) into
 // outReg. Clobbers x10, x11 and flags; capReg/outReg must not be
@@ -894,12 +1068,14 @@ dfn agSlStrHolePush(g: AGCg, ptrReg: Int, bucketReg: Int) -> Unit:
     var lskip = agLab(g)
     aCmpImm(x, bucketReg, AG_SL_STR_BUCKET_MAX)
     agEmitBcond(g, x, 8, lskip)
-    agAddrGlob(g, 9, g.heapIdx + H_SLOT_BIN_BASE + AG_SL_STR_BIN)
+    agSlBinLock(g)
+    agAddrGlob(g, 9, g.slBinBase + AG_SL_STR_BIN)
     aLslImm(x, 10, bucketReg, 3)
     aAddReg(x, 9, 9, 10)
     aLdrImm(x, 10, 9, 0)
     aStrImm(x, 10, ptrReg, 0)
     aStrImm(x, ptrReg, 9, 0)
+    agSlBinUnlock(g)
     agSet(g, lskip)
 
 // agSlRetainReg emits lease += 1 for the managed value in reg
@@ -907,13 +1083,61 @@ dfn agSlStrHolePush(g: AGCg, ptrReg: Int, bucketReg: Int) -> Unit:
 // accumulator block still carrying the grow marker converts to
 // lease 1 with its floor bucket (the marker meant a unique owner,
 // so this retain is the first counted slot); immortal (-2) and dead
-// (-1) values never retain.
+// (-1) values never retain. Threaded programs run the whole
+// read-modify-write as an LL/SC loop so a concurrent release or
+// marker conversion cannot lose the count.
 dfn agSlRetainReg(g: AGCg, ty: Str, reg: Int) -> Unit:
-    if g.memLaw == 0 or not agSlManaged(g, ty):
+    if not agSlManaged(g, ty):
         return
     var x = g.code
     var lskip = agLab(g)
     agEmitCbz(g, x, reg, lskip)
+    if g.threaded != 0:
+        if ty == "Str":
+            aSubImm(x, 13, reg, 8)
+        else:
+            aAddImm(x, 13, reg, 24)
+        var ltop = agLab(g)
+        var ldead = agLab(g)
+        agSet(g, ltop)
+        aLdaxr(x, 9, 13)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, ldead)
+        if ty == "Str":
+            aMovImm(x, 10, 4294967295)
+            aAndReg(x, 11, 9, 10)
+            aCmpReg(x, 11, 10)
+            agEmitBcond(g, x, 0, ldead)
+            aMovImm(x, 10, RT_STR_GROW_MAGIC)
+            aCmpReg(x, 11, 10)
+            var linc = agLab(g)
+            agEmitBcond(g, x, 1, linc)
+            aLsrImm(x, 9, 9, 32)
+            agSlBucketFloor(g, 9, 12)
+            aLslImm(x, 12, 12, 32)
+            aAddImm(x, 12, 12, 1)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lskip)
+            agSet(g, linc)
+            aAddImm(x, 9, 9, 1)
+            aStlxr(x, 10, 13, 9)
+            agEmitCbnz(g, x, 10, ltop)
+            // Dead/immortal Str (lease -1/-2, e.g. a literal element
+            // retain) lands here: clear the exclusive monitor the
+            // ldaxr armed and skip. Without this label the branch
+            // patched to an unset position and trapped.
+            agSet(g, ldead)
+            aClrex(x)
+            agSet(g, lskip)
+            return
+        aAddImm(x, 9, 9, 1)
+        aStlxr(x, 10, 13, 9)
+        agEmitCbnz(g, x, 10, ltop)
+        agSet(g, ldead)
+        aClrex(x)
+        agSet(g, lskip)
+        return
     if ty == "Str":
         aLdUn(x, 9, reg, 0 - 8)
         aCmpImm(x, 9, 0)
@@ -922,15 +1146,15 @@ dfn agSlRetainReg(g: AGCg, ty: Str, reg: Int) -> Unit:
         aAndReg(x, 11, 9, 10)
         aMovImm(x, 10, RT_STR_GROW_MAGIC)
         aCmpReg(x, 11, 10)
-        var linc = agLab(g)
-        agEmitBcond(g, x, 1, linc)
+        var linc2 = agLab(g)
+        agEmitBcond(g, x, 1, linc2)
         aLsrImm(x, 9, 9, 32)
         agSlBucketFloor(g, 9, 12)
         aLslImm(x, 12, 12, 32)
         aAddImm(x, 12, 12, 1)
         aStUn(x, 12, reg, 0 - 8)
         agEmitB(g, x, lskip)
-        agSet(g, linc)
+        agSet(g, linc2)
         aAddImm(x, 9, 9, 1)
         aStUn(x, 9, reg, 0 - 8)
         agSet(g, lskip)
@@ -945,12 +1169,55 @@ dfn agSlRetainReg(g: AGCg, ty: Str, reg: Int) -> Unit:
 // agSlRetainCount emits lease += x0 for the make_array fill in x1
 // (one retain per filled slot; x0/x1 preserved, x9-x13 clobbered).
 // A Str grow marker converts to lease = count with its floor bucket.
+// Threaded programs use the same LL/SC loop as agSlRetainReg.
 dfn agSlRetainCount(g: AGCg, ty: Str) -> Unit:
-    if g.memLaw == 0 or not agSlManaged(g, ty):
+    if not agSlManaged(g, ty):
         return
     var x = g.code
     var lskip = agLab(g)
     agEmitCbz(g, x, 1, lskip)
+    if g.threaded != 0:
+        if ty == "Str":
+            aSubImm(x, 13, 1, 8)
+        else:
+            aAddImm(x, 13, 1, 24)
+        var ltop = agLab(g)
+        var ldead = agLab(g)
+        agSet(g, ltop)
+        aLdaxr(x, 9, 13)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, ldead)
+        if ty == "Str":
+            aMovImm(x, 10, 4294967295)
+            aAndReg(x, 11, 9, 10)
+            aCmpReg(x, 11, 10)
+            agEmitBcond(g, x, 0, ldead)
+            aMovImm(x, 10, RT_STR_GROW_MAGIC)
+            aCmpReg(x, 11, 10)
+            var ladd = agLab(g)
+            agEmitBcond(g, x, 1, ladd)
+            aLsrImm(x, 9, 9, 32)
+            agSlBucketFloor(g, 9, 12)
+            aLslImm(x, 12, 12, 32)
+            aAddReg(x, 12, 12, 0)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lskip)
+            agSet(g, ladd)
+            aAddReg(x, 9, 9, 0)
+            aStlxr(x, 10, 13, 9)
+            agEmitCbnz(g, x, 10, ltop)
+            agSet(g, ldead)
+            aClrex(x)
+            agSet(g, lskip)
+            return
+        aAddReg(x, 9, 9, 0)
+        aStlxr(x, 10, 13, 9)
+        agEmitCbnz(g, x, 10, ltop)
+        agSet(g, ldead)
+        aClrex(x)
+        agSet(g, lskip)
+        return
     if ty == "Str":
         aLdUn(x, 9, 1, 0 - 8)
         aCmpImm(x, 9, 0)
@@ -959,15 +1226,15 @@ dfn agSlRetainCount(g: AGCg, ty: Str) -> Unit:
         aAndReg(x, 11, 9, 10)
         aMovImm(x, 10, RT_STR_GROW_MAGIC)
         aCmpReg(x, 11, 10)
-        var ladd = agLab(g)
-        agEmitBcond(g, x, 1, ladd)
+        var ladd2 = agLab(g)
+        agEmitBcond(g, x, 1, ladd2)
         aLsrImm(x, 9, 9, 32)
         agSlBucketFloor(g, 9, 12)
         aLslImm(x, 12, 12, 32)
         aAddReg(x, 12, 12, 0)
         aStUn(x, 12, 1, 0 - 8)
         agEmitB(g, x, lskip)
-        agSet(g, ladd)
+        agSet(g, ladd2)
         aAddReg(x, 9, 9, 0)
         aStUn(x, 9, 1, 0 - 8)
         agSet(g, lskip)
@@ -979,9 +1246,36 @@ dfn agSlRetainCount(g: AGCg, ty: Str) -> Unit:
     aStrImm(x, 9, 1, 24)
     agSet(g, lskip)
 
+// Guard-retain (kind 6) and owner+guard pair-release (kind 9)
+// entry labels and need flags, parallel to g.slRelTy like the
+// x64 _slGuardOff/_slPairOff: module state instead of AGCg fields
+// (the positional constructor only appends), reset when a fresh
+// program registers its first helper type. The entries are
+// emitted only for types a site actually uses; neither kind is
+// in the closure descriptor table.
+var _agSlGuardLab: [Int] = make_array(0, 0)
+var _agSlPairLab: [Int] = make_array(0, 0)
+var _agSlGuardNeed: [Int] = make_array(0, 0)
+var _agSlPairNeed: [Int] = make_array(0, 0)
+// Free-tail entry per type (the unique dispatch head for fn
+// types, whose layout is only known through the descriptor) and
+// the container head just past the sentinel skip: the array
+// free loop's inline decrement and the pair stub have already
+// proven the handle is neither null nor the sentinel, so they
+// enter there directly instead of re-checking.
+var _agSlFreeLab: [Int] = make_array(0, 0)
+var _agSlRelFastLab: [Int] = make_array(0, 0)
+
 // agSlRelIdx registers ty for a typed helper, once per type,
 // allocating its entry labels at the first call site.
 dfn agSlRelIdx(g: AGCg, ty: Str) -> Int:
+    if len(g.slRelTy) == 0:
+        _agSlGuardLab = make_array(0, 0)
+        _agSlPairLab = make_array(0, 0)
+        _agSlGuardNeed = make_array(0, 0)
+        _agSlPairNeed = make_array(0, 0)
+        _agSlFreeLab = make_array(0, 0)
+        _agSlRelFastLab = make_array(0, 0)
     var i = 0
     while i < len(g.slRelTy):
         if g.slRelTy[i] == ty:
@@ -994,6 +1288,12 @@ dfn agSlRelIdx(g: AGCg, ty: Str) -> Int:
     push(g.slRetLab, agLab(g))
     push(g.slSlcLab, agLab(g))
     push(g.slOwnLab, agLab(g))
+    push(_agSlGuardLab, agLab(g))
+    push(_agSlPairLab, agLab(g))
+    push(_agSlGuardNeed, 0)
+    push(_agSlPairNeed, 0)
+    push(_agSlFreeLab, agLab(g))
+    push(_agSlRelFastLab, agLab(g))
     return len(g.slRelTy) - 1
 
 // agSlCallRelease emits a call to ty's typed helper with the handle
@@ -1007,10 +1307,13 @@ dfn agSlRelIdx(g: AGCg, ty: Str) -> Int:
 // a borrow local, whose slot holds the borrowed graph (protected
 // by its guard-init retain, so the decrement cannot kill it) on
 // the first assign and a fresh owner or counted graph on later
-// loop iterations. The helper clobbers caller-saved registers, so callers
+// loop iterations. Kind 6 is the guard retain (x0 = graph,
+// preserved; x10 = negated guard slot index), kind 9 the
+// owner+guard pair release (x0 = owner value, x10 = negated
+// guard slot index). The helper clobbers caller-saved registers, so callers
 // park anything live on the stack or in frame slots first.
 dfn agSlCallRelease(g: AGCg, ty: Str, kind: Int) -> Unit:
-    if g.memLaw == 0 or not agSlManaged(g, ty):
+    if not agSlManaged(g, ty):
         return
     var ti = agSlRelIdx(g, ty)
     if kind == 0:
@@ -1023,12 +1326,21 @@ dfn agSlCallRelease(g: AGCg, ty: Str, kind: Int) -> Unit:
         agEmitBl(g, g.code, g.slSlcLab[ti])
     elif kind == 5:
         agEmitBl(g, g.code, g.slOwnLab[ti])
+    elif kind == 6:
+        _agSlGuardNeed[ti] = 1
+        agEmitBl(g, g.code, _agSlGuardLab[ti])
+    elif kind == 9:
+        _agSlPairNeed[ti] = 1
+        agEmitBl(g, g.code, _agSlPairLab[ti])
     else:
         agEmitBl(g, g.code, g.slRetLab[ti])
 
 // agSlScopeRelease emits releases for managed locals declared at
 // exactly `depth` (block exit), or deeper than `depth` when deep
-// != 0 (break/continue/return unwinding), innermost first, by
+// != 0 (break/continue/return unwinding), in declaration order
+// (owner unique before its guard container release, so no redundant
+// release reads the death sentinel of a block another OS thread may
+// already have claimed from the death hole and reused), by
 // ownership mode: owner unique, borrow decrement-only, counted
 // container, closure locals by their capture layout. Parameters and
 // captures (mode 5) are never released here; for-in elements (mode
@@ -1036,10 +1348,8 @@ dfn agSlCallRelease(g: AGCg, ty: Str, kind: Int) -> Unit:
 // released only when forRel != 0 (break/return unwinding -- continue
 // and fall-through release at the loop's continue/end labels).
 dfn agSlScopeRelease(g: AGCg, f: AGFn, depth: Int, deep: Int, exceptSlot: Int, forRel: Int) -> Unit:
-    if g.memLaw == 0:
-        return
-    var i = len(f.vn) - 1
-    while i >= 0:
+    var i = 0
+    while i < len(f.vn):
         var take = false
         if deep != 0:
             take = f.vd[i] > depth
@@ -1051,9 +1361,54 @@ dfn agSlScopeRelease(g: AGCg, f: AGFn, depth: Int, deep: Int, exceptSlot: Int, f
         var relTy = f.vt[i]
         if i < len(f.vslTy) and f.vslTy[i] != "":
             relTy = f.vslTy[i]
-        if take and f.vs[i] != exceptSlot and (mode <= 3 or mode == 7) and (mode != 3 or forRel != 0) and (mode != 7 or forRel != 0) and agSlManaged(g, relTy):
+        if take and f.vs[i] != exceptSlot and (mode <= 3 or mode == 5 or mode == 7) and (mode != 3 or forRel != 0) and (mode != 7 or forRel != 0) and agSlManaged(g, relTy):
             agLdSlot(g, 0, f.vs[i])
-            if mode == 0:
+            // Owner+guard pair: the guard entry declared right
+            // after its owner (mode 1, @ownerguard, same depth and
+            // type, not the excepted slot) releases with the owner
+            // in one kind-9 call instead of unique + container.
+            // A @borrowinit guard never pairs: its alias differs
+            // and the compare path below stays exact.
+            var pairGuard = false
+            if mode == 0 and i + 1 < len(f.vn) and f.vd[i + 1] == f.vd[i] and f.vs[i + 1] != exceptSlot:
+                var nmode = 0
+                if i + 1 < len(f.vown):
+                    nmode = f.vown[i + 1]
+                var nrelTy = f.vt[i + 1]
+                if i + 1 < len(f.vslTy) and f.vslTy[i + 1] != "":
+                    nrelTy = f.vslTy[i + 1]
+                if nmode == 1 and nrelTy == relTy and i + 1 < len(f.vslAlias) and f.vslAlias[i + 1] == "@ownerguard":
+                    pairGuard = true
+            if pairGuard:
+                aMovImm(g.code, 10, 0 - f.vs[i + 1])
+                agSlCallRelease(g, relTy, 9)
+                i = i + 1
+            elif mode == 5:
+                // Overwritten parameter/capture: the guard slot was
+                // initialized with the entry graph (retain x2: slot
+                // + guard). Still holding it means no assign ran on
+                // this path: borrow release. A different graph is
+                // the assigned owner/counted value: kind 5.
+                var gslot5 = 0 - 1
+                var gi5 = 0
+                while gi5 < len(f.vn):
+                    if f.vn[gi5] == "@slguard_" + f.vn[i] and gi5 < len(f.vslAlias) and f.vslAlias[gi5] == "@borrowinit":
+                        gslot5 = f.vs[gi5]
+                    gi5 = gi5 + 1
+                if gslot5 >= 0:
+                    agLdSlot(g, 10, gslot5)
+                    aCmpReg(g.code, 0, 10)
+                    var lBorrow5 = agLab(g)
+                    var lDone5 = agLab(g)
+                    agEmitBcond(g, g.code, 0, lBorrow5)
+                    agLdSlot(g, 0, f.vs[i])
+                    agSlCallRelease(g, relTy, 5)
+                    agEmitB(g, g.code, lDone5)
+                    agSet(g, lBorrow5)
+                    agLdSlot(g, 0, f.vs[i])
+                    agSlCallRelease(g, relTy, 2)
+                    agSet(g, lDone5)
+            elif mode == 0:
                 // A borrow local whose guard slot was initialized
                 // with the borrowed graph at bind may have become
                 // owner through a conditional assign/accumulator:
@@ -1098,22 +1453,26 @@ dfn agSlScopeRelease(g: AGCg, f: AGFn, depth: Int, deep: Int, exceptSlot: Int, f
                     agSlCallRelease(g, relTy, 0)
             else:
                 agSlCallRelease(g, relTy, 0)
-        i = i - 1
+        i = i + 1
 
 // agSlBoxAlloc emits the widened-box allocation in rtMakeArr/rtMakeRec:
 // pop a dead 32-byte box from bin 0, else bump-allocate 32 bytes; the
 // lease word at +24 is zeroed either way. Result in dest; clobbers
-// x0, x9, x10 (x19-x24 helper state is preserved).
+// x0, x9, x10 and (threaded lock) x13-x15. x19-x24 helper state is
+// preserved.
 dfn agSlBoxAlloc(g: AGCg, dest: Int) -> Unit:
     var lbump = agLab(g)
     var lhave = agLab(g)
-    agAddrGlob(g, 9, g.heapIdx + H_SLOT_BIN_BASE)
+    agSlBinLock(g)
+    agAddrGlob(g, 9, g.slBinBase)
     aLdrImm(g.code, dest, 9, 0)
     agEmitCbz(g, g.code, dest, lbump)
     aLdrImm(g.code, 10, dest, 0)
     aStrImm(g.code, 10, 9, 0)
+    agSlBinUnlock(g)
     agEmitB(g, g.code, lhave)
     agSet(g, lbump)
+    agSlBinUnlock(g)
     aMovImm(g.code, 0, 32)
     agEmitBl(g, g.code, g.rtBump)
     aMovReg(g.code, dest, 0)
@@ -1121,28 +1480,52 @@ dfn agSlBoxAlloc(g: AGCg, dest: Int) -> Unit:
     aStrImm(g.code, 31, dest, 24)
 
 // agSlDataAlloc emits the struct-data allocation in rtMakeRec: pop a
-// dead data block of exactly count words from bin count (1..56), else
-// bump-allocate count*8 bytes. Count in x19, result in x21; clobbers
-// x0, x9, x10.
+// dead data block from the word count's bin (exact to 192 words,
+// power-of-two capacity bucket above), else bump-allocate the bin
+// capacity. Count in x19, result in x21; clobbers x0, x9-x12 and
+// (threaded lock) x13-x15.
 dfn agSlDataAlloc(g: AGCg) -> Unit:
+    var x = g.code
     var lbump = agLab(g)
     var lhave = agLab(g)
-    aCmpImm(g.code, 19, 1)
-    agEmitBcond(g, g.code, 11, lbump)
-    aCmpImm(g.code, 19, 56)
-    agEmitBcond(g, g.code, 12, lbump)
-    agAddrGlob(g, 10, g.heapIdx + H_SLOT_BIN_BASE)
-    aLslImm(g.code, 9, 19, 3)
-    aAddReg(g.code, 9, 10, 9)
-    aLdrImm(g.code, 21, 9, 0)
-    agEmitCbz(g, g.code, 21, lbump)
-    aLdrImm(g.code, 10, 21, 0)
-    aStrImm(g.code, 10, 9, 0)
-    agEmitB(g, g.code, lhave)
+    // bin x11 / capacity words x12 from count x19.
+    aCmpImm(x, 19, 192)
+    var lbig = agLab(g)
+    var lbin = agLab(g)
+    agEmitBcond(g, x, 12, lbig)
+    aMovReg(x, 11, 19)
+    aMovReg(x, 12, 19)
+    agEmitB(g, x, lbin)
+    agSet(g, lbig)
+    aMovImm(x, 11, 193)
+    aMovImm(x, 12, 256)
+    var ltop = agLab(g)
+    agSet(g, ltop)
+    aCmpReg(x, 12, 19)
+    agEmitBcond(g, x, 10, lbin)
+    aAddReg(x, 12, 12, 12)
+    aAddImm(x, 11, 11, 1)
+    agEmitB(g, x, ltop)
+    agSet(g, lbin)
+    aPush16(x, 11)
+    aPush16(x, 12)
+    agSlBinLock(g)
+    aPop16(x, 12)
+    aPop16(x, 11)
+    agAddrGlob(g, 10, g.slBinBase)
+    aLslImm(x, 9, 11, 3)
+    aAddReg(x, 9, 10, 9)
+    aLdrImm(x, 21, 9, 0)
+    agEmitCbz(g, x, 21, lbump)
+    aLdrImm(x, 10, 21, 0)
+    aStrImm(x, 10, 9, 0)
+    agSlBinUnlock(g)
+    agEmitB(g, x, lhave)
     agSet(g, lbump)
-    aLslImm(g.code, 0, 19, 3)
-    agEmitBl(g, g.code, g.rtBump)
-    aMovReg(g.code, 21, 0)
+    agSlBinUnlock(g)
+    aLslImm(x, 0, 12, 3)
+    agEmitBl(g, x, g.rtBump)
+    aMovReg(x, 21, 0)
     agSet(g, lhave)
 
 // agSlEmitStrAlloc emits the Str bucket-hole allocator the Str
@@ -1192,7 +1575,9 @@ dfn agSlEmitStrAlloc(g: AGCg) -> Unit:
     agSet(g, lhave)
     aStrImm(x, 9, 31, 8)
     aStrImm(x, 10, 31, 16)
-    agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE + AG_SL_STR_BIN)
+    agSlBinLock(g)
+    aLdrImm(x, 9, 31, 8)
+    agAddrGlob(g, 11, g.slBinBase + AG_SL_STR_BIN)
     aLslImm(x, 12, 9, 3)
     aAddReg(x, 11, 11, 12)
     aLdrImm(x, 0, 11, 0)
@@ -1200,12 +1585,14 @@ dfn agSlEmitStrAlloc(g: AGCg) -> Unit:
     agEmitCbz(g, x, 0, lbump)
     aLdrImm(x, 12, 0, 0)
     aStrImm(x, 12, 11, 0)
+    agSlBinUnlock(g)
     aLdrImm(x, 9, 31, 8)
     aLslImm(x, 9, 9, 32)
     aStUn(x, 9, 0, 0 - 8)
     agLeaveFrame(g)
     aRet(x)
     agSet(g, lbump)
+    agSlBinUnlock(g)
     aLdrImm(x, 0, 31, 16)
     aAddImm(x, 0, 0, 24)
     agEmitBl(g, x, g.rtBump)
@@ -1216,18 +1603,457 @@ dfn agSlEmitStrAlloc(g: AGCg) -> Unit:
     agLeaveFrame(g)
     aRet(x)
 
+// agSlAtomicRelease emits one threaded release entry (kind 0
+// container, 1 unique, 2 borrow, 5 counted-or-owner) as an LL/SC
+// loop on the lease word (box +24, Str header at ptr-8), branching
+// to lfree exactly when this thread claims the death and to lret
+// otherwise. A Str death claim stores (bucket << 32) | 0xFFFFFFFF
+// so the free tail still reads the bucket while a concurrent
+// retain sees the dead low word and no-ops; a box claim stores -1.
+// x0 is preserved; x9-x13 and flags are clobbered.
+dfn agSlAtomicRelease(g: AGCg, ty: Str, kind: Int, lfree: Int, lret: Int) -> Unit:
+    var x = g.code
+    if kind == 0 or kind == 2:
+        // Container/borrow can receive a guard slot's sentinel 1.
+        agSlEmitSentSkip(g, x, lret)
+    else:
+        agEmitCbz(g, x, 0, lret)
+    if ty == "Str":
+        aSubImm(x, 13, 0, 8)
+    else:
+        aAddImm(x, 13, 0, 24)
+    var ltop = agLab(g)
+    var lclear = agLab(g)
+    var lclaim5 = agLab(g)
+    var lstore = agLab(g)
+    var lstore0 = agLab(g)
+    var lclaim5b = agLab(g)
+    var lstore5b = agLab(g)
+    var lstore0b = agLab(g)
+    agSet(g, ltop)
+    aLdaxr(x, 9, 13)
+    if ty == "Str":
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, lclear)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aCmpReg(x, 11, 10)
+        agEmitBcond(g, x, 0, lclear)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        var lplain = agLab(g)
+        agEmitBcond(g, x, 1, lplain)
+        // Grow marker: unique/own claim the death (bucket floor of
+        // the marker capacity), container/borrow leak rather than
+        // corrupt.
+        if kind == 1 or kind == 5:
+            aLsrImm(x, 9, 9, 32)
+            agSlBucketFloor(g, 9, 12)
+            aLslImm(x, 12, 12, 32)
+            aMovImm(x, 10, 4294967295)
+            aAddReg(x, 12, 12, 10)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lfree)
+        else:
+            agEmitB(g, x, lclear)
+        agSet(g, lplain)
+        if kind == 1:
+            agEmitCbnz(g, x, 11, lclear)
+            aMovImm(x, 10, 4294967295)
+            aAddReg(x, 12, 9, 10)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lfree)
+        elif kind == 5:
+            aMovImm(x, 10, 4294967295)
+            aAddReg(x, 12, 9, 10)
+            agEmitCbz(g, x, 11, lclaim5)
+            aSubImm(x, 12, 9, 1)
+            aAndReg(x, 11, 12, 10)
+            agEmitCbnz(g, x, 11, lstore)
+            aAddReg(x, 12, 12, 10)
+            agSet(g, lclaim5)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lfree)
+            
+            agSet(g, lstore)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lret)
+        else:
+            // Container/borrow: decrement a positive lease; the
+            // container claims death at 1 -> 0.
+            agEmitCbz(g, x, 11, lclear)
+            aSubImm(x, 12, 9, 1)
+            if kind == 0:
+                aMovImm(x, 10, 4294967295)
+                aAndReg(x, 11, 12, 10)
+                agEmitCbnz(g, x, 11, lstore0)
+                aAddReg(x, 12, 12, 10)
+                aStlxr(x, 10, 13, 12)
+                agEmitCbnz(g, x, 10, ltop)
+                agEmitB(g, x, lfree)
+                
+                agSet(g, lstore0)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lret)
+    else:
+        if kind == 1:
+            agEmitCbnz(g, x, 9, lclear)
+            aMovImm(x, 12, 0 - 1)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lfree)
+        elif kind == 5:
+            aCmpImm(x, 9, 0)
+            agEmitBcond(g, x, 11, lclear)
+            agEmitCbz(g, x, 9, lclaim5b)
+            aSubImm(x, 12, 9, 1)
+            agEmitCbnz(g, x, 12, lstore5b)
+            
+            agSet(g, lclaim5b)
+            aMovImm(x, 12, 0 - 1)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lfree)
+            
+            agSet(g, lstore5b)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lret)
+        else:
+            aCmpImm(x, 9, 0)
+            agEmitBcond(g, x, 13, lclear)
+            aSubImm(x, 12, 9, 1)
+            if kind == 0:
+                agEmitCbnz(g, x, 12, lstore0b)
+                aMovImm(x, 12, 0 - 1)
+                aStlxr(x, 10, 13, 12)
+                agEmitCbnz(g, x, 10, ltop)
+                agEmitB(g, x, lfree)
+                
+                agSet(g, lstore0b)
+            aStlxr(x, 10, 13, 12)
+            agEmitCbnz(g, x, 10, ltop)
+            agEmitB(g, x, lret)
+    agSet(g, lclear)
+    aClrex(x)
+    agEmitB(g, x, lret)
+
+// Shared box borrow (kind 2) and retain (kind 4) entry positions:
+// both bodies depend only on the lease class, never on the type,
+// and array and record boxes alike carry the lease at +24, so the
+// first box type emits both bodies and every later box type's
+// entry labels alias those positions. Str is the other lease
+// class (header at ptr-8) but a single type, so its entries never
+// duplicate. -1 = not emitted yet in this program; reset in
+// agSlEmitRt, the only helper-emission entry.
+var _agSlSharedBorBox: Int = 0 - 1
+var _agSlSharedRetBox: Int = 0 - 1
+
+// Shared generic bodies for the stubbed entries, mirroring the
+// x64 _slStubOff slots: guard-retain bodies per lease class
+// (Str header vs box lease at +24; closure records are boxes, so
+// signature types share the box body and its inline retain needs
+// no descriptor dispatch), the managed/scalar array free tails
+// and slice-retain loops per element lease class. The pair stub
+// is per type with direct branches instead: it sits on every
+// scope exit, and the generic body's indirect br/blr plus the
+// stub's address loads cost more than the extra stub words.
+// Positions/labels reset in agSlEmitRt; 0/-1 = not emitted yet.
+var _agSlGuardStrPos: Int = 0 - 1
+var _agSlGuardBoxPos: Int = 0 - 1
+var _agSlArrFreeStrLab: Int = 0
+var _agSlArrFreeBoxLab: Int = 0
+var _agSlArrFreeScalarLab: Int = 0
+var _agSlSliceStrLab: Int = 0
+var _agSlSliceBoxLab: Int = 0
+
+// agSlEmitSentSkip emits cmp x0, #1; b.ls lab: null and the
+// guard sentinel 1 both skip. Only heads a guard slot can reach
+// (container, borrow, closure dispatch kinds 0/2) pay the extra
+// instruction; unique/kind-5/retain never see the sentinel.
+dfn agSlEmitSentSkip(g: AGCg, x: Bytes, lab: Int) -> Unit:
+    aCmpImm(x, 0, 1)
+    agEmitBcond(g, x, 9, lab)
+
+// agSlEmitGuardBody emits one shared kind-6 guard-retain body:
+// x0 = graph (preserved), x10 = negated guard slot index, so the
+// guard word is [x29 + x10*8]. The only caller is the guard
+// site's inline fast path, which calls here only when the slot
+// is still zero (frame-local, so no other thread can set it in
+// between), so the body retains unconditionally and stores the
+// graph, or sentinel 1 for a null graph (never a valid handle)
+// so the slot is provably set and dominated repeats elide. No
+// calls inside (the retain is inline), so no frame; x16 parks
+// the slot index across the retain's x9-x13 clobbers.
+dfn agSlEmitGuardBody(g: AGCg, ty: Str) -> Int:
+    var x = g.code
+    var pos = bcur(x)
+    var lsent = agLab(g)
+    aMovReg(x, 16, 10)
+    agEmitCbz(g, x, 0, lsent)
+    agSlRetainReg(g, ty, 0)
+    aStrRegLsl3(x, 0, 29, 16)
+    aRet(x)
+    agSet(g, lsent)
+    aMovImm(x, 11, 1)
+    aStrRegLsl3(x, 11, 29, 16)
+    aRet(x)
+    return pos
+
+// agSlEmitArrayFreeStub emits the per-array-type free-tail stub
+// at lfree, mirroring x64 slEmitArrayFreeStub: x11 = the element
+// container-release entry, x12 = the element free-tail entry,
+// then a tail branch to the generic managed-element body for
+// the element lease class (Str header vs box lease at +24,
+// emitted inline on first use, parking x11/x12 in its frame
+// because a nested free tail reuses them). The loop walks a
+// cursor/end pointer pair and, in non-threaded programs,
+// inlines the container decrement: null/sentinel, immortal or
+// dead, grow-marker and zero-lease elements skip, a surviving
+// decrement stays in the loop, and only an element whose lease
+// reaches zero calls out, straight to its free tail (the
+// unique dispatch head for fn elements). Threaded programs keep
+// the indirect container call so the atomic head still runs.
+// Scalar element types need no stub: their free label aliases
+// the plain body, and the branch emitted here is load-bearing,
+// not dead -- the unique head falls through into this position
+// expecting the tail, so without it the second scalar type's
+// unique release would fall into the kind-5 entry and leak
+// graph and buffer every iteration (the x64 alias leak, same
+// shape on ARM64). Marking the lease -1 still happens before
+// child releases.
+dfn agSlEmitArrayFreeStub(g: AGCg, ty: Str, lfree: Int) -> Unit:
+    var x = g.code
+    var et = agElemType(ty)
+    var managed = agSlManaged(g, et)
+    if not managed and _agSlArrFreeScalarLab != 0:
+        g.labPos[lfree - 1] = g.labPos[_agSlArrFreeScalarLab - 1]
+        agEmitB(g, x, lfree)
+        return
+    agSet(g, lfree)
+    var isStr = et == "Str"
+    if managed:
+        var eti = agSlRelIdx(g, et)
+        agAddrFn(g, 11, g.slRelLab[eti])
+        if g.threaded == 0:
+            agAddrFn(g, 12, _agSlFreeLab[eti])
+        if isStr and _agSlArrFreeStrLab != 0:
+            agEmitB(g, x, _agSlArrFreeStrLab)
+            return
+        if not isStr and _agSlArrFreeBoxLab != 0:
+            agEmitB(g, x, _agSlArrFreeBoxLab)
+            return
+        if isStr:
+            _agSlArrFreeStrLab = agLab(g)
+            agSet(g, _agSlArrFreeStrLab)
+        else:
+            _agSlArrFreeBoxLab = agLab(g)
+            agSet(g, _agSlArrFreeBoxLab)
+    else:
+        _agSlArrFreeScalarLab = agLab(g)
+        agSet(g, _agSlArrFreeScalarLab)
+    agEnterFrame(g, 48)
+    aStrImm(x, 0, 31, 0)
+    if managed:
+        aStrImm(x, 11, 31, 32)
+        aStrImm(x, 12, 31, 40)
+    aMovImm(x, 9, 0 - 1)
+    aStrImm(x, 9, 0, 24)
+    if managed:
+        aLdrImm(x, 10, 0, 16)
+        aStrImm(x, 10, 31, 8)
+        aLdrImm(x, 9, 0, 0)
+        aLslImm(x, 9, 9, 3)
+        aAddReg(x, 9, 9, 10)
+        aStrImm(x, 9, 31, 16)
+        var ltop = agLab(g)
+        var lend = agLab(g)
+        agSet(g, ltop)
+        aLdrImm(x, 9, 31, 8)
+        aLdrImm(x, 10, 31, 16)
+        aCmpReg(x, 9, 10)
+        agEmitBcond(g, x, 2, lend)
+        aLdrImm(x, 0, 9, 0)
+        aAddImm(x, 9, 9, 8)
+        aStrImm(x, 9, 31, 8)
+        if g.threaded != 0:
+            aLdrImm(x, 10, 31, 32)
+            aBlr(x, 10)
+            agEmitB(g, x, ltop)
+        elif isStr:
+            agSlEmitSentSkip(g, x, ltop)
+            aLdUn(x, 9, 0, 0 - 8)
+            aCmpImm(x, 9, 0)
+            agEmitBcond(g, x, 11, ltop)
+            aLslImm(x, 11, 9, 32)
+            agEmitCbz(g, x, 11, ltop)
+            aMovImm(x, 10, 4294967295)
+            aAndReg(x, 11, 9, 10)
+            aMovImm(x, 10, RT_STR_GROW_MAGIC)
+            aCmpReg(x, 11, 10)
+            agEmitBcond(g, x, 0, ltop)
+            aSubImm(x, 9, 9, 1)
+            aStUn(x, 9, 0, 0 - 8)
+            aLslImm(x, 11, 9, 32)
+            agEmitCbnz(g, x, 11, ltop)
+            aLdrImm(x, 10, 31, 40)
+            aBlr(x, 10)
+            agEmitB(g, x, ltop)
+        else:
+            agSlEmitSentSkip(g, x, ltop)
+            aLdrImm(x, 9, 0, 24)
+            aCmpImm(x, 9, 0)
+            agEmitBcond(g, x, 13, ltop)
+            aSubImm(x, 9, 9, 1)
+            aStrImm(x, 9, 0, 24)
+            agEmitCbnz(g, x, 9, ltop)
+            aLdrImm(x, 10, 31, 40)
+            aBlr(x, 10)
+            agEmitB(g, x, ltop)
+        agSet(g, lend)
+    // Element buffer back to the exact-size free list (or munmap
+    // for an mmap block) through rtBufFree. Block base is data-48.
+    aLdrImm(x, 9, 31, 0)
+    aLdrImm(x, 0, 9, 16)
+    aSubImm(x, 0, 0, 48)
+    agEmitBl(g, x, g.rtBufFree)
+    // Dead box onto its bin under the threaded lock (link in
+    // word 0; lease stays -1). agLeaveFrame returns.
+    agSlBinLock(g)
+    aLdrImm(x, 10, 31, 0)
+    agAddrGlob(g, 11, g.slBinBase)
+    aLdrImm(x, 12, 11, 0)
+    aStrImm(x, 12, 10, 0)
+    aStrImm(x, 10, 11, 0)
+    agSlBinUnlock(g)
+    agLeaveFrame(g)
+
+// agSlEmitSliceStub is the slice-retain twin: x11 = the element
+// retain entry, one generic loop body per element lease class.
+// The cursor/end loop inlines the retain in non-threaded
+// programs (null/sentinel and immortal/dead elements skip, a
+// Str grow marker still calls the retain entry to convert);
+// threaded programs keep the indirect retain call so the atomic
+// retain runs. x0 (the fresh slice) is preserved, as before.
+dfn agSlEmitSliceStub(g: AGCg, ty: Str) -> Unit:
+    var x = g.code
+    var et = agElemType(ty)
+    var eti = agSlRelIdx(g, et)
+    var isStr = et == "Str"
+    agAddrFn(g, 11, g.slRetLab[eti])
+    if isStr and _agSlSliceStrLab != 0:
+        agEmitB(g, x, _agSlSliceStrLab)
+        return
+    if not isStr and _agSlSliceBoxLab != 0:
+        agEmitB(g, x, _agSlSliceBoxLab)
+        return
+    if isStr:
+        _agSlSliceStrLab = agLab(g)
+        agSet(g, _agSlSliceStrLab)
+    else:
+        _agSlSliceBoxLab = agLab(g)
+        agSet(g, _agSlSliceBoxLab)
+    agEnterFrame(g, 48)
+    aStrImm(x, 0, 31, 0)
+    aStrImm(x, 11, 31, 32)
+    aLdrImm(x, 10, 0, 16)
+    aStrImm(x, 10, 31, 8)
+    aLdrImm(x, 9, 0, 0)
+    aLslImm(x, 9, 9, 3)
+    aAddReg(x, 9, 9, 10)
+    aStrImm(x, 9, 31, 16)
+    var ltop = agLab(g)
+    var lend = agLab(g)
+    agSet(g, ltop)
+    aLdrImm(x, 9, 31, 8)
+    aLdrImm(x, 10, 31, 16)
+    aCmpReg(x, 9, 10)
+    agEmitBcond(g, x, 2, lend)
+    aLdrImm(x, 0, 9, 0)
+    aAddImm(x, 9, 9, 8)
+    aStrImm(x, 9, 31, 8)
+    if g.threaded != 0:
+        aLdrImm(x, 10, 31, 32)
+        aBlr(x, 10)
+        agEmitB(g, x, ltop)
+    elif isStr:
+        agSlEmitSentSkip(g, x, ltop)
+        aLdUn(x, 9, 0, 0 - 8)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, ltop)
+        aMovImm(x, 10, 4294967295)
+        aAndReg(x, 11, 9, 10)
+        aMovImm(x, 10, RT_STR_GROW_MAGIC)
+        aCmpReg(x, 11, 10)
+        var linc = agLab(g)
+        agEmitBcond(g, x, 1, linc)
+        aLdrImm(x, 10, 31, 32)
+        aBlr(x, 10)
+        agEmitB(g, x, ltop)
+        agSet(g, linc)
+        aAddImm(x, 9, 9, 1)
+        aStUn(x, 9, 0, 0 - 8)
+        agEmitB(g, x, ltop)
+    else:
+        agSlEmitSentSkip(g, x, ltop)
+        aLdrImm(x, 9, 0, 24)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 11, ltop)
+        aAddImm(x, 9, 9, 1)
+        aStrImm(x, 9, 0, 24)
+        agEmitB(g, x, ltop)
+    agSet(g, lend)
+    aLdrImm(x, 0, 31, 0)
+    agLeaveFrame(g)
+
 // agSlEmitRt emits the Str allocator and one typed helper per
 // registered type. It runs after the top level and before the
 // runtime helpers, so helper stripping keeps them with user code and
 // their rtBufFree patch sites keep that helper live.
 dfn agSlEmitRt(g: AGCg) -> Unit:
-    if g.memLaw == 0:
-        return
+    _agSlSharedBorBox = 0 - 1
+    _agSlSharedRetBox = 0 - 1
+    _agSlGuardStrPos = 0 - 1
+    _agSlGuardBoxPos = 0 - 1
+    _agSlArrFreeStrLab = 0
+    _agSlArrFreeBoxLab = 0
+    _agSlArrFreeScalarLab = 0
+    _agSlSliceStrLab = 0
+    _agSlSliceBoxLab = 0
     agSlEmitStrAlloc(g)
     var ti = 0
     while ti < len(g.slRelTy):
         agSlEmitRelease(g, ti)
         ti = ti + 1
+    // Closure descriptor table: one 24-byte row per registered
+    // helper type, six dword offsets relative to the table base in
+    // kind order (0 container, 1 unique, 2 borrow, 3 slice-retain,
+    // 4 retain, 5 counted-or-owner). Only closure-layout rows are
+    // ever indexed (the index lives in the closure record's cap
+    // word); the rest keep the indexing arithmetic uniform. The
+    // table sits in the SpaceLaw code region before the runtime
+    // helpers, so stripping keeps it and the relative offsets stay
+    // exact. A branch hops over it: it is data, not code.
+    if g.slDescLab != 0:
+        var lskip = agLab(g)
+        agEmitB(g, g.code, lskip)
+        agSet(g, g.slDescLab)
+        var base = bcur(g.code)
+        var di = 0
+        while di < len(g.slRelTy):
+            bdword(g.code, g.labPos[g.slRelLab[di] - 1] - base)
+            bdword(g.code, g.labPos[g.slUniLab[di] - 1] - base)
+            bdword(g.code, g.labPos[g.slBorLab[di] - 1] - base)
+            bdword(g.code, g.labPos[g.slSlcLab[di] - 1] - base)
+            bdword(g.code, g.labPos[g.slRetLab[di] - 1] - base)
+            bdword(g.code, g.labPos[g.slOwnLab[di] - 1] - base)
+            di = di + 1
+        agSet(g, lskip)
 
 // agSlEmitRelease emits one type's helper entries sharing the
 // free-graph tail: mark the lease -1 first (cycle/dangling guard),
@@ -1239,13 +2065,101 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
     var x = g.code
     var ty = g.slRelTy[ti]
     var lret = agLab(g)
-    var lfree = agLab(g)
+    var lfree = _agSlFreeLab[ti]
+    // Guard-retain entry (kind 6), only when a site uses it: the
+    // shared body per lease class, this type's label aliasing it.
+    if ti < len(_agSlGuardNeed) and _agSlGuardNeed[ti] != 0:
+        if ty == "Str":
+            if _agSlGuardStrPos < 0:
+                _agSlGuardStrPos = agSlEmitGuardBody(g, ty)
+            g.labPos[_agSlGuardLab[ti] - 1] = _agSlGuardStrPos
+        else:
+            if _agSlGuardBoxPos < 0:
+                _agSlGuardBoxPos = agSlEmitGuardBody(g, ty)
+            g.labPos[_agSlGuardLab[ti] - 1] = _agSlGuardBoxPos
+    // Owner+guard pair entry (kind 9), only when scope release
+    // pairs this type: a per-type stub with direct branches only
+    // (no address loads, no indirect br/blr on the hot paths).
+    // x0 = owner value, x10 = negated guard slot index. A
+    // zero/sentinel guard tail-jumps unique; a guard holding the
+    // owner graph tail-jumps container past its sentinel skip
+    // (the guard is proven a real handle; threaded programs keep
+    // the full container head so the atomic release runs); a
+    // different guard graph runs unique then container in the
+    // original scope-exit order.
+    if ti < len(_agSlPairNeed) and _agSlPairNeed[ti] != 0:
+        agSet(g, _agSlPairLab[ti])
+        aLdrRegLsl3(x, 11, 29, 10)
+        aCmpImm(x, 11, 1)
+        agEmitBcond(g, x, 9, g.slUniLab[ti])
+        aCmpReg(x, 11, 0)
+        var lpairDiff = agLab(g)
+        agEmitBcond(g, x, 1, lpairDiff)
+        aMovReg(x, 0, 11)
+        if g.threaded != 0:
+            agEmitB(g, x, g.slRelLab[ti])
+        else:
+            agEmitB(g, x, _agSlRelFastLab[ti])
+        agSet(g, lpairDiff)
+        aStpPre(x, 11, 30, 31, 0 - 16)
+        agEmitBl(g, x, g.slUniLab[ti])
+        aLdpPost(x, 0, 30, 31, 16)
+        if g.threaded != 0:
+            agEmitB(g, x, g.slRelLab[ti])
+        else:
+            agEmitB(g, x, _agSlRelFastLab[ti])
+    if isFnTy(ty):
+        // Escaping closure: the fn type carries no capture layout,
+        // so each kind entry dispatches through the descriptor
+        // index in the record's cap word to the typed layout
+        // helper (see the table in agSlEmitRt).
+        if g.slDescLab == 0:
+            g.slDescLab = agLab(g)
+        var labs = make_array(6, 0)
+        labs[0] = g.slRelLab[ti]
+        labs[1] = g.slUniLab[ti]
+        labs[2] = g.slBorLab[ti]
+        labs[3] = g.slSlcLab[ti]
+        labs[4] = g.slRetLab[ti]
+        labs[5] = g.slOwnLab[ti]
+        var ki = 0
+        while ki < 6:
+            agSet(g, labs[ki])
+            if ki == 1:
+                // The array free loop's death call lands here:
+                // lease already decremented to zero, dispatch
+                // kind 1 to the layout's unique entry.
+                agSet(g, lfree)
+            if ki == 0 or ki == 2:
+                // Container/borrow can receive a guard slot's
+                // sentinel 1; the other kinds never do.
+                agSlEmitSentSkip(g, x, lret)
+                if ki == 0:
+                    agSet(g, _agSlRelFastLab[ti])
+            else:
+                agEmitCbz(g, x, 0, lret)
+            aLdrImm(x, 9, 0, 8)
+            agAddrFn(g, 10, g.slDescLab)
+            aMovImm(x, 11, 24)
+            aMul(x, 9, 9, 11)
+            aAddReg(x, 10, 10, 9)
+            aLdrswImm(x, 9, 10, ki * 4)
+            agAddrFn(g, 10, g.slDescLab)
+            aAddReg(x, 9, 9, 10)
+            aBr(x, 9)
+            ki = ki + 1
+        agSet(g, lret)
+        aRet(x)
+        return
     if ty == "Str":
         // Container entry: decrement a positive lease, die at zero.
         // Immortal/dead headers and a grow marker here (a counted
         // slot was bypassed) leak rather than corrupt.
         agSet(g, g.slRelLab[ti])
-        agEmitCbz(g, x, 0, lret)
+        if g.threaded != 0:
+            agSlAtomicRelease(g, ty, 0, lfree, lret)
+        agSlEmitSentSkip(g, x, lret)
+        agSet(g, _agSlRelFastLab[ti])
         aLdUn(x, 9, 0, 0 - 8)
         aCmpImm(x, 9, 0)
         agEmitBcond(g, x, 11, lret)
@@ -1264,6 +2178,8 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
         agEmitB(g, x, lfree)
         // Unique entry: die only at lease 0 or a grow marker.
         agSet(g, g.slUniLab[ti])
+        if g.threaded != 0:
+            agSlAtomicRelease(g, ty, 1, lfree, lret)
         agEmitCbz(g, x, 0, lret)
         aLdUn(x, 9, 0, 0 - 8)
         aCmpImm(x, 9, 0)
@@ -1303,10 +2219,11 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
         aLdrImm(x, 1, 31, 8)
         agSlStrHolePush(g, 0, 1)
         agLeaveFrame(g)
-        agEmitB(g, x, lret)
         // Counted-or-owner entry (kind 5): grow marker or lease 0
         // dies, a positive lease decrements and dies at zero.
         agSet(g, g.slOwnLab[ti])
+        if g.threaded != 0:
+            agSlAtomicRelease(g, ty, 5, lfree, lret)
         agEmitCbz(g, x, 0, lret)
         aLdUn(x, 9, 0, 0 - 8)
         aCmpImm(x, 9, 0)
@@ -1326,7 +2243,9 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
         agEmitB(g, x, lfree)
         // Borrow entry: decrement a positive lease, never die.
         agSet(g, g.slBorLab[ti])
-        agEmitCbz(g, x, 0, lret)
+        if g.threaded != 0:
+            agSlAtomicRelease(g, ty, 2, lfree, lret)
+        agSlEmitSentSkip(g, x, lret)
         aLdUn(x, 9, 0, 0 - 8)
         aCmpImm(x, 9, 0)
         agEmitBcond(g, x, 11, lret)
@@ -1353,7 +2272,10 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
     // at or below zero here means the slot did not own the value (or
     // it is already dead/immortal); leak rather than corrupt.
     agSet(g, g.slRelLab[ti])
-    agEmitCbz(g, x, 0, lret)
+    if g.threaded != 0:
+        agSlAtomicRelease(g, ty, 0, lfree, lret)
+    agSlEmitSentSkip(g, x, lret)
+    agSet(g, _agSlRelFastLab[ti])
     aLdrImm(x, 9, 0, 24)
     aCmpImm(x, 9, 0)
     agEmitBcond(g, x, 13, lret)
@@ -1365,51 +2287,27 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
     // value (lease 0). Positive means a container owns it; negative is
     // the death/immortal sentinel.
     agSet(g, g.slUniLab[ti])
+    if g.threaded != 0:
+        agSlAtomicRelease(g, ty, 1, lfree, lret)
     agEmitCbz(g, x, 0, lret)
     aLdrImm(x, 9, 0, 24)
     agEmitCbnz(g, x, 9, lret)
-    agSet(g, lfree)
-    agEnterFrame(g, 48)
-    aStrImm(x, 0, 31, 0)
-    aMovImm(x, 9, 0 - 1)
-    aStrImm(x, 9, 0, 24)
+    var words = 0
     if agIsArr(ty):
-        var et = agElemType(ty)
-        if agSlManaged(g, et):
-            aLdrImm(x, 9, 31, 0)
-            aLdrImm(x, 10, 9, 0)
-            aStrImm(x, 10, 31, 16)
-            aLdrImm(x, 10, 9, 16)
-            aStrImm(x, 10, 31, 24)
-            aStrImm(x, 31, 31, 8)
-            var ltop = agLab(g)
-            var lend = agLab(g)
-            agSet(g, ltop)
-            aLdrImm(x, 9, 31, 8)
-            aLdrImm(x, 10, 31, 16)
-            aCmpReg(x, 9, 10)
-            agEmitBcond(g, x, 2, lend)
-            aLdrImm(x, 10, 31, 24)
-            aLdrRegLsl3(x, 0, 10, 9)
-            agSlCallRelease(g, et, 0)
-            aLdrImm(x, 9, 31, 8)
-            aAddImm(x, 9, 9, 1)
-            aStrImm(x, 9, 31, 8)
-            agEmitB(g, x, ltop)
-            agSet(g, lend)
-        // Element buffer back to the exact-size free list (or munmap
-        // for an mmap block) through rtBufFree. Block base is data-48.
-        aLdrImm(x, 9, 31, 0)
-        aLdrImm(x, 0, 9, 16)
-        aSubImm(x, 0, 0, 48)
-        agEmitBl(g, x, g.rtBufFree)
+        // Array free tail: stub to the generic body (scalar types
+        // alias the plain body; see agSlEmitArrayFreeStub).
+        agSlEmitArrayFreeStub(g, ty, lfree)
     else:
+        agSet(g, lfree)
+        agEnterFrame(g, 48)
+        aStrImm(x, 0, 31, 0)
+        aMovImm(x, 9, 0 - 1)
+        aStrImm(x, 9, 0, 24)
         // Record types share the box+data layout: a struct's fields
         // are data words 0.., a closure's captures are data words
         // 1.. (word 0 is the function pointer), a tuple's elements
         // are data words 0.., a fat enum is [tag, payload] with the
         // payload type dispatched on the tag.
-        var words = 0
         if slcIsClosureTy(ty):
             var caps = slcClosureCaps(ty)
             words = len(caps) + 1
@@ -1466,25 +2364,29 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
                     aLdrImm(x, 0, 9, fi * 8)
                     agSlCallRelease(g, ft, 0)
                 fi = fi + 1
+        // Dead data block and dead box onto their bins under one
+        // threaded lock (link in word 0; lease stays -1).
+        // agLeaveFrame returns; no branch to lret after it.
+        agSlBinLock(g)
         if words > 0:
-            // Dead data block onto bin words (link in data word 0).
             aLdrImm(x, 9, 31, 0)
             aLdrImm(x, 10, 9, 16)
-            agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE + words)
+            agAddrGlob(g, 11, g.slBinBase + agSlWordsBin(words))
             aLdrImm(x, 12, 11, 0)
             aStrImm(x, 12, 10, 0)
             aStrImm(x, 10, 11, 0)
-    // Dead box onto bin 0 (link in the len word; lease stays -1).
-    aLdrImm(x, 10, 31, 0)
-    agAddrGlob(g, 11, g.heapIdx + H_SLOT_BIN_BASE)
-    aLdrImm(x, 12, 11, 0)
-    aStrImm(x, 12, 10, 0)
-    aStrImm(x, 10, 11, 0)
-    agLeaveFrame(g)
-    agEmitB(g, x, lret)
+        aLdrImm(x, 10, 31, 0)
+        agAddrGlob(g, 11, g.slBinBase)
+        aLdrImm(x, 12, 11, 0)
+        aStrImm(x, 12, 10, 0)
+        aStrImm(x, 10, 11, 0)
+        agSlBinUnlock(g)
+        agLeaveFrame(g)
     // Counted-or-owner entry (kind 5): lease 0 dies, a positive
     // lease decrements and dies at zero, sentinel no-ops.
     agSet(g, g.slOwnLab[ti])
+    if g.threaded != 0:
+        agSlAtomicRelease(g, ty, 5, lfree, lret)
     agEmitCbz(g, x, 0, lret)
     aLdrImm(x, 9, 0, 24)
     aCmpImm(x, 9, 0)
@@ -1494,50 +2396,33 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
     aStrImm(x, 9, 0, 24)
     agEmitCbnz(g, x, 9, lret)
     agEmitB(g, x, lfree)
-    // Borrow entry: decrement a positive lease, never die. The slot
-    // was a borrow guard (parameter alias) or a pop transfer, so an
-    // uncounted owner may still hold the graph at lease 0.
-    agSet(g, g.slBorLab[ti])
-    agEmitCbz(g, x, 0, lret)
-    aLdrImm(x, 9, 0, 24)
-    aCmpImm(x, 9, 0)
-    agEmitBcond(g, x, 13, lret)
-    aSubImm(x, 9, 9, 1)
-    aStrImm(x, 9, 0, 24)
-    agEmitB(g, x, lret)
-    // Retain entry.
-    agSet(g, g.slRetLab[ti])
-    agSlRetainReg(g, ty, 0)
-    agEmitB(g, x, lret)
+    // Borrow/retain entries: shared by every box type (see
+    // _agSlSharedBorBox); the first box type emits both bodies,
+    // later types alias their entry labels to those positions.
+    if _agSlSharedBorBox < 0:
+        _agSlSharedBorBox = bcur(g.code)
+        agSet(g, g.slBorLab[ti])
+        if g.threaded != 0:
+            agSlAtomicRelease(g, ty, 2, lfree, lret)
+        agSlEmitSentSkip(g, x, lret)
+        aLdrImm(x, 9, 0, 24)
+        aCmpImm(x, 9, 0)
+        agEmitBcond(g, x, 13, lret)
+        aSubImm(x, 9, 9, 1)
+        aStrImm(x, 9, 0, 24)
+        agEmitB(g, x, lret)
+        _agSlSharedRetBox = bcur(g.code)
+        agSet(g, g.slRetLab[ti])
+        agSlRetainReg(g, ty, 0)
+        agEmitB(g, x, lret)
+    else:
+        g.labPos[g.slBorLab[ti] - 1] = _agSlSharedBorBox
+        g.labPos[g.slRetLab[ti] - 1] = _agSlSharedRetBox
     // Slice entry (array types): retain every element of the fresh
     // slice in x0, whose element words were copied without retaining.
     // x0 is preserved for the caller.
     agSet(g, g.slSlcLab[ti])
     if agIsArr(ty) and agSlManaged(g, agElemType(ty)):
-        var et2 = agElemType(ty)
-        agEnterFrame(g, 48)
-        aStrImm(x, 0, 31, 0)
-        aLdrImm(x, 10, 0, 0)
-        aStrImm(x, 10, 31, 16)
-        aLdrImm(x, 10, 0, 16)
-        aStrImm(x, 10, 31, 24)
-        aStrImm(x, 31, 31, 8)
-        var ltop2 = agLab(g)
-        var lend2 = agLab(g)
-        agSet(g, ltop2)
-        aLdrImm(x, 9, 31, 8)
-        aLdrImm(x, 10, 31, 16)
-        aCmpReg(x, 9, 10)
-        agEmitBcond(g, x, 2, lend2)
-        aLdrImm(x, 10, 31, 24)
-        aLdrRegLsl3(x, 0, 10, 9)
-        agSlCallRelease(g, et2, 4)
-        aLdrImm(x, 9, 31, 8)
-        aAddImm(x, 9, 9, 1)
-        aStrImm(x, 9, 31, 8)
-        agEmitB(g, x, ltop2)
-        agSet(g, lend2)
-        aLdrImm(x, 0, 31, 0)
-        agLeaveFrame(g)
+        agSlEmitSliceStub(g, ty)
     agSet(g, lret)
     aRet(x)

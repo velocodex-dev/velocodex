@@ -6,8 +6,7 @@
 // loads the next task's, so blocks, joins and timer sleeps are plain
 // calls that suspend at the switch. Allocations follow four swapped
 // arena cells (base/cursor/limit/committed), so a task allocates out
-// of its own reservation and its checkpoint save/restore pairs keep
-// working inside the task. Spawn copies the flat argument struct into
+// of its own reservation. Spawn copies the flat argument struct into
 // the task arena (copy-in); results travel back through Ptr cells the
 // caller placed in that struct (shared @alloc cells), which is also
 // why field types are restricted to Int/Float/Bool/Ptr for now.
@@ -49,8 +48,7 @@
 //        0 while still blocked — stale select waiters check it)
 //   +200 tracked array element-buffer list head (rt/arr.velo; freed by
 //        the reap pass before the arena VA goes back)
-//   +208 checkpoint array-handle list head (rt/arr.velo; reclaim frees
-//        buffers of handles allocated since the checkpoint)
+//   +208 unused (kept for struct layout stability)
 //   +216 flags (bit 0: panic message at +176 is an owned heap/mmap copy
 //        task_free must hand back; clear on the rodata fallback)
 // rsi/rdi are saved/restored too: codegen promotes locals into
@@ -101,6 +99,28 @@ dfn tkCellLoad(g: Cg, slot: Int) -> Unit:
     // mov rax, [rip+slot]
     push(g.dtAt, iRipLoadRax(g.code))
     push(g.dtSlot, slot)
+    return
+
+// tkSlBinPurge zeroes every SpaceLaw death-hole bin head (293
+// record/handle/buffer bins + 21 Str bins; the lock word and lock
+// stripes past them stay). The reap pass runs it before handing a
+// task arena back: managed work local to the task may have holed
+// blocks inside that arena, and a surviving bin head would hand
+// freed task memory to the next allocation. Holes claimed from the
+// main flow are lost to retention, bounded by the bin contents.
+// Cooperative tasks never mix with OS threads under the law (the
+// scan rejects the combination), so no bin lock is needed here.
+// Clobbers rax/rcx/r10.
+dfn tkSlBinPurge(g: Cg) -> Unit:
+    cgDtFix(g, iRipLeaR10(g.code), g.slBinsOff)
+    iXorEaxEax(g.code)
+    iMovRcx(g.code, 314)
+    var loop = cgMark(g)
+    // mov [r10+rcx*8-8], rax ; dec rcx ; jnz loop
+    bseq3(g.code, 73, 137, 68)
+    bseq2(g.code, 202, 248)
+    bseq3(g.code, 72, 255, 201)
+    cgPatch(g, iJnz(g.code), loop)
     return
 
 dfn tkCellStore(g: Cg, slot: Int) -> Unit:
@@ -537,6 +557,7 @@ dfn emitTaskSchedRt(g: Cg) -> Unit:
     iMovRegReg(g.code, 0, 10)
     tkStoreDisp(g, 0, 3, 144)
     cgSet(g, reapFree)
+    tkSlBinPurge(g)
     // Free the task's tracked array element buffers first: every block on
     // the field-200 list is a process-heap block still live after the arena
     // VA goes back (rt/arr.velo links them on allocation). The list is read
@@ -641,6 +662,11 @@ dfn emitTaskSchedRt(g: Cg) -> Unit:
     // finish(), then the loop pops the next ready task.
     tkLoadDisp(g, 0, 1, 152)
     cgTestJz(g, normal)
+    // The converted task never resumes: purge death-hole bins so no
+    // head points into its arena when the joiner allocates.
+    iPushReg(g.code, 1)
+    tkSlBinPurge(g)
+    iPopReg(g.code, 1)
     iMovRaxImm32(g.code, 5)
     tkStoreDisp(g, 0, 1, 56)
     // Converted tasks join the reap list too (rcx = the task).
@@ -660,6 +686,24 @@ dfn emitTaskSchedRt(g: Cg) -> Unit:
     tkCellStore(g, TASK_NWAIT_OFF)
     cgPatch(g, iJmp(g.code), loop)
     cgSet(g, normal)
+    // Switching away from a spawned task: purge death-hole bins so
+    // the next task (or the main flow) never claims a hole into
+    // this task's arena while it is suspended or after it dies.
+    // Switching away from the main flow keeps its holes: a task
+    // claiming a dead main block is safe, and the finish/reap
+    // purge bounds the retention.
+    var purgeSkip = cgLab(g)
+    tkCellLoad(g, TASK_CUR_OFF)
+    cgTestJz(g, purgeSkip)
+    iMovRegReg(g.code, 9, 0)
+    push(g.dtAt, iRipLeaRax(g.code))
+    push(g.dtSlot, TASK_MAIN_OFF)
+    iCmpRegReg(g.code, 9, 0)
+    cgPatch(g, iJe(g.code), purgeSkip)
+    iPushReg(g.code, 1)
+    tkSlBinPurge(g)
+    iPopReg(g.code, 1)
+    cgSet(g, purgeSkip)
     iMovRegImm64(g.code, 2, 1)
     tkStoreDisp(g, 2, 1, 56)
     iPopReg(g.code, 0)
@@ -879,6 +923,10 @@ dfn emitTaskFinishRt(g: Cg) -> Unit:
     var off = bcur(g.code)
     var nojoin = cgLab(g)
     cgEnterFrame(g, 32)
+    // Purge death-hole bins before the joiner resumes and allocates:
+    // the reap pass that frees this arena runs later, and a bin head
+    // into this task's arena must never be claimed meanwhile.
+    tkSlBinPurge(g)
     tkCellLoad(g, TASK_CUR_OFF)
     iMovRegReg(g.code, 1, 0)
     iMovRaxImm32(g.code, 4)
@@ -1207,7 +1255,6 @@ dfn emitTaskSpawnRt(g: Cg) -> Unit:
     tkStoreDisp(g, 0, 1, 184)
     tkStoreDisp(g, 0, 1, 192)
     tkStoreDisp(g, 0, 1, TK_HEAP_HEAD)
-    tkStoreDisp(g, 0, 1, TK_ARR_HEAD)
     // Swap arena cells to the task, copy the argument in, swap back.
     tkCellLoad(g, TASK_CUR_OFF)
     iMovRegReg(g.code, 1, 0)
@@ -2499,6 +2546,7 @@ dfn emitTaskFreeRt(g: Cg) -> Unit:
     iMovRegReg(g.code, 0, 9)
     tkCellStore(g, TASK_REAP_OFF)
     cgSet(g, doFree)
+    tkSlBinPurge(g)
     // Tracked array element buffers first (same walk as the reap pass).
     iLoadRcx(g.code, 0 - 16)
     tkLoadDisp(g, 10, 1, TK_HEAP_HEAD)

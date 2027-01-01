@@ -1,0 +1,42 @@
+// SpaceLaw str_split cohort fixture: repeated splits whose segment
+// lengths cycle through every residue class, so the cohort block is
+// holed and reused at many bump alignments. The cohort base must stay
+// aligned to its exponent (segment death derives it from the payload)
+// and the segment carve must stay inside the recorded cohort size;
+// either defect corrupts neighbouring blocks and segfaults within a
+// few hundred frames. Run with a frame count; the checksum must match
+// across backends and peak RSS must stay flat.
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 50000
+var a = args()
+if len(a) > 0:
+    frames = atoi(a[0])
+
+var sum = 0
+var keep = ""
+var i = 0
+while i < frames:
+    var parts = str_split("a-b", "-")
+    sum = sum + len(parts) + len(parts[1])
+    var parts2 = str_split("x-" + str(i) + "-y-z", "-")
+    sum = sum + len(parts2) + len(parts2[1]) + len(str_join(parts2, "+"))
+    var parts3 = str_split("aa--bbb--c--dddd--", "--")
+    sum = sum + len(parts3) + len(parts3[2]) + len(parts3[4])
+    var parts4 = str_split("---", "-")
+    sum = sum + len(parts4)
+    var parts5 = str_split("whole", "")
+    sum = sum + len(parts5) + len(parts5[0])
+    keep = parts2[1]
+    sum = sum + len(keep)
+    var nested = str_join(str_split("p,q,r,s", ","), "/")
+    sum = sum + len(nested)
+    i = i + 1
+
+println("mode=split frames=" + str(frames) + " sum=" + str(sum) + " keep=" + keep)

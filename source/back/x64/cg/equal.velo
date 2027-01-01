@@ -24,7 +24,7 @@ dfn x64EqNewSlot(f: Fn) -> Int:
     f.tmpd = d + 1
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
-    return f.maxloc + 1 + d
+    return cgTmpSlot(f, d)
 
 dfn x64EqRelease(f: Fn, mark: Int) -> Unit:
     f.tmpd = mark
@@ -101,7 +101,7 @@ dfn x64MatchDeclareBind(g: Cg, f: Fn, name: Str, pty: Str, slot: Int, line: Int)
         return
     cgStoreVar(g, f, f.nloc)
     cgDeclare(g, f, name, pty)
-    if g.memLaw != 0 and slManaged(g, pty):
+    if slManaged(g, pty):
         f.vown[f.nvn - 1] = 2
 
 // A case is its own scope (the checker pushScope/popScope pair in
@@ -232,6 +232,7 @@ dfn slMatchLaw(g: Cg, f: Fn, id: Int, isExpr: Bool) -> Str:
             return "<error>"
         o.jump(nxt)
         o.setLab(body)
+        slGuardRegionEnter()
         slMatchSubjRelease(g, subj, flag, st, kind)
         if isExpr:
             cgBlock(g, f, g.ast.nb[c - 1])
@@ -248,6 +249,7 @@ dfn slMatchLaw(g: Cg, f: Fn, id: Int, isExpr: Bool) -> Str:
         else:
             v.matchBlock(g.ast.nb[c - 1])
         v.caseEnd()
+        slGuardRegionExit()
         if v.hasFail():
             return "<error>"
         o.jump(lend)
@@ -261,15 +263,14 @@ dfn slMatchLaw(g: Cg, f: Fn, id: Int, isExpr: Bool) -> Str:
     return "Unit"
 
 dfn cgMatchExpr(g: Cg, f: Fn, id: Int) -> Str:
-    if g.memLaw != 0:
-        return slMatchLaw(g, f, id, true)
+    return slMatchLaw(g, f, id, true)
     valMatchExpr(x64ChanOps(g), x64ValOps(g, f), g.ast, id)
     return g.ast.nt[id - 1]
 dfn cgEqualCall(g: Cg, f: Fn, argv: [Int], same: Bool) -> Str:
     var line = 1
     if len(argv) > 0:
         line = g.ast.nl[argv[0] - 1]
-    if g.memLaw == 0 or len(argv) != 2:
+    if len(argv) != 2:
         return valEqCall(x64ChanOps(g), x64ValOps(g, f), argv, same, line)
     // SpaceLaw: equal/same over managed values only reads both
     // graphs. Replicate valEqCall with known operand slots so owned

@@ -166,27 +166,7 @@ dfn linkWriteUnitFile(u: LinkUnit, path: Str) -> Unit:
         @close(fd)
     @free(buf)
 
-dfn linkHexDigit(v: Int) -> Str:
-    let d = "0123456789abcdef"
-    return slice(d, v & 15, (v & 15) + 1)
 
-dfn linkHexBytes(a: [Int]) -> Str:
-    var out = make_array(len(a) * 2, 0)
-    var i = 0
-    while i < len(a):
-        let v = a[i] & 255
-        let hi = (v >> 4) & 15
-        let lo = v & 15
-        var ch = 48 + hi
-        if hi >= 10:
-            ch = 87 + hi
-        out[i * 2] = ch
-        ch = 48 + lo
-        if lo >= 10:
-            ch = 87 + lo
-        out[i * 2 + 1] = ch
-        i = i + 1
-    return str_from_bytes(out)
 
 dfn linkHexVal(c: Int) -> Int:
     if c >= 48 and c <= 57:
@@ -235,80 +215,11 @@ dfn linkAfterWord(s: Str, w: Str) -> Str:
         i = i + 1
     return slice(s, i, len(s))
 
-dfn linkPutU16(b: [Int], v: Int) -> Unit:
-    push(b, v & 255)
-    push(b, (v >> 8) & 255)
 
-dfn linkPutU32(b: [Int], v: Int) -> Unit:
-    push(b, v & 255)
-    push(b, (v >> 8) & 255)
-    push(b, (v >> 16) & 255)
-    push(b, (v >> 24) & 255)
 
-dfn linkPutName(b: [Int], s: Str) -> Unit:
-    linkPutU16(b, len(s))
-    var i = 0
-    while i < len(s):
-        push(b, s[i])
-        i = i + 1
 
-// Binary VELOUNIT3 writer: no hex expansion, no giant string concatenation.
-dfn linkWriteUnit(u: LinkUnit) -> Str:
-    var b = make_array(0, 0)
-    push(b, 86)
-    push(b, 51)
-    push(b, 66)
-    linkPutU32(b, len(u.code))
-    var i = 0
-    while i < len(u.code):
-        push(b, u.code[i] & 255)
-        i = i + 1
-    linkPutU32(b, len(u.expName))
-    i = 0
-    while i < len(u.expName):
-        linkPutName(b, u.expName[i])
-        linkPutU32(b, u.expOff[i])
-        i = i + 1
-    linkPutU32(b, len(u.relOff))
-    i = 0
-    while i < len(u.relOff):
-        linkPutU32(b, u.relOff[i])
-        linkPutName(b, u.relSym[i])
-        i = i + 1
-    linkPutU32(b, len(u.ro))
-    i = 0
-    while i < len(u.ro):
-        push(b, u.ro[i] & 255)
-        i = i + 1
-    linkPutU32(b, u.bssSize)
-    linkPutU32(b, u.iatSize)
-    linkPutU32(b, len(u.litSlot))
-    i = 0
-    while i < len(u.litSlot):
-        linkPutU32(b, u.litSlot[i])
-        linkPutName(b, u.litText[i])
-        i = i + 1
-    return str_from_bytes(b)
 
-dfn linkRdU16(d: [Int], p: [Int]) -> Int:
-    let v = d[p[0]] | (d[p[0] + 1] << 8)
-    p[0] = p[0] + 2
-    return v
 
-dfn linkRdU32(d: [Int], p: [Int]) -> Int:
-    let v = d[p[0]] | (d[p[0] + 1] << 8) | (d[p[0] + 2] << 16) | (d[p[0] + 3] << 24)
-    p[0] = p[0] + 4
-    return v
-
-dfn linkRdName(d: [Int], p: [Int]) -> Str:
-    let n = linkRdU16(d, p)
-    var out = make_array(n, 0)
-    var i = 0
-    while i < n:
-        out[i] = d[p[0] + i]
-        i = i + 1
-    p[0] = p[0] + n
-    return str_from_bytes(out)
 
 dfn linkRdU16T(t: Str, p: [Int]) -> Int:
     let v = t[p[0]] | (t[p[0] + 1] << 8)

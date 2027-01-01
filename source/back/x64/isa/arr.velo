@@ -25,9 +25,8 @@ dfn iRipStoreRdx(x: Bytes) -> Int:
 dfn iLockCmpxchgR8Rip(x: Bytes) -> Int:
     bbyte(x, 240)
     bseq2(x, 76, 15)
-    bseq2(x, 177, 5)
-    var at = bcur(x)
-    bdword(x, 0)
+    var at = bcur(x) + 2
+    bpack(x, 177 + (5 << 8), 6)
     return at
 
 // iRipLeaRax materialises the arena base: lea rax, [rip + disp32].
@@ -47,9 +46,8 @@ dfn iRipLoadRax(x: Bytes) -> Int:
 // iRipLoadR9 loads a .bss global: mov r9, [rip + disp32].
 dfn iRipLoadR9(x: Bytes) -> Int:
     bbyte(x, 76)
-    bseq2(x, 139, 13)
-    var at = bcur(x)
-    bdword(x, 0)
+    var at = bcur(x) + 2
+    bpack(x, 139 + (13 << 8), 6)
     return at
 
 // iRipStoreRax stores rax to a .bss global: mov [rip + disp32], rax.
@@ -158,8 +156,7 @@ dfn iArrElemRaxRcx(x: Bytes) -> Unit:
 // iArrStoreDisp stores the element in rax: mov [rcx + disp32], rax. The array
 // literal builder walks the payload forward with a constant displacement.
 dfn iArrStoreDisp(x: Bytes, d: Int) -> Unit:
-    bseq3(x, 72, 137, 129)
-    bdword(x, d)
+    bpack(x, 72 + (137 << 8) + (129 << 16) + (d << 24), 7)
 
 // iArrStoreRdxRcxRax stores through a computed slot: mov [rdx + rcx*8], rax.
 // The SIB byte is scale=11 (8 bytes), index=001 (rcx), base=010 (rdx).
@@ -171,8 +168,7 @@ dfn iArrStoreRdxRcxRax(x: Bytes) -> Unit:
 // mov qword [rdx + rcx*8], imm32 (rdx already dereferenced).
 dfn iArrStoreImmRdxRcx(x: Bytes, imm: Int) -> Unit:
     bseq2(x, 72, 199)
-    bseq2(x, 4, 202)
-    bdword(x, imm)
+    bpack(x, 4 + (202 << 8) + (imm << 16), 6)
 
 // iPaddqXmmXmm: packed 64-bit integer add (SSE2), dst += src lanes.
 dfn iPaddqXmmXmm(x: Bytes, dst: Int, src: Int) -> Unit:
@@ -185,8 +181,7 @@ dfn iPaddqXmmXmm(x: Bytes, dst: Int, src: Int) -> Unit:
 // mov rax, [rax + disp32]. Struct fields use the same encoding as array
 // elements because both payloads are plain sequences of 8-byte words.
 dfn iArrElemRaxDisp(x: Bytes, d: Int) -> Unit:
-    bseq3(x, 72, 139, 128)
-    bdword(x, d)
+    bpack(x, 72 + (139 << 8) + (128 << 16) + (d << 24), 7)
 
 // ADR-016 stable handles: the payload word at [handle] is the element buffer,
 // so every indexed access adds one dereference. Struct payloads stay inline and
@@ -276,8 +271,7 @@ dfn iStoreRaxR11R10(x: Bytes) -> Unit:
     bbyte(x, 211)
 
 dfn iMovR11One(x: Bytes) -> Unit:
-    bseq2(x, 65, 187)
-    bdword(x, 1)
+    bpack(x, 65 + (187 << 8) + (1 << 16), 6)
 
 dfn iAddR11R11(x: Bytes) -> Unit:
     bseq3(x, 77, 1, 219)
@@ -286,9 +280,8 @@ dfn iCmpR10R11(x: Bytes) -> Unit:
     bseq3(x, 77, 57, 218)
 
 dfn iJo(x: Bytes) -> Int:
-    bseq2(x, 15, 128)
-    var at = bcur(x)
-    bdword(x, 0)
+    var at = bcur(x) + 2
+    bpack(x, 15 + (128 << 8), 6)
     return at
 
 dfn iRepStosq(x: Bytes) -> Unit:
@@ -316,15 +309,13 @@ dfn iLoadRaxRdxR10(x: Bytes) -> Unit:
 // length against the capacity and, when there is room, store in place.
 // The slow path falls through to the shared .array_push helper.
 dfn iPushFastCmpCap(x: Bytes) -> Unit:
-    bseq3(x, 76, 59, 145)
-    bdword(x, 0 - 8)
+    bpack(x, 76 + (59 << 8) + (145 << 16) + ((0 - 8) << 24), 7)
 
 dfn iPushFastIncLen(x: Bytes) -> Unit:
     bseq3(x, 73, 255, 194)
 
 dfn iPushFastStoreLen(x: Bytes) -> Unit:
-    bseq3(x, 76, 137, 145)
-    bdword(x, 0 - 16)
+    bpack(x, 76 + (137 << 8) + (145 << 16) + ((0 - 16) << 24), 7)
 
 // Parameterized push fast path: handle already in a promoted register
 // (rbx/r12-r14), so no copy into rcx is needed before the length load.

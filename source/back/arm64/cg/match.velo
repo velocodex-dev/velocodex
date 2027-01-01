@@ -4,7 +4,6 @@ import "../../common/valir.velo"
 import "state.velo"
 
 dfn agMatch(g: AGCg, f: AGFn, id: Int) -> Unit:
-    if g.memLaw != 0:
-        var mrt = agSlMatchLaw(g, f, id, false)
-        return
+    var mrt = agSlMatchLaw(g, f, id, false)
+    return
     valMatch(agChanOps(g), agValOps(g, f), g.ast, id)

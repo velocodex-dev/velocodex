@@ -1,107 +1,394 @@
-// Velocodex self-host: little-endian byte buffer for the machine-code emitter.
-// The PE image writer consumes the resulting [Int] bytes unchanged.
+// Velocodex self-host: little-endian packed byte buffer for the
+// machine-code emitter.
+//
+// Representation: b is a str_buf-shaped [Int]: b[0] is the logical
+// byte length and the payload packs eight bytes per word starting
+// at b[1]. The old byte-per-word form cost 8 bytes of allocation
+// zeroing, cache traffic, and image copying per code byte -- at
+// self-compile scale (5-7 MB of code, more under SpaceLaw) the
+// capacity zeroing alone was a visible slice of cold compile, and
+// it scaled with exactly the hook code SpaceLaw adds. Packed, the
+// capacity hint zeroes one word per eight bytes and appends merge
+// into one or two words.
+//
+// cnt is a shared three-cell state: cnt[0] mirrors b[0] (the logical
+// length), cnt[1] is the sink flag, and cnt[2] caches the payload
+// capacity in bytes ((len(b)-1)*8, maintained by newBytesCap and
+// bEnsure, the only places the payload grows) so the append hot
+// path never reloads the array length. It must live in an array
+// because Bytes values are copied when passed to the isa emitters;
+// only the array handles are shared. During a codegen counting
+// pass cnt[1] == 1: bytes are counted but never stored, because
+// the whole pass is discarded by cgRestore and only
+// local-reference counts survive it. bcur() stays exact, so label
+// positions and fixup offsets computed in the counting pass match
+// the emission pass byte for byte. Rollback resets cnt[0] and
+// b[0] together (cgRestore); stale payload bytes past the length
+// are masked out by every merge and never read (consumers bound
+// by bcur()).
 
 struct Bytes:
     b: [Int]
-    // cnt is a shared two-cell state: cnt[0] is the logical length
-    // (== len(b) whenever cnt[1] == 0) and cnt[1] is the sink flag.
-    // It must live in an array because Bytes values are copied when
-    // passed to the isa emitters; only the array handles are shared.
-    // During a codegen counting pass cnt[1] == 1: bytes are counted
-    // but never stored, because the whole pass is discarded by
-    // cgRestore and only local-reference counts survive it. bcur()
-    // stays exact, so label positions and fixup offsets computed in
-    // the counting pass match the emission pass byte for byte.
     cnt: [Int]
 
 dfn newBytes() -> Bytes:
-    return Bytes(make_array(0, 0), make_array(2, 0))
+    return Bytes(make_array(1, 0), make_array(3, 0))
 
-// newBytesCap preallocates capacity for cap bytes: bbyte then stores by
-// index instead of push, whose geometric realloc copies (and page faults
-// on each fresh buffer) cost roughly twice the indexed store at compiler
-// scale. len(b) is capacity, not length -- length is cnt[0] via bcur().
-// Overflow past cap falls back to push, so cap is a hint, never a limit.
+// newBytesCap preallocates capacity for cap bytes: appends then
+// merge by index instead of growing, whose geometric realloc
+// copies (and page faults on each fresh buffer) cost more than
+// the indexed merge at compiler scale. Overflow past cap grows
+// word by word, so cap is a hint, never a limit.
 dfn newBytesCap(cap: Int) -> Bytes:
-    return Bytes(make_array(cap, 0), make_array(2, 0))
+    var cnt = make_array(3, 0)
+    cnt[2] = ((cap + 7) / 8) * 8
+    return Bytes(make_array(1 + (cap + 7) / 8, 0), cnt)
 
 dfn bcur(x: Bytes) -> Int:
     return x.cnt[0]
 
-dfn bbyte(x: Bytes, v: Int) -> Unit:
-    if x.cnt[1] != 0:
-        x.cnt[0] = x.cnt[0] + 1
+// bEnsure grows the payload so bytes [0, need) fit. Growth pushes
+// zero words; push reallocates geometrically, so overflow stays
+// amortised even when the capacity hint undershoots.
+dfn bEnsure(x: Bytes, need: Int) -> Unit:
+    var words = 1 + (need + 7) / 8
+    while len(x.b) < words:
+        push(x.b, 0)
+    x.cnt[2] = (len(x.b) - 1) * 8
+
+// bMerge writes the low n bytes of v at byte offset at (n <= 8),
+// preserving neighbouring bytes. Caller ensured capacity.
+dfn bMerge(x: Bytes, at: Int, v: Int, n: Int) -> Unit:
+    var wi = 1 + (at >> 3)
+    var shift = (at & 7) * 8
+    var mask = 0 - 1
+    if n < 8:
+        mask = (1 << (n * 8)) - 1
+    x.b[wi] = (x.b[wi] & ~(mask << shift)) | ((v & mask) << shift)
+    if shift + n * 8 > 64:
+        var hi = 64 - shift
+        // Bits of the field landing in the next word: shift bits
+        // for a full-width field (mask -1 arithmetic-shifts to -1,
+        // so compute the mask from shift directly).
+        var hiMask = mask >> hi
+        if mask < 0:
+            hiMask = (1 << shift) - 1
+        x.b[wi + 1] = (x.b[wi + 1] & ~hiMask) | (((v & mask) >> hi) & hiMask)
+
+// bAppend is the shared append path: sink mode only advances the
+// cursor; otherwise merge and advance both length cells. The
+// ensure/merge logic is inlined here (not bEnsure/bMerge calls):
+// this runs per emitted instruction, and the extra calls plus
+// repeated field loads cost more than the packed capacity saves.
+dfn bAppend(x: Bytes, v: Int, n: Int) -> Unit:
+    var cnt = x.cnt
+    var at = cnt[0]
+    if cnt[1] != 0:
+        cnt[0] = at + n
         return
-    if x.cnt[0] < len(x.b):
-        x.b[x.cnt[0]] = v & 255
-    else:
-        push(x.b, v & 255)
-    x.cnt[0] = x.cnt[0] + 1
+    var need = at + n
+    if need > cnt[2]:
+        bEnsure(x, need)
+    var b = x.b
+    var wi = 1 + (at >> 3)
+    var shift = (at & 7) * 8
+    if shift == 0 and n == 8:
+        b[wi] = v
+        cnt[0] = need
+        b[0] = need
+        return
+    var mask = 0 - 1
+    if n < 8:
+        mask = (1 << (n * 8)) - 1
+    b[wi] = (b[wi] & ~(mask << shift)) | ((v & mask) << shift)
+    if shift + n * 8 > 64:
+        var hi = 64 - shift
+        var hiMask = mask >> hi
+        if mask < 0:
+            hiMask = (1 << shift) - 1
+        b[wi + 1] = (b[wi + 1] & ~hiMask) | (((v & mask) >> hi) & hiMask)
+    cnt[0] = need
+    b[0] = need
+
+dfn bbyte(x: Bytes, v: Int) -> Unit:
+    bAppend(x, v, 1)
 
 dfn bdword(x: Bytes, v: Int) -> Unit:
-    bbyte(x, v)
-    bbyte(x, v >> 8)
-    bbyte(x, v >> 16)
-    bbyte(x, v >> 24)
+    bAppend(x, v, 4)
 
 dfn bqword(x: Bytes, v: Int) -> Unit:
-    bdword(x, v)
-    bdword(x, v >> 32)
+    bAppend(x, v, 8)
 
-// bseq2 and bseq3 append short fixed instruction sequences; the assembler
-// primitives in isa.velo build every longer pattern from them.
+// bseq2 and bseq3 append short fixed instruction sequences; the
+// assembler primitives in isa.velo build every longer pattern
+// from them.
 dfn bseq2(x: Bytes, a: Int, b: Int) -> Unit:
-    bbyte(x, a)
-    bbyte(x, b)
+    bAppend(x, (a & 255) | ((b & 255) << 8), 2)
 
 dfn bseq3(x: Bytes, a: Int, b: Int, c: Int) -> Unit:
-    bbyte(x, a)
-    bbyte(x, b)
-    bbyte(x, c)
+    bAppend(x, (a & 255) | ((b & 255) << 8) | ((c & 255) << 16), 3)
 
-// imgCopy bulk-copies n byte elements src[soff..soff+n) into
-// dst[doff..doff+n) for the image writers (ELF/PE/ARM64), replacing the
-// per-element loops that copied the whole .text/.rodata one byte at a
-// time. Sixteen elements per iteration amortises the loop and bounds
-// overhead (measured ~10.2 -> ~6.9 ms at self-compile scale, 3.1M
-// elements); the tail loop keeps the exact element order, so an
-// out-of-range copy still panics on the same element as the plain loop.
-// dst and src must not overlap (every caller copies between distinct
-// buffers). A raw @memcpy over the element buffers is NOT safe here:
-// the array handle layout differs per host (x64 data pointer at
-// [handle], ARM64 inline data at handle+16, wasm @addr yields a shadow
-// cell) and @platform() cannot tell ARM64 Linux from x64 Linux, so the
-// chunked element copy is the portable bulk form.
-dfn imgCopy(dst: [Int], doff: Int, src: [Int], soff: Int, n: Int) -> Unit:
-    var ci = 0
-    var n16 = n & (0 - 16)
-    while ci < n16:
-        dst[doff + ci] = src[soff + ci]
-        dst[doff + ci + 1] = src[soff + ci + 1]
-        dst[doff + ci + 2] = src[soff + ci + 2]
-        dst[doff + ci + 3] = src[soff + ci + 3]
-        dst[doff + ci + 4] = src[soff + ci + 4]
-        dst[doff + ci + 5] = src[soff + ci + 5]
-        dst[doff + ci + 6] = src[soff + ci + 6]
-        dst[doff + ci + 7] = src[soff + ci + 7]
-        dst[doff + ci + 8] = src[soff + ci + 8]
-        dst[doff + ci + 9] = src[soff + ci + 9]
-        dst[doff + ci + 10] = src[soff + ci + 10]
-        dst[doff + ci + 11] = src[soff + ci + 11]
-        dst[doff + ci + 12] = src[soff + ci + 12]
-        dst[doff + ci + 13] = src[soff + ci + 13]
-        dst[doff + ci + 14] = src[soff + ci + 14]
-        dst[doff + ci + 15] = src[soff + ci + 15]
-        ci = ci + 16
-    while ci < n:
-        dst[doff + ci] = src[soff + ci]
-        ci = ci + 1
+// bpack appends the low n bytes of v (little-endian) in one call:
+// the disp32 instruction patterns in isa.velo (opcode bytes
+// packed below a 32-bit displacement) emit through this instead
+// of a bseq + bdword pair.
+dfn bpack(x: Bytes, v: Int, n: Int) -> Unit:
+    bAppend(x, v, n)
 
-// patch writes a 32-bit field after the instruction stream has been emitted.
-dfn patch(x: Bytes, at: Int, v: Int) -> Unit:
+// bget reads one byte; bget32 reads a little-endian 32-bit field.
+// Both bound by the caller's offsets, exactly like the old direct
+// element reads.
+dfn bget(x: Bytes, at: Int) -> Int:
+    return (x.b[1 + (at >> 3)] >> ((at & 7) * 8)) & 255
+
+dfn bget32(x: Bytes, at: Int) -> Int:
+    var wi = 1 + (at >> 3)
+    var shift = (at & 7) * 8
+    if shift <= 32:
+        return (x.b[wi] >> shift) & 4294967295
+    return (((x.b[wi] >> shift) & ((1 << (64 - shift)) - 1)) | (x.b[wi + 1] << (64 - shift))) & 4294967295
+
+// bset writes one byte at an existing offset (preamble rel8
+// patches); bput32/bput64 write fixed fields. Sink mode skips the
+// store, like patch.
+dfn bset(x: Bytes, at: Int, v: Int) -> Unit:
     if x.cnt[1] != 0:
         return
-    x.b[at] = v & 255
-    x.b[at + 1] = (v >> 8) & 255
-    x.b[at + 2] = (v >> 16) & 255
-    x.b[at + 3] = (v >> 24) & 255
+    bEnsure(x, at + 1)
+    bMerge(x, at, v, 1)
+
+dfn bput32(x: Bytes, at: Int, v: Int) -> Unit:
+    if x.cnt[1] != 0:
+        return
+    bEnsure(x, at + 4)
+    bMerge(x, at, v, 4)
+
+dfn bput64(x: Bytes, at: Int, v: Int) -> Unit:
+    if x.cnt[1] != 0:
+        return
+    bEnsure(x, at + 8)
+    bMerge(x, at, v, 8)
+
+// patch writes a 32-bit field after the instruction stream has
+// been emitted.
+dfn patch(x: Bytes, at: Int, v: Int) -> Unit:
+    bput32(x, at, v)
+
+dfn bput16(x: Bytes, at: Int, v: Int) -> Unit:
+    if x.cnt[1] != 0:
+        return
+    bEnsure(x, at + 2)
+    bMerge(x, at, v, 2)
+
+// bSetLen sets the logical length of a preallocated image buffer
+// whose fields were written by offset (bput*/bcopyPacked): both
+// length cells move together, exactly as appends maintain them.
+dfn bSetLen(x: Bytes, n: Int) -> Unit:
+    bEnsure(x, n)
+    x.cnt[0] = n
+    x.b[0] = n
+
+// bcopyPacked copies n bytes src[soff..soff+n) into
+// dst[doff..doff+n) between packed buffers, one word merge per
+// eight bytes. This is the image writers' bulk path: the old
+// byte-per-word image unpacked every code byte into its own word
+// (allocation zeroing, unpack stores, then a per-element write),
+// which scaled with exactly the hook code SpaceLaw adds. dst and
+// src must not overlap (every caller copies between distinct
+// buffers); stale bytes past src's length are never read because
+// the tail merge masks to the remaining byte count.
+dfn bcopyPacked(dst: Bytes, doff: Int, src: Bytes, soff: Int, n: Int) -> Unit:
+    if n <= 0:
+        return
+    bEnsure(dst, doff + n)
+    if (soff & 7) == 0:
+        // Source-aligned bulk path (every image code/ro copy): whole
+        // source words merge into one or two destination words
+        // inline, four words per iteration, instead of a bMerge
+        // call per eight bytes. The tail merges exactly the
+        // remaining bytes, so stale source bytes never leak.
+        var swi = 1 + (soff >> 3)
+        var words = n >> 3
+        var wi = 0
+        if (doff & 7) == 0:
+            var dwi = 1 + (doff >> 3)
+            while wi + 8 <= words:
+                dst.b[dwi] = src.b[swi]
+                dst.b[dwi + 1] = src.b[swi + 1]
+                dst.b[dwi + 2] = src.b[swi + 2]
+                dst.b[dwi + 3] = src.b[swi + 3]
+                dst.b[dwi + 4] = src.b[swi + 4]
+                dst.b[dwi + 5] = src.b[swi + 5]
+                dst.b[dwi + 6] = src.b[swi + 6]
+                dst.b[dwi + 7] = src.b[swi + 7]
+                dwi = dwi + 8
+                swi = swi + 8
+                wi = wi + 8
+            while wi < words:
+                dst.b[dwi] = src.b[swi]
+                dwi = dwi + 1
+                swi = swi + 1
+                wi = wi + 1
+        else:
+            var shift = (doff & 7) * 8
+            var loMask = (1 << shift) - 1
+            var dwi2 = 1 + (doff >> 3)
+            while wi + 4 <= words:
+                var w0 = src.b[swi]
+                var w1 = src.b[swi + 1]
+                var w2 = src.b[swi + 2]
+                var w3 = src.b[swi + 3]
+                dst.b[dwi2] = (dst.b[dwi2] & loMask) | (w0 << shift)
+                dst.b[dwi2 + 1] = ((w0 >> (64 - shift)) & loMask) | (w1 << shift)
+                dst.b[dwi2 + 2] = ((w1 >> (64 - shift)) & loMask) | (w2 << shift)
+                dst.b[dwi2 + 3] = ((w2 >> (64 - shift)) & loMask) | (w3 << shift)
+                dst.b[dwi2 + 4] = (dst.b[dwi2 + 4] & ~loMask) | ((w3 >> (64 - shift)) & loMask)
+                dwi2 = dwi2 + 4
+                swi = swi + 4
+                wi = wi + 4
+            while wi < words:
+                var w = src.b[swi]
+                dst.b[dwi2] = (dst.b[dwi2] & loMask) | (w << shift)
+                dst.b[dwi2 + 1] = (dst.b[dwi2 + 1] & ~loMask) | ((w >> (64 - shift)) & loMask)
+                dwi2 = dwi2 + 1
+                swi = swi + 1
+                wi = wi + 1
+        var rem = n & 7
+        if rem != 0:
+            bMerge(dst, doff + words * 8, src.b[swi], rem)
+        return
+    var i = 0
+    while i < n:
+        var at = soff + i
+        var wi = 1 + (at >> 3)
+        var shift = (at & 7) * 8
+        var w = src.b[wi] >> shift
+        if shift != 0:
+            // Arithmetic shift sign-extends; mask to the bits the
+            // source word actually contributes before merging the
+            // next word's low bytes above them.
+            w = w & ((1 << (64 - shift)) - 1)
+            if wi + 1 < len(src.b):
+                w = w | (src.b[wi + 1] << (64 - shift))
+        var chunk = n - i
+        if chunk > 8:
+            chunk = 8
+        bMerge(dst, doff + i, w, chunk)
+        i = i + chunk
+
+// bCopyWithin copies n bytes x[soff..soff+n) to x[doff..doff+n)
+// inside one buffer, doff <= soff (branch relaxation compaction:
+// the destination never runs ahead of the source, so a forward
+// chunk copy reads every source byte before overwriting it).
+// Eight bytes per iteration through bget32/bput32 pairs: both
+// halves are read before either is written, and the write span
+// [doff+i, doff+i+8) ends at or before soff+i+8, so the next
+// chunk's source is untouched.
+dfn bCopyWithin(x: Bytes, doff: Int, soff: Int, n: Int) -> Unit:
+    if n <= 0 or doff == soff:
+        return
+    var i = 0
+    while i + 8 <= n:
+        var lo = bget32(x, soff + i)
+        var hi = bget32(x, soff + i + 4)
+        bput32(x, doff + i, lo)
+        bput32(x, doff + i + 4, hi)
+        i = i + 8
+    while i < n:
+        bset(x, doff + i, bget(x, soff + i))
+        i = i + 1
+
+// bFillStr packs s into dst at doff, eight bytes per merge, and
+// returns the offset just past the last byte. The trailer/interp/
+// dynstr fills of the image writers run through here instead of a
+// per-byte store into a byte-per-word image.
+dfn bFillStr(dst: Bytes, doff: Int, s: Str) -> Int:
+    var n = len(s)
+    if n == 0:
+        return doff
+    bEnsure(dst, doff + n)
+    var i = 0
+    while i < n:
+        var chunk = n - i
+        if chunk > 8:
+            chunk = 8
+        var w = 0
+        var j = chunk - 1
+        while j >= 0:
+            w = (w << 8) | (s[i + j] & 255)
+            j = j - 1
+        bMerge(dst, doff + i, w, chunk)
+        i = i + chunk
+    return doff + n
+
+// bWriteFile writes a packed image buffer to path in one
+// materialisation: Bytes.b is str_buf-shaped (b[0] is the byte
+// length, payload packed from b[1]), so str_buf_str copies the
+// payload word-wise and write_file stores it verbatim, NUL bytes
+// included. The byte-per-word write_bytes loop it replaces walked
+// one array element per file byte.
+dfn bWriteFile(path: Str, x: Bytes) -> Unit:
+    write_file(path, str_buf_str(x.b))
+
+// bTrunc resets the logical length (counting-pass rollback, unit
+// restore): both length cells move together, stale payload past
+// the new length is masked by later merges.
+dfn bTrunc(x: Bytes, n: Int) -> Unit:
+    x.cnt[0] = n
+    x.b[0] = n
+
+// bcopyToBytes unpacks n bytes x[soff..soff+n) into the
+// byte-per-word dst[doff..doff+n) for the image writers
+// (ELF/PE/ARM64). Whole words unpack eight elements per
+// iteration when both offsets are word-aligned in the source;
+// the general path merges across source words. dst and x must
+// not overlap (every caller copies between distinct buffers).
+dfn bcopyToBytes(dst: [Int], doff: Int, x: Bytes, soff: Int, n: Int) -> Unit:
+    var i = 0
+    if (soff & 7) == 0:
+        var wi = 1 + (soff >> 3)
+        var n8 = n & (0 - 8)
+        while i < n8:
+            var w = x.b[wi]
+            dst[doff + i] = w & 255
+            dst[doff + i + 1] = (w >> 8) & 255
+            dst[doff + i + 2] = (w >> 16) & 255
+            dst[doff + i + 3] = (w >> 24) & 255
+            dst[doff + i + 4] = (w >> 32) & 255
+            dst[doff + i + 5] = (w >> 40) & 255
+            dst[doff + i + 6] = (w >> 48) & 255
+            dst[doff + i + 7] = (w >> 56) & 255
+            wi = wi + 1
+            i = i + 8
+    while i < n:
+        dst[doff + i] = bget(x, soff + i)
+        i = i + 1
+
+// bcopyFromBytes packs n byte-per-word src[soff..soff+n) into
+// x[doff..doff+n) (unit-cache restore into the code buffer).
+// The logical length is the caller's to set with bTrunc.
+dfn bcopyFromBytes(x: Bytes, doff: Int, src: [Int], soff: Int, n: Int) -> Unit:
+    bEnsure(x, doff + n)
+    var i = 0
+    while i + 8 <= n:
+        var w = (src[soff + i] & 255) | ((src[soff + i + 1] & 255) << 8) | ((src[soff + i + 2] & 255) << 16) | ((src[soff + i + 3] & 255) << 24) | ((src[soff + i + 4] & 255) << 32) | ((src[soff + i + 5] & 255) << 40) | ((src[soff + i + 6] & 255) << 48) | ((src[soff + i + 7] & 255) << 56)
+        bMerge(x, doff + i, w, 8)
+        i = i + 8
+    while i < n:
+        bMerge(x, doff + i, src[soff + i], 1)
+        i = i + 1
+
+// btoBytes materialises the whole buffer as a byte-per-word
+// array for the asm/sidecar decoders, which index bytes directly
+// and only run on request.
+dfn btoBytes(x: Bytes) -> [Int]:
+    var out = make_array(x.cnt[0], 0)
+    bcopyToBytes(out, 0, x, 0, x.cnt[0])
+    return out
+
+// imgCopy bulk-copies n byte elements src[soff..soff+n) into
+// dst[doff..doff+n) between byte-per-word buffers. Sixteen
+// elements per iteration amortises the loop and bounds overhead;
+// the tail loop keeps the exact element order, so an
+// out-of-range copy still panics on the same element as the
+// plain loop. dst and src must not overlap.

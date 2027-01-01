@@ -13,7 +13,7 @@ dfn checkType(k: Chk, t: Str, line: Int) -> Str:
     if ct == "Int" or ct == "Str" or ct == "Bool" or ct == "Unit" or ct == "Ptr" or ct == "Float":
         return ct
     if isArr(t):
-        return "[" + checkType(k, elemOf(t), line) + "]"
+        return tyArrOf(checkType(k, tyElemOf(t), line))
     if isTuple(t):
         var parts = tupleTyParts(t)
         var out = "("
@@ -23,7 +23,7 @@ dfn checkType(k: Chk, t: Str, line: Int) -> Str:
                 out = out + ", "
             out = out + checkType(k, parts[i], line)
             i = i + 1
-        return out + ")"
+        return tyIntern(out + ")")
     if isFnTy(t):
         var fparts = fnTyParams(t)
         var fout = make_array(0, "")
@@ -54,7 +54,7 @@ dfn checkTypeCanon(t: Str) -> Str:
     if ct == "Int" or ct == "Str" or ct == "Bool" or ct == "Unit" or ct == "Ptr" or ct == "Float":
         return ct
     if isArr(t):
-        return "[" + checkTypeCanon(elemOf(t)) + "]"
+        return tyArrOf(checkTypeCanon(tyElemOf(t)))
     if isTuple(t):
         var parts = tupleTyParts(t)
         var out = "("
@@ -64,7 +64,7 @@ dfn checkTypeCanon(t: Str) -> Str:
                 out = out + ", "
             out = out + checkTypeCanon(parts[i])
             i = i + 1
-        return out + ")"
+        return tyIntern(out + ")")
     if isFnTy(t):
         var fparts = fnTyParams(t)
         var fout = make_array(0, "")
@@ -86,7 +86,7 @@ dfn regType(k: Chk, item: Int, t: Str, line: Int) -> Str:
 // enFind returns the enum index for a type name, and enumOrd the ordinal of one
 // variant inside it. Variants live in one flat list per enum, so the ordinal is
 // just the position in that slice.
-dfn enFind(k: Chk, name: Str) -> Int:
+dfn enFindScan(k: Chk, name: Str) -> Int:
     if len(k.sym.heHead) == 0:
         var i = 0
         while i < k.sym.nen:
@@ -100,6 +100,14 @@ dfn enFind(k: Chk, name: Str) -> Int:
             return i
         i = k.sym.heNext[i]
     return 0 - 1
+
+dfn enFind(k: Chk, name: Str) -> Int:
+    var c = resCacheGet(4, name)
+    if c != 0:
+        return c - 2
+    var v = enFindScan(k, name)
+    resCachePut(4, name, v)
+    return v
 
 // enumPayTy is the payload type of variant v, or "" when it takes none.
 dfn enumPayTy(k: Chk, ei: Int, v: Int) -> Str:
@@ -341,13 +349,40 @@ dfn stmtReturns(k: Chk, id: Int) -> Bool:
         return blockReturns(k, k.ast.nb[id - 1]) and stmtReturns(k, e)
     return false
 
+// fieldType memoizes (struct, field) -> type in a direct-mapped
+// table: field reads are tens of thousands on a compiler-sized
+// program and each one re-ran syFind plus a linear field scan. The
+// struct table is immutable once registration closes, so the cache
+// shares the resolution cache's reset/enable discipline; a cached
+// "" (no such field) is distinguished by the stored pair itself.
+var _fldSt: [Str] = make_array(0, "")
+var _fldName: [Str] = make_array(0, "")
+var _fldTy: [Str] = make_array(0, "")
+
+dfn chkFldCacheReset() -> Unit:
+    _fldSt = make_array(0, "")
+    _fldName = make_array(0, "")
+    _fldTy = make_array(0, "")
+
 dfn fieldType(k: Chk, st: Str, fname: Str) -> Str:
+    var slot = (tyHash(st) * 31 + tyHash(fname)) & 8191
+    if len(_fldSt) > 0 and _fldSt[slot] == st and _fldName[slot] == fname:
+        return _fldTy[slot]
+    var ft = ""
     var si = syFind(k, st)
-    if si < 0:
-        return ""
-    var i = k.sym.syo[si]
-    while i < k.sym.syo[si] + k.sym.syc[si]:
-        if k.sym.syf[i] == fname:
-            return k.sym.syt[i]
-        i = i + 1
-    return ""
+    if si >= 0:
+        var i = k.sym.syo[si]
+        while i < k.sym.syo[si] + k.sym.syc[si]:
+            if k.sym.syf[i] == fname:
+                ft = k.sym.syt[i]
+                i = k.sym.syo[si] + k.sym.syc[si]
+            else:
+                i = i + 1
+    if len(_fldSt) == 0:
+        _fldSt = make_array(8192, "")
+        _fldName = make_array(8192, "")
+        _fldTy = make_array(8192, "")
+    _fldSt[slot] = st
+    _fldName[slot] = fname
+    _fldTy[slot] = ft
+    return ft

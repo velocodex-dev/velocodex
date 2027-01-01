@@ -24,4 +24,4 @@ dfn renderBytes(g: Cg, textSize: Int) -> Str:
             push(fns, SideFn(g.fnName[i], g.fnOff[i], fend - g.fnOff[i], diagLineAt(g.diag, g.fnLine[i])))
         i = i + 1
     var entrySize = bcur(g.code) - g.entry
-    return sideBytes(TEXT_RVA, IMAGE_BASE, textSize, fns, g.entry, entrySize, g.code.b)
+    return sideBytes(TEXT_RVA, IMAGE_BASE, textSize, fns, g.entry, entrySize, btoBytes(g.code))

@@ -41,17 +41,9 @@ dfn newAst() -> Ast:
     return Ast(0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(1, 0))
 
 // Packed ncol field readers (see the layout above).
-dfn astCol(a: Ast, id: Int) -> Int:
-    return a.ncol[id - 1] & 4294967295
 
-dfn astPub(a: Ast, id: Int) -> Int:
-    return (a.ncol[id - 1] >> 32) & 1
 
-dfn astFlag(a: Ast, id: Int) -> Int:
-    return (a.ncol[id - 1] >> 33) & 3
 
-dfn astCap(a: Ast, id: Int) -> Int:
-    return a.ncol[id - 1] >> 35
 
 dfn nnode(a: Ast, tag: Int, line: Int, col: Int) -> Int:
  // Hoist the arena arrays to locals: push on an identifier takes the

@@ -27,17 +27,6 @@ dfn graphFnv1a(s: Str) -> Int:
         i = i + 1
     return h
 
-dfn graphFold(h0: Int, s: Str) -> Int:
-    var h = h0
-    var i = 0
-    while i < len(s):
-        h = h ^ s[i]
-        h = (h * 16777619) & 4294967295
-        i = i + 1
-    // separator byte keeps adjacent fields from colliding
-    h = h ^ 124
-    h = (h * 16777619) & 4294967295
-    return h
 
 dfn graphHex8(v: Int) -> Str:
     var d = "0123456789abcdef"
@@ -50,20 +39,6 @@ dfn graphHex8(v: Int) -> Str:
         i = i + 1
     return s
 
-dfn graphIndex(paths: [Str], target: Str) -> Int:
-    var i = 0
-    while i < len(paths):
-        if paths[i] == target:
-            return i
-        i = i + 1
-    return 0 - 1
-
-// graphFromParse snapshots the parsed module set (paths + content hashes)
-// and its directed import edges. Embedded std modules with no on-disk copy
-// simply hash to the empty-source digest. The export census (wantSyms)
-// walks every top-level item; the build/manifest path only needs paths
-// and hashes, so it skips the census (211 ms of graph time at 1,000
-// modules, almost all of it the unused symbol lists).
 dfn graphFromParse(p: Parse, wantSyms: Int) -> ModuleGraph:
     var paths = make_array(0, "")
     var hashes = make_array(0, "")
@@ -150,21 +125,6 @@ dfn graphFromParse(p: Parse, wantSyms: Int) -> ModuleGraph:
 
 // graphFingerprint folds module paths, their content hashes and the import
 // edges into one 32-bit digest for experimental incremental builds.
-dfn graphFingerprint(g: ModuleGraph) -> Str:
-    var h = 2166136261
-    var i = 0
-    while i < len(g.paths):
-        h = graphFold(h, g.paths[i])
-        h = graphFold(h, g.hashes[i])
-        i = i + 1
-    var e = 0
-    while e < len(g.edgeFrom):
-        h = graphFold(h, str(g.edgeFrom[e]))
-        h = graphFold(h, str(g.edgeTo[e]))
-        e = e + 1
-    return graphHex8(h)
-
-// graphManifest serializes the module set as an INC2 cache manifest.
 dfn graphJoinParts(parts: [Str]) -> Str:
     var total = 0
     var i = 0

@@ -1,0 +1,54 @@
+// SpaceLaw read_file capacity fixture: a file whose size is an exact
+// power of two must record that size as its Str capacity, not the
+// next bucket up. Recording round(len + 1) holes the dead block in
+// the bucket above its real size, so the next Str allocation in
+// that bucket (a report string just past 4096 bytes, say) claims a
+// block half its recorded capacity and copies past its end into
+// neighbouring live blocks. Each frame writes exact-power-of-two
+// files, reads and drops them, then allocates a larger string that
+// would claim the mis-bucketed hole, with canaries allocated after
+// the read. Run with a frame count in an empty directory; the
+// checksum must match across backends and peak RSS must stay flat.
+import "std:str" as st
+
+dfn atoi(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    while i < len(s):
+        v = v * 10 + (s[i] - 48)
+        i = i + 1
+    return v
+
+var frames = 200
+var a = args()
+if len(a) > 0:
+    frames = atoi(a[0])
+
+var sizes = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+var sum = 0
+var frame = 0
+while frame < frames:
+    for si in 0..<len(sizes):
+        var n = sizes[si]
+        var path = "sl-readfile-" + str(n) + ".tmp"
+        write_file(path, st.repeat("x", n))
+        var body = read_file(path)
+        sum = sum + len(body)
+        var victim: [Int] = []
+        push(victim, 424242 + n)
+        push(victim, 777)
+        var guard = st.repeat("g", 256)
+        body = ""
+        var half = st.repeat("y", n / 2 + n / 8)
+        var big = half + half
+        sum = sum + len(big) + big[0] + big[len(big) - 1]
+        if len(victim) != 2 or victim[0] != 424242 + n or victim[1] != 777:
+            panic("CORRUPT victim n=" + str(n) + " len=" + str(len(victim)))
+        if len(guard) != 256 or guard[0] != 103 or guard[255] != 103:
+            panic("CORRUPT guard n=" + str(n) + " len=" + str(len(guard)))
+        sum = sum + victim[0] + len(guard)
+        if remove_file(path):
+            sum = sum + 1
+    frame = frame + 1
+
+println("mode=readfile frames=" + str(frames) + " sum=" + str(sum))

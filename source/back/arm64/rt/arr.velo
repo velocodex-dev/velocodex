@@ -1,6 +1,7 @@
 // linux_arm64 array handle and slice helpers. Array element buffers use the
-// checkpoint-tracked descending allocator (rtBumpBuf) with a 48-byte block
-// header; struct/tuple/enum/closure records use rtMakeRec with arena data.
+// descending allocator (rtBumpBuf) with a 48-byte block header and recycle
+// through its exact-size free list; struct/tuple/enum/closure records use
+// rtMakeRec.
 
 import "../cg/state.velo"
 import "../cg/spacelaw.velo"
@@ -25,14 +26,9 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aLslImm(x, 0, 19, 3)
     agEmitBl(g, x, g.rtBumpBuf)
     aMovReg(x, 21, 0)
-    if g.memLaw != 0:
-        // SpaceLaw: 32-byte box with the lease word at +24, recycled
-        // from the bin-0 death hole when one is waiting.
-        agSlBoxAlloc(g, 22)
-    else:
-        aMovImm(x, 0, 24)
-        agEmitBl(g, x, g.rtBump)
-        aMovReg(x, 22, 0)
+    // SpaceLaw: 32-byte box with the lease word at +24, recycled
+    // from the bin-0 death hole when one is waiting.
+    agSlBoxAlloc(g, 22)
     aStrImm(x, 19, 22, 0)
     aStrImm(x, 19, 22, 8)
     aStrImm(x, 21, 22, 16)
@@ -47,30 +43,11 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aAddImm(x, 23, 23, 8)
     agEmitB(g, x, lfill)
     agSet(g, lfilldone)
-    if g.hasArr != 0:
-        // Thread the fresh element block into the checkpoint buffer list.
-        aSubImm(x, 10, 21, 48)
-        aStrImm(x, 22, 10, 24)
-        agAddrGlob(g, 11, g.heapIdx + H_SLOT_BUF_SEQ)
-        aLdrImm(x, 12, 11, 0)
-        aAddImm(x, 12, 12, 1)
-        aStrImm(x, 12, 11, 0)
-        aStrImm(x, 12, 10, 32)
-        agAddrGlob(g, 11, g.heapIdx + H_SLOT_BUF_HEAD)
-        aLdrImm(x, 12, 11, 0)
-        aStrImm(x, 12, 10, 8)
-        aStrImm(x, 11, 10, 16)
-        var lNoOld = agLab(g)
-        agEmitCbz(g, x, 12, lNoOld)
-        aAddImm(x, 13, 10, 8)
-        aStrImm(x, 13, 12, 16)
-        agSet(g, lNoOld)
-        aStrImm(x, 10, 11, 0)
     aMovReg(x, 0, 22)
     aLdpPost(x, 29, 30, 31, 16)
     aRet(x)
     // rtPush(x0 = handle, x1 = value) -> x0 = handle. Grows by doubling (quadrupling at 4096+)
-    // through the checkpoint-tracked buffer allocator; the handle word never
+    // through the buffer allocator; the handle word never
     // moves, so aliases see the new length, exactly like the x64 helper.
     agSet(g, g.rtPush)
     agPushFrame(g)
@@ -97,7 +74,7 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     agSet(g, lcapok)
     aMovReg(x, 24, 0)
     // mremap grow when the old block is an mmap block: no copy, no
-    // retained slack (rtBufGrow relinks the checkpoint list itself).
+    // retained slack.
     aMovReg(x, 0, 23)
     aLslImm(x, 1, 24, 3)
     agEmitBl(g, x, g.rtBufGrow)
@@ -127,30 +104,9 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aSubImm(x, 17, 17, 1)
     agEmitB(g, x, lcp4)
     agSet(g, ldone4)
-    if g.hasArr != 0:
-        // Replace the old element block in the buffer list at the same
-        // position (or at the head for a fresh array) and return the old
-        // block to the free list, preserving the lifetime sequence.
-        aSubImm(x, 14, 23, 48)
-        aLdrImm(x, 13, 14, 32)
-        aLdrImm(x, 26, 14, 16)
-        aLdrImm(x, 27, 14, 8)
-        aSubImm(x, 15, 25, 48)
-        aStrImm(x, 27, 15, 8)
-        aStrImm(x, 26, 15, 16)
-        aStrImm(x, 13, 15, 32)
-        aStrImm(x, 15, 26, 0)
-        var lNoNextP = agLab(g)
-        agEmitCbz(g, x, 27, lNoNextP)
-        aAddImm(x, 11, 15, 8)
-        aStrImm(x, 11, 27, 16)
-        agSet(g, lNoNextP)
-        aStrImm(x, 19, 15, 24)
-        aMovReg(x, 0, 14)
-        agEmitBl(g, x, g.rtBufFree)
-    if g.hasArr == 0:
-        aSubImm(x, 0, 23, 48)
-        agEmitBl(g, x, g.rtBufFree)
+    // The old element block returns to the exact-size free list.
+    aSubImm(x, 0, 23, 48)
+    agEmitBl(g, x, g.rtBufFree)
     aMovReg(x, 23, 25)
     agSet(g, lstore)
     aLslImm(x, 0, 21, 3)
@@ -226,27 +182,8 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aSubImm(x, 16, 16, 1)
     agEmitB(g, x, leCp)
     agSet(g, leCpDone)
-    if g.hasArr != 0:
-        aSubImm(x, 14, 24, 48)
-        aLdrImm(x, 13, 14, 32)
-        aLdrImm(x, 9, 14, 16)
-        aLdrImm(x, 17, 14, 8)
-        aSubImm(x, 15, 27, 48)
-        aStrImm(x, 17, 15, 8)
-        aStrImm(x, 9, 15, 16)
-        aStrImm(x, 13, 15, 32)
-        aStrImm(x, 15, 9, 0)
-        var leNoNext = agLab(g)
-        agEmitCbz(g, x, 17, leNoNext)
-        aAddImm(x, 11, 15, 8)
-        aStrImm(x, 11, 17, 16)
-        agSet(g, leNoNext)
-        aStrImm(x, 19, 15, 24)
-        aMovReg(x, 0, 14)
-        agEmitBl(g, x, g.rtBufFree)
-    if g.hasArr == 0:
-        aSubImm(x, 0, 24, 48)
-        agEmitBl(g, x, g.rtBufFree)
+    aSubImm(x, 0, 24, 48)
+    agEmitBl(g, x, g.rtBufFree)
     aMovReg(x, 24, 27)
     agSet(g, leSpace)
     aLslImm(x, 9, 22, 3)
@@ -313,19 +250,9 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aCmpReg(x, 21, 22)
     agEmitBcond(g, x, 8, g.rtPanicIdx)
     aSubReg(x, 23, 21, 20)
-    if g.memLaw != 0:
-        aMovReg(x, 0, 23)
-        agEmitBl(g, x, g.slStrAllocLab)
-        aMovReg(x, 24, 0)
-    else:
-        aAddImm(x, 0, 23, 15)
-        aMovImm(x, 3, -8)
-        aAndReg(x, 0, 0, 3)
-        aAddImm(x, 0, 0, 16)
-        agEmitBl(g, x, g.rtBump)
-        aMovReg(x, 24, 0)
-        aStrImm(x, 31, 24, 0)
-        aAddImm(x, 24, 24, 8)
+    aMovReg(x, 0, 23)
+    agEmitBl(g, x, g.slStrAllocLab)
+    aMovReg(x, 24, 0)
     aStrImm(x, 23, 24, 0)
     aMovReg(x, 25, 19)
     aAddImm(x, 25, 25, 8)
@@ -389,10 +316,9 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     agSet(g, lsa2)
     aMovReg(x, 0, 24)
     agLeaveFrame(g)
-    // rtBytesToStr(x0 = [Int] handle) -> Str of low bytes (str_from_bytes).
-    // rtMakeRec(x0 = count, x1 = fill) -> x0 = record box. Struct, tuple,
-    // enum and closure records keep their data block in the bump arena and
-    // compact like before; only array element buffers moved to rtBumpBuf.
+    // rtMakeRec(x0 = count, x1 = fill) -> x0 = record box for struct,
+    // tuple, enum and closure records; array element buffers use
+    // rtBumpBuf instead.
     agSet(g, g.rtMakeRec)
     agPushFrame(g)
     aMovReg(x, 19, 0)
@@ -402,18 +328,10 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aMovImm(x, 9, 1152921504606846975)
     aCmpReg(x, 19, 9)
     agEmitBcond(g, x, 8, g.rtPanicOom)
-    if g.memLaw != 0:
-        // SpaceLaw: data block from its exact-size death hole, box
-        // widened to 32 bytes with the lease word at +24.
-        agSlDataAlloc(g)
-        agSlBoxAlloc(g, 22)
-    else:
-        aLslImm(x, 0, 19, 3)
-        agEmitBl(g, x, g.rtBump)
-        aMovReg(x, 21, 0)
-        aMovImm(x, 0, 24)
-        agEmitBl(g, x, g.rtBump)
-        aMovReg(x, 22, 0)
+    // SpaceLaw: data block from its exact-size death hole, box
+    // widened to 32 bytes with the lease word at +24.
+    agSlDataAlloc(g)
+    agSlBoxAlloc(g, 22)
     aStrImm(x, 19, 22, 0)
     aStrImm(x, 19, 22, 8)
     aStrImm(x, 21, 22, 16)
@@ -431,68 +349,15 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     aMovReg(x, 0, 22)
     aLdpPost(x, 29, 30, 31, 16)
     aRet(x)
-    // rtArrRollback(x0 = saved buffer-lifetime sequence) frees element blocks
-    // created since the checkpoint and leaves promoted blocks (owner low bit
-    // set by frame return compaction) linked, clearing their flag. Leaf helper.
-    agSet(g, g.rtArrRollback)
-    agPushFrame(g)
-    agAddrGlob(g, 9, g.heapIdx + H_SLOT_BUF_HEAD)
-    aLdrImm(x, 10, 9, 0)
-    aMovReg(x, 11, 0)
-    var lrDone = agLab(g)
-    var lrLoop = agLab(g)
-    var lrFree = agLab(g)
-    var lrNoBack = agLab(g)
-    var lrNoNext = agLab(g)
-    var lrNext = agLabSet(g, lrLoop)
-    agEmitCbz(g, x, 10, lrDone)
-    aLdrImm(x, 13, 10, 32)
-    aCmpReg(x, 11, 13)
-    agEmitBcond(g, x, 2, lrDone)
-    aLdrImm(x, 12, 10, 8)
-    aLdrImm(x, 13, 10, 24)
-    aMovImm(x, 15, 1)
-    aAndReg(x, 14, 13, 15)
-    agEmitCbz(g, x, 14, lrFree)
-    aSubImm(x, 14, 13, 1)
-    aStrImm(x, 14, 10, 24)
-    agEmitB(g, x, lrNext)
-    agSet(g, lrFree)
-    aLdrImm(x, 14, 10, 16)
-    agEmitCbz(g, x, 14, lrNoBack)
-    aStrImm(x, 12, 14, 0)
-    agEmitCbz(g, x, 12, lrNoNext)
-    aStrImm(x, 14, 12, 16)
-    agSet(g, lrNoNext)
-    agSet(g, lrNoBack)
-    aStpPre(x, 11, 12, 31, -16)
-    aMovReg(x, 0, 10)
-    agEmitBl(g, x, g.rtBufFree)
-    aLdpPost(x, 11, 12, 31, 16)
-    agSet(g, lrNext)
-    aMovReg(x, 10, 12)
-    agEmitB(g, x, lrLoop)
-    agSet(g, lrDone)
-    aLdpPost(x, 29, 30, 31, 16)
-    aRet(x)
+    // rtBytesToStr(x0 = [Int] handle) -> Str of low bytes (str_from_bytes).
     agSet(g, g.rtBytesToStr)
     agPushFrame(g)
     aMovReg(x, 19, 0)
     aLdrImm(x, 21, 19, 0)
     aLdrImm(x, 22, 19, 16)
-    if g.memLaw != 0:
-        aMovReg(x, 0, 21)
-        agEmitBl(g, x, g.slStrAllocLab)
-        aMovReg(x, 20, 0)
-    else:
-        aAddImm(x, 0, 21, 15)
-        aMovImm(x, 3, -8)
-        aAndReg(x, 0, 0, 3)
-        aAddImm(x, 0, 0, 16)
-        agEmitBl(g, x, g.rtBump)
-        aMovReg(x, 20, 0)
-        aStrImm(x, 31, 20, 0)
-        aAddImm(x, 20, 20, 8)
+    aMovReg(x, 0, 21)
+    agEmitBl(g, x, g.slStrAllocLab)
+    aMovReg(x, 20, 0)
     aStrImm(x, 21, 20, 0)
     aMovReg(x, 25, 22)
     aMovReg(x, 26, 20)

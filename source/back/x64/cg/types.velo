@@ -13,5 +13,3 @@ dfn cgIsArr(t: Str) -> Bool:
 dfn cgElemOf(t: Str) -> Str:
     return tyElem(t)
 
-dfn cgManagedTy(g: Cg, t: Str) -> Bool:
-    return tyManaged(t, g.st)

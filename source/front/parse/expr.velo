@@ -98,7 +98,7 @@ dfn pexprPatBound(p: Parse) -> Int:
   padv(p)
  if p.cur != T_INT:
   pfail(p, "VLE2005", "pattern bound needs an integer literal")
- var v = pint(p.lex.tv[p.lex.pos])
+ var v = pint(lexText(p.lex, p.lex.pos))
  padv(p)
  if neg:
   return 0 - v
@@ -126,7 +126,7 @@ dfn pexprPat(p: Parse, c: Int) -> [Int]:
  if k == T_STR:
   var s = nnode(p.ast, PAT_LIT, line, col)
   p.ast.nd[s - 1] = 1
-  p.ast.nx[s - 1] = p.lex.tv[p.lex.pos]
+  p.ast.nx[s - 1] = lexText(p.lex, p.lex.pos)
   padv(p)
   return [s, 0]
  if k == T_TRUE or k == T_FALSE:
@@ -137,7 +137,7 @@ dfn pexprPat(p: Parse, c: Int) -> [Int]:
   padv(p)
   return [b, 0]
  if k == T_ID:
-  var nm = p.lex.tv[p.lex.pos]
+  var nm = lexText(p.lex, p.lex.pos)
   padv(p)
   if p.cur == T_DOT:
    padv(p)
@@ -145,14 +145,14 @@ dfn pexprPat(p: Parse, c: Int) -> [Int]:
     pfail(p, "VLE2005", "expected variant name")
    var q = nnode(p.ast, PAT_QUAL, line, col)
    p.ast.nx[q - 1] = nm
-   p.ast.nt[q - 1] = p.lex.tv[p.lex.pos]
+   p.ast.nt[q - 1] = lexText(p.lex, p.lex.pos)
    padv(p)
    if p.cur == T_LPAREN:
     padv(p)
     if p.cur != T_ID:
      pfail(p, "VLE2005", "expected payload binding name")
     var bn = nnode(p.ast, N_VAR, p.lex.tl[p.lex.pos], p.lex.tc[p.lex.pos])
-    p.ast.nx[bn - 1] = p.lex.tv[p.lex.pos]
+    p.ast.nx[bn - 1] = lexText(p.lex, p.lex.pos)
     padv(p)
     pexpect(p, T_RPAREN, "expected ) after payload binding")
     return [q, bn]
@@ -225,24 +225,42 @@ dfn pprimary(p: Parse) -> Int:
 
 dfn pprimaryInner(p: Parse) -> Int:
  var k = p.cur
- var line = p.lex.tl[p.lex.pos]
- var col = p.lex.tc[p.lex.pos]
+ var lx = p.lex
+ var pos = lx.pos
+ var line = lx.tl[pos]
+ var col = lx.tc[pos]
+ // Identifier primaries are the common case; dispatch them first.
+ if k == T_ID:
+  // a const array is a parser-level macro: every use inlines the literal
+  var nm0 = lexText(lx, pos)
+  if scalarExtended(nm0):
+   p.ast.scal[0] = 1
+  var ci0 = 0
+  while ci0 < len(p.constNames):
+   if p.constNames[ci0] == nm0:
+    padv(p)
+    return p.constNodes[ci0]
+   ci0 = ci0 + 1
+  var nid = nnode(p.ast, N_ID, line, col)
+  p.ast.nx[nid - 1] = nm0
+  padv(p)
+  return nid
  if k == T_INT:
   var n = nnode(p.ast, N_INT, line, col)
-  p.ast.nb[n - 1] = pint(p.lex.tv[p.lex.pos])
-  p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
+  p.ast.nb[n - 1] = pint(lexText(p.lex, p.lex.pos))
+  p.ast.nx[n - 1] = lexText(p.lex, p.lex.pos)
   padv(p)
   return n
  if k == T_STR:
   var n = nnode(p.ast, N_STR, line, col)
-  p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
+  p.ast.nx[n - 1] = lexText(p.lex, p.lex.pos)
   padv(p)
   return n
  if k == T_FSTR:
   return pFStr(p, line)
  if k == T_FLOAT:
   var nf = nnode(p.ast, N_FLOAT, line, col)
-  p.ast.nx[nf - 1] = p.lex.tv[p.lex.pos]
+  p.ast.nx[nf - 1] = lexText(p.lex, p.lex.pos)
   padv(p)
   return nf
  if k == T_TRUE or k == T_FALSE:
@@ -255,26 +273,11 @@ dfn pprimaryInner(p: Parse) -> Int:
   pfailLine(p, "VLE2008", "if is a statement, not an expression", line)
  if k == T_MATCH:
   return pexprMatch(p)
- if k == T_ID:
-  // a const array is a parser-level macro: every use inlines the literal
-  var nm0 = p.lex.tv[p.lex.pos]
-  if scalarExtended(nm0):
-   p.ast.scal[0] = 1
-  var ci0 = 0
-  while ci0 < len(p.constNames):
-   if p.constNames[ci0] == nm0:
-    padv(p)
-    return p.constNodes[ci0]
-   ci0 = ci0 + 1
-  var n = nnode(p.ast, N_ID, line, col)
-  p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
-  padv(p)
-  return n
  if k == T_AT:
   padv(p)
   if p.cur != T_ID:
    pfail(p, "VLE2001", "expected intrinsic name after @")
-  var inm = p.lex.tv[p.lex.pos]
+  var inm = lexText(p.lex, p.lex.pos)
   padv(p)
   var hh = 0
   var tt = 0
@@ -313,7 +316,7 @@ dfn pprimaryInner(p: Parse) -> Int:
    while true:
     if p.cur != T_ID:
      pfail(p, "VLE2001", "expected parameter name")
-    var lpn = p.lex.tv[p.lex.pos]
+    var lpn = lexText(p.lex, p.lex.pos)
     padv(p)
     pexpect(p, T_COLON, "expected : after parameter name")
     var lpty = ptype(p)
@@ -503,7 +506,7 @@ dfn ppostfix(p: Parse) -> Int:
     pfail(p, "VLE2001", "expected field name or tuple index")
    var n = nnode(p.ast, N_FIELD, line, col)
    p.ast.na[n - 1] = e
-   p.ast.nx[n - 1] = p.lex.tv[p.lex.pos]
+   p.ast.nx[n - 1] = lexText(p.lex, p.lex.pos)
    padv(p)
    if p.ast.ntag[e - 1] == N_ID:
     var ap = paliasPath(p, p.ast.nx[e - 1])
@@ -715,10 +718,10 @@ dfn fstrLit(p: Parse, b: [Int], line: Int) -> Int:
  var lx = lex("\"" + str_from_bytes(b) + "\"", p.diag, line - 1)
  if lx.diag.failed != 0:
   pfailLine(p, "VLE2005", "invalid f-string literal", line)
-  if len(lx.tv) == 0:
+  if lx.ntok == 0:
    return n
- if len(lx.tv) > 0:
-  p.ast.nx[n - 1] = lx.tv[0]
+ if lx.ntok > 0:
+  p.ast.nx[n - 1] = lexText(lx, 0)
  return n
 
 dfn fstrExpr(p: Parse, src: Str, line: Int) -> Int:
@@ -734,7 +737,7 @@ dfn fstrExpr(p: Parse, src: Str, line: Int) -> Int:
  return e
 
 dfn pFStr(p: Parse, line: Int) -> Int:
- var body = p.lex.tv[p.lex.pos]
+ var body = lexText(p.lex, p.lex.pos)
  padv(p)
  var acc = make_array(1, 0)
  var b = make_array(0, 0)

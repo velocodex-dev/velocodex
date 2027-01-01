@@ -1,0 +1,39 @@
+// SpaceLaw OS-thread fixture: four OS threads each churn managed
+// graphs (struct with array + Str + [Str] fields, [Str] literal with
+// an immortal literal element, and a closure capturing an array alias
+// plus the struct, aliased once more) under the lease law; lease
+// retain/release is atomic and death-hole bins are spinlocked in
+// threaded programs. The checksum must match the default build and
+// stay stable across runs on x64 and linux_arm64.
+//   velocodex build tests/spacelaw/thread-os.velo --mem=spacelaw -o thread-os-sl
+//   velocodex build tests/spacelaw/thread-os.velo -t linux_arm64 --mem=spacelaw -o thread-os-arm-sl
+struct Node:
+    kids: [Int]
+    name: Str
+    tags: [Str]
+dfn worker(p: Ptr) -> Int:
+    var total = 0
+    var i = 0
+    while i < 50000:
+        var n = Node([i, i + 1, i + 2], "node-" + str(i), ["t" + str(i), "u"])
+        var xs = [n.name, "x" + str(i)]
+        var cap = n.kids
+        var f = dfn(a: Int) -> Int = a + cap[2] + len(n.name)
+        var g = f
+        total = total + n.kids[2] + len(xs[0]) + len(xs[1]) + f(1) + g(2) + len(n.tags[0])
+        i = i + 1
+    [unlock-memory-partial]:
+        @atomic_add(p, total)
+    return 0
+[unlock-memory-partial]:
+    let cell = @alloc(8)
+    @store_u64(cell, 0)
+    let h0 = @thread_spawn(@addr(worker), cell)
+    let h1 = @thread_spawn(@addr(worker), cell)
+    let h2 = @thread_spawn(@addr(worker), cell)
+    let h3 = @thread_spawn(@addr(worker), cell)
+    @thread_join(h0)
+    @thread_join(h1)
+    @thread_join(h2)
+    @thread_join(h3)
+    println(@load_u64(cell))

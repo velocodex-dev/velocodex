@@ -8,6 +8,7 @@ import "../../core/diag.velo"
 import "../pe/layout.velo"
 import "../pe/link.velo"
 import "cg/rodata.velo"
+import "cg/spacelaw.velo"
 import "cg/state.velo"
 
 // Bump UC_CACHE_TAG whenever codegen/unit layout changes incompatibly.
@@ -16,10 +17,39 @@ import "cg/state.velo"
 // uc6: units may carry source-map marks as #sm# relocations (see
 // cgWriteModuleUnits); uc5 units never do, so an --emit-src build must
 // not reuse them and lose the reused module's .velosrc entries.
-const UC_CACHE_TAG = "uc6"
+// uc7: SpaceLaw is the default memory law and its builds are
+// incremental, so the unit filename carries a mode tag (ucSetTag:
+// memory law, target shape, and for SpaceLaw a fingerprint of the
+// whole-program ownership summaries a reused module's retain/release
+// decisions read). uc6 units were keyed by module hash alone, which
+// would serve AutoTier code to a SpaceLaw build and vice versa.
+// uc8: branch relaxation rewrites short jumps in user code, so a
+// uc7 unit's bytes and fixup offsets no longer match what this
+// compiler emits for the same module; serving one mixes relaxed
+// and unrelaxed regions. uc9: shortest-encoding constant loads
+// change unit bytes the same way. uc10: retain/release elision
+// (counted-transfer store pair, immortal Str store/return)
+// changes unit bytes the same way. uc11: the dead kind-9
+// release-slot helper is gone, so a uc10 unit carrying a kind-9
+// relocation must not be served. uc12: array free-tail/slice
+// stubs change helper emission the same way.
+const UC_CACHE_TAG = "uc12"
 
 var _ucDir: Str = ""
+// 1 when this build emits SpaceLaw code. The same module content
+// compiles to different code under the two memory laws, and
+// #sl#/#sd#/#slbin# relocations only resolve under SpaceLaw, so unit
+// files are mode-separated by _ucTag (uc7-s<summary-fingerprint>-...
+// under SpaceLaw, uc7-a<shape>-... under legacy AutoTier; cgProgram
+// sets it via ucSetTag before any reuse or write).
+dfn ucTag() -> Str:
+    return UC_CACHE_TAG + "-" + _ucTag
 var _ucHashes: [Str] = make_array(0, "")
+// Mode tag folded into every cached unit filename (see uc7 above).
+// cgProgram sets it via ucSetTag once the whole-program shape is
+// known (threaded/task shape and the SpaceLaw ownership summaries);
+// the default only serves a bare ucConfigure caller.
+var _ucTag: Str = "a"
 // 1 when this build writes a .velosrc sidecar: reuse then requires the
 // unit to carry its source marks (the "#sm#" sentinel), because the
 // reused module never runs codegen to record them again.
@@ -55,6 +85,10 @@ dfn ucConfigure(dir: Str, hashes: [Str], srcWanted: Int) -> Unit:
     _ucTmCopy = 0
     _ucTmReloc = 0
     _ucReusedMods = make_array(0, 0)
+    _ucTag = "s"
+
+dfn ucSetTag(tag: Str) -> Unit:
+    _ucTag = tag
 
 dfn ucTmReuse() -> Int:
     return _ucTmReuse
@@ -83,27 +117,15 @@ struct FnRange:
     start: Int
     end: Int
 
-dfn cgReadI32(b: [Int], off: Int) -> Int:
-    let u = b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
-    if u >= 2147483648:
-        return u - 4294967296
-    return u
 
 dfn cgCallTarget(g: Cg, at: Int) -> Int:
-    return at + 4 + cgReadI32(g.code.b, at)
+    var u = bget32(g.code, at)
+    if u >= 2147483648:
+        u = u - 4294967296
+    return at + 4 + u
 
 // extract the literal text whose payload starts at ro slot off (header is 24
 // bytes, length is stored at off-8).
-dfn cgRoTextAt(g: Cg, off: Int) -> Str:
-    if off < 24 or off > bcur(g.ro):
-        return ""
-    let n = g.ro.b[off - 8] | (g.ro.b[off - 7] << 8) | (g.ro.b[off - 6] << 16) | (g.ro.b[off - 5] << 24)
-    var bytes = make_array(0, 0)
-    var i = 0
-    while i < n and off + i < bcur(g.ro):
-        push(bytes, g.ro.b[off + i])
-        i = i + 1
-    return str_from_bytes(bytes)
 
 dfn cgFnRanges(g: Cg) -> [FnRange]:
     var out = make_array(0, FnRange(0, 0, "", 0, 0))
@@ -140,13 +162,6 @@ dfn cgFnRanges(g: Cg) -> [FnRange]:
         k = k + 1
     return out
 
-dfn cgFindRange(ranges: [FnRange], off: Int) -> Int:
-    var i = 0
-    while i < len(ranges):
-        if off >= ranges[i].start and off < ranges[i].end:
-            return i
-        i = i + 1
-    return 0 - 1
 
 dfn cgBisectRanges(ranges: [FnRange], at: Int) -> Int:
     var lo = 0
@@ -276,17 +291,6 @@ dfn ucPrefixInt(s: Str, prefix: Str) -> Int:
         i = i + 1
     return n
 
-dfn ucFindExport(u: LinkUnit, name: Str) -> Int:
-    var i = 0
-    while i < len(u.expName):
-        if u.expName[i] == name:
-            return u.expOff[i]
-        i = i + 1
-    return 0 - 1
-
-// Bucket count for a per-unit lookup map, sized to the unit: a fixed
-// 8192+4096 bucket pair per reused module cost more zeroing than the
-// lookups saved (21.8 ms of a 45.5 ms reuse at 200 small modules).
 dfn ucMapCap(n: Int) -> Int:
     var cap = 16
     while cap < n * 4:
@@ -363,6 +367,23 @@ dfn ucReplaySrcMark(g: Cg, mi: Int, at: Int, sym: Str) -> Unit:
 // texts, appends its code and synthesizes the Cg relocation tables so the
 // normal backend patches everything after codegen. Lookups use small hash
 // maps so self-host units do not pay quadratic scans.
+// ucSplitHash splits a relocation symbol on '#' (type names never
+// contain one), for #sdesc# descriptor-site symbols:
+// "#sdesc#<kind>#<ty>#<slot>#..." with one triple per entry.
+dfn ucSplitHash(sym: Str) -> [Str]:
+    var out = make_array(0, "")
+    var start = 0
+    var i = 0
+    while i <= len(sym):
+        if i == len(sym) or sym[i] == 35:
+            push(out, slice(sym, start, i))
+            start = i + 1
+        i = i + 1
+    return out
+
+dfn ucIsDescSym(sym: Str) -> Bool:
+    return len(sym) > 7 and sym[0] == 35 and sym[1] == 115 and sym[2] == 100 and sym[3] == 101 and sym[4] == 115 and sym[5] == 99 and sym[6] == 35
+
 dfn ucTryEmit(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: Int) -> Bool:
     var t0 = @time_ns()
     let ok = ucTryEmitInner(g, dfeSeen, mi, modFn, lo, hi)
@@ -377,7 +398,7 @@ dfn ucTryEmit(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: Int) ->
 dfn ucTryEmitInner(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: Int) -> Bool:
     if len(_ucDir) == 0 or mi >= len(_ucHashes):
         return false
-    let path = _ucDir + "/" + UC_CACHE_TAG + "-" + _ucHashes[mi] + ".velounit"
+    let path = _ucDir + "/" + ucTag() + "-" + _ucHashes[mi] + ".velounit"
     var tt0 = @time_ns()
     if not file_exists(path):
         return false
@@ -418,9 +439,17 @@ dfn ucTryEmitInner(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: In
         return false
     // validate all relocations before mutating Cg
     var hasSrcMarks = 0
+    // One-entry #sl# validation memo: hook relocations repeat the
+    // same kind+type symbol in long runs (one per managed site), and
+    // the verdict is a pure function of the symbol in this build, so
+    // a repeat skips the slice allocation and managed hash walk.
+    var lastSlSym = ""
     var r = 0
     while r < len(u.relOff):
         let sym = u.relSym[r]
+        if sym == lastSlSym and len(sym) > 0:
+            r = r + 1
+            continue
         if sym == "#sm#":
             hasSrcMarks = 1
         let vs = ucPrefixInt(sym, "#ro#")
@@ -430,6 +459,52 @@ dfn ucTryEmitInner(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: In
         if len(sym) > 6 and sym[0] == 35 and sym[1] == 103 and sym[2] == 108 and sym[3] == 111 and sym[4] == 98 and sym[5] == 35:
             if cgGlobFind(g, slice(sym, 6, len(sym))) < 0:
                 return false
+        // SpaceLaw relocations (#sl#<kind>#<ty> helper call, #sd#<ty>
+        // descriptor-index immediate, #slbin#<off> death-hole bin)
+        // resolve only in a SpaceLaw build with a managed type and a
+        // known helper kind; anything else refuses the unit instead
+        // of patching code against the wrong law.
+        if len(sym) > 4 and sym[0] == 35 and sym[1] == 115 and sym[2] == 108 and sym[3] == 35:
+            var sk = sym[4] - 48
+            // Kinds 6/7 are the outlined guard-retain and
+            // borrow-init release entries and kind 8 the store-law
+            // entry (#sl#8#<flags>#<ty>, flags selecting the
+            // specialized entry); the writer records them like
+            // every other helper call, so validation must accept
+            // them or every module with a guard or overwrite site
+            // refuses reuse and recompiles whole on each edit.
+            if sk < 0 or sk > 8 or len(sym) < 7 or sym[5] != 35:
+                return false
+            var styAt = 6
+            if sk == 8:
+                var sflags = 0
+                var sdig = 0
+                while styAt < len(sym) and sym[styAt] != 35:
+                    if sym[styAt] < 48 or sym[styAt] > 57:
+                        return false
+                    sflags = sflags * 10 + (sym[styAt] - 48)
+                    sdig = sdig + 1
+                    styAt = styAt + 1
+                if sdig == 0 or sflags >= 64 or styAt + 1 >= len(sym):
+                    return false
+                styAt = styAt + 1
+            if not slManaged(g, slice(sym, styAt, len(sym))):
+                return false
+            lastSlSym = sym
+        if len(sym) > 4 and sym[0] == 35 and sym[1] == 115 and sym[2] == 100 and sym[3] == 35:
+            if not slIsClosureTy(slice(sym, 4, len(sym))):
+                return false
+        if ucIsDescSym(sym):
+            var df = ucSplitHash(sym)
+            if len(df) < 6 or (len(df) - 3) % 3 != 0:
+                return false
+            var di = 2
+            while di + 2 < len(df):
+                var dk = decInt(df[di])
+                var dslot = decInt(df[di + 2])
+                if dk < 0 or dk > 2 or dslot <= 0 or dslot >= 65536 or not slManaged(g, df[di + 1]):
+                    return false
+                di = di + 3
         r = r + 1
     // A unit written by a build that recorded no source marks (plain
     // build, srcOn off) cannot serve an --emit-src build: reusing it
@@ -447,13 +522,10 @@ dfn ucTryEmitInner(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: In
         newSlots[li] = cgLit(g, u.litText[li])
         li = li + 1
     let base = bcur(g.code)
-    var c = 0
-    while c < len(u.code):
-        // bbyte stores at the logical cursor cnt[0]; push would append at
-        // len(b), which is preallocated capacity (newBytesCap), leaving a
-        // zero-filled hole where the reused module code belongs.
-        bbyte(g.code, u.code[c])
-        c = c + 1
+    // Packed bulk copy into the code buffer (the per-byte bbyte
+    // loop cost ~24ms on a 19-module edit build).
+    bcopyFromBytes(g.code, base, u.code, 0, len(u.code))
+    bTrunc(g.code, base + len(u.code))
     _ucTmCopy = _ucTmCopy + @time_ns() - tt0
     tt0 = @time_ns()
     // Restore fnOff from the unit's exports (names are module-mangled
@@ -466,9 +538,19 @@ dfn ucTryEmitInner(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: In
             g.fnOff[fi] = base + u.expOff[i]
         i = i + 1
     r = 0
+    // One-entry #sl# replay memo, same run structure as validation:
+    // a repeat symbol reuses the registered type index and kind
+    // instead of slicing the type name and re-walking the registry.
+    var lastRepSym = ""
+    var lastRepPack = 0
     while r < len(u.relOff):
         let at = base + u.relOff[r]
         let sym = u.relSym[r]
+        if sym == lastRepSym and len(sym) > 0:
+            push(g.slFixAt, at)
+            push(g.slFixPack, lastRepPack)
+            r = r + 1
+            continue
         let vs = ucPrefixInt(sym, "#ro#")
         let bs = ucPrefixInt(sym, "#bss#")
         let isv = ucPrefixInt(sym, "#iat#")
@@ -510,6 +592,46 @@ dfn ucTryEmitInner(g: Cg, dfeSeen: [Int], mi: Int, modFn: [Int], lo: Int, hi: In
             if gj >= 0:
                 push(g.dtAt, at)
                 push(g.dtSlot, g.glOff + gj * 8)
+        elif ucIsDescSym(sym):
+            // Descriptor scope-release site: re-register every entry
+            // type in this build and record the site for the walker
+            // tables emitSpaceLawRt emits; the imm32 at `at` and the
+            // call rel32 at at+5 are patched there.
+            var df2 = ucSplitHash(sym)
+            push(g.slDescAt, at)
+            push(g.slDescStart, len(g.slDescEnt))
+            push(g.slDescCallAt, at + 5)
+            var di2 = 2
+            while di2 + 2 < len(df2):
+                push(g.slDescEnt, decInt(df2[di2 + 2]) | (slRelIdx(g, df2[di2 + 1]) << 16) | (decInt(df2[di2]) << 29))
+                di2 = di2 + 3
+            push(g.slDescEnt, 0)
+        elif len(sym) > 4 and sym[0] == 35 and sym[1] == 115 and sym[2] == 108 and sym[3] == 35:
+            // Helper call site: re-register the type in this build
+            // and record the fixup emitSpaceLawRt patches. Kind 8
+            // carries its store flags (#sl#8#<flags>#<ty>).
+            lastRepSym = sym
+            var rkind = sym[4] - 48
+            var rtyAt = 6
+            var rflags = 0
+            if rkind == 8:
+                while rtyAt < len(sym) and sym[rtyAt] != 35:
+                    rflags = rflags * 10 + (sym[rtyAt] - 48)
+                    rtyAt = rtyAt + 1
+                rtyAt = rtyAt + 1
+            lastRepPack = (slRelIdx(g, slice(sym, rtyAt, len(sym))) << 10) | (rflags << 4) | rkind
+            push(g.slFixAt, at)
+            push(g.slFixPack, lastRepPack)
+        elif len(sym) > 4 and sym[0] == 35 and sym[1] == 115 and sym[2] == 100 and sym[3] == 35:
+            // Descriptor-index immediate: record the site;
+            // emitSpaceLawRt patches it to the layout's sorted rank
+            // once every module has registered its types.
+            push(g.slIdxAt, at)
+            push(g.slIdxTy, slice(sym, 4, len(sym)))
+            slRelIdx(g, slice(sym, 4, len(sym)))
+        elif ucPrefixInt(sym, "#slbin#") >= 0:
+            push(g.dtAt, at)
+            push(g.dtSlot, g.slBinsOff + ucPrefixInt(sym, "#slbin#"))
         else:
             let fi = cgFnFind(g, sym)
             if fi >= 0:
@@ -530,6 +652,46 @@ dfn cgCoreLocal(at: Int, prefixLen: Int, firstStart: Int, entry: Int) -> Int:
 dfn cgWriteCodeUnits(g: Cg, dir: Str) -> Int:
     return cgWriteModuleUnits(g, dir, make_array(0, ""), 0)
 
+// Relocation tables append at the emission cursor, so their site
+// offsets are non-decreasing; the unit writer slices each table to
+// the module's code span by binary search instead of rescanning
+// every table per module (O(modules x relocs), the dominant cold
+// incremental-build cost). ucAscending verifies the invariant once
+// per table per write; a table that ever breaks it falls back to
+// the full scan, so the slice can never drop a relocation.
+dfn ucAscending(ats: [Int]) -> Int:
+    var i = 1
+    while i < len(ats):
+        if ats[i] < ats[i - 1]:
+            return 0
+        i = i + 1
+    return 1
+dfn ucFirstGE(ats: [Int], v: Int) -> Int:
+    var lo = 0
+    var hi = len(ats)
+    while lo < hi:
+        let mid = (lo + hi) / 2
+        if ats[mid] < v:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+dfn ucFirstGT(ats: [Int], v: Int) -> Int:
+    var lo = 0
+    var hi = len(ats)
+    while lo < hi:
+        let mid = (lo + hi) / 2
+        if ats[mid] <= v:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+// Packed [lo, hi) index slice of ats inside [spanLo, spanHi).
+dfn ucSlice(ats: [Int], asc: Int, spanLo: Int, spanHi: Int) -> Int:
+    if asc == 0:
+        return len(ats)
+    return ucFirstGE(ats, spanLo) * 4294967296 + ucFirstGE(ats, spanHi)
+
 dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int:
     // Ranges and the literal index are built lazily on the first module
     // that actually needs writing: an edit build writes one unit, and
@@ -538,6 +700,15 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
     var glHead = make_array(0, 0)
     var glNext = make_array(0, 0)
     var rangesReady = 0
+    var ascC = ucAscending(g.cAt)
+    var ascRo = ucAscending(g.roAt)
+    var ascDt = ucAscending(g.dtAt)
+    var ascIat = ucAscending(g.iatAt)
+    var ascFx = ucAscending(g.fxAt)
+    var ascSl = ucAscending(g.slFixAt)
+    var ascSd = ucAscending(g.slIdxAt)
+    var ascDesc = ucAscending(g.slDescAt)
+    var ascPn = ucAscending(g.pn.offs)
     var written = 0
     var mi = 0
     while mi < len(g.diag.paths):
@@ -554,7 +725,7 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
         if skipExisting == 2 and mi < len(_ucReusedMods) and _ucReusedMods[mi] != 0:
             mi = mi + 1
             continue
-        if skipExisting == 2 and mi < len(hashes) and not ucWasRefused(mi) and file_exists(dir + "/" + UC_CACHE_TAG + "-" + hashes[mi] + ".velounit"):
+        if skipExisting == 2 and mi < len(hashes) and not ucWasRefused(mi) and file_exists(dir + "/" + ucTag() + "-" + hashes[mi] + ".velounit"):
             mi = mi + 1
             continue
         if rangesReady == 0:
@@ -602,13 +773,18 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
                 push(fLoc, localStart)
                 var p = r.start
                 while p < r.end:
-                    code[cpos] = g.code.b[p]
+                    code[cpos] = bget(g.code, p)
                     cpos = cpos + 1
                     p = p + 1
             i = i + 1
         if have != 0:
             var c = 0
-            while c < len(g.cAt):
+            var cEnd = 0
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.cAt, ascC, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
                 let at = g.cAt[c]
                 let k = cgBisectStarts(fOldS, fOldE, at)
                 if k >= 0:
@@ -617,8 +793,11 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
                         push(roff, fLoc[k] + (at - fOldS[k]))
                         push(rsym, ranges[ti].name)
                 c = c + 1
-            c = 0
-            while c < len(g.roAt):
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.roAt, ascRo, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
                 let at = g.roAt[c]
                 let k = cgBisectStarts(fOldS, fOldE, at)
                 if k >= 0:
@@ -644,14 +823,22 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
                     push(roff, fLoc[k] + (at - fOldS[k]))
                     push(rsym, "#ro#" + str(oldSlot))
                 c = c + 1
-            c = 0
-            while c < len(g.dtAt):
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.dtAt, ascDt, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
                 let at = g.dtAt[c]
                 let k = cgBisectStarts(fOldS, fOldE, at)
                 if k >= 0:
                     push(roff, fLoc[k] + (at - fOldS[k]))
                     let dslot = g.dtSlot[c]
-                    if dslot == g.arenaBase:
+                    if dslot >= g.slBinsOff and dslot < g.arenaBase:
+                        // Death-hole bin reference: re-resolve against
+                        // this build's bin base (globals growth moves
+                        // it), never bake the raw slot.
+                        push(rsym, "#slbin#" + str(dslot - g.slBinsOff))
+                    elif dslot == g.arenaBase:
                         // The ELF arena-base cell reference must re-resolve
                         // against the linked program's layout, not bake in
                         // this unit's arena offset as a raw #bss# slot.
@@ -665,21 +852,77 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
                     else:
                         push(rsym, "#bss#" + str(dslot))
                 c = c + 1
-            c = 0
-            while c < len(g.iatAt):
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.iatAt, ascIat, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
                 let at = g.iatAt[c]
                 let k = cgBisectStarts(fOldS, fOldE, at)
                 if k >= 0:
                     push(roff, fLoc[k] + (at - fOldS[k]))
                     push(rsym, "#iat#" + str(g.iatSlot[c]))
                 c = c + 1
-            c = 0
-            while c < len(g.fxAt):
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.fxAt, ascFx, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
                 let at = g.fxAt[c]
                 let k = cgBisectStarts(fOldS, fOldE, at)
                 if k >= 0:
                     push(roff, fLoc[k] + (at - fOldS[k]))
                     push(rsym, "#fx#" + str(g.fxK[c]))
+                c = c + 1
+            // SpaceLaw helper call sites and descriptor-index
+            // immediates inside this module: the reused code carries
+            // placeholder rel32 / a stale registration index, so both
+            // ride along as typed relocations (see ucTryEmit).
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.slFixAt, ascSl, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
+                let at = g.slFixAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    if (g.slFixPack[c] & 15) == 8:
+                        push(rsym, "#sl#8#" + str((g.slFixPack[c] >> 4) & 63) + "#" + g.slRelTy[g.slFixPack[c] >> 10])
+                    else:
+                        push(rsym, "#sl#" + str(g.slFixPack[c] & 15) + "#" + g.slRelTy[g.slFixPack[c] >> 10])
+                c = c + 1
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.slIdxAt, ascSd, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
+                let at = g.slIdxAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    push(rsym, "#sd#" + g.slIdxTy[c])
+                c = c + 1
+            if len(fOldS) > 0:
+                var slc = ucSlice(g.slDescAt, ascDesc, fOldS[0], fOldE[len(fOldE) - 1])
+                c = slc / 4294967296
+                cEnd = slc % 4294967296
+            while c < cEnd:
+                let at = g.slDescAt[c]
+                let k = cgBisectStarts(fOldS, fOldE, at)
+                if k >= 0:
+                    // Descriptor site: entries ride as
+                    // kind#ty#slot triples (the type index is
+                    // registration order, meaningless across
+                    // builds, so the name travels instead).
+                    var dsym = "#sdesc#"
+                    var de = g.slDescStart[c]
+                    while de < len(g.slDescEnt) and g.slDescEnt[de] != 0:
+                        var dent = g.slDescEnt[de]
+                        dsym = dsym + str(dent >> 29) + "#" + g.slRelTy[(dent >> 16) & 8191] + "#" + str(dent & 65535) + "#"
+                        de = de + 1
+                    push(roff, fLoc[k] + (at - fOldS[k]))
+                    push(rsym, dsym)
                 c = c + 1
             // Panic-location sites inside this module ride along as
             // #pn#<line>#<path> relocations; without them a reused
@@ -690,7 +933,11 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
             // function start belongs to the previous function. That
             // keeps boundary sites in exactly one module's unit.
             c = 0
-            while c < len(g.pn.offs):
+            cEnd = len(g.pn.offs)
+            if ascPn != 0 and len(fOldS) > 0:
+                c = ucFirstGT(g.pn.offs, fOldS[0])
+                cEnd = ucFirstGT(g.pn.offs, fOldE[len(fOldE) - 1])
+            while c < cEnd:
                 let at = g.pn.offs[c]
                 var k = 0 - 1
                 var fi2 = 0
@@ -735,7 +982,7 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
             let unit = LinkUnit(code, en, eo, roff, rsym, make_array(0, 0), 0, 0, lslot, ltext)
             var leaf = "mod-" + str(mi)
             if mi < len(hashes):
-                leaf = UC_CACHE_TAG + "-" + hashes[mi]
+                leaf = ucTag() + "-" + hashes[mi]
             let upath = dir + "/" + leaf + ".velounit"
             if skipExisting == 0 or ucWasRefused(mi) or not file_exists(upath):
                 linkWriteUnitFile(unit, upath)
@@ -754,11 +1001,11 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
     var ccode = make_array(0, 0)
     var q = 0
     while q < firstStart:
-        push(ccode, g.code.b[q])
+        push(ccode, bget(g.code, q))
         q = q + 1
     q = g.entry
     while q < bcur(g.code):
-        push(ccode, g.code.b[q])
+        push(ccode, bget(g.code, q))
         q = q + 1
     var cen = make_array(0, "")
     var ceo = make_array(0, 0)
@@ -823,7 +1070,7 @@ dfn cgWriteModuleUnits(g: Cg, dir: Str, hashes: [Str], skipExisting: Int) -> Int
     var rb = make_array(0, 0)
     var ri = 0
     while ri < bcur(g.ro):
-        push(rb, g.ro.b[ri])
+        push(rb, bget(g.ro, ri))
         ri = ri + 1
     let core = LinkUnit(ccode, cen, ceo, croff, crsym, rb, BSS_SIZE, IDATA_SIZE, make_array(0, 0), make_array(0, ""))
     let cpath = dir + "/core.velounit"

@@ -46,8 +46,16 @@ const WSL_WORD_MAX = 4095
 const WSL_STR_BASE = 4154
 const WSL_STR_BUCKET_BASE = 8250
 const WSL_STR_BUCKETS = 12
-const WSL_CLASSES = 8262
-const WSL_TABLE_BYTES = 33048
+// Dynamic record bins (mirrors the x64 slWordsBin widening): struct/
+// tuple records above the exact classes 0..56 bucket by payload words
+// rounded up to a power of two (bucket i holds <=64<<i words, claimed
+// blocks may be larger than the request, never smaller), so structs
+// with more than 56 fields hole exactly like small ones instead of
+// falling outside the subset.
+const WSL_BIG_BASE = 8262
+const WSL_BIG_BUCKETS = 24
+const WSL_CLASSES = 8286
+const WSL_TABLE_BYTES = 33144
 
 struct WG:
     ast: Ast
@@ -81,17 +89,9 @@ struct WG:
     entryOff: Int
     entryLen: Int
     fnLam: [Int]
-    fnCp: Int
-    fnSafe: Int
-    loopCp: [Int]
-    loopReg: [Int]
-    regCp: [Int]
     shName: [Str]
     shSlot: [Int]
-    fnManaged: Int
-    fnRestore: Int
     curRetTy: Str
-    checkMem: Int
     constName: [Str]
     constVal: [Int]
     constStr: [Str]
@@ -180,7 +180,6 @@ struct WG:
     // the generic #sl_release walker reads. slPushSubj/slPushTy record
     // the subject slot/type of the most recently emitted push, so a
     // discarded push of a fresh subject can release that subject.
-    memLaw: Int
     locKind: [Int]
     loopLoc: [Int]
     slDescTy: [Str]
@@ -215,9 +214,27 @@ struct WG:
     loopSubjKind: [Int]
     loopSubjTy: [Str]
     retFlagSlot: Int
+    // Deferred owned-temporary intrinsic arguments (mirrors x64
+    // Fn.slIntrDepth/slDefer*): a fresh managed argument to an
+    // intrinsic (e.g. @str_ptr(slice(...)) inside @write) lives until
+    // the outermost intrinsic completes, then releases.
+    slIntrDepth: Int
+    slDeferSlot: [Int]
+    slDeferTy: [Str]
+    slDeferKind: [Int]
+    // Size pruning (spacelaw.velo/module.velo): slHoleUsed is set by
+    // wrSlTable when any emitted body actually touches the death-hole
+    // table, so the extra wasm global is only emitted then (a scalar
+    // or hello program pays nothing for the table). slModeMask records
+    // which release modes (bit kind: 0 container, 1 unique, 2 borrow)
+    // any emitted release site passes to #sl_release; the helper is
+    // compiled last (module.velo defers it) and emits only the walker
+    // branches for the descriptor kinds and modes actually used.
+    slHoleUsed: Int
+    slModeMask: Int
 
 dfn wgNew(p: Parse) -> WG:
-    return WG(p.ast, p.diag, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0, "", 0, make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), -1, -1, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0 - 1, "", make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, make_array(0, 0)), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), 0 - 1)
+    return WG(p.ast, p.diag, 0, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), -1, 0, make_array(0, 0), make_array(0, 0), 0, 0, 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), "", make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), -1, -1, make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), 0, make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, 0), 0 - 1, "", make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, ""), make_array(0, 0), make_array(0, 0), make_array(0, ""), make_array(0, make_array(0, 0)), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, 0), make_array(0, ""), 0 - 1, 0, make_array(0, 0), make_array(0, ""), make_array(0, 0), 0, 0)
 
 dfn wgErr(g: WG, msg: Str, line: Int) -> Unit:
     if g.fail == 0:
@@ -389,8 +406,6 @@ dfn wgResetFn(g: WG) -> Unit:
     g.ctl = 0
     g.loopBr = make_array(0, 0)
     g.loopCont = make_array(0, 0)
-    g.loopCp = make_array(0, 0)
-    g.loopReg = make_array(0, 0)
     g.loopLoc = make_array(0, 0)
     g.locLayout = make_array(0, "")
     g.locLam = make_array(0, 0)
@@ -403,16 +418,15 @@ dfn wgResetFn(g: WG) -> Unit:
     g.loopSubjKind = make_array(0, 0)
     g.loopSubjTy = make_array(0, "")
     g.retFlagSlot = 0 - 1
+    g.slIntrDepth = 0
+    g.slDeferSlot = make_array(0, 0)
+    g.slDeferTy = make_array(0, "")
+    g.slDeferKind = make_array(0, 0)
     g.slPushSubj = 0 - 1
     g.slPushTy = ""
-    g.regCp = make_array(0, 0)
     g.shName = make_array(0, "")
     g.shSlot = make_array(0, 0)
     g.shFor = make_array(0, 0)
-    g.fnCp = 0 - 1
-    g.fnSafe = 0
-    g.fnManaged = 0
-    g.fnRestore = 0
     g.curRetTy = ""
     g.guardPos = make_array(0, 0)
 

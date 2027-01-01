@@ -1054,10 +1054,6 @@ dfn astcRefField(tag: Int, f: Int) -> Bool:
         return tag != N_BLOCK and tag != N_LET
     return tag == N_ID or tag == N_CALL or tag == N_CASE
 
-dfn astcTagOk(tag: Int) -> Bool:
-    if tag >= 1 and tag <= 41:
-        return true
-    return tag == N_FLOAT
 
 dfn astcFieldOf(a: Ast, id: Int, f: Int) -> Int:
     if f == 0:

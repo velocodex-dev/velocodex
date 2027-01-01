@@ -88,16 +88,14 @@ dfn agEqFatPay(g: AGCg, dst: Int, handle: Int) -> Unit:
 // reclaims pattern temps and the binder slot for the next case.
 dfn agMatchCaseBegin(g: AGCg, f: AGFn) -> Unit:
     agPushScope(f)
-    if g.memLaw != 0:
-        f.depth = f.depth + 1
+    f.depth = f.depth + 1
 
 dfn agMatchCaseEnd(g: AGCg, f: AGFn) -> Unit:
-    if g.memLaw != 0:
-        // Release the case binder (declared at this depth) on the
-        // fall-through path; break/continue/return unwinding
-        // releases it through agSlScopeRelease instead.
-        agSlScopeRelease(g, f, f.depth, 0, 0 - 1, 0)
-        f.depth = f.depth - 1
+    // Release the case binder (declared at this depth) on the
+    // fall-through path; break/continue/return unwinding
+    // releases it through agSlScopeRelease instead.
+    agSlScopeRelease(g, f, f.depth, 0, 0 - 1, 0)
+    f.depth = f.depth - 1
     agPopScope(f)
 
 dfn agMatchLoadStr(g: AGCg, slot: Int, text: Str) -> Unit:
@@ -111,7 +109,7 @@ dfn agMatchDeclareBind(g: AGCg, f: AGFn, name: Str, pty: Str, slot: Int, line: I
     // container release at the case exit or during unwinding),
     // exact for every subject provenance.
     agSlRetainReg(g, pty, 0)
-    if g.memLaw != 0 and agSlManaged(g, pty):
+    if agSlManaged(g, pty):
         f.vown[len(f.vown) - 1] = 2
     agStSlot(g, 0, sl)
 
@@ -290,8 +288,7 @@ dfn agSlMatchLaw(g: AGCg, f: AGFn, id: Int, isExpr: Bool) -> Str:
     return "Unit"
 
 dfn agMatchExpr(g: AGCg, f: AGFn, id: Int) -> Str:
-    if g.memLaw != 0:
-        return agSlMatchLaw(g, f, id, true)
+    return agSlMatchLaw(g, f, id, true)
     valMatchExpr(agChanOps(g), agValOps(g, f), g.ast, id)
     return g.ast.nt[id - 1]
 dfn agEqRec(g: AGCg, f: AGFn, ty: Str) -> Unit:
@@ -308,7 +305,7 @@ dfn agEqRec(g: AGCg, f: AGFn, ty: Str) -> Unit:
     v.releaseSlots(mark)
 
 dfn agEqCall(g: AGCg, f: AGFn, argv: [Int], sameId: Bool, line: Int) -> Str:
-    if g.memLaw == 0 or len(argv) != 2:
+    if len(argv) != 2:
         return valEqCall(agChanOps(g), agValOps(g, f), argv, sameId, line)
     // SpaceLaw: equal/same over managed values only reads both
     // graphs. Replicate valEqCall with known operand slots so owned

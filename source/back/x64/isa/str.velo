@@ -40,9 +40,8 @@ dfn iLeaR10RdiRcx(x: Bytes) -> Unit:
 
 // jb rel32 (unsigned below): the bounds check and the byte loop use it.
 dfn iJb(x: Bytes) -> Int:
-    bseq2(x, 15, 130)
-    var at = bcur(x)
-    bdword(x, 0)
+    var at = bcur(x) + 2
+    bpack(x, 15 + (130 << 8), 6)
     return at
 
 // Byte-loop steps for the string comparison helper.
@@ -66,16 +65,15 @@ dfn iCmpDlRcxR10(x: Bytes) -> Unit:
     bseq3(x, 66, 58, 20)
     bbyte(x, 17)
 
-// lea r9, [rbp + disp32] and mov r8d, imm32: helper arguments. The ModRM byte
-// carries mod=10 so the displacement is always four bytes, unlike the fixed
-// disp8 form in ../isa.velo.
+// lea r9, [rbp + disp] (disp8 when it fits, like ../isa.velo) and mov r8d, imm32.
 dfn iLeaR9Rbp(x: Bytes, d: Int) -> Unit:
-    bseq3(x, 76, 141, 141)
-    bdword(x, d)
+    if d >= 0 - 128 and d <= 127:
+        bpack(x, 76 + (141 << 8) + (77 << 16) + (d << 24), 4)
+    else:
+        bpack(x, 76 + (141 << 8) + (141 << 16) + (d << 24), 7)
 
 dfn iMovR8d(x: Bytes, v: Int) -> Unit:
-    bseq2(x, 65, 184)
-    bdword(x, v)
+    bpack(x, 65 + (184 << 8) + (v << 16), 6)
 
 // Copy plumbing for the slice helpers: a slice copies from `subject + start`
 // for `count` bytes, so the helpers need an indexed source and a byte add
@@ -102,21 +100,18 @@ dfn iCmpR10R9(x: Bytes) -> Unit:
     bseq3(x, 77, 57, 202)
 
 dfn iJae(x: Bytes) -> Int:
-    bseq2(x, 15, 131)
-    var at = bcur(x)
-    bdword(x, 0)
+    var at = bcur(x) + 2
+    bpack(x, 15 + (131 << 8), 6)
     return at
 
 dfn iJa(x: Bytes) -> Int:
-    bseq2(x, 15, 135)
-    var at = bcur(x)
-    bdword(x, 0)
+    var at = bcur(x) + 2
+    bpack(x, 15 + (135 << 8), 6)
     return at
 
 dfn iJp(x: Bytes) -> Int:
-    bseq2(x, 15, 138)
-    var at = bcur(x)
-    bdword(x, 0)
+    var at = bcur(x) + 2
+    bpack(x, 15 + (138 << 8), 6)
     return at
 
 dfn iCmpEaxZero(x: Bytes) -> Unit:
@@ -145,13 +140,9 @@ dfn iLoadRcxRaxNeg24(x: Bytes) -> Unit:
     bseq3(x, 72, 139, 72)
     bbyte(x, 232)
 
-dfn iStoreRcxRaxNeg24(x: Bytes) -> Unit:
-    bseq3(x, 72, 137, 72)
-    bbyte(x, 232)
 
 dfn iCmpRcxImm32(x: Bytes, v: Int) -> Unit:
-    bseq3(x, 72, 129, 249)
-    bdword(x, v)
+    bpack(x, 72 + (129 << 8) + (249 << 16) + (v << 24), 7)
 
 dfn iMovQwordRaxNeg24Imm(x: Bytes, v: Int) -> Unit:
     bseq3(x, 72, 199, 64)

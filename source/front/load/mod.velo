@@ -209,14 +209,6 @@ dfn modHash8(s: Str) -> Str:
         j = j + 1
     return out
 
-dfn modHashSet(m: Mod, path: Str, src: Str) -> Unit:
-    if m.hashOn == 0:
-        return
-    push(m.hPaths, path)
-    push(m.hVals, modHash8(src))
-
-// modHashSetVal records a hash the caller already computed (the AST
-// slice cache keys its records by the same digest).
 dfn modHashSetVal(m: Mod, path: Str, val: Str) -> Unit:
     if m.hashOn == 0:
         return
@@ -326,6 +318,153 @@ dfn stdEmbFromLe(s: Str, at: Int) -> Int:
   i = i - 1
  return v
 
+// The blob records are stored LZ-compressed (VSTDEMB2): the std sources
+// are the largest non-code bytes in a compiler binary, and plain source
+// text compresses to roughly a third with a trivial token stream --
+// tag < 128: literal run of tag+1 bytes; tag 128..191: match of
+// tag-124 bytes at 1-byte offset-1; tag 192..255: match of tag-188
+// bytes at 2-byte LE offset-1 (window 65536, match 4..67). The reader
+// still accepts the raw VSTDEMB1 layout so a new compiler can read the
+// trailer of an older installed one found on PATH, and the writer
+// falls back to it when compression would not shrink the blob.
+dfn stdEmbHash(s: Str, pos: Int) -> Int:
+ return ((s[pos] << 10) ^ (s[pos + 1] << 5) ^ s[pos + 2]) & 32767
+
+// stdEmbFind returns the best match at pos packed as len*131072+offset
+// (len 0 = none), searching up to 8 hash-chain candidates. A short
+// offset (<= 256) wins ties because its token is one byte cheaper.
+dfn stdEmbFind(s: Str, pos: Int, head: [Int], prev: [Int]) -> Int:
+ var n = len(s)
+ var best = 0
+ var boff = 0
+ var cand = head[stdEmbHash(s, pos)]
+ var k = 0
+ while cand >= 0 and pos - cand <= 65536 and k < 8:
+  if s[cand] == s[pos] and s[cand + 1] == s[pos + 1] and s[cand + 2] == s[pos + 2] and s[cand + 3] == s[pos + 3]:
+   var l = 4
+   while l < 67 and pos + l < n and s[cand + l] == s[pos + l]:
+    l = l + 1
+   var off = pos - cand
+   if l > best or (l == best and off <= 256 and boff > 256):
+    best = l
+    boff = off
+  cand = prev[cand]
+  k = k + 1
+ return best * 131072 + boff
+
+dfn stdEmbInsert(s: Str, pos: Int, head: [Int], prev: [Int]) -> Unit:
+ if pos + 2 < len(s):
+  var h = stdEmbHash(s, pos)
+  prev[pos] = head[h]
+  head[h] = pos
+ return
+
+dfn stdEmbCompress(s: Str) -> Str:
+ var n = len(s)
+ var head = make_array(32768, -1)
+ var prev = make_array(n, -1)
+ var out = make_array(0, 0)
+ var lit = 0
+ var pos = 0
+ while pos + 4 <= n:
+  var packed = stdEmbFind(s, pos, head, prev)
+  var l = packed / 131072
+  var off = packed % 131072
+  stdEmbInsert(s, pos, head, prev)
+  var lazySkip = 0
+  if l >= 4 and pos + 5 <= n:
+   var packed2 = stdEmbFind(s, pos + 1, head, prev)
+   if packed2 / 131072 > l + 1:
+    lazySkip = 1
+  if lazySkip == 1:
+   pos = pos + 1
+  else:
+   if l >= 4:
+    while lit < pos:
+     var chunk = pos - lit
+     if chunk > 128:
+      chunk = 128
+     push(out, chunk - 1)
+     var j = 0
+     while j < chunk:
+      push(out, s[lit + j])
+      j = j + 1
+     lit = lit + chunk
+    if off <= 256:
+     push(out, 124 + l)
+     push(out, off - 1)
+    else:
+     push(out, 188 + l)
+     push(out, (off - 1) & 255)
+     push(out, (off - 1) >> 8)
+    var end = pos + l
+    var p = pos + 1
+    while p < end - 2:
+     stdEmbInsert(s, p, head, prev)
+     p = p + 2
+    pos = end
+    lit = pos
+   else:
+    pos = pos + 1
+ while lit < n:
+  var chunk = n - lit
+  if chunk > 128:
+   chunk = 128
+  push(out, chunk - 1)
+  var j = 0
+  while j < chunk:
+   push(out, s[lit + j])
+   j = j + 1
+  lit = lit + chunk
+ return str_from_bytes(out)
+
+// stdEmbDecompress expands the token stream at data[pos..pos+clen] to
+// rawLen bytes, or "" on any out-of-range token (a corrupt or foreign
+// trailer must fail closed, never read past its own bytes).
+dfn stdEmbDecompress(data: Str, pos: Int, clen: Int, rawLen: Int) -> Str:
+ var out = make_array(rawLen, 0)
+ var o = 0
+ var i = pos
+ var end = pos + clen
+ while i < end:
+  var tag = data[i]
+  i = i + 1
+  if tag < 128:
+   var l = tag + 1
+   if i + l > end or o + l > rawLen:
+    return ""
+   var j = 0
+   while j < l:
+    out[o + j] = data[i + j]
+    j = j + 1
+   i = i + l
+   o = o + l
+  else:
+   var l = 0
+   var off = 0
+   if tag < 192:
+    l = tag - 124
+    if i + 1 > end:
+     return ""
+    off = data[i] + 1
+    i = i + 1
+   else:
+    l = tag - 188
+    if i + 2 > end:
+     return ""
+    off = data[i] + data[i + 1] * 256 + 1
+    i = i + 2
+   if off > o or o + l > rawLen:
+    return ""
+   var j = 0
+   while j < l:
+    out[o + j] = out[o - off + j]
+    j = j + 1
+   o = o + l
+ if o != rawLen:
+  return ""
+ return str_from_bytes(out)
+
 dfn stdEmbBlob(m: Mod) -> Str:
  var blob = ""
  var i = 0
@@ -333,6 +472,9 @@ dfn stdEmbBlob(m: Mod) -> Str:
   var src = m.embSrcs[i]
   blob = blob + "VSTD1 " + m.embNames[i] + " " + stdEmbItoa(len(src)) + "\n" + src
   i = i + 1
+ var comp = stdEmbCompress(blob)
+ if len(comp) + 8 < len(blob):
+  return comp + stdEmbLe64(len(blob)) + stdEmbLe64(len(comp)) + "VSTDEMB2"
  return blob + stdEmbLe64(len(blob)) + "VSTDEMB1"
 
 // stdEmbParse registers every VSTD1 record in data[pos..blobEnd]. Shared
@@ -383,12 +525,29 @@ dfn stdEmbWasmLoad(m: Mod) -> Unit:
    bytes[i] = @load_u8(@pfrombits(ptr + i))
    i = i + 1
  var data = str_from_bytes(bytes)
- if slice(data, blen - 8, blen) != "VSTDEMB1":
+ stdEmbLoadBlob(m, data, blen)
+ return
+
+// stdEmbLoadBlob registers the records of the blob whose footer ends
+// at data[n-8..n]: VSTDEMB1 is [records][Le64 len][magic], VSTDEMB2
+// is [compressed][Le64 rawLen][Le64 compLen][magic].
+dfn stdEmbLoadBlob(m: Mod, data: Str, n: Int) -> Unit:
+ if n < 16:
   return
- var inner = stdEmbFromLe(data, blen - 16)
- if inner < 0 or inner > blen - 16:
-  return
- stdEmbParse(m, data, blen - 16 - inner, blen - 16)
+ var magic = slice(data, n - 8, n)
+ if magic == "VSTDEMB1":
+  var inner = stdEmbFromLe(data, n - 16)
+  if inner < 0 or inner > n - 16:
+   return
+  stdEmbParse(m, data, n - 16 - inner, n - 16)
+ if magic == "VSTDEMB2" and n >= 24:
+  var clen = stdEmbFromLe(data, n - 16)
+  var rawLen = stdEmbFromLe(data, n - 24)
+  if clen < 0 or clen > n - 24 or rawLen < 0 or rawLen > 67108864:
+   return
+  var raw = stdEmbDecompress(data, n - 24 - clen, clen, rawLen)
+  if len(raw) == rawLen:
+   stdEmbParse(m, raw, 0, rawLen)
  return
 
 dfn stdEmbOwnLoad(m: Mod) -> Unit:
@@ -443,13 +602,7 @@ dfn stdEmbOwnLoad(m: Mod) -> Unit:
   var path = cands[ci]
   if file_exists(path):
    var data = read_file(path)
-   var n = len(data)
-   if n >= 16 and slice(data, n - 8, n) == "VSTDEMB1":
-    var blen = stdEmbFromLe(data, n - 16)
-    var pos = n - 16 - blen
-    var blobEnd = n - 16
-    if pos >= 0:
-     stdEmbParse(m, data, pos, blobEnd)
+   stdEmbLoadBlob(m, data, len(data))
   ci = ci + 1
  return
 
@@ -470,8 +623,14 @@ dfn stdEmbForPath(m: Mod, path: Str) -> Str:
   i = i + 1
  return ""
 
-dfn stdEmbAppend(path: Str, m: Mod) -> Unit:
+// stdEmbTrailer returns the embedded-std trailer bytes for a file
+// image ("" when no std facade was imported). Image builders take
+// the trailer up front and size their buffer for it, so the file is
+// written once; the old append step read the whole image back,
+// concatenated, and rewrote it (65-87 ms on a compiler self-build).
+dfn stdEmbTrailer(m: Mod) -> Str:
  if m.embFacade == 0:
-  return
- write_file(path, read_file(path) + stdEmbBlob(m))
- return
+  return ""
+ return stdEmbBlob(m)
+
+// stdEmbFill copies trailer bytes into an image buffer at off.

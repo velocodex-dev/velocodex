@@ -6,9 +6,10 @@
 // The element buffer behind H+0 lives on the process heap, so push can grow it
 // with HeapReAlloc while every alias keeps the same handle. Structs are not
 // arrays: their fields stay inline in an arena payload and use .struct_new.
-// Each heap block carries a 48-byte header: +0/+8 task block-list next/backlink,
-// +16/+24 checkpoint buffer-list next/backlink, +32 owner handle (bit 0 =
-// promoted by frame return compaction), +48 elements.
+// Each heap block carries a 48-byte header: +0/+8 task block-list
+// next/backlink, +40 SpaceLaw death-hole link while holed, +48
+// elements (+16/+24/+32 are unused legacy words; the header size is
+// part of the buffer layout the death-hole bins key on).
 //
 // emitArrRt emits only the helpers a program calls and patches every recorded
 // call site, in the same shape the string runtime uses. The arena helper is
@@ -34,7 +35,6 @@ dfn emitArrRt(g: Cg) -> Unit:
     var needPop = 0
     var needSlice = 0
     var needStruct = 0
-    var needRoll = 0
     var needExtend = 0
     var i = 0
     while i < len(g.fxAt):
@@ -48,8 +48,6 @@ dfn emitArrRt(g: Cg) -> Unit:
             needPush = 1
         if g.fxK[i] == 12:
             needPop = 1
-        if g.fxK[i] == 76:
-            needRoll = 1
         if g.fxK[i] == 86:
             needExtend = 1
         i = i + 1
@@ -74,10 +72,6 @@ dfn emitArrRt(g: Cg) -> Unit:
     if needExtend != 0:
         extendOff = bcur(g.code)
         emitArrExtend(g)
-    var rollOff = 0
-    if needRoll != 0:
-        rollOff = bcur(g.code)
-        emitArrRollback(g)
     i = 0
     while i < len(g.fxAt):
         if g.fxK[i] == 4:
@@ -90,8 +84,6 @@ dfn emitArrRt(g: Cg) -> Unit:
             patch(g.code, g.fxAt[i], g.pushOff - (g.fxAt[i] + 4))
         if g.fxK[i] == 12:
             patch(g.code, g.fxAt[i], g.popOff - (g.fxAt[i] + 4))
-        if g.fxK[i] == 76:
-            patch(g.code, g.fxAt[i], rollOff - (g.fxAt[i] + 4))
         if g.fxK[i] == 86:
             patch(g.code, g.fxAt[i], extendOff - (g.fxAt[i] + 4))
         i = i + 1
@@ -106,19 +98,13 @@ dfn emitArrRt(g: Cg) -> Unit:
 //
 //     block+0  next block of the owning task's list (0 = end)
 //     block+8  address of the word that points at this block (task list)
-//     block+16 next checkpoint-tracked buffer
-//     block+24 address of the word that points at this block (buffer list)
-//     block+32 owner array handle | promoted bit
+//     block+40 SpaceLaw death-hole link while the buffer is holed
 //     block+48 elements...
 //
 // The handle stores block+48 in H+0. Blocks allocated inside a spawned task
-// are also threaded into that task's list (field TK_HEAP_HEAD) so the reap
-// pass frees them together with the task arena. When arrTrack is on, every
-// block is threaded into the current context's buffer list (main cell or task
-// field TK_ARR_HEAD), tagged with a monotonic lifetime sequence (+40), and
-// owned by its handle (+32). Checkpoint restore frees blocks whose sequence is
-// newer than its saved sequence, except promoted return values. HeapReAlloc
-// keeps the header, and push rewrites both list links when the block moves.
+// are threaded into that task's list (field TK_HEAP_HEAD) so the reap
+// pass frees them together with the task arena. HeapReAlloc keeps the
+// header, and push rewrites the task-list links when the block moves.
 dfn emitArrNew(g: Cg) -> Unit:
     var oom = cgLab(g)
     var nonzero = cgLab(g)
@@ -133,9 +119,10 @@ dfn emitArrNew(g: Cg) -> Unit:
     cgEnterFrame(g, 112)
     iStoreRbpRcx(g.code, 0 - 8)
     iStoreRbpRdx(g.code, 0 - 16)
+    iXorEaxEax(g.code)
+    iStoreRax(g.code, 0 - 56)
     var lhave = cgLab(g)
-    if g.memLaw != 0:
-        slHolePopArr(g, lhave)
+    slHolePopArr(g, lhave)
     iMovRcx(g.code, 32)
     cgFix(g, 5)
     cgSet(g, lhave)
@@ -154,8 +141,7 @@ dfn emitArrNew(g: Cg) -> Unit:
     iAddRegImm(g.code, 1, 48)
     iStoreRbpRcx(g.code, 0 - 40)
     var lhavebuf = cgLab(g)
-    if g.memLaw != 0:
-        slHolePopBuf(g, lhavebuf)
+    slHolePopBuf(g, lhavebuf)
     cgCallIat(g, IAT_GETHEAP)
     iMovRcxRax(g.code)
     iXorEdx(g.code)
@@ -174,6 +160,17 @@ dfn emitArrNew(g: Cg) -> Unit:
     push(g.dtSlot, TASK_MAIN_OFF)
     iCmpRegReg(g.code, 2, 0)
     cgPatch(g, iJe(g.code), untracked)
+    // A buffer claimed from a death hole may already sit in this
+    // task's tracked list (it was holed, not freed): threading it
+    // in again would cycle the reap walk, so keep its links.
+    var doTrack = cgLab(g)
+    iLoadRax(g.code, 0 - 56)
+    cgTestJz(g, doTrack)
+    iLoadRcx(g.code, 0 - 48)
+    arrLoadDisp(g, 8, 1, 8)
+    iTestR8(g.code)
+    cgPatch(g, iJnz(g.code), linked)
+    cgSet(g, doTrack)
     // [block+0] = old head, [block+8] = &task.head, task.head = block. The
     // old head's backlink must move to the new block's next word (block+0),
     // not block+8: that word is what now points at the old head.
@@ -201,141 +198,11 @@ dfn emitArrNew(g: Cg) -> Unit:
     iAddRaxImm(g.code, 48)
     iStoreRcxRax0(g.code)
     iStoreQwordRcx8Zero(g.code)
-    if g.arrTrack != 0:
-        // Thread the element block into the current context's buffer list.
-        var lmain = cgLab(g)
-        var lhave = cgLab(g)
-        var lnoOld = cgLab(g)
-        push(g.dtAt, iRipLoadRax(g.code))
-        push(g.dtSlot, TASK_CUR_OFF)
-        cgTestJz(g, lmain)
-        iMovRegReg(g.code, 11, 0)
-        push(g.dtAt, iRipLeaRax(g.code))
-        push(g.dtSlot, TASK_MAIN_OFF)
-        iCmpRegReg(g.code, 11, 0)
-        cgPatch(g, iJe(g.code), lmain)
-        iMovRegReg(g.code, 10, 11)
-        iAddRegImm(g.code, 10, TK_ARR_HEAD)
-        cgJmp(g, lhave)
-        cgSet(g, lmain)
-        push(g.dtAt, iRipLeaR10(g.code))
-        push(g.dtSlot, MAIN_ARR_HEAD_OFF)
-        cgSet(g, lhave)
-        iLoadRbpR11(g.code, 0 - 48)
-        push(g.dtAt, iRipLoadRax(g.code))
-        push(g.dtSlot, ARR_SEQ_OFF)
-        iAddRegImm(g.code, 0, 1)
-        push(g.dtAt, iRipStoreRax(g.code))
-        push(g.dtSlot, ARR_SEQ_OFF)
-        arrStoreDisp(g, 0, 11, 40)
-        arrLoadDisp(g, 8, 10, 0)
-        arrStoreDisp(g, 8, 11, 16)
-        arrStoreDisp(g, 10, 11, 24)
-        iTestR8(g.code)
-        cgPatch(g, iJz(g.code), lnoOld)
-        iMovRegReg(g.code, 0, 11)
-        iAddRegImm(g.code, 0, 16)
-        arrStoreDisp(g, 0, 8, 24)
-        cgSet(g, lnoOld)
-        arrStoreDisp(g, 11, 10, 0)
-        iLoadRbpRax(g.code, 0 - 24)
-        arrStoreDisp(g, 0, 11, 32)
     iLoadRbpRax(g.code, 0 - 24)
     cgLeaveFrame(g)
     cgSet(g, oom)
     emitPanicMsg(g, RT_PANIC_OOM)
 
-// .array_rollback(rdx = saved buffer-lifetime sequence): called by cgCpRestore
-// before the arena cursor rewinds. Walks the element-buffer list from the
-// current head while the block's creation sequence is newer than savedSeq,
-// freeing each block (unlinking both the buffer list and the task heap list)
-// unless its owner handle is flagged promoted (low bit, set by frame return
-// compaction). Preserves rax.
-dfn emitArrRollback(g: Cg) -> Unit:
-    var lmain = cgLab(g)
-    var lhave = cgLab(g)
-    var lret = cgLab(g)
-    var lloop = cgLab(g)
-    var lfree = cgLab(g)
-    var lnext = cgLab(g)
-    var lnoBack = cgLab(g)
-    var lnoTask = cgLab(g)
-    cgEnterFrame(g, 112)
-    arrStoreDisp(g, 0, 5, 0 - 8)
-    arrStoreDisp(g, 2, 5, 0 - 48)
-    push(g.dtAt, iRipLoadRax(g.code))
-    push(g.dtSlot, TASK_CUR_OFF)
-    cgTestJz(g, lmain)
-    iMovRegReg(g.code, 11, 0)
-    push(g.dtAt, iRipLeaRax(g.code))
-    push(g.dtSlot, TASK_MAIN_OFF)
-    iCmpRegReg(g.code, 11, 0)
-    cgPatch(g, iJe(g.code), lmain)
-    iMovRegReg(g.code, 10, 11)
-    iAddRegImm(g.code, 10, TK_ARR_HEAD)
-    cgJmp(g, lhave)
-    cgSet(g, lmain)
-    push(g.dtAt, iRipLeaR10(g.code))
-    push(g.dtSlot, MAIN_ARR_HEAD_OFF)
-    cgSet(g, lhave)
-    arrLoadDisp(g, 0, 10, 0)
-    arrStoreDisp(g, 0, 5, 0 - 24)
-    cgTestJz(g, lret)
-    arrLoadDisp(g, 8, 0, 40)
-    arrLoadDisp(g, 2, 5, 0 - 48)
-    iCmpRegReg(g.code, 8, 2)
-    cgPatch(g, iJbe(g.code), lret)
-    cgCallIat(g, IAT_GETHEAP)
-    arrStoreDisp(g, 0, 5, 0 - 64)
-    cgSet(g, lloop)
-    arrLoadDisp(g, 0, 5, 0 - 24)
-    cgTestJz(g, lret)
-    arrLoadDisp(g, 8, 0, 40)
-    arrLoadDisp(g, 2, 5, 0 - 48)
-    iCmpRegReg(g.code, 8, 2)
-    cgPatch(g, iJbe(g.code), lret)
-    arrStoreDisp(g, 0, 5, 0 - 72)
-    arrLoadDisp(g, 8, 0, 16)
-    arrStoreDisp(g, 8, 5, 0 - 80)
-    arrLoadDisp(g, 9, 0, 32)
-    iMovRegReg(g.code, 1, 0)
-    iMovRegReg(g.code, 0, 9)
-    iAndRaxImm(g.code, 1)
-    cgTestJz(g, lfree)
-    iSubRegImm(g.code, 9, 1)
-    arrStoreDisp(g, 9, 1, 32)
-    cgJmp(g, lnext)
-    cgSet(g, lfree)
-    arrLoadDisp(g, 8, 5, 0 - 80)
-    arrLoadDisp(g, 9, 1, 24)
-    iCmpRegImm(g.code, 9, 0)
-    cgPatch(g, iJz(g.code), lnoBack)
-    arrStoreDisp(g, 8, 9, 0)
-    iCmpRegImm(g.code, 8, 0)
-    cgPatch(g, iJz(g.code), lnoBack)
-    arrStoreDisp(g, 9, 8, 24)
-    cgSet(g, lnoBack)
-    arrLoadDisp(g, 9, 1, 8)
-    iCmpRegImm(g.code, 9, 0)
-    cgPatch(g, iJz(g.code), lnoTask)
-    arrLoadDisp(g, 10, 1, 0)
-    arrStoreDisp(g, 10, 9, 0)
-    iCmpRegImm(g.code, 10, 0)
-    cgPatch(g, iJz(g.code), lnoTask)
-    arrStoreDisp(g, 9, 10, 8)
-    cgSet(g, lnoTask)
-    iMovRegReg(g.code, 11, 1)
-    arrLoadDisp(g, 1, 5, 0 - 64)
-    iXorEdx(g.code)
-    iMovRegReg(g.code, 8, 11)
-    cgCallIat(g, IAT_HEAPFREE)
-    cgSet(g, lnext)
-    arrLoadDisp(g, 8, 5, 0 - 80)
-    arrStoreDisp(g, 8, 5, 0 - 24)
-    cgJmp(g, lloop)
-    cgSet(g, lret)
-    arrLoadDisp(g, 0, 5, 0 - 8)
-    cgLeaveFrame(g)
 // Store/load a 64-bit word at [base + disp32] (base must not be rsp). Local
 // copies of the task runtime's disp helpers so this module stays independent.
 dfn arrStoreDisp(g: Cg, reg: Int, base: Int, d: Int) -> Unit:
@@ -406,8 +273,7 @@ dfn emitArrPush(g: Cg) -> Unit:
     iLoadR11Rcx0(g.code)
     iStoreRbpR11(g.code, 0 - 32)
     var lhavegrow = cgLab(g)
-    if g.memLaw != 0:
-        slPushGrowHole(g, lhavegrow)
+    slPushGrowHole(g, lhavegrow)
     cgCallIat(g, IAT_GETHEAP)
     iMovRcxRax(g.code)
     iXorEdx(g.code)
@@ -432,22 +298,6 @@ dfn emitArrPush(g: Cg) -> Unit:
     iLoadRcx(g.code, 0 - 48)
     arrStoreDisp(g, 1, 10, 8)
     cgSet(g, untracked)
-    if g.arrTrack != 0:
-        // Realloc may move the block; repair the buffer-list neighbours using
-        // the links copied into the new header (backlink at +24, next at +16).
-        var lbufDone = cgLab(g)
-        iLoadRbpR11(g.code, 0 - 48)
-        arrLoadDisp(g, 8, 11, 16)
-        arrLoadDisp(g, 9, 11, 24)
-        iCmpRegImm(g.code, 9, 0)
-        cgPatch(g, iJz(g.code), lbufDone)
-        arrStoreDisp(g, 11, 9, 0)
-        iCmpRegImm(g.code, 8, 0)
-        cgPatch(g, iJz(g.code), lbufDone)
-        iMovRegReg(g.code, 0, 11)
-        iAddRegImm(g.code, 0, 16)
-        arrStoreDisp(g, 0, 8, 24)
-        cgSet(g, lbufDone)
     iLoadRbpRcx(g.code, 0 - 8)
     iLoadRax(g.code, 0 - 48)
     iAddRaxImm(g.code, 48)
@@ -524,8 +374,7 @@ dfn emitArrExtend(g: Cg) -> Unit:
     iLoadR11Rcx0(g.code)
     iStoreRbpR11(g.code, 0 - 40)
     var lstore = cgLab(g)
-    if g.memLaw != 0:
-        slExtendGrowHole(g, lstore)
+    slExtendGrowHole(g, lstore)
     cgCallIat(g, IAT_GETHEAP)
     iMovRcxRax(g.code)
     iXorEdx(g.code)
@@ -547,20 +396,6 @@ dfn emitArrExtend(g: Cg) -> Unit:
     iLoadRcx(g.code, 0 - 48)
     arrStoreDisp(g, 1, 10, 8)
     cgSet(g, untracked)
-    if g.arrTrack != 0:
-        var lbufDone = cgLab(g)
-        iLoadRbpR11(g.code, 0 - 48)
-        arrLoadDisp(g, 8, 11, 16)
-        arrLoadDisp(g, 9, 11, 24)
-        iCmpRegImm(g.code, 9, 0)
-        cgPatch(g, iJz(g.code), lbufDone)
-        arrStoreDisp(g, 11, 9, 0)
-        iCmpRegImm(g.code, 8, 0)
-        cgPatch(g, iJz(g.code), lbufDone)
-        iMovRegReg(g.code, 0, 11)
-        iAddRegImm(g.code, 0, 16)
-        arrStoreDisp(g, 0, 8, 24)
-        cgSet(g, lbufDone)
     cgSet(g, lstore)
     iLoadRbpRcx(g.code, 0 - 8)
     iLoadRax(g.code, 0 - 48)
@@ -653,8 +488,7 @@ dfn emitStructNew(g: Cg) -> Unit:
     cgEnterFrame(g, 112)
     iStoreRbpRcx(g.code, 0 - 8)
     var lhave2 = cgLab(g)
-    if g.memLaw != 0:
-        slHolePopStruct(g, lhave2)
+    slHolePopStruct(g, lhave2)
     iLeaRcxRcx8(g.code)
     cgFix(g, 5)
     cgSet(g, lhave2)

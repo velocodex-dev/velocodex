@@ -169,8 +169,7 @@ dfn cgField(g: Cg, f: Fn, id: Int) -> Str:
             var aty = cgExpr(g, f, parg)
             cgAccClearTransfer(g, f, parg, aty)
             // SpaceLaw: the payload slot is a counted container slot.
-            slRetainRax(g, aty)
-            slStoreConvert(g, f, parg, aty)
+            slRetainStoreConvert(g, f, parg, aty)
             if aty == "<error>":
                 return "<error>"
             if aty != pty:
@@ -196,9 +195,9 @@ dfn cgField(g: Cg, f: Fn, id: Int) -> Str:
             iMovRcxRax(g.code)
             iLoadRax(g.code, cgTmp(g, f, base2))
             cgRawStoreAt(g, 8)
-            if g.memLaw != 0 and slManaged(g, aty) and slTransferExpr(g, f, parg):
+            if slManaged(g, aty) and slTransferExpr(g, f, parg) and not slTransferStoreElided(g, f, parg, aty):
                 iLoadRax(g.code, cgTmp(g, f, base2))
-                slCallRelease(g, aty, 0)
+                slCallReleaseManaged(g, aty, 0)
             iLoadRax(g.code, cgTmp(g, f, base2 + 1))
             f.tmpd = base2
             return en
@@ -221,7 +220,7 @@ dfn cgField(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = pbase
         return ft
     if slManaged(g, ft):
-        slRetainRax(g, ft)
+        slRetainManaged(g, ft)
     iStoreRax(g.code, cgTmp(g, f, pbase + 1))
     slReleaseParked(g, f, pbase, bt, bkind)
     iLoadRax(g.code, cgTmp(g, f, pbase + 1))
@@ -371,8 +370,7 @@ dfn cgArrLit(g: Cg, f: Fn, id: Int) -> Str:
             f.maxtmp = f.tmpd
         var xt = cgExpr(g, f, g.ast.na[e - 1])
         cgAccClearTransfer(g, f, g.ast.na[e - 1], xt)
-        slRetainRax(g, xt)
-        slStoreConvert(g, f, g.ast.na[e - 1], xt)
+        slRetainStoreConvert(g, f, g.ast.na[e - 1], xt)
         f.tmpd = base
         if xt == "<error>":
             return "<error>"
@@ -384,12 +382,12 @@ dfn cgArrLit(g: Cg, f: Fn, id: Int) -> Str:
                 return "<error>"
         iLoadRcx(g.code, cgTmp(g, f, base))
         cgArrStoreAt(g, idx * 8)
-        if g.memLaw != 0 and slManaged(g, xt) and slTransferExpr(g, f, g.ast.na[e - 1]):
-            slCallRelease(g, xt, 0)
+        if slManaged(g, xt) and slTransferExpr(g, f, g.ast.na[e - 1]) and not slTransferStoreElided(g, f, g.ast.na[e - 1], xt):
+            slCallReleaseManaged(g, xt, 0)
         idx = idx + 1
         e = g.ast.nb[e - 1]
     iLoadRax(g.code, cgTmp(g, f, base))
-    return "[" + et + "]"
+    return tyArrOf(et)
 
 // cgTupleLit builds a fixed inline payload like a struct: .struct_new reserves
 // one word per element and the elements evaluate left to right into it.
@@ -420,8 +418,7 @@ dfn cgTupleLit(g: Cg, f: Fn, id: Int) -> Str:
         var et = cgExpr(g, f, g.ast.na[e - 1])
         cgAccClearTransfer(g, f, g.ast.na[e - 1], et)
         // SpaceLaw: the element slot is a counted container slot.
-        slRetainRax(g, et)
-        slStoreConvert(g, f, g.ast.na[e - 1], et)
+        slRetainStoreConvert(g, f, g.ast.na[e - 1], et)
         f.tmpd = base
         if et == "<error>":
             return "<error>"
@@ -430,8 +427,8 @@ dfn cgTupleLit(g: Cg, f: Fn, id: Int) -> Str:
         ty = ty + et
         iLoadRcx(g.code, cgTmp(g, f, base))
         cgRawStoreAt(g, idx * 8)
-        if g.memLaw != 0 and slManaged(g, et) and slTransferExpr(g, f, g.ast.na[e - 1]):
-            slCallRelease(g, et, 0)
+        if slManaged(g, et) and slTransferExpr(g, f, g.ast.na[e - 1]) and not slTransferStoreElided(g, f, g.ast.na[e - 1], et):
+            slCallReleaseManaged(g, et, 0)
         idx = idx + 1
         e = g.ast.nb[e - 1]
     iLoadRax(g.code, cgTmp(g, f, base))
@@ -760,7 +757,62 @@ dfn cgCallPtrArgs(g: Cg, f: Fn, base: Int, tys: [Str], mode: Int) -> Int:
         ai = ai + 1
     return fltN
 
+// slIntrArg evaluates one intrinsic argument; an owned temporary
+// managed argument is parked for release when the outermost
+// intrinsic completes, so @write(1, @str_ptr(slice(s, o, len(s))), n)
+// keeps the slice alive through the write and frees it after.
+dfn slIntrArg(g: Cg, f: Fn, id: Int) -> Str:
+    var ty = cgExpr(g, f, id)
+    if slManaged(g, ty):
+        var kind = slOwnedKind(g, f, id, ty)
+        if kind >= 0:
+            var slot = f.tmpd
+            f.tmpd = slot + 1
+            if f.tmpd > f.maxtmp:
+                f.maxtmp = f.tmpd
+            iStoreRax(g.code, cgTmp(g, f, slot))
+            push(f.slDeferSlot, slot)
+            push(f.slDeferTy, ty)
+            push(f.slDeferKind, kind)
+    return ty
+
 dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
+    var outermost = f.slIntrDepth == 0
+    if outermost:
+        f.slDeferSlot = make_array(0, 0)
+        f.slDeferTy = make_array(0, "")
+        f.slDeferKind = make_array(0, 0)
+    f.slIntrDepth = f.slIntrDepth + 1
+    var ty = cgIntrinsicInner(g, f, id)
+    f.slIntrDepth = f.slIntrDepth - 1
+    if outermost and len(f.slDeferSlot) > 0:
+        if len(f.slDeferSlot) <= 2 and ty != "Float":
+            var di2 = 0
+            while di2 < len(f.slDeferSlot):
+                var drel = f.slDeferKind[di2]
+                if drel == 5:
+                    drel = 3
+                slReleaseTmp(g, f, f.slDeferSlot[di2], f.slDeferTy[di2], drel)
+                di2 = di2 + 1
+        else:
+            var park = f.maxtmp + 1
+            f.maxtmp = park + 2
+            iStoreRax(g.code, cgTmp(g, f, park))
+            if ty == "Float":
+                iMovsdMemXmm(g.code, cgTmp(g, f, park + 1), 0)
+            var di = 0
+            while di < len(f.slDeferSlot):
+                slReleaseParked(g, f, f.slDeferSlot[di], f.slDeferTy[di], f.slDeferKind[di])
+                di = di + 1
+            iLoadRax(g.code, cgTmp(g, f, park))
+            if ty == "Float":
+                iMovsdXmmMem(g.code, 0, cgTmp(g, f, park + 1))
+        f.slDeferSlot = make_array(0, 0)
+        f.slDeferTy = make_array(0, "")
+        f.slDeferKind = make_array(0, 0)
+    return ty
+
+dfn cgIntrinsicInner(g: Cg, f: Fn, id: Int) -> Str:
     var line = g.ast.nl[id - 1]
     var name = g.ast.nx[id - 1]
     var argv = cgList(g, g.ast.na[id - 1])
@@ -779,7 +831,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
             f.maxtmp = f.tmpd
         var si = 0
         while si < len(argv):
-            cgExpr(g, f, argv[si])
+            slIntrArg(g, f, argv[si])
             iStoreRax(g.code, cgTmp(g, f, base + si))
             si = si + 1
         cgSimdIntrinsic(g, f, base, name)
@@ -788,22 +840,20 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
             return "Float"
         return "Unit"
     if name == "alloc":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgNegCheck(g, RT_PANIC_ALLOC_SIZE)
         iStoreRax(g.code, cgTmp(g, f, base))
         // @free pushes exact-size blocks (<= 127 B) into the reserved
         // .bss bins and @alloc pops one before bumping the arena. The
         // push/pop are CAS loops, so threads stay safe. The popped
         // candidate is validated (inside the current arena, DEAD
-        // magic, exact size) before reuse: a reclaim checkpoint can
-        // rewind the cursor below a binned block and the bump can
-        // then overwrite it with managed data, and a block freed in
-        // a task arena must not be handed out in another arena. A
-        // stale head is dropped by clearing the bin (entries behind
-        // it are forgotten, never followed: their links may already
-        // be overwritten) and the allocation bumps instead. Wasm
-        // solves the same hazard by saving/restoring its single
-        // free-list head at checkpoints (wrCursorSave).
+        // magic, exact size) before reuse: a block freed in a task
+        // arena must not be handed out in another arena, and the
+        // bump may have overwritten a binned block with managed
+        // data. A stale head is dropped by clearing the bin
+        // (entries behind it are forgotten, never followed: their
+        // links may already be overwritten) and the allocation
+        // bumps instead.
         var nobin = cgLab(g)
         var pretry = cgLab(g)
         var pgot = cgLab(g)
@@ -875,7 +925,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Ptr"
     if name == "free":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         var lf9 = cgLab(g)
         var nobin2 = cgLab(g)
         var qretry = cgLab(g)
@@ -902,10 +952,10 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "realloc":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         cgNegCheck(g, RT_PANIC_ALLOC_SIZE)
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
         var lnull = cgLab(g)
         var lhave = cgLab(g)
@@ -956,21 +1006,21 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Ptr"
     if name == "load_u64":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadRaxRax0(g.code)
         f.tmpd = base
         return "Int"
     if name == "load_u8":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadAlRax0(g.code)
         f.tmpd = base
         return "Int"
     if name == "store_u64" or name == "store_u8" or name == "store_i8":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
         if name == "store_u64":
@@ -981,11 +1031,11 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "memcpy":
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgNullCheck(g, RT_PANIC_NULL)
         iMovRdiRax(g.code)
         iLoadRbpRsi(g.code, cgTmp(g, f, base + 1))
@@ -998,11 +1048,11 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "memset":
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgNullCheck(g, RT_PANIC_NULL)
         iMovRdiRax(g.code)
         iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
@@ -1013,42 +1063,42 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "load_i8":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         bseq3(g.code, 72, 15, 190)
         bbyte(g.code, 0)
         f.tmpd = base
         return "Int"
     if name == "load_i16":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         bseq3(g.code, 72, 15, 191)
         bbyte(g.code, 0)
         f.tmpd = base
         return "Int"
     if name == "load_i32":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         bseq2(g.code, 72, 99)
         bbyte(g.code, 0)
         f.tmpd = base
         return "Int"
     if name == "load_u16":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadU16Rax0(g.code)
         f.tmpd = base
         return "Int"
     if name == "load_u32":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadEaxRax0(g.code)
         f.tmpd = base
         return "Int"
     if name == "store_u16" or name == "store_u32" or name == "store_i16" or name == "store_i32":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
         if name == "store_u16" or name == "store_i16":
@@ -1059,13 +1109,13 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "load_f64":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadRaxRax0(g.code)
         f.tmpd = base
         return "Float"
     if name == "load_f32":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         bseq3(g.code, 243, 15, 16)
         bbyte(g.code, 0)
@@ -1075,9 +1125,9 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Float"
     if name == "store_f64":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
         iStoreRaxRcx0(g.code)
@@ -1085,9 +1135,9 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "store_f32":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         cgUnlockPtrCheck(g, f, id)
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
         iMovqXmm1Rcx(g.code)
@@ -1110,10 +1160,10 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
                 f.maxtmp = f.tmpd
             var sj = 6
             while sj >= 1:
-                cgExpr(g, f, argv[sj])
+                slIntrArg(g, f, argv[sj])
                 iStoreRax(g.code, cgTmp(g, f, base + 6 - sj))
                 sj = sj - 1
-            cgExpr(g, f, argv[0])
+            slIntrArg(g, f, argv[0])
             iStoreRax(g.code, cgTmp(g, f, base + 6))
             iLoadRbpRax(g.code, cgTmp(g, f, base + 5))
             iMovRdiRax(g.code)
@@ -1131,7 +1181,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
             return "Int"
         var si2 = 0
         while si2 < len(argv):
-            cgExpr(g, f, argv[si2])
+            slIntrArg(g, f, argv[si2])
             si2 = si2 + 1
         iXorEaxEax(g.code)
         f.tmpd = base
@@ -1149,24 +1199,24 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         if fnIdx >= 0:
             cgCallFix(g, iRipLeaRax(g.code), fnIdx)
         else:
-            cgExpr(g, f, argv[0])
+            slIntrArg(g, f, argv[0])
         f.tmpd = base
         return "Ptr"
     if name == "str_ptr":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         f.tmpd = base
         return "Ptr"
     if name == "str_len":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iLoadRaxRaxNeg16(g.code)
         f.tmpd = base
         return "Int"
     if name == "fbits":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         f.tmpd = base
         return "Int"
     if name == "ffrombits":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         f.tmpd = base
         return "Float"
     if name == "rdtsc":
@@ -1176,7 +1226,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "fround":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovqXmm0Rax(g.code)
         bseq3(g.code, 242, 15, 90)
         bbyte(g.code, 192)
@@ -1186,9 +1236,9 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Float"
     if name == "udiv" or name == "umod":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
         if name == "udiv":
             udiv_guarded(g, 0)
@@ -1197,22 +1247,22 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "sqrt":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovqXmm0Rax(g.code)
         iSqrtsdXmm0(g.code)
         iMovqRaxXmm0(g.code)
         f.tmpd = base
         return "Float"
     if name == "fabs":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxImm64(g.code, 0x7FFFFFFFFFFFFFFF)
         iAndRegReg(g.code, 0, 1)
         f.tmpd = base
         return "Float"
     if name == "copysign":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iMovRcxImm64(g.code, 0 - 9223372036854775807 - 1)
         iAndRegReg(g.code, 0, 1)
         iMovRdxRax(g.code)
@@ -1223,7 +1273,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Float"
     if name == "floor" or name == "ceil" or name == "trunc":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovqXmm0Rax(g.code)
         iMovsdXmm2Xmm0(g.code)
         var fdone = cgLab(g)
@@ -1258,20 +1308,20 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Float"
     if name == "atomic_add":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
         iLockXaddRaxRcx(g.code)
         iMovRaxRcx(g.code)
         f.tmpd = base
         return "Int"
     if name == "cas":
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovR8Rax(g.code)
         iLoadRbpRcx(g.code, cgTmp(g, f, base + 1))
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
@@ -1286,14 +1336,14 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "exit":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgCallIat(g, IAT_EXIT)
         iRet(g.code)
         f.tmpd = base
         return "Unit"
     if name == "panic":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iStoreRax(g.code, cgTmp(g, f, base))
         cgPanicCall(g, f, base)
         f.tmpd = base
@@ -1307,11 +1357,11 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "[Int]"
     if name == "spawn":
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iLoadR8dRbp(g.code, cgTmp(g, f, base))
         iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
         iMovRcxRax(g.code)
@@ -1319,17 +1369,17 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "wait":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgWaitCall(g)
         f.tmpd = base
         return "Int"
     if name == "write" or name == "read":
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         var fdone = cgLab(g)
         var fbad = cgLab(g)
         var fhave = cgLab(g)
@@ -1388,9 +1438,9 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "open":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRax(g.code, cgTmp(g, f, base))
         iMovR8Rax(g.code)
@@ -1451,7 +1501,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "close":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         var cdone = cgLab(g)
         var cfail = cgLab(g)
         iSubRaxImm8(g.code, 3)
@@ -1482,11 +1532,11 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         var tys: [Str] = make_array(0, "")
         var ai = 1
         while ai <= nargs:
-            var at = cgExpr(g, f, argv[ai])
+            var at = slIntrArg(g, f, argv[ai])
             push(tys, at)
             iStoreRax(g.code, cgTmp(g, f, base + ai))
             ai = ai + 1
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iStoreRax(g.code, cgTmp(g, f, base))
         cgNullCheck(g, RT_PANIC_NULL_FN)
         cgArenaDataCheck(g, f, RT_PANIC_CALL_DATA)
@@ -1570,16 +1620,16 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "pbits":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         f.tmpd = base
         return "Int"
     if name == "pfrombits":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         f.tmpd = base
         return "Ptr"
     if name == "dlopen":
         f.ffi = 1
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iMovRdiRax(g.code)
         iMovEdxImm(g.code, 2)
@@ -1604,9 +1654,9 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         return "Ptr"
     if name == "dlsym":
         f.ffi = 1
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iMovRdiRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
@@ -1628,9 +1678,9 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Ptr"
     if name == "thread_spawn":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         if g.elf == 0:
             // PE: spawn through the kind-85 wrapper so the worker starts
             // in the trampoline that plants the r15 stack limit
@@ -1654,7 +1704,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Ptr"
     if name == "thread_join":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iSubRsp(g.code, 32)
         iMovEdxImm(g.code, 0 - 1)
@@ -1667,11 +1717,11 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         // rcx = entry, rdx = arg, r8 = arg bytes (copied into the task
         // arena by the helper); rax returns the task handle. See
         // rt/task.velo (ADR-017 Fase B).
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
         iLoadR8(g.code, cgTmp(g, f, base))
@@ -1679,7 +1729,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Ptr"
     if name == "task_join":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 36)
         f.tmpd = base
@@ -1689,27 +1739,27 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Unit"
     if name == "task_cancel":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 42)
         f.tmpd = base
         return "Bool"
     if name == "task_free":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 88)
         f.tmpd = base
         return "Unit"
     if name == "chan_new":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 61)
         f.tmpd = base
         return "Ptr"
     if name == "chan_send" or name == "chan_try_send":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
         if name == "chan_send":
@@ -1720,44 +1770,44 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Bool"
     if name == "chan_recv":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 63)
         f.tmpd = base
         return "Int"
     if name == "chan_try_recv":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
         cgFix(g, 65)
         f.tmpd = base
         return "Bool"
     if name == "chan_close":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 66)
         f.tmpd = base
         return "Unit"
     if name == "chan_is_closed":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 69)
         f.tmpd = base
         return "Bool"
     if name == "chan_free":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         cgFix(g, 87)
         f.tmpd = base
         return "Unit"
     if name == "chan_select2":
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
         iLoadR8(g.code, cgTmp(g, f, base))
@@ -1765,13 +1815,13 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "chan_select3":
-        cgExpr(g, f, argv[3])
+        slIntrArg(g, f, argv[3])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 2))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base + 2))
         iLoadR8(g.code, cgTmp(g, f, base + 1))
@@ -1780,7 +1830,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "net_listen" or name == "net_connect" or name == "net_accept" or name == "net_close":
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         if name == "net_listen":
             cgFix(g, 43)
@@ -1793,11 +1843,11 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "net_read" or name == "net_write":
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base + 1))
         iLoadR8(g.code, cgTmp(g, f, base))
@@ -1808,36 +1858,36 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "io_wait":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
         cgFix(g, 49)
         f.tmpd = base
         return "Unit"
     if name == "net_connect_start":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
         cgFix(g, 50)
         f.tmpd = base
         return "Int"
     if name == "net_connect_to":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
         cgFix(g, 72)
         f.tmpd = base
         return "Int"
     if name == "net_udp":
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base))
         cgFix(g, 74)
@@ -1848,13 +1898,13 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "net_poll":
-        cgExpr(g, f, argv[3])
+        slIntrArg(g, f, argv[3])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 2))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base + 2))
         iLoadR8(g.code, cgTmp(g, f, base + 1))
@@ -1863,13 +1913,13 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "net_setopt":
-        cgExpr(g, f, argv[3])
+        slIntrArg(g, f, argv[3])
         iStoreRax(g.code, cgTmp(g, f, base))
-        cgExpr(g, f, argv[2])
+        slIntrArg(g, f, argv[2])
         iStoreRax(g.code, cgTmp(g, f, base + 1))
-        cgExpr(g, f, argv[1])
+        slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base + 2))
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iMovRcxRax(g.code)
         iLoadRbpRdx(g.code, cgTmp(g, f, base + 2))
         iLoadR8(g.code, cgTmp(g, f, base + 1))
@@ -1901,7 +1951,7 @@ dfn cgIntrinsic(g: Cg, f: Fn, id: Int) -> Str:
         // (and in OS-thread workers, whose CUR cell read is the known
         // Fase B v1 limitation — see rt/task.velo) it is the plain
         // blocking sleep (kind 32) exactly as before.
-        cgExpr(g, f, argv[0])
+        slIntrArg(g, f, argv[0])
         iStoreRax(g.code, cgTmp(g, f, base))
         cgDtFix(g, iRipLoadRax(g.code), TASK_CUR_OFF)
         iTestRax(g.code)
@@ -2626,7 +2676,7 @@ dfn cgFloatMod(g: Cg) -> Unit:
 // "title-" + str(i) does not leak the temporary. Immortal literals
 // release as a no-op. Default codegen is untouched (memLaw == 0).
 dfn cgBinApply(g: Cg, f: Fn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
-    if g.memLaw == 0 or lt != rt or (lt != "Str" and not slIsFatEnum(g, lt)):
+    if lt != rt or (lt != "Str" and not slIsFatEnum(g, lt)):
         return cgBinApplyInner(g, f, id, op, lt, rt)
     var lKind = slOwnedKind(g, f, g.ast.nb[id - 1], lt)
     var rKind = slOwnedKind(g, f, g.ast.nc[id - 1], rt)
@@ -2857,6 +2907,7 @@ dfn cgLogic(g: Cg, f: Fn, id: Int, op: Int) -> Str:
     else:
         iMovRax(g.code, 1)
     cgSet(g, lend)
+    slGuardMustClear()
     return "Bool"
 
 // Long left-deep spines (1 + 1 + ... thousands of terms, p.next.next...)
@@ -2907,6 +2958,7 @@ dfn cgLogicStep(g: Cg, f: Fn, id: Int, op: Int, lt: Str) -> Str:
     else:
         iMovRax(g.code, 1)
     cgSet(g, lend)
+    slGuardMustClear()
     return "Bool"
 
 // owned=1 means the left value is a temporary produced by the previous
@@ -3344,6 +3396,19 @@ dfn cgLamLit(g: Cg, f: Fn, id: Int) -> Str:
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
     iStoreRax(g.code, cgTmp(g, f, base))
+    // Descriptor index in the redundant cap word: generic
+    // closure release dispatches to this layout's typed helper.
+    // The immediate site is recorded so an incremental unit
+    // carrying this code can re-patch the index (registration
+    // order is build-local). The index load is mov ecx,imm32
+    // (shortest encoding), so the recorded site is the imm32
+    // field at +1 and the re-patch writes 4 bytes.
+    var descTy = slClosureTyOfNode(g, id)
+    if g.code.cnt[1] == 0:
+        push(g.slIdxAt, bcur(g.code) + 1)
+        push(g.slIdxTy, descTy)
+    iMovRcx(g.code, slRelIdx(g, descTy))
+    iStoreRcxRaxNeg8(g.code)
     cgCallFix(g, iRipLeaRax(g.code), fi)
     iLoadRcx(g.code, cgTmp(g, f, base))
     cgRawStoreAt(g, 0)
@@ -3354,12 +3419,16 @@ dfn cgLamLit(g: Cg, f: Fn, id: Int) -> Str:
         var cname = g.ast.capName[capIdx]
         var cslot = cgFind(f, cname)
         if cslot == 0:
-            cgerr(g, "VLE3301", "codegen: captured name " + cname + " is not a local in the enclosing function", line)
-            f.tmpd = base
-            return "<error>"
-        cgLoadVar(g, f, cslot)
-        if g.memLaw != 0 and slManaged(g, g.ast.capTy[capIdx]):
-            slRetainRax(g, g.ast.capTy[capIdx])
+            var cgj = cgGlobFind(g, cname)
+            if cgj < 0:
+                cgerr(g, "VLE3301", "codegen: captured name " + cname + " is not a local in the enclosing function", line)
+                f.tmpd = base
+                return "<error>"
+            cgDtFix(g, iRipLoadRax(g.code), g.glOff + cgj * 8)
+        else:
+            cgLoadVar(g, f, cslot)
+        if slManaged(g, g.ast.capTy[capIdx]):
+            slRetainManaged(g, g.ast.capTy[capIdx])
             if slLocalMode(f, cname) == 0:
                 slGuardOrConvert(g, f, cname, g.ast.capTy[capIdx])
         iLoadRcx(g.code, cgTmp(g, f, base))
@@ -3393,35 +3462,49 @@ dfn cgClosureCall(g: Cg, f: Fn, callee: Int, id: Int, line: Int) -> Str:
     if nargs != len(ps):
         cgerr(g, "VLE4001", "codegen: closure arity mismatch", line)
         return "<error>"
-    var lamFi = 0 - 1
+    var lamFi = 0 - 2
     if g.ast.ntag[callee - 1] == N_FN:
         lamFi = cgFnFind(g, cgLamName(callee))
     elif g.ast.ntag[callee - 1] == N_ID:
         var clam = slLocalLam(f, g.ast.nx[callee - 1])
         if clam > 0:
             lamFi = cgFnFind(g, cgLamName(clam))
+    // Callee guard kind: 1 fresh literal unique release, 0 counted
+    // guard (retain before args, container release after), -1 owner
+    // local (its slot cannot be overwritten by the callee).
+    var calleeGuard = 0 - 1
+    if g.ast.ntag[callee - 1] == N_FN:
+        calleeGuard = 1
+    elif g.ast.ntag[callee - 1] == N_ID and slLocalMode(f, g.ast.nx[callee - 1]) == 0:
+        calleeGuard = 0 - 1
+    elif slTransferExpr(g, f, callee):
+        calleeGuard = 0
+    elif slOwnedKind(g, f, callee, fty) == 1:
+        calleeGuard = 1
+    else:
+        calleeGuard = 0
+        slRetainRax(g, fty)
     var slKind = make_array(nargs, 0)
     var slAnyAfter = 0
     var converted = make_array(0, "")
-    if g.memLaw != 0:
-        var ki = 0
-        while ki < nargs:
-            slKind[ki] = slArgKind(g, f, lamFi, ki, argv[ki], ps[ki])
-            if slKind[ki] == 4:
-                var csrcName = slRhsSrcName(g, f, argv[ki])
-                var dup = false
-                var di = 0
-                while di < len(converted):
-                    if converted[di] == csrcName:
-                        dup = true
-                    di = di + 1
-                if dup:
-                    slKind[ki] = 0
-                else:
-                    push(converted, csrcName)
-            if slKind[ki] >= 1 and slKind[ki] <= 3:
-                slAnyAfter = 1
-            ki = ki + 1
+    var ki = 0
+    while ki < nargs:
+        slKind[ki] = slArgKind(g, f, lamFi, ki, argv[ki], ps[ki])
+        if slKind[ki] == 4:
+            var csrcName = slRhsSrcName(g, f, argv[ki])
+            var dup = false
+            var di = 0
+            while di < len(converted):
+                if converted[di] == csrcName:
+                    dup = true
+                di = di + 1
+            if dup:
+                slKind[ki] = 0
+            else:
+                push(converted, csrcName)
+        if slKind[ki] >= 1 and slKind[ki] <= 3:
+            slAnyAfter = 1
+        ki = ki + 1
     var base = f.tmpd
     f.tmpd = base + 1
     if f.tmpd > f.maxtmp:
@@ -3442,13 +3525,13 @@ dfn cgClosureCall(g: Cg, f: Fn, callee: Int, id: Int, line: Int) -> Str:
             f.tmpd = base
             return "<error>"
         if slKind[i] == 2:
-            slRetainRax(g, ps[i])
+            slRetainManaged(g, ps[i])
         if slKind[i] == 4:
             slGuardOrConvert(g, f, slRhsSrcName(g, f, argv[i]), ps[i])
         if slKind[i] == 5:
             slGuardRetainRax(g, f, slParamSrcName(g, f, argv[i]), ps[i])
         if slKind[i] == 6:
-            slStoreConvert(g, f, argv[i], ps[i])
+            slStoreConvertManaged(g, f, argv[i], ps[i])
         iStoreRax(g.code, cgTmp(g, f, base + 1 + i))
         if slKind[i] >= 1 and slKind[i] <= 3:
             iStoreRax(g.code, cgTmp(g, f, base + 1 + nargs + i))
@@ -3484,21 +3567,24 @@ dfn cgClosureCall(g: Cg, f: Fn, callee: Int, id: Int, line: Int) -> Str:
         cgFpromReload(g)
     if nstack > 0:
         iAddRsp(g.code, 8 * nstack + stackPad)
-    if slAnyAfter != 0 or (g.memLaw != 0 and g.ast.ntag[callee - 1] == N_FN):
+    if slAnyAfter != 0 or calleeGuard >= 0:
         iStoreRax(g.code, cgTmp(g, f, base + 1 + 2 * nargs))
         if rt == "Float":
             iMovsdMemXmm(g.code, cgTmp(g, f, base + 2 + 2 * nargs), 0)
-        if g.memLaw != 0 and g.ast.ntag[callee - 1] == N_FN:
+        if calleeGuard >= 0:
             iLoadRax(g.code, cgTmp(g, f, base))
-            slCallRelease(g, slClosureTyOfNode(g, callee), 1)
+            if g.ast.ntag[callee - 1] == N_FN:
+                slCallRelease(g, slClosureTyOfNode(g, callee), 1)
+            else:
+                slCallRelease(g, fty, calleeGuard)
         var ri = 0
         while ri < nargs:
             if slKind[ri] >= 1 and slKind[ri] <= 3:
                 iLoadRax(g.code, cgTmp(g, f, base + 1 + nargs + ri))
                 if slKind[ri] == 1:
-                    slCallRelease(g, ps[ri], 1)
+                    slCallReleaseManaged(g, ps[ri], 1)
                 else:
-                    slCallRelease(g, ps[ri], 0)
+                    slCallReleaseManaged(g, ps[ri], 0)
             ri = ri + 1
         iLoadRax(g.code, cgTmp(g, f, base + 1 + 2 * nargs))
         if rt == "Float":
@@ -3717,8 +3803,7 @@ dfn cgCall(g: Cg, f: Fn, id: Int) -> Str:
             return "<error>"
         var jbase = f.tmpd
         f.tmpd = jbase + 2
-        if g.memLaw != 0:
-            f.tmpd = jbase + 3
+        f.tmpd = jbase + 3
         if f.tmpd > f.maxtmp:
             f.maxtmp = f.tmpd
         var jt0 = cgExpr(g, f, argv[0])
@@ -3750,8 +3835,7 @@ dfn cgCall(g: Cg, f: Fn, id: Int) -> Str:
             return "<error>"
         var sbase = f.tmpd
         f.tmpd = sbase + 2
-        if g.memLaw != 0:
-            f.tmpd = sbase + 3
+        f.tmpd = sbase + 3
         if f.tmpd > f.maxtmp:
             f.maxtmp = f.tmpd
         var st0 = cgExpr(g, f, argv[0])
@@ -3805,8 +3889,7 @@ dfn cgCall(g: Cg, f: Fn, id: Int) -> Str:
             return "<error>"
         var bbase = f.tmpd
         f.tmpd = bbase + 2
-        if g.memLaw != 0:
-            f.tmpd = bbase + 3
+        f.tmpd = bbase + 3
         if f.tmpd > f.maxtmp:
             f.maxtmp = f.tmpd
         var bt0 = cgExpr(g, f, argv[0])
@@ -4026,8 +4109,7 @@ dfn cgStructLit(g: Cg, f: Fn, sx: Int, argv: [Int]) -> Str:
             f.maxtmp = f.tmpd
         var at = cgExpr(g, f, argv[i])
         cgAccClearTransfer(g, f, argv[i], at)
-        slRetainRax(g, at)
-        slStoreConvert(g, f, argv[i], at)
+        slRetainStoreConvert(g, f, argv[i], at)
         f.tmpd = base
         if at == "<error>":
             return "<error>"
@@ -4037,8 +4119,8 @@ dfn cgStructLit(g: Cg, f: Fn, sx: Int, argv: [Int]) -> Str:
             return "<error>"
         iLoadRcx(g.code, cgTmp(g, f, base))
         cgRawStoreAt(g, i * 8)
-        if g.memLaw != 0 and slManaged(g, at) and slTransferExpr(g, f, argv[i]):
-            slCallRelease(g, at, 0)
+        if slManaged(g, at) and slTransferExpr(g, f, argv[i]) and not slTransferStoreElided(g, f, argv[i], at):
+            slCallReleaseManaged(g, at, 0)
         i = i + 1
     iLoadRax(g.code, cgTmp(g, f, base))
     return name
@@ -4051,10 +4133,9 @@ dfn cgStructLit(g: Cg, f: Fn, sx: Int, argv: [Int]) -> Str:
 // under memLaw, keeping default codegen byte-identical.
 dfn slBiReserve(g: Cg, f: Fn, n: Int) -> Int:
     var base = f.tmpd
-    if g.memLaw != 0:
-        f.tmpd = base + n
-        if f.tmpd > f.maxtmp:
-            f.maxtmp = f.tmpd
+    f.tmpd = base + n
+    if f.tmpd > f.maxtmp:
+        f.maxtmp = f.tmpd
     return base
 
 dfn slBiPark(g: Cg, f: Fn, node: Int, ty: Str, slot: Int) -> Int:
@@ -4209,8 +4290,7 @@ dfn cgRunWaitMax(g: Cg, f: Fn, argv: [Int]) -> Str:
     // expression's parked left operand (e.g. `1 + run_wait_max(...)`).
     var base = f.tmpd
     f.tmpd = base + 1
-    if g.memLaw != 0:
-        f.tmpd = base + 2
+    f.tmpd = base + 2
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
     var kind = slOwnedKind(g, f, argv[0], ct)
@@ -4263,8 +4343,7 @@ dfn cgRenameFile(g: Cg, f: Fn, argv: [Int]) -> Str:
         return "<error>"
     var base = f.tmpd
     f.tmpd = base + 2
-    if g.memLaw != 0:
-        f.tmpd = base + 3
+    f.tmpd = base + 3
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
     var ft = cgExpr(g, f, argv[0])
@@ -4303,8 +4382,7 @@ dfn cgWriteFile(g: Cg, f: Fn, argv: [Int]) -> Str:
         return "<error>"
     var base = f.tmpd
     f.tmpd = base + 2
-    if g.memLaw != 0:
-        f.tmpd = base + 3
+    f.tmpd = base + 3
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
     var pt = cgExpr(g, f, argv[0])
@@ -4343,8 +4421,7 @@ dfn cgWriteBytes(g: Cg, f: Fn, argv: [Int]) -> Str:
         return "<error>"
     var base = f.tmpd
     f.tmpd = base + 1
-    if g.memLaw != 0:
-        f.tmpd = base + 4
+    f.tmpd = base + 4
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
     var pt = cgExpr(g, f, argv[0])
@@ -4356,8 +4433,7 @@ dfn cgWriteBytes(g: Cg, f: Fn, argv: [Int]) -> Str:
     var kind0 = slOwnedKind(g, f, argv[0], pt)
     iStoreRax(g.code, cgTmp(g, f, base))
     f.tmpd = base + 1
-    if g.memLaw != 0:
-        f.tmpd = base + 4
+    f.tmpd = base + 4
     var bt = cgExpr(g, f, argv[1])
     f.tmpd = base
     if bt == "<error>":
@@ -4368,14 +4444,12 @@ dfn cgWriteBytes(g: Cg, f: Fn, argv: [Int]) -> Str:
     var kind1 = slBiPark(g, f, argv[1], bt, base + 1)
     iMovR8Rax(g.code)
     cgBytesToStrCall(g)
-    if g.memLaw != 0:
-        // The intermediate Str releases after the write.
-        iStoreRax(g.code, cgTmp(g, f, base + 2))
+    // The intermediate Str releases after the write.
+    iStoreRax(g.code, cgTmp(g, f, base + 2))
     iMovRdxRax(g.code)
     iLoadRbpRcx(g.code, cgTmp(g, f, base))
     cgWriteFileCall(g)
-    if g.memLaw != 0:
-        slReleaseParked(g, f, base + 2, "Str", 1)
+    slReleaseParked(g, f, base + 2, "Str", 1)
     slBiDone(g, f, base, base, kind0, pt, base + 3)
     slBiDone(g, f, base, base + 1, kind1, bt, base + 3)
     return "Unit"
@@ -4422,13 +4496,12 @@ dfn cgPrintValue(g: Cg, f: Fn, ty: Str, h: Int, raw: Int, line: Int) -> Bool:
         return true
     if ty == "Float":
         cgFloatToStrCall(g)
-        if g.memLaw != 0:
-            if f.tmpd + 1 > f.maxtmp:
-                f.maxtmp = f.tmpd + 1
-            iStoreRax(g.code, cgTmp(g, f, f.tmpd))
-            cgStrOut(g, h, raw)
-            slReleaseParked(g, f, f.tmpd, "Str", 1)
-            return true
+        if f.tmpd + 1 > f.maxtmp:
+            f.maxtmp = f.tmpd + 1
+        iStoreRax(g.code, cgTmp(g, f, f.tmpd))
+        cgStrOut(g, h, raw)
+        slReleaseParked(g, f, f.tmpd, "Str", 1)
+        return true
         cgStrOut(g, h, raw)
         return true
     if ty != "Int" and not cgEnIsEnum(g.en, ty):
@@ -4444,10 +4517,10 @@ dfn cgPrintValue(g: Cg, f: Fn, ty: Str, h: Int, raw: Int, line: Int) -> Bool:
         // .put_int_raw is the same decimal formatter with the trailing newline
         // left off; rcx still selects the stream and rdx still carries the value.
         var fat = iCallRel(g.code)
-        patch(g.code, fat, g.putIntRaw - (fat + 4))
+        cgRelPatch(g, fat, g.putIntRaw)
         return true
     var at = iCallRel(g.code)
-    patch(g.code, at, g.putInt - (at + 4))
+    cgRelPatch(g, at, g.putInt)
     return true
 
 // cgShow implements show(x): print x like println(x), then return x itself
@@ -4526,7 +4599,7 @@ dfn cgSlice(g: Cg, f: Fn, argv: [Int]) -> Str:
         cgerr(g, "VLE4901", "codegen: slice of " + sub + " is not implemented yet", g.ast.nl[argv[0] - 1])
         return "<error>"
     cgArrSliceCall(g)
-    if g.memLaw != 0 and slManaged(g, cgElemOf(sub)):
+    if slManaged(g, cgElemOf(sub)):
         // The slice copied element words without retaining them.
         slCallRelease(g, sub, 3)
     if skind >= 0:
@@ -4580,22 +4653,23 @@ dfn cgMakeArray(g: Cg, f: Fn, argv: [Int]) -> Str:
     iLoadRbpRdx(g.code, cgTmp(g, f, base))
     cgFix(g, 4)
     iStoreRax(g.code, cgTmp(g, f, base + 2))
-    if g.memLaw != 0 and slManaged(g, vt):
-        iLoadRax(g.code, cgTmp(g, f, base + 1))
-        iLoadRcx(g.code, cgTmp(g, f, base))
-        slRetainCountRax(g, vt)
-        slStoreConvert(g, f, argv[1], vt)
+    if slManaged(g, vt):
+        if not slImmortalExpr(g, f, argv[1], vt):
+            iLoadRax(g.code, cgTmp(g, f, base + 1))
+            iLoadRcx(g.code, cgTmp(g, f, base))
+            slRetainCountRax(g, vt)
+            slStoreConvert(g, f, argv[1], vt)
         iLoadRax(g.code, cgTmp(g, f, base + 2))
     iLoadRdiRax0(g.code)
     iLoadRbpRcx(g.code, cgTmp(g, f, base))
     iLoadRbpRax(g.code, cgTmp(g, f, base + 1))
     iRepStosq(g.code)
-    if g.memLaw != 0 and slManaged(g, vt) and slTransferExpr(g, f, argv[1]):
+    if slManaged(g, vt) and slTransferExpr(g, f, argv[1]):
         // The fill slots retained their own counts; the transfer
         // count releases whether or not any slot was filled.
         iLoadRax(g.code, cgTmp(g, f, base + 1))
-        slCallRelease(g, vt, 0)
-    elif g.memLaw != 0 and slOwnedKind(g, f, argv[1], vt) == 1:
+        slCallReleaseManaged(g, vt, 0)
+    elif slOwnedKind(g, f, argv[1], vt) == 1:
         // A zero-count fill dummy was never stored: release it unique.
         var lkeep = cgLab(g)
         iLoadRax(g.code, cgTmp(g, f, base))
@@ -4605,7 +4679,7 @@ dfn cgMakeArray(g: Cg, f: Fn, argv: [Int]) -> Str:
         slCallRelease(g, vt, 1)
         cgSet(g, lkeep)
     iLoadRbpRax(g.code, cgTmp(g, f, base + 2))
-    return "[" + vt + "]"
+    return tyArrOf(vt)
 
 // cgPush evaluates the subject and the value into frame temporaries because
 // either may call or allocate; the helper then appends the word and leaves the
@@ -4691,12 +4765,13 @@ dfn cgPush(g: Cg, f: Fn, argv: [Int]) -> Str:
     if vt != cgElemOf(at):
         cgerr(g, "VLE4001", "codegen: push expects " + cgElemOf(at) + ", got " + vt, g.ast.nl[argv[1] - 1])
         return "<error>"
-    var pushTransfer = g.memLaw != 0 and slManaged(g, vt) and slTransferExpr(g, f, argv[1])
-    if g.memLaw != 0 and slManaged(g, vt):
+    // A counted transfer with no convert retain moves its lease
+    // straight into the push slot: no retain, no park, no release.
+    var pushTransfer = slManaged(g, vt) and slTransferExpr(g, f, argv[1]) and not slTransferStoreElided(g, f, argv[1], vt)
+    if slManaged(g, vt):
         if vreg != 0:
             iMovRegReg(g.code, 0, vreg)
-        slRetainRax(g, vt)
-        slStoreConvert(g, f, argv[1], vt)
+        slRetainStoreConvert(g, f, argv[1], vt)
         if pushTransfer:
             if base + 2 > f.maxtmp:
                 f.maxtmp = base + 2
@@ -4750,10 +4825,7 @@ dfn cgPush(g: Cg, f: Fn, argv: [Int]) -> Str:
         iMovRegReg(g.code, 0, 1)
     cgSet(g, lend)
     if pushTransfer:
-        iStoreRax(g.code, cgTmp(g, f, base))
-        iLoadRax(g.code, cgTmp(g, f, base + 1))
-        slCallRelease(g, vt, 0)
-        iLoadRax(g.code, cgTmp(g, f, base))
+        slReleaseTmp(g, f, base + 1, vt, 0)
     return at
 
 // cgArrExtend evaluates arr_extend(array, count, value): appends count
@@ -4806,7 +4878,7 @@ dfn cgArrExtend(g: Cg, f: Fn, argv: [Int]) -> Str:
     cgJns(g, ok)
     cgFix(g, 3)
     cgSet(g, ok)
-    if g.memLaw != 0 and slManaged(g, vt):
+    if slManaged(g, vt) and not slImmortalExpr(g, f, argv[2], vt):
         iLoadRax(g.code, cgTmp(g, f, base + 2))
         iLoadRcx(g.code, cgTmp(g, f, base + 1))
         slRetainCountRax(g, vt)
@@ -4816,12 +4888,9 @@ dfn cgArrExtend(g: Cg, f: Fn, argv: [Int]) -> Str:
     iLoadR8(g.code, cgTmp(g, f, base + 2))
     cgInvalidateArrayGuards(g)
     cgExtendCall(g)
-    if g.memLaw != 0 and slManaged(g, vt) and slTransferExpr(g, f, argv[2]):
-        iStoreRax(g.code, cgTmp(g, f, base))
-        iLoadRax(g.code, cgTmp(g, f, base + 2))
-        slCallRelease(g, vt, 0)
-        iLoadRax(g.code, cgTmp(g, f, base))
-    elif g.memLaw != 0 and slOwnedKind(g, f, argv[2], vt) == 1:
+    if slManaged(g, vt) and slTransferExpr(g, f, argv[2]):
+        slReleaseTmp(g, f, base + 2, vt, 0)
+    elif slOwnedKind(g, f, argv[2], vt) == 1:
         // A zero-count fill dummy was never stored: release it unique.
         var lkeep = cgLab(g)
         iStoreRax(g.code, cgTmp(g, f, base))
@@ -4866,11 +4935,12 @@ dfn cgPop(g: Cg, f: Fn, argv: [Int]) -> Str:
         // array (the subject slot's count moves to the result).
         if slManaged(g, cgElemOf(at)):
             slRetainRax(g, cgElemOf(at))
-        iStoreRax(g.code, cgTmp(g, f, pbase + 1))
-        slReleaseParked(g, f, pbase, at, skind)
-        iLoadRax(g.code, cgTmp(g, f, pbase + 1))
+        var popRel = skind
+        if skind == 5:
+            popRel = 3
+        slReleaseTmp(g, f, pbase, at, popRel)
         f.tmpd = pbase
-    if g.memLaw != 0 and slManaged(g, cgElemOf(at)):
+    if slManaged(g, cgElemOf(at)):
         // Ownership transfer: the element slot's counted lease moves
         // to the result, so decrement without dying.
         slCallRelease(g, cgElemOf(at), 2)
@@ -4911,29 +4981,28 @@ dfn cgUserCall(g: Cg, f: Fn, fi: Int, argv: [Int]) -> Str:
     var slKind = make_array(len(argv), 0)
     var slKindTy = make_array(len(argv), "")
     var slAnyFresh = 0
-    if g.memLaw != 0:
-        var prs = g.fnPar[fi]
-        var ai3 = 0
-        var converted = make_array(0, "")
-        while ai3 < len(argv) and prs != 0:
-            slKind[ai3] = slArgKind(g, f, fi, ai3, argv[ai3], g.ast.nt[prs - 1])
-            slKindTy[ai3] = g.ast.nt[prs - 1]
-            if slKind[ai3] == 4:
-                var csrcName = slRhsSrcName(g, f, argv[ai3])
-                var dup = false
-                var di = 0
-                while di < len(converted):
-                    if converted[di] == csrcName:
-                        dup = true
-                    di = di + 1
-                if dup:
-                    slKind[ai3] = 0
-                else:
-                    push(converted, csrcName)
-            if slKind[ai3] >= 1 and slKind[ai3] <= 3:
-                slAnyFresh = 1
-            prs = g.ast.nn[prs - 1]
-            ai3 = ai3 + 1
+    var prs = g.fnPar[fi]
+    var ai3 = 0
+    var converted = make_array(0, "")
+    while ai3 < len(argv) and prs != 0:
+        slKind[ai3] = slArgKind(g, f, fi, ai3, argv[ai3], g.ast.nt[prs - 1])
+        slKindTy[ai3] = g.ast.nt[prs - 1]
+        if slKind[ai3] == 4:
+            var csrcName = slRhsSrcName(g, f, argv[ai3])
+            var dup = false
+            var di = 0
+            while di < len(converted):
+                if converted[di] == csrcName:
+                    dup = true
+                di = di + 1
+            if dup:
+                slKind[ai3] = 0
+            else:
+                push(converted, csrcName)
+        if slKind[ai3] >= 1 and slKind[ai3] <= 3:
+            slAnyFresh = 1
+        prs = g.ast.nn[prs - 1]
+        ai3 = ai3 + 1
     var abase = base
     if slAnyFresh != 0:
         abase = base + len(argv)
@@ -4987,13 +5056,13 @@ dfn cgUserCall(g: Cg, f: Fn, fi: Int, argv: [Int]) -> Str:
             cgerr(g, "VLE4901", "codegen: argument " + str(i + 1) + " of " + g.fnName[fi] + " must be " + want + ", got " + at, line)
             return "<error>"
         if slKind[i] == 2:
-            slRetainRax(g, slKindTy[i])
+            slRetainManaged(g, slKindTy[i])
         if slKind[i] == 4:
             slGuardOrConvert(g, f, slRhsSrcName(g, f, argv[i]), slKindTy[i])
         if slKind[i] == 5:
             slGuardRetainRax(g, f, slParamSrcName(g, f, argv[i]), slKindTy[i])
         if slKind[i] == 6:
-            slStoreConvert(g, f, argv[i], slKindTy[i])
+            slStoreConvertManaged(g, f, argv[i], slKindTy[i])
         if slKind[i] >= 1 and slKind[i] <= 3:
             iStoreRax(g.code, cgTmp(g, f, base + i))
         if deferred:
@@ -5036,22 +5105,49 @@ dfn cgUserCall(g: Cg, f: Fn, fi: Int, argv: [Int]) -> Str:
     if nstack > 0:
         iAddRsp(g.code, 8 * nstack + stackPad)
     if slAnyFresh != 0:
-        iStoreRax(g.code, cgTmp(g, f, abase))
-        if g.fnRet[fi] == "Float":
-            // The release helper clobbers xmm0; park the Float result.
-            iMovsdMemXmm(g.code, cgTmp(g, f, abase + len(argv)), 0)
-        var fi3 = 0
-        while fi3 < len(argv):
-            if slKind[fi3] >= 1 and slKind[fi3] <= 3:
-                iLoadRax(g.code, cgTmp(g, f, base + fi3))
-                if slKind[fi3] == 1:
-                    slCallRelease(g, slKindTy[fi3], 1)
-                else:
-                    slCallRelease(g, slKindTy[fi3], 0)
-            fi3 = fi3 + 1
-        iLoadRax(g.code, cgTmp(g, f, abase))
-        if g.fnRet[fi] == "Float":
-            iMovsdXmmMem(g.code, 0, cgTmp(g, f, abase + len(argv)))
+        // Argument cleanup: up to two parked arguments release
+        // inline around the rax result (slReleaseTmp); more (or a
+        // Float result) park the result and release each parked
+        // temporary with a direct load+call.
+        var kcnt = 0
+        var kidx0 = 0 - 1
+        var kidx1 = 0 - 1
+        var ki2 = 0
+        while ki2 < len(argv):
+            if slKind[ki2] >= 1 and slKind[ki2] <= 3:
+                if kcnt == 0:
+                    kidx0 = ki2
+                elif kcnt == 1:
+                    kidx1 = ki2
+                kcnt = kcnt + 1
+            ki2 = ki2 + 1
+        if kcnt <= 2 and g.fnRet[fi] != "Float":
+            var relCode = 0
+            if slKind[kidx0] == 1:
+                relCode = 1
+            slReleaseTmp(g, f, base + kidx0, slKindTy[kidx0], relCode)
+            if kcnt == 2:
+                var relCode1 = 0
+                if slKind[kidx1] == 1:
+                    relCode1 = 1
+                slReleaseTmp(g, f, base + kidx1, slKindTy[kidx1], relCode1)
+        else:
+            iStoreRax(g.code, cgTmp(g, f, abase))
+            if g.fnRet[fi] == "Float":
+                // The release helper clobbers xmm0; park the Float result.
+                iMovsdMemXmm(g.code, cgTmp(g, f, abase + len(argv)), 0)
+            var fi3 = 0
+            while fi3 < len(argv):
+                if slKind[fi3] >= 1 and slKind[fi3] <= 3:
+                    iLoadRax(g.code, cgTmp(g, f, base + fi3))
+                    if slKind[fi3] == 1:
+                        slCallReleaseManaged(g, slKindTy[fi3], 1)
+                    else:
+                        slCallReleaseManaged(g, slKindTy[fi3], 0)
+                fi3 = fi3 + 1
+            iLoadRax(g.code, cgTmp(g, f, abase))
+            if g.fnRet[fi] == "Float":
+                iMovsdXmmMem(g.code, 0, cgTmp(g, f, abase + len(argv)))
     var rt = g.fnRet[fi]
     if rt != "Int" and rt != "Bool" and rt != "Unit" and rt != "Str" and rt != "Float" and rt != "Ptr" and not cgIsArr(rt) and not isTuple(rt) and not isFnTy(rt) and not stIsStruct(g.st, rt) and not cgEnIsEnum(g.en, rt):
         cgerr(g, "VLE4901", "codegen: function returns an unsupported type", line)

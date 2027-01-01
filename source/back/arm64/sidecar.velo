@@ -56,7 +56,7 @@ dfn agRenderBytes(g: AGCg, textSize: Int) -> Str:
         i = i + 1
     var entry = agEntryOff(g)
     var en = g.labPos[g.rtExit - 1] - entry
-    return sideBytes(agTextRva(g), 4194304, textSize, fns, entry, en, g.code.b)
+    return sideBytes(agTextRva(g), 4194304, textSize, fns, entry, en, btoBytes(g.code))
 
 // .veloasm listing for linux_arm64 (--emit-asm): same row format as the
 // x86-64 renderer in back/asm.velo, decoded by back/arm64/decode.velo.
@@ -65,13 +65,13 @@ dfn agAsmFail(p: Int) -> Unit:
     println("velocodex: asm: undecodable at +0x" + hexStr(p))
     exit(1)
 
-dfn agAsmEmit(buf: [Int], g: AGCg, lo: Int, hi: Int) -> Unit:
+dfn agAsmEmit(buf: [Int], g: AGCg, codeBytes: [Int], lo: Int, hi: Int) -> Unit:
     var p = lo
     while p < hi:
-        var ins = agDecOne(g.code.b, p, 4194304 + agTextRva(g))
+        var ins = agDecOne(codeBytes, p, 4194304 + agTextRva(g))
         if ins.isrel == 0 and len(ins.text) == 0:
             agAsmFail(p)
-        asmRow(buf, 4194304 + agTextRva(g) + p, g.code.b, p, 4, ins.text, ins.isrel, ins.mn, ins.rel)
+        asmRow(buf, 4194304 + agTextRva(g) + p, codeBytes, p, 4, ins.text, ins.isrel, ins.mn, ins.rel)
         p = p + 4
 dfn agSidecars(g: AGCg, textSize: Int, wantMap: Int, wantSrc: Int, wantBytes: Int, wantAsm: Int) -> SidecarTexts:
     var t = sidecarNew()
@@ -86,6 +86,7 @@ dfn agSidecars(g: AGCg, textSize: Int, wantMap: Int, wantSrc: Int, wantBytes: In
     return t
 
 dfn agRenderAsm(g: AGCg, textSize: Int) -> Str:
+    var codeBytes = btoBytes(g.code)
     var buf: [Int] = make_array(0, 0)
     bufAppend(buf, "veloasm 1\n")
     bufAppend(buf, "text rva 0x" + hexStr(agTextRva(g)) + " size 0x" + hexStr(textSize) + "\n")
@@ -94,11 +95,11 @@ dfn agRenderAsm(g: AGCg, textSize: Int) -> Str:
         if agFnLive(g, i):
             var fend = agFnEndOff(g, i)
             bufAppend(buf, "func " + g.fnName[i] + " rva 0x" + hexStr(agTextRva(g) + agFnOff(g, i)) + " size 0x" + hexStr(fend - agFnOff(g, i)) + " line " + str(g.fnLine[i]) + "\n")
-            agAsmEmit(buf, g, agFnOff(g, i), fend)
+            agAsmEmit(buf, g, codeBytes, agFnOff(g, i), fend)
         i = i + 1
     var en = g.labPos[g.rtExit - 1] - agEntryOff(g)
     bufAppend(buf, "entry rva 0x" + hexStr(agTextRva(g) + agEntryOff(g)) + " size 0x" + hexStr(en) + "\n")
-    agAsmEmit(buf, g, agEntryOff(g), agEntryOff(g) + en)
+    agAsmEmit(buf, g, codeBytes, agEntryOff(g), agEntryOff(g) + en)
     return str_from_bytes(buf)
 
 // agCwd compiles cwd() on linux_arm64: getcwd(2) (syscall 17) writes into a

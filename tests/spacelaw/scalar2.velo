@@ -1,0 +1,14 @@
+// Two scalar-element array types unique-released per frame: the
+// second type aliases the shared plain free-tail body, and its
+// unique head falls through into the tail position. Regression
+// fixture for the scalar free-tail alias leak (graph and buffer
+// leaked per iteration, output stayed correct): build and run
+// 200000 frames, checksum must match and peak RSS stay flat.
+var total = 0
+for f in 0..<200000:
+    var floats: [Float] = [1.5, 2.5]
+    var ints: [Int] = []
+    for i in 0..<100:
+        push(ints, i)
+    total = total + len(floats) + len(ints) + ints[99]
+println(total)

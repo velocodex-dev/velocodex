@@ -31,8 +31,7 @@ dfn cgAccShape(g: Cg, id: Int, name: Str) -> Int:
 
 // cgAccEligible runs (and caches) the accumulator uniqueness proof from
 // back/common/reclaim.velo. Threaded programs never take the fast path:
-// another thread could observe or alias the block mid-append, and the
-// checkpoint discipline already treats them as retention-only.
+// another thread could observe or alias the block mid-append.
 dfn cgAccEligible(g: Cg, f: Fn, name: Str, isGlobal: Int) -> Bool:
     if g.threaded != 0:
         return false
@@ -139,13 +138,24 @@ dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
             var gwant = g.glType[gj]
             if gwant == "Str":
                 var gright = cgAccShape(g, id, name)
-                // SpaceLaw: a global slot is counted, so the accumulator
-                // marker must never replace its lease; use generic cat
-                // plus the container overwrite below.
-                if gright != 0 and g.memLaw == 0 and cgAccEligible(g, f, name, 1):
+                if gright != 0 and cgAccEligible(g, f, name, 1):
+                    var abase = f.tmpd
+                    f.tmpd = abase + 1
+                    if abase + 4 > f.maxtmp:
+                        f.maxtmp = abase + 4
                     cgDtFix(g, iRipLoadRax(g.code), g.glOff + gj * 8)
+                    iStoreRax(g.code, cgTmp(g, f, abase))
                     if cgAccAppend(g, f, gright, line):
+                        iStoreRax(g.code, cgTmp(g, f, abase + 3))
                         cgDtFix(g, iRipStoreRax(g.code), g.glOff + gj * 8)
+                        iLoadRcx(g.code, cgTmp(g, f, abase))
+                        iCmpRegReg(g.code, 0, 1)
+                        var adone = cgLab(g)
+                        cgPatch(g, iJe(g.code), adone)
+                        iLoadRax(g.code, cgTmp(g, f, abase))
+                        slCallReleaseManaged(g, "Str", 0)
+                        cgSet(g, adone)
+                    f.tmpd = abase
                     return
             if gwant == "Float":
                 var gfty = cgFloatExpr(g, f, g.ast.nb[id - 1])
@@ -164,7 +174,18 @@ dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
             if gty != gwant:
                 cgerr(g, "VLE4901", "codegen: cannot assign " + gty + " to " + gwant, line)
                 return
-            if g.memLaw != 0 and slManaged(g, gwant):
+            if slManaged(g, gwant):
+                // Outlined store helper when no convert retain is
+                // needed: lea slot, flags, one call (rax preserved).
+                if slStoreConvertEmpty(g, f, g.ast.nb[id - 1], gwant):
+                    var gflags = 1 + 2
+                    if slTransferExpr(g, f, g.ast.nb[id - 1]):
+                        gflags = 1 + 16
+                    elif slImmortalExpr(g, f, g.ast.nb[id - 1], gwant):
+                        gflags = 2
+                    cgDtFix(g, slLeaRcxRip(g), g.glOff + gj * 8)
+                    slCallStore(g, gwant, gflags)
+                    return
                 // Container slot overwrite: park new and old, skip on
                 // self-assign, else retain new, store, release old.
                 var gbase = f.tmpd
@@ -180,14 +201,14 @@ dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
                 if not slTransferExpr(g, f, g.ast.nb[id - 1]):
                     cgPatch(g, iJe(g.code), gdone)
                 iLoadRax(g.code, cgTmp(g, f, gbase))
-                slRetainRax(g, gwant)
-                slStoreConvert(g, f, g.ast.nb[id - 1], gwant)
+                slRetainManaged(g, gwant)
+                slStoreConvertManaged(g, f, g.ast.nb[id - 1], gwant)
                 cgDtFix(g, iRipStoreRax(g.code), g.glOff + gj * 8)
                 iLoadRax(g.code, cgTmp(g, f, gbase + 1))
-                slCallRelease(g, gwant, 0)
+                slCallReleaseManaged(g, gwant, 0)
                 if slTransferExpr(g, f, g.ast.nb[id - 1]):
                     iLoadRax(g.code, cgTmp(g, f, gbase))
-                    slCallRelease(g, gwant, 0)
+                    slCallReleaseManaged(g, gwant, 0)
                 cgSet(g, gdone)
                 f.tmpd = gbase
                 return
@@ -241,7 +262,7 @@ dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
         var sright = cgAccShape(g, id, name)
         // SpaceLaw: only an owner local may append in place; a counted
         // or borrow alias goes through generic cat plus mode release.
-        if sright != 0 and (g.memLaw == 0 or slLocalMode(f, name) == 0) and cgAccEligible(g, f, name, 0):
+        if sright != 0 and (slLocalMode(f, name) == 0) and cgAccEligible(g, f, name, 0):
             cgLoadVar(g, f, slot)
             if cgAccAppend(g, f, sright, line):
                 cgStoreVar(g, f, slot)
@@ -359,62 +380,7 @@ dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
     if ty != want:
         cgerr(g, "VLE4901", "codegen: cannot assign " + ty + " to " + want, line)
         return
-    if g.memLaw != 0 and isFnTy(want) and slot > f.npar:
-        // Closure local overwrite by layout/mode, mirroring the scan:
-        // a literal binds owner, an alias binds counted and converts
-        // its source; the old record releases by its old layout.
-        var crhs = g.ast.nb[id - 1]
-        var coldMode = slLocalMode(f, name)
-        var coldLayout = slLocalLayout(f, name)
-        var cnewMode = 0
-        var cnewLayout = ""
-        var cnewLam = 0
-        var csrc = ""
-        if g.ast.ntag[crhs - 1] == N_FN:
-            cnewLayout = slClosureTyOfNode(g, crhs)
-            cnewLam = crhs
-        elif g.ast.ntag[crhs - 1] == N_ID:
-            csrc = g.ast.nx[crhs - 1]
-            cnewLayout = slLocalLayout(f, csrc)
-            cnewLam = slLocalLam(f, csrc)
-            if csrc != name:
-                cnewMode = 2
-            else:
-                cnewMode = coldMode
-        var cbase = f.tmpd
-        f.tmpd = cbase + 2
-        if f.tmpd > f.maxtmp:
-            f.maxtmp = f.tmpd
-        iStoreRax(g.code, cgTmp(g, f, cbase))
-        cgLoadVar(g, f, slot)
-        iStoreRax(g.code, cgTmp(g, f, cbase + 1))
-        iLoadRcx(g.code, cgTmp(g, f, cbase))
-        iCmpRegReg(g.code, 0, 1)
-        var cdone = cgLab(g)
-        if coldMode == cnewMode and csrc == name:
-            cgPatch(g, iJe(g.code), cdone)
-        if cnewMode != 0:
-            iLoadRax(g.code, cgTmp(g, f, cbase))
-            slRetainRax(g, cnewLayout)
-            if csrc != "" and csrc != name and slLocalMode(f, csrc) == 0:
-                slRetainRax(g, cnewLayout)
-                slSetLocalMode(f, csrc, 2)
-        iLoadRax(g.code, cgTmp(g, f, cbase))
-        cgStoreVar(g, f, slot)
-        iLoadRax(g.code, cgTmp(g, f, cbase + 1))
-        if coldMode == 0:
-            slCallRelease(g, coldLayout, 1)
-        elif coldMode == 2:
-            slCallRelease(g, coldLayout, 0)
-        cgSet(g, cdone)
-        f.tmpd = cbase
-        slSetLocalMode(f, name, cnewMode)
-        slSetLocalLayout(f, name, cnewLayout, cnewLam)
-        var cai = cgLocalIdx(f, name)
-        if cai >= 0 and cai < len(f.vslAlias):
-            f.vslAlias[cai] = ""
-        return
-    if g.memLaw != 0 and slManaged(g, want) and slot > f.npar:
+    if slManaged(g, want) and (slot > f.npar or slParamOverwrite(g, f.fidx, name)):
         // Local overwrite by ownership mode: retain the new value for
         // a counted/borrow target (plus the source slot when an owner
         // local converts to counted), store, then release the old
@@ -424,6 +390,8 @@ dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
         var rhsId = g.ast.nb[id - 1]
         var oldMode = slLocalMode(f, name)
         var newMode = slRhsMode(g, f, rhsId)
+        if newMode == 6 and oldMode != 6:
+            newMode = oldMode
         if oldMode == 2:
             // Assigning into a counted local keeps it counted
             // (see scan), accumulator or not.
@@ -432,48 +400,88 @@ dfn cgAssign(g: Cg, f: Fn, id: Int) -> Unit:
         if srcName == name:
             srcName = ""
             newMode = oldMode
-        var lbase = f.tmpd
-        f.tmpd = lbase + 2
-        if f.tmpd > f.maxtmp:
-            f.maxtmp = f.tmpd
-        iStoreRax(g.code, cgTmp(g, f, lbase))
-        cgLoadVar(g, f, slot)
-        iStoreRax(g.code, cgTmp(g, f, lbase + 1))
-        iLoadRcx(g.code, cgTmp(g, f, lbase))
-        iCmpRegReg(g.code, 0, 1)
-        var ldone = cgLab(g)
-        if oldMode == newMode and srcName == "" and not slTransferExpr(g, f, rhsId):
-            cgPatch(g, iJe(g.code), ldone)
-        if newMode != 0 and not slTransferExpr(g, f, rhsId):
-            iLoadRax(g.code, cgTmp(g, f, lbase))
-            slRetainRax(g, want)
+        // Outlined store helper when the slot is frame-resident
+        // and no guard/convert retain rides between retain and
+        // store: lea slot, flags, one call (rax preserved).
+        var guardExtra = false
+        var ltransfer = slTransferExpr(g, f, rhsId)
+        if newMode != 0 and not ltransfer:
             if srcName != "":
-                slGuardOrConvert(g, f, srcName, want)
-            if newMode == 2 and srcName == "":
-                var bname = slRhsLocalName(g, f, rhsId)
-                if bname != "" and bname != name and (slLocalMode(f, bname) == 1 or slLocalMode(f, bname) == 5):
-                    slGuardRetainRax(g, f, bname, want)
-        iLoadRax(g.code, cgTmp(g, f, lbase))
-        cgStoreVar(g, f, slot)
-        iLoadRax(g.code, cgTmp(g, f, lbase + 1))
-        if oldMode == 0:
-            slCallRelease(g, want, 1)
-        elif oldMode == 1:
-            // Counted-or-owner: first overwrite releases the borrowed
-            // graph (guard-init retain keeps it alive), later loop
-            // iterations release the fresh owner / counted graph from
-            // the previous assign. A plain borrow release would leak
-            // the intermediate accumulator graphs.
-            slCallRelease(g, want, 5)
-        elif oldMode == 2:
-            slCallRelease(g, want, 0)
-        cgSet(g, ldone)
-        f.tmpd = lbase
+                guardExtra = true
+            elif newMode == 2:
+                var gbname = slRhsLocalName(g, f, rhsId)
+                if gbname != "" and gbname != name and (slLocalMode(f, gbname) == 1 or slLocalMode(f, gbname) == 5) and slGuardSlot(f, gbname) != 0:
+                    guardExtra = true
+        if cgPromReg(f, slot) == 0 and not guardExtra:
+            var lflags = 12
+            if oldMode == 0:
+                lflags = 4
+            elif oldMode == 1 or oldMode == 5:
+                lflags = 8
+            elif oldMode == 2:
+                lflags = 0
+            if newMode != 0 and not ltransfer:
+                lflags = lflags | 1
+            if oldMode == newMode and srcName == "" and not ltransfer:
+                lflags = lflags | 2
+            cgInvalidateGuards(g, slot)
+            slLeaRcxSlot(g, slot)
+            slCallStore(g, want, lflags)
+        else:
+            var lbase = f.tmpd
+            f.tmpd = lbase + 2
+            if f.tmpd > f.maxtmp:
+                f.maxtmp = f.tmpd
+            iStoreRax(g.code, cgTmp(g, f, lbase))
+            cgLoadVar(g, f, slot)
+            iStoreRax(g.code, cgTmp(g, f, lbase + 1))
+            iLoadRcx(g.code, cgTmp(g, f, lbase))
+            iCmpRegReg(g.code, 0, 1)
+            var ldone = cgLab(g)
+            if oldMode == newMode and srcName == "" and not slTransferExpr(g, f, rhsId):
+                cgPatch(g, iJe(g.code), ldone)
+            if newMode != 0 and not slTransferExpr(g, f, rhsId):
+                iLoadRax(g.code, cgTmp(g, f, lbase))
+                slRetainRax(g, want)
+                if srcName != "":
+                    slGuardOrConvert(g, f, srcName, want)
+                if newMode == 2 and srcName == "":
+                    var bname = slRhsLocalName(g, f, rhsId)
+                    if bname != "" and bname != name and (slLocalMode(f, bname) == 1 or slLocalMode(f, bname) == 5):
+                        slGuardRetainRax(g, f, bname, want)
+            iLoadRax(g.code, cgTmp(g, f, lbase))
+            cgStoreVar(g, f, slot)
+            iLoadRax(g.code, cgTmp(g, f, lbase + 1))
+            if oldMode == 0:
+                slCallRelease(g, want, 1)
+            elif oldMode == 1 or oldMode == 5:
+                // Counted-or-owner: first overwrite releases the borrowed
+                // graph (guard-init retain keeps it alive), later loop
+                // iterations release the fresh owner / counted graph from
+                // the previous assign. A plain borrow release would leak
+                // the intermediate accumulator graphs.
+                slCallRelease(g, want, 5)
+            elif oldMode == 2:
+                slCallReleaseManaged(g, want, 0)
+            cgSet(g, ldone)
+            f.tmpd = lbase
         slSetLocalMode(f, name, newMode)
+        if isFnTy(want):
+            var nlayout = ""
+            var nlam = 0
+            if g.ast.ntag[rhsId - 1] == N_FN:
+                nlayout = slClosureTyOfNode(g, rhsId)
+                nlam = rhsId
+            elif g.ast.ntag[rhsId - 1] == N_ID:
+                nlayout = slLocalLayout(f, g.ast.nx[rhsId - 1])
+                nlam = slLocalLam(f, g.ast.nx[rhsId - 1])
+            slSetLocalLayout(f, name, nlayout, nlam)
         var lai = cgLocalIdx(f, name)
         if lai >= 0 and lai < len(f.vslAlias):
             if newMode == 1:
                 f.vslAlias[lai] = slRhsLocalName(g, f, rhsId)
+            elif newMode == 6:
+                f.vslAlias[lai] = "@immortal"
             else:
                 f.vslAlias[lai] = ""
         return
@@ -504,7 +512,7 @@ dfn cgAssignField(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
     var bkind = slOwnedKind(g, f, g.ast.na[tgt - 1], bt)
     var base = f.tmpd
     f.tmpd = base + 2
-    if g.memLaw != 0 and slManaged(g, want):
+    if slManaged(g, want):
         f.tmpd = base + 3
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
@@ -517,7 +525,18 @@ dfn cgAssignField(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
     if vt != want:
         cgerr(g, "VLE4901", "codegen: cannot assign " + vt + " to field " + fname + " of " + bt, line)
         return
-    if g.memLaw != 0 and slManaged(g, want):
+    if slManaged(g, want):
+        if slStoreConvertEmpty(g, f, g.ast.nb[id - 1], want):
+            var fflags = 1 + 2
+            if slTransferExpr(g, f, g.ast.nb[id - 1]):
+                fflags = 1 + 16
+            elif slImmortalExpr(g, f, g.ast.nb[id - 1], want):
+                fflags = 2
+            iLoadRcx(g.code, cgTmp(g, f, base))
+            slLeaRcxDisp(g, fi * 8)
+            slCallStore(g, want, fflags)
+            slReleaseParked(g, f, base, bt, bkind)
+            return
         iStoreRax(g.code, cgTmp(g, f, base + 1))
         iLoadRcx(g.code, cgTmp(g, f, base))
         tkLoadDisp(g, 0, 1, fi * 8)
@@ -528,15 +547,15 @@ dfn cgAssignField(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
         if not slTransferExpr(g, f, g.ast.nb[id - 1]):
             cgPatch(g, iJe(g.code), fdone)
         iLoadRax(g.code, cgTmp(g, f, base + 1))
-        slRetainRax(g, want)
-        slStoreConvert(g, f, g.ast.nb[id - 1], want)
+        slRetainManaged(g, want)
+        slStoreConvertManaged(g, f, g.ast.nb[id - 1], want)
         iLoadRcx(g.code, cgTmp(g, f, base))
         cgRawStoreAt(g, fi * 8)
         iLoadRax(g.code, cgTmp(g, f, base + 2))
-        slCallRelease(g, want, 0)
+        slCallReleaseManaged(g, want, 0)
         if slTransferExpr(g, f, g.ast.nb[id - 1]):
             iLoadRax(g.code, cgTmp(g, f, base + 1))
-            slCallRelease(g, want, 0)
+            slCallReleaseManaged(g, want, 0)
         cgSet(g, fdone)
         slReleaseParked(g, f, base, bt, bkind)
         return
@@ -598,12 +617,32 @@ dfn cgAssignIndex(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
                     return
                 var park = f.tmpd
                 f.tmpd = park + 1
-                if g.memLaw != 0 and slManaged(g, vt):
+                if slManaged(g, vt):
                     f.tmpd = park + 2
                 if f.tmpd > f.maxtmp:
                     f.maxtmp = f.tmpd
                 iStoreRax(g.code, cgTmp(g, f, park))
-                if g.memLaw != 0 and slManaged(g, vt):
+                if slManaged(g, vt) and slStoreConvertEmpty(g, f, g.ast.nb[id - 1], vt):
+                    var iflags = 1 + 2
+                    if slTransferExpr(g, f, g.ast.nb[id - 1]):
+                        iflags = 1 + 16
+                    elif slImmortalExpr(g, f, g.ast.nb[id - 1], vt):
+                        iflags = 2
+                    var ireg2 = cgPromReg(f, islot)
+                    if ireg2 != 0:
+                        iMovRegReg(g.code, 1, ireg2)
+                    else:
+                        iLoadRcx(g.code, cgSlot(islot))
+                    cgLoadVar(g, f, bslot)
+                    if not cgGuardCovers(g, f, bid, iid):
+                        cgArrBounds(g)
+                    iLoadRaxRax0(g.code)
+                    slLeaRcxRaxRcx8(g)
+                    iLoadRax(g.code, cgTmp(g, f, park))
+                    slCallStore(g, vt, iflags)
+                    f.tmpd = park
+                    return
+                if slManaged(g, vt):
                     var ireg2 = cgPromReg(f, islot)
                     if ireg2 != 0:
                         iMovRegReg(g.code, 1, ireg2)
@@ -621,8 +660,8 @@ dfn cgAssignIndex(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
                     if not slTransferExpr(g, f, g.ast.nb[id - 1]):
                         cgPatch(g, iJe(g.code), idone)
                     iLoadRax(g.code, cgTmp(g, f, park))
-                    slRetainRax(g, vt)
-                    slStoreConvert(g, f, g.ast.nb[id - 1], vt)
+                    slRetainManaged(g, vt)
+                    slStoreConvertManaged(g, f, g.ast.nb[id - 1], vt)
                     var ireg3 = cgPromReg(f, islot)
                     if ireg3 != 0:
                         iMovRegReg(g.code, 1, ireg3)
@@ -636,10 +675,10 @@ dfn cgAssignIndex(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
                         iLoadRdx(g.code, cgSlot(bslot))
                     cgArrStoreRdxRcx(g)
                     iLoadRax(g.code, cgTmp(g, f, park + 1))
-                    slCallRelease(g, vt, 0)
+                    slCallReleaseManaged(g, vt, 0)
                     if slTransferExpr(g, f, g.ast.nb[id - 1]):
                         iLoadRax(g.code, cgTmp(g, f, park))
-                        slCallRelease(g, vt, 0)
+                        slCallReleaseManaged(g, vt, 0)
                     cgSet(g, idone)
                     f.tmpd = park
                     return
@@ -669,7 +708,7 @@ dfn cgAssignIndex(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
     var bkind = slOwnedKind(g, f, g.ast.na[tgt - 1], bt)
     var base = f.tmpd
     f.tmpd = base + 3
-    if g.memLaw != 0 and slManaged(g, cgElemOf(bt)):
+    if slManaged(g, cgElemOf(bt)):
         f.tmpd = base + 5
     if f.tmpd > f.maxtmp:
         f.maxtmp = f.tmpd
@@ -695,7 +734,22 @@ dfn cgAssignIndex(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
     if vt != cgElemOf(bt):
         cgerr(g, "VLE4901", "codegen: cannot assign " + vt + " to an element of " + bt, line)
         return
-    if g.memLaw != 0 and slManaged(g, vt):
+    if slManaged(g, vt) and slStoreConvertEmpty(g, f, g.ast.nb[id - 1], vt):
+        var iflags2 = 1 + 2
+        if slTransferExpr(g, f, g.ast.nb[id - 1]):
+            iflags2 = 1 + 16
+        elif slImmortalExpr(g, f, g.ast.nb[id - 1], vt):
+            iflags2 = 2
+        iStoreRax(g.code, cgTmp(g, f, base + 2))
+        iLoadRcx(g.code, cgTmp(g, f, base + 1))
+        iLoadRax(g.code, cgTmp(g, f, base))
+        iLoadRaxRax0(g.code)
+        slLeaRcxRaxRcx8(g)
+        iLoadRax(g.code, cgTmp(g, f, base + 2))
+        slCallStore(g, vt, iflags2)
+        slReleaseParked(g, f, base, bt, bkind)
+        return
+    if slManaged(g, vt):
         iStoreRax(g.code, cgTmp(g, f, base + 2))
         iLoadRcx(g.code, cgTmp(g, f, base + 1))
         iLoadRax(g.code, cgTmp(g, f, base))
@@ -708,17 +762,17 @@ dfn cgAssignIndex(g: Cg, f: Fn, id: Int, tgt: Int) -> Unit:
         if not slTransferExpr(g, f, g.ast.nb[id - 1]):
             cgPatch(g, iJe(g.code), idone2)
         iLoadRax(g.code, cgTmp(g, f, base + 2))
-        slRetainRax(g, vt)
-        slStoreConvert(g, f, g.ast.nb[id - 1], vt)
+        slRetainManaged(g, vt)
+        slStoreConvertManaged(g, f, g.ast.nb[id - 1], vt)
         iLoadRcx(g.code, cgTmp(g, f, base + 1))
         iLoadRdx(g.code, cgTmp(g, f, base))
         iLoadRax(g.code, cgTmp(g, f, base + 2))
         cgArrStoreRdxRcx(g)
         iLoadRax(g.code, cgTmp(g, f, base + 3))
-        slCallRelease(g, vt, 0)
+        slCallReleaseManaged(g, vt, 0)
         if slTransferExpr(g, f, g.ast.nb[id - 1]):
             iLoadRax(g.code, cgTmp(g, f, base + 2))
-            slCallRelease(g, vt, 0)
+            slCallReleaseManaged(g, vt, 0)
         cgSet(g, idone2)
         slReleaseParked(g, f, base, bt, bkind)
         return

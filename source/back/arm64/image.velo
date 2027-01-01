@@ -5,19 +5,14 @@
 import "cg.velo"
 import "rt/layout.velo"
 
-dfn agP16(img: [Int], off: Int, v: Int) -> Unit:
-    img[off] = v & 255
-    img[off + 1] = (v >> 8) & 255
+dfn agP16(img: Bytes, off: Int, v: Int) -> Unit:
+    bput16(img, off, v)
 
-dfn agP32(img: [Int], off: Int, v: Int) -> Unit:
-    img[off] = v & 255
-    img[off + 1] = (v >> 8) & 255
-    img[off + 2] = (v >> 16) & 255
-    img[off + 3] = (v >> 24) & 255
+dfn agP32(img: Bytes, off: Int, v: Int) -> Unit:
+    bput32(img, off, v)
 
-dfn agP64(img: [Int], off: Int, v: Int) -> Unit:
-    agP32(img, off, v)
-    agP32(img, off + 4, v >> 32)
+dfn agP64(img: Bytes, off: Int, v: Int) -> Unit:
+    bput64(img, off, v)
 
 dfn agElfHashStr(name: Str) -> Int:
     var h = 0
@@ -33,7 +28,7 @@ dfn agElfHashStr(name: Str) -> Int:
 
 // agBuildElfImage links the complete ELF at `base` (4194304 for a file
 // image, the loader reservation for in-memory AOT) and returns its bytes.
-dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
+dfn agBuildElfImage(g: AGCg, base: Int, trailer: Str) -> Bytes:
     var codeLen = bcur(g.code)
     var roLen = bcur(g.ro)
     var roPad = agAlignUp(codeLen, 8)
@@ -52,14 +47,15 @@ dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
     var seg2Off = agAlignUp(seg1Size, 4096)
     var globVa = base + seg2Off
     var entry = base + hdrSize + g.labPos[g.startLab - 1]
-    var img = make_array(seg2Off, 0)
-    img[0] = 127
-    img[1] = 69
-    img[2] = 76
-    img[3] = 70
-    img[4] = 2
-    img[5] = 1
-    img[6] = 1
+    var img = newBytesCap(seg2Off + len(trailer))
+    bSetLen(img, seg2Off + len(trailer))
+    bset(img, 0, 127)
+    bset(img, 1, 69)
+    bset(img, 2, 76)
+    bset(img, 3, 70)
+    bset(img, 4, 2)
+    bset(img, 5, 1)
+    bset(img, 6, 1)
     agP16(img, 16, 2)
     agP16(img, 18, 183)
     agP32(img, 20, 1)
@@ -86,11 +82,12 @@ dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
     agP64(img, 144, globVa)
     agP64(img, 152, 0)
     var msz = (g.heapIdx + H_SLOT_BIN_BASE + H_SLOT_BIN_COUNT + nsymTot) * 8 + 4096
+    msz = msz + 256 * 8
     agP64(img, 160, msz)
     agP64(img, 168, 4096)
-    imgCopy(img, hdrSize, g.code.b, 0, codeLen)
+    bcopyPacked(img, hdrSize, g.code, 0, codeLen)
     // rodata follows the code in the same RX segment, padded to 8.
-    imgCopy(img, hdrSize + roPad, g.ro.b, 0, roLen)
+    bcopyPacked(img, hdrSize + roPad, g.ro, 0, roLen)
     if dynMode:
         var symNames = make_array(nsymTot, "")
         var qi = 0
@@ -116,25 +113,13 @@ dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
         qi = 0
         while qi < len(libList):
             libOff[qi] = dp - dstrBase
-            var ki = 0
-            while ki < len(libList[qi]):
-                img[dp] = libList[qi][ki]
-                dp = dp + 1
-                ki = ki + 1
-            img[dp] = 0
-            dp = dp + 1
+            dp = bFillStr(img, dp, libList[qi]) + 1
             qi = qi + 1
         var symStrOff = make_array(nsymTot, 0)
         qi = 0
         while qi < nsymTot:
             symStrOff[qi] = dp - dstrBase
-            var ks = 0
-            while ks < len(symNames[qi]):
-                img[dp] = symNames[qi][ks]
-                dp = dp + 1
-                ks = ks + 1
-            img[dp] = 0
-            dp = dp + 1
+            dp = bFillStr(img, dp, symNames[qi]) + 1
             qi = qi + 1
         // .dynsym: null then one undefined GLOBAL FUNC per extern.
         var symBase = payloadBase + symOff
@@ -142,7 +127,7 @@ dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
         while qi < nsymTot:
             var se = symBase + 24 * (qi + 1)
             agP32(img, se, symStrOff[qi])
-            img[se + 4] = 18
+            bset(img, se + 4, 18)
             qi = qi + 1
         // SysV hash table (16 buckets), same shape as the x64 writer.
         var hashBase = payloadBase + hashOff
@@ -233,10 +218,7 @@ dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
         // Program header 4: PT_INTERP.
         var interpStr = agInterpPath(g.interp)
         var interpBase = payloadBase + interpRel
-        var ip = 0
-        while ip < len(interpStr):
-            img[interpBase + ip] = interpStr[ip]
-            ip = ip + 1
+        bFillStr(img, interpBase, interpStr)
         agP32(img, 232, 3)
         agP32(img, 236, 4)
         agP64(img, 240, interpBase)
@@ -245,6 +227,7 @@ dfn agBuildElfImage(g: AGCg, base: Int) -> [Int]:
         agP64(img, 264, len(interpStr) + 1)
         agP64(img, 272, len(interpStr) + 1)
         agP64(img, 280, 1)
+    bFillStr(img, seg2Off, trailer)
     return img
 
 // agDFEReach (ARM64 port of x64 cgDFEReach): marks AST nodes reachable

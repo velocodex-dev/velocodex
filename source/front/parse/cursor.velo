@@ -181,7 +181,7 @@ dfn pPlatformValid(name: Str) -> Bool:
 // leaves the cursor on the first body token. An unknown target name is
 // an explicit error: a typo must never silently discard code.
 dfn pPlatformHeader(p: Parse) -> Str:
-    var name = p.lex.tv[p.lex.pos]
+    var name = lexText(p.lex, p.lex.pos)
     var line = p.cline
     if not pPlatformValid(name):
         pfailLine(p, "VLE2003", "unknown platform [" + name + "]: (supported: windows_x64, linux_x64, linux_arm64, wasm32)", line)
@@ -237,7 +237,7 @@ dfn pPlatformSkip(p: Parse, target: Str, topLevel: Int, outerSeen: Int) -> Int:
                     if outerSeen != 0 or seen != 0:
                         pfailLine(p, "VLE2007", "imports must precede declarations and statements", p.cline)
                     if ppeek(p) == T_STR:
-                        push(p.mod.platImpSpecs, p.lex.tv[p.lex.pos + 1])
+                        push(p.mod.platImpSpecs, lexText(p.lex, p.lex.pos + 1))
                         push(p.mod.platImpDirs, p.dir)
                         push(p.mod.platImpTargets, target)
                 else:
@@ -246,13 +246,13 @@ dfn pPlatformSkip(p: Parse, target: Str, topLevel: Int, outerSeen: Int) -> Int:
                     if p.cur == T_FN or p.cur == T_STRUCT or p.cur == T_ENUM or p.cur == T_CONST or p.cur == T_LET or p.cur == T_VAR:
                         if ppeek(p) == T_ID:
                             var at = p.lex.pos + 1
-                            pPlatformRecord(p, p.lex.tv[at], target, p.lex.tl[at])
+                            pPlatformRecord(p, lexText(p.lex, at), target, p.lex.tl[at])
                     if p.cur == T_PUB:
                         var pk = ppeek(p)
                         if pk == T_FN or pk == T_STRUCT or pk == T_ENUM or pk == T_CONST or pk == T_LET or pk == T_VAR:
                             var at2 = p.lex.pos + 2
                             if at2 < p.lex.ntok and p.lex.tk[at2] == T_ID:
-                                pPlatformRecord(p, p.lex.tv[at2], target, p.lex.tl[at2])
+                                pPlatformRecord(p, lexText(p.lex, at2), target, p.lex.tl[at2])
         if p.cur == T_NL or p.cur == T_INDENT or p.cur == T_DEDENT:
             lineStart = 1
         else:
@@ -273,6 +273,20 @@ dfn ptypeInner(p: Parse) -> Str:
   padv(p)
   var inner = ptype(p)
   pexpect(p, T_RBRACK, "expected ] after element type")
+  // Common array types return literals instead of two concat
+  // allocations per annotation; the string value is identical.
+  if inner == "Int":
+   return "[Int]"
+  if inner == "Str":
+   return "[Str]"
+  if inner == "Float":
+   return "[Float]"
+  if inner == "Bool":
+   return "[Bool]"
+  if inner == "[Int]":
+   return "[[Int]]"
+  if inner == "[Str]":
+   return "[[Str]]"
   return "[" + inner + "]"
  if k == T_FN:
   padv(p)
@@ -315,7 +329,7 @@ dfn ptypeInner(p: Parse) -> Str:
   padv(p)
   return "Unit"
  if k == T_ID:
-  var s = p.lex.tv[p.lex.pos]
+  var s = lexText(p.lex, p.lex.pos)
   if scalarExtended(s):
    p.ast.scal[0] = 1
   padv(p)

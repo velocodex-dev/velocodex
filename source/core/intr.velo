@@ -1,9 +1,15 @@
 // Velocodex self-host: the one intrinsic signature table.
 //
-// IntrSpec is [retType, needsManual, argType0, argType1, ...]: the argument
-// count is len(spec) - 2 and argType "*" means the checker validates that
-// operand itself (addr accepts a function name, which is not an expression
-// value). The checker (front/check/expr.velo) drives arity, argument types,
+// IntrSpec is one packed string: retType code, needsManual digit, then
+// one code per argument (I Int, F Float, B Bool, S Str, P Ptr, U Unit,
+// A [Int], R [Str]); the argument count is len(spec) - 2 and code "*"
+// means the checker validates that operand itself (addr accepts a
+// function name, which is not an expression value). The packed form
+// returns a literal instead of allocating an array per intrinsic call
+// checked or scanned (compile velocity batch 8); intrSpecRet and
+// intrSpecArg decode it. Dispatch guards on nameKey first, so a name
+// runs at most a few string compares instead of the whole chain. The
+// checker (front/check/expr.velo) drives arity, argument types,
 // result type, and the manual-access rule from this table; codegen (back/x64/cg/
 // expr.velo and back/arm64/cg/intrinsic.velo) uses intrKnown before dispatching, so a
 // name can never be accepted by one side and unknown to the other.
@@ -11,158 +17,192 @@
 // Variadic forms: call_ptr is the only intrinsic with extra arguments
 // (minimum one Ptr, then scalars); the checker special-cases the extras.
 
-// intrSpec returns the signature of intrinsic @name, or an empty array when
+import "types.velo"
+
+// intrSpec returns the packed signature of intrinsic @name, or "" when
 // the name is not part of the implemented subset.
-dfn intrSpec(n: Str) -> [Str]:
-    if n == "alloc":
-        return ["Ptr", "0", "Int"]
-    if n == "free":
-        return ["Unit", "0", "Ptr"]
-    if n == "realloc":
-        return ["Ptr", "0", "Ptr", "Int"]
-    if n == "load_u64" or n == "load_u8" or n == "load_u16" or n == "load_u32" or n == "load_i8" or n == "load_i16" or n == "load_i32":
-        return ["Int", "1", "Ptr"]
-    if n == "store_u64" or n == "store_u8" or n == "store_u16" or n == "store_u32" or n == "store_i8" or n == "store_i16" or n == "store_i32":
-        return ["Unit", "1", "Ptr", "Int"]
-    if n == "load_f64":
-        return ["Float", "1", "Ptr"]
-    if n == "store_f64":
-        return ["Unit", "1", "Ptr", "Float"]
-    if n == "load_f32":
-        return ["Float", "1", "Ptr"]
-    if n == "store_f32":
-        return ["Unit", "1", "Ptr", "Float"]
-    if n == "simd_add_f64" or n == "simd_mul_f64":
-        return ["Unit", "1", "Ptr", "Ptr", "Ptr", "Int"]
-    if n == "simd_dot_f64":
-        return ["Float", "1", "Ptr", "Ptr", "Int"]
-    if n == "simd_sum_f64":
-        return ["Float", "1", "Ptr", "Int"]
-    if n == "sse_add_f64" or n == "sse_mul_f64":
-        return ["Unit", "1", "Ptr", "Ptr", "Ptr", "Int"]
-    if n == "sse_dot_f64":
-        return ["Float", "1", "Ptr", "Ptr", "Int"]
-    if n == "sse_sum_f64":
-        return ["Float", "1", "Ptr", "Int"]
-    if n == "udiv" or n == "umod":
-        return ["Int", "0", "Int", "Int"]
-    if n == "memcpy":
-        return ["Unit", "1", "Ptr", "Ptr", "Int"]
-    if n == "memset":
-        return ["Unit", "1", "Ptr", "Int", "Int"]
-    if n == "syscall":
-        return ["Int", "1", "Int", "Int", "Int", "Int", "Int", "Int", "Int"]
-    if n == "addr":
-        return ["Ptr", "1", "*"]
-    if n == "write":
-        return ["Int", "0", "Int", "Ptr", "Int"]
-    if n == "read":
-        return ["Int", "1", "Int", "Ptr", "Int"]
-    if n == "pipe":
-        return ["[Int]", "0"]
-    if n == "spawn":
-        return ["Int", "0", "Str", "Int", "Int"]
-    if n == "wait":
-        return ["Int", "0", "Int"]
-    if n == "exit":
-        return ["Unit", "0", "Int"]
-    if n == "panic":
-        return ["Unit", "0", "Str"]
-    if n == "args":
-        return ["[Str]", "0"]
-    if n == "platform" or n == "exe_path":
-        return ["Str", "0"]
-    if n == "sleep_ms":
-        return ["Unit", "0", "Int"]
-    if n == "time_ms" or n == "time_ns" or n == "wall_ns" or n == "rdtsc":
-        return ["Int", "0"]
-    if n == "sqrt" or n == "floor" or n == "ceil" or n == "trunc" or n == "fabs":
-        return ["Float", "0", "Float"]
-    if n == "copysign":
-        return ["Float", "0", "Float", "Float"]
-    if n == "fround":
-        return ["Float", "0", "Float"]
-    if n == "fbits":
-        return ["Int", "0", "Float"]
-    if n == "ffrombits":
-        return ["Float", "0", "Int"]
-    if n == "atomic_add":
-        return ["Int", "1", "Ptr", "Int"]
-    if n == "cas":
-        return ["Bool", "1", "Ptr", "Int", "Int"]
-    if n == "fence":
-        return ["Unit", "0"]
-    if n == "str_ptr":
-        return ["Ptr", "0", "Str"]
-    if n == "str_len":
-        return ["Int", "0", "Str"]
-    if n == "pbits":
-        return ["Int", "1", "Ptr"]
-    if n == "pfrombits":
-        return ["Ptr", "1", "Int"]
-    if n == "dlopen":
-        return ["Ptr", "0", "Str"]
-    if n == "dlsym":
-        return ["Ptr", "0", "Ptr", "Str"]
-    if n == "thread_spawn":
-        return ["Ptr", "0", "Ptr", "Ptr"]
-    if n == "thread_join":
-        return ["Unit", "0", "Ptr"]
-    if n == "task_spawn":
-        return ["Ptr", "1", "Ptr", "Ptr", "Int"]
-    if n == "task_join":
-        return ["Unit", "0", "Ptr"]
-    if n == "task_yield":
-        return ["Unit", "0"]
-    if n == "task_cancel":
-        return ["Bool", "0", "Ptr"]
-    if n == "task_free":
-        return ["Unit", "0", "Ptr"]
-    if n == "chan_new":
-        return ["Ptr", "0", "Int"]
-    if n == "chan_send":
-        return ["Unit", "0", "Ptr", "Int"]
-    if n == "chan_recv":
-        return ["Int", "0", "Ptr"]
-    if n == "chan_try_send":
-        return ["Bool", "0", "Ptr", "Int"]
-    if n == "chan_try_recv":
-        return ["Bool", "0", "Ptr", "Ptr"]
-    if n == "chan_close":
-        return ["Unit", "0", "Ptr"]
-    if n == "chan_is_closed":
-        return ["Bool", "0", "Ptr"]
-    if n == "chan_select2":
-        return ["Int", "0", "Ptr", "Ptr", "Ptr"]
-    if n == "chan_select3":
-        return ["Int", "0", "Ptr", "Ptr", "Ptr", "Ptr"]
-    if n == "chan_free":
-        return ["Unit", "0", "Ptr"]
-    if n == "net_listen" or n == "net_connect" or n == "net_accept" or n == "net_close":
-        return ["Int", "1", "Int"]
-    if n == "net_read" or n == "net_write":
-        return ["Int", "1", "Int", "Ptr", "Int"]
-    if n == "io_wait":
-        return ["Unit", "1", "Int", "Int"]
-    if n == "net_connect_start":
-        return ["Int", "1", "Int", "Int"]
-    if n == "net_connect_to":
-        return ["Int", "1", "Int", "Int"]
-    if n == "net_setopt":
-        return ["Int", "1", "Int", "Int", "Int", "Ptr"]
-    if n == "net_udp":
-        return ["Int", "1", "Int", "Int"]
-    if n == "net_raise_fd_limit":
-        return ["Int", "0"]
-    if n == "net_poll":
-        return ["Int", "1", "Ptr", "Ptr", "Int", "Int"]
-    if n == "open":
-        return ["Int", "0", "Ptr", "Int"]
-    if n == "close":
-        return ["Int", "0", "Int"]
-    if n == "call_ptr":
-        return ["Int", "1", "Ptr"]
-    return make_array(0, "")
+dfn intrSpec(n: Str) -> Str:
+    var nk = nameKey(n)
+    if (nk == 352611 and n == "alloc"):
+        return "P0I"
+    if (nk == 288357 and n == "free"):
+        return "U0P"
+    if (nk == 488035 and n == "realloc"):
+        return "P0PI"
+    if (nk == 551988 and n == "load_u64") or (nk == 486456 and n == "load_u8") or (nk == 551990 and n == "load_u16") or (nk == 551986 and n == "load_u32") or (nk == 486456 and n == "load_i8") or (nk == 551990 and n == "load_i16") or (nk == 551986 and n == "load_i32"):
+        return "I1P"
+    if (nk == 619316 and n == "store_u64") or (nk == 553784 and n == "store_u8") or (nk == 619318 and n == "store_u16") or (nk == 619314 and n == "store_u32") or (nk == 553784 and n == "store_i8") or (nk == 619318 and n == "store_i16") or (nk == 619314 and n == "store_i32"):
+        return "U1PI"
+    if (nk == 551988 and n == "load_f64"):
+        return "F1P"
+    if (nk == 619316 and n == "store_f64"):
+        return "U1PF"
+    if (nk == 551986 and n == "load_f32"):
+        return "F1P"
+    if (nk == 619314 and n == "store_f32"):
+        return "U1PF"
+    if (nk == 815924 and n == "simd_add_f64") or (nk == 815924 and n == "simd_mul_f64"):
+        return "U1PPPI"
+    if (nk == 815924 and n == "simd_dot_f64"):
+        return "F1PPI"
+    if (nk == 815924 and n == "simd_sum_f64"):
+        return "F1PI"
+    if (nk == 750388 and n == "sse_add_f64") or (nk == 750388 and n == "sse_mul_f64"):
+        return "U1PPPI"
+    if (nk == 750388 and n == "sse_dot_f64"):
+        return "F1PPI"
+    if (nk == 750388 and n == "sse_sum_f64"):
+        return "F1PI"
+    if (nk == 292214 and n == "udiv") or (nk == 292196 and n == "umod"):
+        return "I0II"
+    if (nk == 421241 and n == "memcpy"):
+        return "U1PPI"
+    if (nk == 421236 and n == "memset"):
+        return "U1PII"
+    if (nk == 488300 and n == "syscall"):
+        return "I1IIIIIII"
+    if (nk == 287090 and n == "addr"):
+        return "P1*"
+    if (nk == 358245 and n == "write"):
+        return "I0IPI"
+    if (nk == 291428 and n == "read"):
+        return "I1IPI"
+    if (nk == 290917 and n == "pipe"):
+        return "A0"
+    if (nk == 357230 and n == "spawn"):
+        return "I0SII"
+    if (nk == 292724 and n == "wait"):
+        return "I0I"
+    if (nk == 288116 and n == "exit"):
+        return "U0I"
+    if (nk == 356451 and n == "panic"):
+        return "U0S"
+    if (nk == 287091 and n == "args"):
+        return "R0"
+    if (nk == 553069 and n == "platform") or (nk == 550248 and n == "exe_path"):
+        return "S0"
+    if (nk == 553843 and n == "sleep_ms"):
+        return "U0I"
+    if (nk == 488563 and n == "time_ms") or (nk == 488563 and n == "time_ns") or (nk == 489331 and n == "wall_ns") or (nk == 356963 and n == "rdtsc"):
+        return "I0"
+    if (nk == 291700 and n == "sqrt") or (nk == 353906 and n == "floor") or (nk == 287596 and n == "ceil") or (nk == 357475 and n == "trunc") or (nk == 288371 and n == "fabs"):
+        return "F0F"
+    if (nk == 549742 and n == "copysign"):
+        return "F0FF"
+    if (nk == 419428 and n == "fround"):
+        return "F0F"
+    if (nk == 353907 and n == "fbits"):
+        return "I0F"
+    if (nk == 616051 and n == "ffrombits"):
+        return "F0I"
+    if (nk == 680292 and n == "atomic_add"):
+        return "I1PI"
+    if (nk == 222067 and n == "cas"):
+        return "B1PII"
+    if (nk == 353893 and n == "fence"):
+        return "U0"
+    if (nk == 488306 and n == "str_ptr"):
+        return "P0S"
+    if (nk == 488302 and n == "str_len"):
+        return "I0S"
+    if (nk == 356467 and n == "pbits"):
+        return "I1P"
+    if (nk == 618611 and n == "pfrombits"):
+        return "P1I"
+    if (nk == 418926 and n == "dlopen"):
+        return "P0S"
+    if (nk == 353389 and n == "dlsym"):
+        return "P0PS"
+    if (nk == 816238 and n == "thread_spawn"):
+        return "P0PP"
+    if (nk == 750702 and n == "thread_join"):
+        return "U0P"
+    if (nk == 685166 and n == "task_spawn"):
+        return "P1PPI"
+    if (nk == 619630 and n == "task_join"):
+        return "U0P"
+    if (nk == 685156 and n == "task_yield"):
+        return "U0"
+    if (nk == 750700 and n == "task_cancel"):
+        return "B0P"
+    if (nk == 619621 and n == "task_free"):
+        return "U0P"
+    if (nk == 549751 and n == "chan_new"):
+        return "P0I"
+    if (nk == 615268 and n == "chan_send"):
+        return "U0PI"
+    if (nk == 615286 and n == "chan_recv"):
+        return "I0P"
+    if (nk == 877412 and n == "chan_try_send"):
+        return "B0PI"
+    if (nk == 877430 and n == "chan_try_recv"):
+        return "B0PP"
+    if (nk == 680805 and n == "chan_close"):
+        return "U0P"
+    if (nk == 942948 and n == "chan_is_closed"):
+        return "B0P"
+    if (nk == 811826 and n == "chan_select2"):
+        return "I0PPP"
+    if (nk == 811827 and n == "chan_select3"):
+        return "I0PPPP"
+    if (nk == 615269 and n == "chan_free"):
+        return "U0P"
+    if (nk == 683630 and n == "net_listen") or (nk == 749172 and n == "net_connect") or (nk == 683636 and n == "net_accept") or (nk == 618085 and n == "net_close"):
+        return "I1I"
+    if (nk == 552548 and n == "net_read") or (nk == 618085 and n == "net_write"):
+        return "I1IPI"
+    if (nk == 485748 and n == "io_wait"):
+        return "U1II"
+    if (nk == 1142388 and n == "net_connect_start"):
+        return "I1II"
+    if (nk == 945775 and n == "net_connect_to"):
+        return "I1II"
+    if (nk == 683636 and n == "net_setopt"):
+        return "I1IIIP"
+    if (nk == 487024 and n == "net_udp"):
+        return "I1II"
+    if (nk == 1207924 and n == "net_raise_fd_limit"):
+        return "I0"
+    if (nk == 552556 and n == "net_poll"):
+        return "I1PPII"
+    if (nk == 290670 and n == "open"):
+        return "I0PI"
+    if (nk == 353125 and n == "close"):
+        return "I0I"
+    if (nk == 549746 and n == "call_ptr"):
+        return "I1P"
+    return ""
+
+
+// intrTyName decodes one packed type code.
+dfn intrTyName(c: Int) -> Str:
+    if c == 73:
+        return "Int"
+    if c == 70:
+        return "Float"
+    if c == 66:
+        return "Bool"
+    if c == 83:
+        return "Str"
+    if c == 80:
+        return "Ptr"
+    if c == 85:
+        return "Unit"
+    if c == 65:
+        return "[Int]"
+    if c == 82:
+        return "[Str]"
+    return "*"
+
+// intrSpecRet is the result type of a packed spec ("" stays "").
+dfn intrSpecRet(spec: Str) -> Str:
+    if len(spec) == 0:
+        return ""
+    return intrTyName(spec[0])
+
+// intrSpecArg is argument i's type of a packed spec.
+dfn intrSpecArg(spec: Str, i: Int) -> Str:
+    return intrTyName(spec[2 + i])
 
 // intrKnown reports whether @name has a signature in the table.
 dfn intrKnown(n: Str) -> Bool:

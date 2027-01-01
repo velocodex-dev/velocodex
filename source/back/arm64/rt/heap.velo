@@ -5,6 +5,30 @@ import "../isa.velo"
 import "layout.velo"
 import "core.velo"
 
+// agHeapLock/agHeapUnlock emit the heap spinlock (slot heapIdx+6)
+// for threaded free-list and descending-init critical sections.
+// Clobbers x13-x15 and flags.
+dfn agHeapLock(g: AGCg) -> Unit:
+    if g.threaded == 0:
+        return
+    var x = g.code
+    agAddrGlob(g, 13, g.heapIdx + 6)
+    var ltop = agLab(g)
+    agSet(g, ltop)
+    aLdaxr(x, 14, 13)
+    agEmitCbnz(g, x, 14, ltop)
+    aMovImm(x, 15, 1)
+    aStlxr(x, 14, 13, 15)
+    agEmitCbnz(g, x, 14, ltop)
+
+dfn agHeapUnlock(g: AGCg) -> Unit:
+    if g.threaded == 0:
+        return
+    var x = g.code
+    agAddrGlob(g, 13, g.heapIdx + 6)
+    aDmbIsh(x)
+    aStrImm(x, 31, 13, 0)
+
 dfn agEmitRtHeap(g: AGCg) -> Unit:
     var x = g.code
     // rtBump(x0 = size) -> x0 = fresh heap block. The cursor lives in
@@ -99,15 +123,12 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     aStrImm(x, 10, 13, 0)
     aMovReg(x, 0, 14)
     aRet(x)
-    // rtBumpBuf(x0 = requested payload bytes) -> x0 = data pointer (block+32).
-    // Element buffers live outside the ascending arena in a descending bump
-    // region at the top of the same reservation. Each block has a 32-byte
-    // header: +0 payload capacity, +8 list next / free-list next, +16 list
-    // backlink, +24 owner handle | promoted bit, +32 lifetime sequence,
-    // +48 elements. Non-threaded
-    // array programs reuse freed blocks from a free list and can reclaim them
-    // at checkpoints; threaded programs keep the old lock-protected bump path
-    // without a free list.
+    // rtBumpBuf(x0 = requested payload bytes) -> x0 = data pointer
+    // (block+48). Element buffers live outside the ascending arena in
+    // a descending bump region at the top of the same reservation.
+    // Each block has a 48-byte header: +0 payload capacity, +8
+    // free-list next, +48 elements. Freed blocks recycle through the
+    // exact-size free list (see the claim below).
     agSet(g, g.rtBumpBuf)
     // Reject payloads whose mmap length (payload+4143 aligned) would
     // wrap into a small mapping the fill then overruns.
@@ -153,46 +174,47 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     var lHave = agLab(g)
     var lOk = agLab(g)
     var lCommitDone = agLab(g)
-    if g.hasArr != 0 or g.memLaw != 0:
-        // SpaceLaw recycles element buffers through this same free list
-        // but exact-size only: a first-fit larger block consumed for a
-        // smaller request strands the size class it came from and RSS
-        // grows per frame, while exact matches recycle deterministically.
-        agAddrGlob(g, 10, g.heapIdx + H_SLOT_BUF_FREE)
-        aLdrImm(x, 11, 10, 0)
-        aMovImm(x, 12, 0)
-        var lfLoop = agLab(g)
-        var lfFound = agLab(g)
-        var lfUnlinkHead = agLab(g)
-        var lfRet = agLab(g)
-        var lfNotFound = agLabSet(g, lfLoop)
-        agEmitCbz(g, x, 11, lfNotFound)
-        aLdrImm(x, 13, 11, 0)
-        aCmpReg(x, 13, 9)
-        if g.memLaw != 0:
-            agEmitBcond(g, x, 0, lfFound)
-        else:
-            agEmitBcond(g, x, 2, lfFound)
-        aMovReg(x, 12, 11)
-        aLdrImm(x, 11, 11, 8)
-        agEmitB(g, x, lfLoop)
-        agSet(g, lfFound)
-        aLdrImm(x, 14, 11, 8)
-        agEmitCbz(g, x, 12, lfUnlinkHead)
-        aStrImm(x, 14, 12, 8)
-        agEmitB(g, x, lfRet)
-        agSet(g, lfUnlinkHead)
-        aStrImm(x, 14, 10, 0)
-        agSet(g, lfRet)
-        aAddImm(x, 0, 11, 48)
-        aLdpPost(x, 29, 30, 31, 16)
-        aRet(x)
-        agSet(g, lfNotFound)
-        agEmitB(g, x, lBump)
+    // SpaceLaw recycles element buffers through this same free list
+    // but exact-size only: a first-fit larger block consumed for a
+    // smaller request strands the size class it came from and RSS
+    // grows per frame, while exact matches recycle deterministically.
+    agHeapLock(g)
+    agAddrGlob(g, 10, g.heapIdx + H_SLOT_BUF_FREE)
+    aLdrImm(x, 11, 10, 0)
+    aMovImm(x, 12, 0)
+    var lfLoop = agLab(g)
+    var lfFound = agLab(g)
+    var lfUnlinkHead = agLab(g)
+    var lfRet = agLab(g)
+    var lfNotFound = agLabSet(g, lfLoop)
+    agEmitCbz(g, x, 11, lfNotFound)
+    aLdrImm(x, 13, 11, 0)
+    aCmpReg(x, 13, 9)
+    agEmitBcond(g, x, 0, lfFound)
+    aMovReg(x, 12, 11)
+    aLdrImm(x, 11, 11, 8)
+    agEmitB(g, x, lfLoop)
+    agSet(g, lfFound)
+    aLdrImm(x, 14, 11, 8)
+    agEmitCbz(g, x, 12, lfUnlinkHead)
+    aStrImm(x, 14, 12, 8)
+    agEmitB(g, x, lfRet)
+    agSet(g, lfUnlinkHead)
+    aStrImm(x, 14, 10, 0)
+    agSet(g, lfRet)
+    aAddImm(x, 0, 11, 48)
+    agHeapUnlock(g)
+    aLdpPost(x, 29, 30, 31, 16)
+    aRet(x)
+    agSet(g, lfNotFound)
+    agHeapUnlock(g)
+    agEmitB(g, x, lBump)
     // Bump path (shared by both modes).
     agSet(g, lBump)
+    agHeapLock(g)
     agAddrGlob(g, 1, g.heapIdx + 7)
     aLdrImm(x, 2, 1, 0)
+    agHeapUnlock(g)
     agEmitCbnz(g, x, 2, lHave)
     aSubImm(x, 31, 31, 16)
     aStrImm(x, 9, 31, 0)
@@ -200,21 +222,31 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     agEmitBl(g, x, g.rtBump)
     aLdrImm(x, 9, 31, 0)
     aAddImm(x, 31, 31, 16)
+    // Set the descending cursor idempotently: another thread may
+    // have initialized and already allocated below the limit.
+    agHeapLock(g)
+    agAddrGlob(g, 1, g.heapIdx + 7)
+    aLdrImm(x, 2, 1, 0)
+    var lInitDone = agLab(g)
+    agEmitCbnz(g, x, 2, lInitDone)
     agAddrGlob(g, 3, g.heapIdx + 3)
     aLdrImm(x, 2, 3, 0)
     agAddrGlob(g, 1, g.heapIdx + 7)
     aStrImm(x, 2, 1, 0)
     agAddrGlob(g, 1, g.heapIdx + 8)
     aStrImm(x, 2, 1, 0)
+    agSet(g, lInitDone)
+    agHeapUnlock(g)
     agSet(g, lHave)
-    if g.hasArr == 0:
-        agAddrGlob(g, 13, g.heapIdx + 6)
-        var lSpin = agMark(g)
-        aLdaxr(x, 10, 13)
-        agEmitCbnz(g, x, 10, lSpin)
-        aMovImm(x, 11, 1)
-        aStlxr(x, 12, 13, 11)
-        agEmitCbnz(g, x, 12, lSpin)
+    // The descending cursor move runs under the heap spinlock
+    // (slot heapIdx+6), threaded or not.
+    agAddrGlob(g, 13, g.heapIdx + 6)
+    var lSpin = agMark(g)
+    aLdaxr(x, 10, 13)
+    agEmitCbnz(g, x, 10, lSpin)
+    aMovImm(x, 11, 1)
+    aStlxr(x, 12, 13, 11)
+    agEmitCbnz(g, x, 12, lSpin)
     aAddImm(x, 15, 9, 48)
     agAddrGlob(g, 1, g.heapIdx + 7)
     aLdrImm(x, 13, 1, 0)
@@ -237,11 +269,10 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     agSet(g, lCommitDone)
     agAddrGlob(g, 3, g.heapIdx + 7)
     aStrImm(x, 14, 3, 0)
-    if g.hasArr == 0:
-        agAddrGlob(g, 13, g.heapIdx + 6)
-        aMovImm(x, 10, 0)
-        aDmbIsh(x)
-        aStrImm(x, 10, 13, 0)
+    agAddrGlob(g, 13, g.heapIdx + 6)
+    aMovImm(x, 10, 0)
+    aDmbIsh(x)
+    aStrImm(x, 10, 13, 0)
     aStrImm(x, 9, 14, 0)
     aAddImm(x, 0, 14, 48)
     aLdpPost(x, 29, 30, 31, 16)
@@ -249,10 +280,8 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
 
     // rtBufFree(x0 = block base) disposes of an element buffer: an
     // mmap block (capacity tag bit 63) is munmapped, returning its
-    // pages to the OS; a reservation block joins the free list when
-    // the program tracks buffers, and is simply abandoned otherwise
-    // (threaded programs keep the old leak-into-reservation behavior
-    // for small blocks). Clobbers x0-x12 only.
+    // pages to the OS; a reservation block joins the exact-size free
+    // list. Clobbers x0-x12 only.
     agSet(g, g.rtBufFree)
     aLdrImm(x, 9, 0, 0)
     aCmpImm(x, 9, 0)
@@ -266,18 +295,19 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     aSvc(x)
     aRet(x)
     agSet(g, lBufFreeList)
-    if g.hasArr != 0 or g.memLaw != 0:
-        agAddrGlob(g, 10, g.heapIdx + H_SLOT_BUF_FREE)
-        aLdrImm(x, 11, 10, 0)
-        aStrImm(x, 11, 0, 8)
-        aStrImm(x, 0, 10, 0)
+    agHeapLock(g)
+    agAddrGlob(g, 10, g.heapIdx + H_SLOT_BUF_FREE)
+    aLdrImm(x, 11, 10, 0)
+    aStrImm(x, 11, 0, 8)
+    aStrImm(x, 0, 10, 0)
+    agHeapUnlock(g)
     aRet(x)
     // rtBufGrow(x0 = old data pointer, x1 = new payload bytes) ->
     // x0 = new data pointer, or 0 when the old block is not an mmap
     // block or mremap fails (the old mapping is then untouched and
     // the caller falls back to allocate+copy+dispose). On success the
-    // header is rewritten at the possibly-moved base and the
-    // checkpoint buffer list is relinked around it. Clobbers x0-x15.
+    // capacity word is rewritten at the possibly-moved base.
+    // Clobbers x0-x15.
     agSet(g, g.rtBufGrow)
     aSubImm(x, 9, 0, 48)
     aLdrImm(x, 10, 9, 0)
@@ -285,11 +315,6 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     var lGrowNo = agLab(g)
     agEmitBcond(g, x, 10, lGrowNo)
     aMovReg(x, 11, 1)
-    if g.hasArr != 0:
-        aLdrImm(x, 12, 9, 8)
-        aLdrImm(x, 13, 9, 16)
-        aLdrImm(x, 14, 9, 24)
-        aLdrImm(x, 15, 9, 32)
     aAddImm(x, 2, 11, 4143)
     aMovImm(x, 3, -4096)
     aAndReg(x, 2, 2, 3)
@@ -305,17 +330,6 @@ dfn agEmitRtHeap(g: AGCg) -> Unit:
     aMovImm(x, 3, 0 - 9223372036854775807 - 1)
     aOrrReg(x, 3, 11, 3)
     aStrImm(x, 3, 0, 0)
-    if g.hasArr != 0:
-        aStrImm(x, 12, 0, 8)
-        aStrImm(x, 13, 0, 16)
-        aStrImm(x, 14, 0, 24)
-        aStrImm(x, 15, 0, 32)
-        aStrImm(x, 0, 13, 0)
-        var lGrowNoNext = agLab(g)
-        agEmitCbz(g, x, 12, lGrowNoNext)
-        aAddImm(x, 3, 0, 8)
-        aStrImm(x, 3, 12, 16)
-        agSet(g, lGrowNoNext)
     aAddImm(x, 0, 0, 48)
     aRet(x)
     agSet(g, lGrowNo)

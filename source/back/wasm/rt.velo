@@ -143,69 +143,6 @@ dfn wrStore64(g: WG, off: Int) -> Unit:
     uleb(3, g.code)
     uleb(off, g.code)
 
-dfn wrCursorSave(g: WG) -> Int:
-    var cp = wgTmp(g)
-    // The manual-alloc free-list head (address 24) is saved in the
-    // next slot and restored with the cursor: a block freed above the
-    // checkpoint must not stay on the free list after the rewind, or
-    // a later bump allocation would overlap the reused block.
-    var cpf = wgTmp(g)
-    wrI32(g, 16)
-    wrLoad32(g, 0)
-    wrExtend(g)
-    wrLSet(g, cp)
-    wrI32(g, 24)
-    wrLoad32(g, 0)
-    wrExtend(g)
-    wrLSet(g, cpf)
-    return cp
-
-dfn wrCursorRestore(g: WG, cp: Int) -> Unit:
-    if cp >= 0:
-        if g.checkMem != 0:
-            var old = wgTmp(g)
-            var ix = wgTmp(g)
-            wrI32(g, 16)
-            wrLoad32(g, 0)
-            wrExtend(g)
-            wrLSet(g, old)
-            wrLGet(g, cp)
-            wrLSet(g, ix)
-            var pb = g.ctl
-            push(g.code, 2)
-            push(g.code, 64)
-            g.ctl = g.ctl + 1
-            push(g.code, 3)
-            push(g.code, 64)
-            g.ctl = g.ctl + 1
-            wrLGet(g, ix)
-            wrLGet(g, old)
-            push(g.code, 89)
-            push(g.code, 13)
-            uleb(g.ctl - pb - 1, g.code)
-            wrLGet(g, ix)
-            wrWrap(g)
-            wrI32(g, 165)
-            wrStore8(g, 0)
-            wrLGet(g, ix)
-            wrI64(g, 1)
-            push(g.code, 124)
-            wrLSet(g, ix)
-            push(g.code, 12)
-            uleb(0, g.code)
-            push(g.code, 11)
-            g.ctl = g.ctl - 1
-            push(g.code, 11)
-            g.ctl = g.ctl - 1
-        wrI32(g, 16)
-        wrLGet(g, cp)
-        wrWrap(g)
-        wrStore32(g, 0)
-        wrI32(g, 24)
-        wrLGet(g, cp + 1)
-        wrWrap(g)
-        wrStore32(g, 0)
-
 // Shadow cells are keyed by (name, local slot): an inner declaration
 // shadowing the same name has a different slot and must not route through
 // the outer variable's @addr cell.
@@ -327,12 +264,10 @@ dfn wrVarWriteSlot(g: WG, name: Str, valSlot: Int) -> Unit:
 dfn wrStrLit(g: WG, text: Str) -> Int:
     var h = 0
     while h < 8:
-        if g.memLaw != 0 and h == 0:
+        if h == 0:
             push(g.ro, 254)
-        elif g.memLaw != 0:
-            push(g.ro, 255)
         else:
-            push(g.ro, 0)
+            push(g.ro, 255)
         h = h + 1
     var off = 1024 + len(g.ro)
     var ln = len(text)
@@ -352,10 +287,8 @@ dfn wrStrLit(g: WG, text: Str) -> Int:
 // growable-accumulator marker+capacity word (mirroring ARM64, where each
 // string creator reserves it; here wrAlloc is the single creator funnel
 // for every heap string, so one prefix covers concat/slice/join/case/
-// read_file/args/env/list_dir/compaction alike). Other blocks (arrays,
-// structs, closures, manual @alloc) simply never read their header.
-// Compaction copies a Str into a fresh wrAlloc block, so its header is
-// zero again: the marker never survives compaction, as on x64/ARM64.
+// read_file/args/env/list_dir alike). Other blocks (arrays, structs,
+// closures, manual @alloc) carry the SpaceLaw lease in the same word.
 dfn wrAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
     var aligned = wgTmp(g)
     var old = wgTmp(g)
@@ -447,9 +380,9 @@ dfn wrAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
 // under the flag that word is the lease (container/global slot count,
 // -1 death sentinel) for array/struct values and the death-hole link
 // for word blocks. Hole heads are i32 slots in a table bump-allocated
-// on first use (base in the extra wasm global after the stack guard);
-// checkpoint rollback is off under the flag, so the table region is
-// virgin zero memory and needs no clearing. A pop zeroes the header
+// on first use (base in the extra wasm global after the stack guard),
+// so the table region is virgin zero memory and needs no clearing.
+// A pop zeroes the header
 // word, so a recycled handle/struct is born with lease 0 and a recycled
 // word block carries no stale growable-string marker. The link word
 // itself lives where death makes it free: array handle +12 (spare),
@@ -458,6 +391,7 @@ dfn wrAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
 // Nothing here is emitted unless g.memLaw != 0 at the call site.
 
 dfn wrSlTable(g: WG) -> Int:
+    g.slHoleUsed = 1
     var tab = wgTmp(g)
     wrGlobGet(g, g.guardGlob + 1)
     wrLSet(g, tab)
@@ -781,9 +715,6 @@ dfn wrSlStrHole(g: WG, ptrSlot: Int) -> Unit:
 // header high word records the footprint words at lease 0. Under the
 // default tier this is exactly wrAlloc.
 dfn wrSlStrAllocSize(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
-    if g.memLaw == 0:
-        wrAlloc(g, sizeSlot, outSlot)
-        return
     var words = wgTmp(g)
     var round = wgTmp(g)
     var size = wgTmp(g)
@@ -845,12 +776,6 @@ dfn wrLoadLen64(g: WG, ptrSlot: Int) -> Unit:
     wrLoad32(g, 0)
     wrExtend(g)
 
-dfn wrLoadLen32(g: WG, ptrSlot: Int) -> Unit:
-    wrLGet(g, ptrSlot)
-    wrWrap(g)
-    wrLoad32(g, 0)
-
-// wrCopy copies lenSlot bytes from srcSlot+soff to dstSlot+doff.
 dfn wrCopy(g: WG, dstSlot: Int, doff: Int, srcSlot: Int, soff: Int, lenSlot: Int) -> Unit:
     var ix = wgTmp(g)
     wrI64(g, 0)
@@ -1033,20 +958,6 @@ dfn wrBoolToStr(g: WG, e: Int) -> Unit:
     push(g.code, 11)
     g.ctl = g.ctl - 1
 
-dfn wrStrConcat(g: WG, e1: Int, e2: Int) -> Unit:
-    var p1 = wgTmp(g)
-    var p2 = wgTmp(g)
-    wgExpr(g, e1)
-    wrLSet(g, p1)
-    wgExpr(g, e2)
-    wrLSet(g, p2)
-    var fi = wgFnFind(g, "#rt_concat")
-    if fi >= 0:
-        wrLGet(g, p1)
-        wrLGet(g, p2)
-        wgCallDef(g, fi)
-    else:
-        wrStrConcatSlots(g, p1, p2)
 
 dfn wrStrConcatSlots(g: WG, p1: Int, p2: Int) -> Unit:
     var l1 = wgTmp(g)
@@ -1216,13 +1127,11 @@ dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
     wrI64(g, 2000000000)
     push(g.code, 87)    // cap <= 2e9, else alloc path panics cleanly
     push(g.code, 113)
-    if g.memLaw != 0:
-        // SpaceLaw: never extend at the cursor; the fresh path claims
-        // the exact-footprint death hole and holes the old marked
-        // block, so a reset accumulator cycle reuses every size class
-        // instead of abandoning a geometric series per cycle.
-        wrI32(g, 0)
-        push(g.code, 113)
+    // SpaceLaw extends at the cursor too: holing the old marked
+    // block instead would retain the whole geometric ladder of
+    // dead capacities in memory (a 6.4 MB accumulator measured
+    // 35 MB), while a reset cycle still holes the final block by
+    // its capacity bucket for exact reuse.
     push(g.code, 4)
     push(g.code, 126)   // if (result i64): extend in place
     g.ctl = g.ctl + 1
@@ -1334,10 +1243,9 @@ dfn wrStrAppendSlots(g: WG, p1: Int, p2: Int) -> Unit:
     push(g.code, 124)
     wrLSet(g, pdst)
     wrCopy(g, pdst, 0, p2, 4, l2)
-    if g.memLaw != 0:
-        // The old block is dead once copied (the marker proves it was
-        // unaliased; an unmarked plain string leaks, never corrupts).
-        wrSlStrHole(g, p1)
+    // The old block is dead once copied (the marker proves it was
+    // unaliased; an unmarked plain string leaks, never corrupts).
+    wrSlStrHole(g, p1)
     wrLGet(g, p)
     push(g.code, 11)
     g.ctl = g.ctl - 1
@@ -1409,27 +1317,24 @@ dfn wrAccClearBody(g: WG) -> Unit:
     wrI64(g, 8)
     push(g.code, 125)
     wrWrap(g)
-    if g.memLaw != 0:
-        var hdr2 = wgTmp(g)
-        wrLGet(g, v)
-        wrI64(g, 8)
-        push(g.code, 125)
-        wrWrap(g)
-        wrLoad64(g, 0)
-        wrLSet(g, hdr2)
-        wrLGet(g, hdr2)
-        wrI64(g, 32)
-        push(g.code, 135)
-        wrI64(g, 11)
-        push(g.code, 124)
-        wrI64(g, 0 - 8)
-        push(g.code, 131)
-        wrI64(g, 3)
-        push(g.code, 136)
-        wrI64(g, 32)
-        push(g.code, 134)
-    else:
-        wrI64(g, 0)
+    var hdr2 = wgTmp(g)
+    wrLGet(g, v)
+    wrI64(g, 8)
+    push(g.code, 125)
+    wrWrap(g)
+    wrLoad64(g, 0)
+    wrLSet(g, hdr2)
+    wrLGet(g, hdr2)
+    wrI64(g, 32)
+    push(g.code, 135)
+    wrI64(g, 11)
+    push(g.code, 124)
+    wrI64(g, 0 - 8)
+    push(g.code, 131)
+    wrI64(g, 3)
+    push(g.code, 136)
+    wrI64(g, 32)
+    push(g.code, 134)
     wrStore64(g, 0)
     push(g.code, 11)
     g.ctl = g.ctl - 1
@@ -1703,20 +1608,6 @@ dfn wrStrToIntSlot(g: WG, p: Int) -> Unit:
     wrLGet(g, acc)
 
 // wrStrEq leaves i64 1 when two Str expressions have equal bytes, else 0.
-dfn wrStrEq(g: WG, e1: Int, e2: Int) -> Unit:
-    var a = wgTmp(g)
-    var b = wgTmp(g)
-    wgExpr(g, e1)
-    wrLSet(g, a)
-    wgExpr(g, e2)
-    wrLSet(g, b)
-    var fi = wgFnFind(g, "#rt_streq")
-    if fi >= 0:
-        wrLGet(g, a)
-        wrLGet(g, b)
-        wgCallDef(g, fi)
-    else:
-        wrStrEqSlots(g, a, b)
 
 dfn wrStrEqSlots(g: WG, p1: Int, p2: Int) -> Unit:
     var l1 = wgTmp(g)
@@ -2359,9 +2250,8 @@ dfn wrFloatToStrSlot(g: WG, valSlot: Int) -> Unit:
     push(g.code, 11)
     g.ctl = g.ctl - 1
     wrCopy(g, pdst, 0, ips, 4, lenInt)
-    if g.memLaw != 0:
-        // The integer-part string is a temporary: hole it after the copy.
-        wrSlStrHole(g, ips)
+    // The integer-part string is a temporary: hole it after the copy.
+    wrSlStrHole(g, ips)
     wrLGet(g, pdst)
     wrLGet(g, lenInt)
     push(g.code, 124)
@@ -2765,8 +2655,6 @@ dfn wrSlScratchAlloc(g: WG, sizeSlot: Int, outSlot: Int) -> Unit:
     wrSlStrAllocSize(g, sizeSlot, outSlot)
 
 dfn wrSlScratchFree(g: WG, sizeSlot: Int, ptrSlot: Int) -> Unit:
-    if g.memLaw == 0:
-        return
     var words = wgTmp(g)
     wrLGet(g, sizeSlot)
     wrI64(g, 7)

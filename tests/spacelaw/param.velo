@@ -1,0 +1,40 @@
+// SpaceLaw managed-parameter fixture: parameters are overwritten
+// (Str accumulator, array rebind, closure capture of a parameter
+// stored into the capture slot) with borrow-local exactness.
+//   velocodex build tests/spacelaw/param.velo -t wasm32 -o param.wasm
+//   velocodex build tests/spacelaw/param.velo -t wasm32 --mem=spacelaw -o param-sl.wasm
+// Checksums must match and wasm memory pages must stay flat.
+
+dfn churn(s: Str, xs: [Int]) -> Int:
+    s = s + "-x"
+    xs = make_array(3, len(s))
+    var total = len(s) + xs[0] + xs[2]
+    var j = 0
+    while j < 4:
+        s = "v" + str(j) + s
+        xs = make_array(2, j + len(s))
+        total = total + xs[1]
+        j = j + 1
+    return total
+dfn capparam(base: Str, xs: [Int]) -> Int:
+    var f = dfn() -> Int = len(base) + xs[0]
+    var g = f
+    return f() + g()
+dfn sortish(xs: [Str]) -> Int:
+    var t = xs[0]
+    xs[0] = xs[1]
+    xs[1] = t
+    return len(xs[0]) + len(xs[1])
+var frames = 2000
+var a = args()
+if len(a) > 0:
+    frames = int(a[0])
+var sum = 0
+var i = 0
+while i < frames:
+    var pair = make_array(0, "")
+    push(pair, "aa" + str(i))
+    push(pair, "bbbb")
+    sum = sum + churn("item-" + str(i), make_array(2, i)) + capparam("b" + str(i), make_array(1, i)) + sortish(pair)
+    i = i + 1
+println("mode=param frames=" + str(frames) + " sum=" + str(sum))

@@ -3,6 +3,7 @@
 import "../../common/runtime.velo"
 import "state.velo"
 import "types.velo"
+import "spacelaw.velo"
 import "../../../front/ast/arena.velo"
 import "../../../front/ast/tags.velo"
 import "../../../front/tokens.velo"
@@ -14,10 +15,30 @@ import "../isa.velo"
 // argument (or the pointer itself) can be evaluated into x0 without
 // clobbering it. Returns the argument type, or "<error>".
 dfn agIntrArg(g: AGCg, f: AGFn, id: Int) -> Str:
-    var t = agExpr(g, f, id)
+    var t = agSlIntrArg(g, f, id)
     if t == "<error>":
         return "<error>"
     aPush16(g.code, 0)
+    return t
+
+// agSlIntrArg evaluates one intrinsic argument; an owned managed
+// temporary (fresh unique or counted transfer) parks in a frame
+// slot and records a deferred release, so the graph lives until
+// the outermost intrinsic completes (a raw pointer into it, e.g.
+// @str_ptr(slice(...)), stays valid) and then releases exactly.
+// Named places merely borrow and record nothing.
+dfn agSlIntrArg(g: AGCg, f: AGFn, id: Int) -> Str:
+    var t = agExpr(g, f, id)
+    if t == "<error>":
+        return t
+    if f.slIntrDepth > 0:
+        var kind = agSlOwnedKind(g, f, id, t)
+        if kind >= 0:
+            var slot = agSlTmpSlot(f)
+            agStSlot(g, 0, slot)
+            push(f.slDeferSlot, slot)
+            push(f.slDeferTy, t)
+            push(f.slDeferKind, kind)
     return t
 
 // Raw-memory intrinsics (@load_u8 and friends) on linux_arm64. Value
@@ -77,7 +98,32 @@ dfn agManualMagicStore(g: AGCg, magic: Int) -> Unit:
     aSubImm(g.code, 2, 0, 16)
     aStrImm(g.code, 3, 2, 0)
 
+// agIntrinsic wraps the intrinsic emission with the deferred
+// owned-argument release: at the outermost intrinsic, every owned
+// managed temporary argument recorded during evaluation releases
+// after the intrinsic completes, with the result parked across.
+// Nested intrinsics defer to the outermost. The default tier calls
+// the inner emission directly (byte-identical).
 dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
+    var outermost = f.slIntrDepth == 0
+    var mark = len(f.slDeferSlot)
+    f.slIntrDepth = f.slIntrDepth + 1
+    var rt = agIntrinsicInner(g, f, id)
+    f.slIntrDepth = f.slIntrDepth - 1
+    if outermost and rt != "<error>" and len(f.slDeferSlot) > mark:
+        aPush16(g.code, 0)
+        var di = len(f.slDeferSlot) - 1
+        while di >= mark:
+            agSlReleaseParked(g, f.slDeferSlot[di], f.slDeferTy[di], f.slDeferKind[di])
+            di = di - 1
+        aPop16(g.code, 0)
+    while len(f.slDeferSlot) > mark:
+        pop(f.slDeferSlot)
+        pop(f.slDeferTy)
+        pop(f.slDeferKind)
+    return rt
+
+dfn agIntrinsicInner(g: AGCg, f: AGFn, id: Int) -> Str:
     var line = g.ast.nl[id - 1]
     var name = g.ast.nx[id - 1]
     var argv = agArgv(g, g.ast.na[id - 1])
@@ -155,7 +201,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @free expects 1 argument", line)
             return "<error>"
-        var tf = agExpr(g, f, argv[0])
+        var tf = agSlIntrArg(g, f, argv[0])
         if tf == "<error>":
             return "<error>"
         var ldone = agLab(g)
@@ -187,7 +233,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tn2 = agIntrArg(g, f, argv[1])
         if tn2 == "<error>":
             return "<error>"
-        var tp2 = agExpr(g, f, argv[0])
+        var tp2 = agSlIntrArg(g, f, argv[0])
         if tp2 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -247,7 +293,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @" + name + " expects 1 argument", line)
             return "<error>"
-        var tl = agExpr(g, f, argv[0])
+        var tl = agSlIntrArg(g, f, argv[0])
         if tl == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -259,7 +305,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @load_f32 expects 1 argument", line)
             return "<error>"
-        var tlf = agExpr(g, f, argv[0])
+        var tlf = agSlIntrArg(g, f, argv[0])
         if tlf == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -271,7 +317,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @load_u8 expects 1 argument", line)
             return "<error>"
-        var tl8 = agExpr(g, f, argv[0])
+        var tl8 = agSlIntrArg(g, f, argv[0])
         if tl8 == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -281,7 +327,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @load_u16 expects 1 argument", line)
             return "<error>"
-        var tl16 = agExpr(g, f, argv[0])
+        var tl16 = agSlIntrArg(g, f, argv[0])
         if tl16 == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -291,7 +337,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @load_u32 expects 1 argument", line)
             return "<error>"
-        var tl32 = agExpr(g, f, argv[0])
+        var tl32 = agSlIntrArg(g, f, argv[0])
         if tl32 == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -304,7 +350,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tr = agIntrArg(g, f, argv[1])
         if tr == "<error>":
             return "<error>"
-        var tl = agExpr(g, f, argv[0])
+        var tl = agSlIntrArg(g, f, argv[0])
         if tl == "<error>":
             return "<error>"
         aMovReg(g.code, 9, 0)
@@ -320,7 +366,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @load_i8 expects 1 argument", line)
             return "<error>"
-        var tli8 = agExpr(g, f, argv[0])
+        var tli8 = agSlIntrArg(g, f, argv[0])
         if tli8 == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -330,7 +376,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @load_i16 expects 1 argument", line)
             return "<error>"
-        var tli16 = agExpr(g, f, argv[0])
+        var tli16 = agSlIntrArg(g, f, argv[0])
         if tli16 == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -340,7 +386,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @load_i32 expects 1 argument", line)
             return "<error>"
-        var tli32 = agExpr(g, f, argv[0])
+        var tli32 = agSlIntrArg(g, f, argv[0])
         if tli32 == "<error>":
             return "<error>"
         agUnlockPtrCheck(g, f, id)
@@ -353,7 +399,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tv = agIntrArg(g, f, argv[1])
         if tv == "<error>":
             return "<error>"
-        var tsp = agExpr(g, f, argv[0])
+        var tsp = agSlIntrArg(g, f, argv[0])
         if tsp == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -375,7 +421,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tvf = agIntrArg(g, f, argv[1])
         if tvf == "<error>":
             return "<error>"
-        var tspf = agExpr(g, f, argv[0])
+        var tspf = agSlIntrArg(g, f, argv[0])
         if tspf == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -395,7 +441,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var ts3 = agIntrArg(g, f, argv[1])
         if ts3 == "<error>":
             return "<error>"
-        var td3 = agExpr(g, f, argv[0])
+        var td3 = agSlIntrArg(g, f, argv[0])
         if td3 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -425,7 +471,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tv4 = agIntrArg(g, f, argv[1])
         if tv4 == "<error>":
             return "<error>"
-        var tp4 = agExpr(g, f, argv[0])
+        var tp4 = agSlIntrArg(g, f, argv[0])
         if tp4 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -481,7 +527,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
             aAddImm(g.code, 0, 0, 0)
             agPat(g, at, g.fnLab[fnIdx], 5, 0, addAt)
             return "Ptr"
-        var taddr = agExpr(g, f, an)
+        var taddr = agSlIntrArg(g, f, an)
         if taddr == "<error>":
             return "<error>"
         // ARM64 struct boxes are array boxes ([len][?][data]); @addr
@@ -504,7 +550,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tb5 = agIntrArg(g, f, argv[1])
         if tb5 == "<error>":
             return "<error>"
-        var tf5 = agExpr(g, f, argv[0])
+        var tf5 = agSlIntrArg(g, f, argv[0])
         if tf5 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -528,7 +574,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tfl2 = agIntrArg(g, f, argv[1])
         if tfl2 == "<error>":
             return "<error>"
-        var tpa = agExpr(g, f, argv[0])
+        var tpa = agSlIntrArg(g, f, argv[0])
         if tpa == "<error>":
             return "<error>"
         aPush16(g.code, 0)
@@ -597,7 +643,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @close expects 1 argument", line)
             return "<error>"
-        var tc3 = agExpr(g, f, argv[0])
+        var tc3 = agSlIntrArg(g, f, argv[0])
         if tc3 == "<error>":
             return "<error>"
         var lbadC = agLab(g)
@@ -632,7 +678,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tsp1 = agIntrArg(g, f, argv[1])
         if tsp1 == "<error>":
             return "<error>"
-        var tsp0 = agExpr(g, f, argv[0])
+        var tsp0 = agSlIntrArg(g, f, argv[0])
         if tsp0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -643,7 +689,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @wait expects 1 argument", line)
             return "<error>"
-        var twt = agExpr(g, f, argv[0])
+        var twt = agSlIntrArg(g, f, argv[0])
         if twt == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtProcWait)
@@ -652,7 +698,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @exit expects 1 argument", line)
             return "<error>"
-        var te = agExpr(g, f, argv[0])
+        var te = agSlIntrArg(g, f, argv[0])
         if te == "<error>":
             return "<error>"
         agEmitB(g, g.code, g.rtExit)
@@ -662,7 +708,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @panic expects 1 argument", line)
             return "<error>"
-        var tpan = agExpr(g, f, argv[0])
+        var tpan = agSlIntrArg(g, f, argv[0])
         if tpan == "<error>":
             return "<error>"
         aLdrImm(g.code, 1, 0, 0)
@@ -699,7 +745,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @sleep_ms expects 1 argument", line)
             return "<error>"
-        var tsleep = agExpr(g, f, argv[0])
+        var tsleep = agSlIntrArg(g, f, argv[0])
         if tsleep == "<error>":
             return "<error>"
         // Task-aware path (ADR-017): inside a task, block on the
@@ -796,7 +842,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @fabs expects 1 argument", line)
             return "<error>"
-        var tfa = agExpr(g, f, argv[0])
+        var tfa = agSlIntrArg(g, f, argv[0])
         if tfa == "<error>":
             return "<error>"
         aMovImm(g.code, 9, 9223372036854775807)
@@ -809,7 +855,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tca = agIntrArg(g, f, argv[0])
         if tca == "<error>":
             return "<error>"
-        var tcb = agExpr(g, f, argv[1])
+        var tcb = agSlIntrArg(g, f, argv[1])
         if tcb == "<error>":
             return "<error>"
         aMovImm(g.code, 9, 0 - 9223372036854775807 - 1)
@@ -824,7 +870,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @" + name + " expects 1 argument", line)
             return "<error>"
-        var tfl = agExpr(g, f, argv[0])
+        var tfl = agSlIntrArg(g, f, argv[0])
         if tfl == "<error>":
             return "<error>"
         aFmovG2F(g.code, 0, 0)
@@ -886,7 +932,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
             var tn = agIntrArg(g, f, argv[3])
             var tb = agIntrArg(g, f, argv[2])
             var ta = agIntrArg(g, f, argv[1])
-            var td = agExpr(g, f, argv[0])
+            var td = agSlIntrArg(g, f, argv[0])
             if td == "<error>" or ta == "<error>" or tb == "<error>" or tn == "<error>":
                 return "<error>"
             aPop16(g.code, 1)
@@ -926,7 +972,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
                 return "<error>"
             var tn2 = agIntrArg(g, f, argv[2])
             var tb2 = agIntrArg(g, f, argv[1])
-            var ta2 = agExpr(g, f, argv[0])
+            var ta2 = agSlIntrArg(g, f, argv[0])
             if ta2 == "<error>" or tb2 == "<error>" or tn2 == "<error>":
                 return "<error>"
             aPop16(g.code, 1)
@@ -958,7 +1004,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
             agErr(g, "codegen: @" + name + " expects 2 arguments", line)
             return "<error>"
         var tn3 = agIntrArg(g, f, argv[1])
-        var tp3 = agExpr(g, f, argv[0])
+        var tp3 = agSlIntrArg(g, f, argv[0])
         if tp3 == "<error>" or tn3 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -984,7 +1030,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @fround expects 1 argument", line)
             return "<error>"
-        var tfr = agExpr(g, f, argv[0])
+        var tfr = agSlIntrArg(g, f, argv[0])
         if tfr == "<error>":
             return "<error>"
         aFmovG2F(g.code, 0, 0)
@@ -996,7 +1042,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @fbits expects 1 argument", line)
             return "<error>"
-        var tfb = agExpr(g, f, argv[0])
+        var tfb = agSlIntrArg(g, f, argv[0])
         if tfb == "<error>":
             return "<error>"
         return "Int"
@@ -1004,7 +1050,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @ffrombits expects 1 argument", line)
             return "<error>"
-        var tff = agExpr(g, f, argv[0])
+        var tff = agSlIntrArg(g, f, argv[0])
         if tff == "<error>":
             return "<error>"
         return "Float"
@@ -1015,7 +1061,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tav = agIntrArg(g, f, argv[1])
         if tav == "<error>":
             return "<error>"
-        var tap = agExpr(g, f, argv[0])
+        var tap = agSlIntrArg(g, f, argv[0])
         if tap == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1036,7 +1082,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tes = agIntrArg(g, f, argv[1])
         if tes == "<error>":
             return "<error>"
-        var tps = agExpr(g, f, argv[0])
+        var tps = agSlIntrArg(g, f, argv[0])
         if tps == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1066,7 +1112,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @str_ptr expects 1 argument", line)
             return "<error>"
-        var tsp2 = agExpr(g, f, argv[0])
+        var tsp2 = agSlIntrArg(g, f, argv[0])
         if tsp2 == "<error>":
             return "<error>"
         aAddImm(g.code, 0, 0, 8)
@@ -1075,7 +1121,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @str_len expects 1 argument", line)
             return "<error>"
-        var tsl = agExpr(g, f, argv[0])
+        var tsl = agSlIntrArg(g, f, argv[0])
         if tsl == "<error>":
             return "<error>"
         aLdrImm(g.code, 0, 0, 0)
@@ -1084,7 +1130,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @pbits expects 1 argument", line)
             return "<error>"
-        var tpb = agExpr(g, f, argv[0])
+        var tpb = agSlIntrArg(g, f, argv[0])
         if tpb == "<error>":
             return "<error>"
         return "Int"
@@ -1092,7 +1138,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @pfrombits expects 1 argument", line)
             return "<error>"
-        var tpf = agExpr(g, f, argv[0])
+        var tpf = agSlIntrArg(g, f, argv[0])
         if tpf == "<error>":
             return "<error>"
         return "Ptr"
@@ -1103,7 +1149,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tpar = agIntrArg(g, f, argv[1])
         if tpar == "<error>":
             return "<error>"
-        var tst = agExpr(g, f, argv[0])
+        var tst = agSlIntrArg(g, f, argv[0])
         if tst == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1113,7 +1159,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @thread_join expects 1 argument", line)
             return "<error>"
-        var tjn = agExpr(g, f, argv[0])
+        var tjn = agSlIntrArg(g, f, argv[0])
         if tjn == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtThreadJoin)
@@ -1128,7 +1174,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tka1 = agIntrArg(g, f, argv[1])
         if tka1 == "<error>":
             return "<error>"
-        var tke0 = agExpr(g, f, argv[0])
+        var tke0 = agSlIntrArg(g, f, argv[0])
         if tke0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1139,7 +1185,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @task_join expects 1 argument", line)
             return "<error>"
-        var tkj = agExpr(g, f, argv[0])
+        var tkj = agSlIntrArg(g, f, argv[0])
         if tkj == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtTkJoin)
@@ -1154,7 +1200,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @task_cancel expects 1 argument", line)
             return "<error>"
-        var tkc = agExpr(g, f, argv[0])
+        var tkc = agSlIntrArg(g, f, argv[0])
         if tkc == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtTkCancel)
@@ -1163,7 +1209,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @task_free expects 1 argument", line)
             return "<error>"
-        var tkf = agExpr(g, f, argv[0])
+        var tkf = agSlIntrArg(g, f, argv[0])
         if tkf == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtTkFree)
@@ -1172,7 +1218,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @chan_free expects 1 argument", line)
             return "<error>"
-        var tcf = agExpr(g, f, argv[0])
+        var tcf = agSlIntrArg(g, f, argv[0])
         if tcf == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtChFree)
@@ -1181,7 +1227,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @chan_new expects 1 argument", line)
             return "<error>"
-        var tcn = agExpr(g, f, argv[0])
+        var tcn = agSlIntrArg(g, f, argv[0])
         if tcn == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtChNew)
@@ -1193,7 +1239,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tcse1 = agIntrArg(g, f, argv[1])
         if tcse1 == "<error>":
             return "<error>"
-        var tcse0 = agExpr(g, f, argv[0])
+        var tcse0 = agSlIntrArg(g, f, argv[0])
         if tcse0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1203,7 +1249,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @chan_recv expects 1 argument", line)
             return "<error>"
-        var tcr = agExpr(g, f, argv[0])
+        var tcr = agSlIntrArg(g, f, argv[0])
         if tcr == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtChRecv)
@@ -1215,7 +1261,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tct1 = agIntrArg(g, f, argv[1])
         if tct1 == "<error>":
             return "<error>"
-        var tct0 = agExpr(g, f, argv[0])
+        var tct0 = agSlIntrArg(g, f, argv[0])
         if tct0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1228,7 +1274,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tcu1 = agIntrArg(g, f, argv[1])
         if tcu1 == "<error>":
             return "<error>"
-        var tcu0 = agExpr(g, f, argv[0])
+        var tcu0 = agSlIntrArg(g, f, argv[0])
         if tcu0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1238,7 +1284,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @chan_close expects 1 argument", line)
             return "<error>"
-        var tcc = agExpr(g, f, argv[0])
+        var tcc = agSlIntrArg(g, f, argv[0])
         if tcc == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtChClose)
@@ -1247,7 +1293,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @chan_is_closed expects 1 argument", line)
             return "<error>"
-        var tci = agExpr(g, f, argv[0])
+        var tci = agSlIntrArg(g, f, argv[0])
         if tci == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtChIsClosed)
@@ -1262,7 +1308,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tcs21 = agIntrArg(g, f, argv[1])
         if tcs21 == "<error>":
             return "<error>"
-        var tcs20 = agExpr(g, f, argv[0])
+        var tcs20 = agSlIntrArg(g, f, argv[0])
         if tcs20 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1282,7 +1328,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tcs31 = agIntrArg(g, f, argv[1])
         if tcs31 == "<error>":
             return "<error>"
-        var tcs30 = agExpr(g, f, argv[0])
+        var tcs30 = agSlIntrArg(g, f, argv[0])
         if tcs30 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1294,7 +1340,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @net_listen expects 1 argument", line)
             return "<error>"
-        var tnl = agExpr(g, f, argv[0])
+        var tnl = agSlIntrArg(g, f, argv[0])
         if tnl == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtNetListen)
@@ -1303,7 +1349,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @net_connect expects 1 argument", line)
             return "<error>"
-        var tnc = agExpr(g, f, argv[0])
+        var tnc = agSlIntrArg(g, f, argv[0])
         if tnc == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtNetConnect)
@@ -1315,7 +1361,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tncs1 = agIntrArg(g, f, argv[1])
         if tncs1 == "<error>":
             return "<error>"
-        var tncs0 = agExpr(g, f, argv[0])
+        var tncs0 = agSlIntrArg(g, f, argv[0])
         if tncs0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1328,7 +1374,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tnct1 = agIntrArg(g, f, argv[1])
         if tnct1 == "<error>":
             return "<error>"
-        var tnct0 = agExpr(g, f, argv[0])
+        var tnct0 = agSlIntrArg(g, f, argv[0])
         if tnct0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1347,7 +1393,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tst1 = agIntrArg(g, f, argv[1])
         if tst1 == "<error>":
             return "<error>"
-        var tst0 = agExpr(g, f, argv[0])
+        var tst0 = agSlIntrArg(g, f, argv[0])
         if tst0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1362,7 +1408,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tnu1 = agIntrArg(g, f, argv[1])
         if tnu1 == "<error>":
             return "<error>"
-        var tnu0 = agExpr(g, f, argv[0])
+        var tnu0 = agSlIntrArg(g, f, argv[0])
         if tnu0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1372,7 +1418,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @net_accept expects 1 argument", line)
             return "<error>"
-        var tna = agExpr(g, f, argv[0])
+        var tna = agSlIntrArg(g, f, argv[0])
         if tna == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtNetAccept)
@@ -1387,7 +1433,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tnr1 = agIntrArg(g, f, argv[1])
         if tnr1 == "<error>":
             return "<error>"
-        var tnr0 = agExpr(g, f, argv[0])
+        var tnr0 = agSlIntrArg(g, f, argv[0])
         if tnr0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1404,7 +1450,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tnw1 = agIntrArg(g, f, argv[1])
         if tnw1 == "<error>":
             return "<error>"
-        var tnw0 = agExpr(g, f, argv[0])
+        var tnw0 = agSlIntrArg(g, f, argv[0])
         if tnw0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1415,7 +1461,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @net_close expects 1 argument", line)
             return "<error>"
-        var tncl = agExpr(g, f, argv[0])
+        var tncl = agSlIntrArg(g, f, argv[0])
         if tncl == "<error>":
             return "<error>"
         agEmitBl(g, g.code, g.rtNetClose)
@@ -1427,7 +1473,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tiw1 = agIntrArg(g, f, argv[1])
         if tiw1 == "<error>":
             return "<error>"
-        var tiw0 = agExpr(g, f, argv[0])
+        var tiw0 = agSlIntrArg(g, f, argv[0])
         if tiw0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1452,7 +1498,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tnp1 = agIntrArg(g, f, argv[1])
         if tnp1 == "<error>":
             return "<error>"
-        var tnp0 = agExpr(g, f, argv[0])
+        var tnp0 = agSlIntrArg(g, f, argv[0])
         if tnp0 == "<error>":
             return "<error>"
         aPop16(g.code, 1)
@@ -1474,7 +1520,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         var tys = make_array(0, "")
         var ai = 1
         while ai <= nargs:
-            var at2 = agExpr(g, f, argv[ai])
+            var at2 = agSlIntrArg(g, f, argv[ai])
             if at2 == "<error>":
                 agPopScope(f)
                 return "<error>"
@@ -1510,7 +1556,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
                     push(stkSlots, slots[ci])
                     nstk = nstk + 1
             ci = ci + 1
-        var tfp = agExpr(g, f, argv[0])
+        var tfp = agSlIntrArg(g, f, argv[0])
         if tfp == "<error>":
             agPopScope(f)
             return "<error>"
@@ -1592,7 +1638,7 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 1:
             agErr(g, "codegen: @dlopen expects 1 argument", line)
             return "<error>"
-        var tdl = agExpr(g, f, argv[0])
+        var tdl = agSlIntrArg(g, f, argv[0])
         if tdl == "<error>":
             return "<error>"
         agCStringOnStack(g)
@@ -1609,13 +1655,13 @@ dfn agIntrinsic(g: AGCg, f: AGFn, id: Int) -> Str:
             agErr(g, "codegen: @dlsym expects 2 arguments", line)
             return "<error>"
         agPushScope(f)
-        var thd = agExpr(g, f, argv[0])
+        var thd = agSlIntrArg(g, f, argv[0])
         if thd == "<error>":
             agPopScope(f)
             return "<error>"
         var shd = agDeclare(g, f, "", "Ptr")
         agStSlot(g, 0, shd)
-        var tns = agExpr(g, f, argv[1])
+        var tns = agSlIntrArg(g, f, argv[1])
         if tns == "<error>":
             agPopScope(f)
             return "<error>"

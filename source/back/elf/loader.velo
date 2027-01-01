@@ -69,11 +69,6 @@ dfn elfMemStore64(addr: Int, v: Int) -> Unit:
     [unlock-memory-partial]:
         @store_u64(@pfrombits(addr), v)
 
-dfn elfMemLoad64(addr: Int) -> Int:
-    var v = 0
-    [unlock-memory-partial]:
-        v = @load_u64(@pfrombits(addr))
-    return v
 
 dfn elfMemCStr(addr: Int) -> Str:
     var bytes = make_array(0, 0)

@@ -203,7 +203,7 @@ dfn ptopInner(p: Parse) -> Int:
   padv(p)
   if p.cur != T_ID:
    pfail(p, "VLE2001", "expected constant name")
-  var name = p.lex.tv[p.lex.pos]
+  var name = lexText(p.lex, p.lex.pos)
   padv(p)
   var cann = ""
   if paccept(p, T_COLON):
@@ -245,12 +245,12 @@ dfn ptopInner(p: Parse) -> Int:
   padv(p)
   if p.cur != T_STR:
    pfail(p, "VLE2001", "expected library string after extern")
-  var lib = p.lex.tv[p.lex.pos]
+  var lib = lexText(p.lex, p.lex.pos)
   padv(p)
   var etag = "c"
   if p.cur == T_ID:
-   if p.lex.tv[p.lex.pos] == "c" or p.lex.tv[p.lex.pos] == "rust":
-    etag = p.lex.tv[p.lex.pos]
+   if lexText(p.lex, p.lex.pos) == "c" or lexText(p.lex, p.lex.pos) == "rust":
+    etag = lexText(p.lex, p.lex.pos)
     padv(p)
   pheaderColon(p)
   pexpectCode(p, T_NL, "VLE2002", "expected newline after extern library")
@@ -265,7 +265,7 @@ dfn ptopInner(p: Parse) -> Int:
    padv(p)
    if p.cur != T_ID:
     pfail(p, "VLE2001", "expected function name")
-   var name = p.lex.tv[p.lex.pos]
+   var name = lexText(p.lex, p.lex.pos)
    var fl = p.lex.tl[p.lex.pos]
    var fcol = p.lex.tc[p.lex.pos]
    padv(p)
@@ -276,7 +276,7 @@ dfn ptopInner(p: Parse) -> Int:
     while true:
      if p.cur != T_ID:
       pfail(p, "VLE2001", "expected parameter name")
-     var pn = p.lex.tv[p.lex.pos]
+     var pn = lexText(p.lex, p.lex.pos)
      padv(p)
      pexpect(p, T_COLON, "expected : after parameter name")
      var pty = ptype(p)
@@ -321,7 +321,7 @@ dfn ptopInner(p: Parse) -> Int:
   padv(p)
   if p.cur != T_ID:
    pfail(p, "VLE2001", "expected struct name")
-  var name = p.lex.tv[p.lex.pos]
+  var name = lexText(p.lex, p.lex.pos)
   padv(p)
   pheaderColon(p)
   pexpectCode(p, T_NL, "VLE2002", "expected newline after struct name")
@@ -333,7 +333,7 @@ dfn ptopInner(p: Parse) -> Int:
   while p.cur != T_DEDENT and p.cur != T_EOF:
    if p.cur != T_ID:
     pfail(p, "VLE2001", "expected field name")
-   var fname = p.lex.tv[p.lex.pos]
+   var fname = lexText(p.lex, p.lex.pos)
    var fl = p.lex.tl[p.lex.pos]
    var fcol = p.lex.tc[p.lex.pos]
    padv(p)
@@ -360,7 +360,7 @@ dfn ptopInner(p: Parse) -> Int:
   padv(p)
   if p.cur != T_ID:
    pfail(p, "VLE2001", "expected enum name")
-  var name = p.lex.tv[p.lex.pos]
+  var name = lexText(p.lex, p.lex.pos)
   padv(p)
   pheaderColon(p)
   pexpect(p, T_NL, "expected newline after enum name")
@@ -374,7 +374,7 @@ dfn ptopInner(p: Parse) -> Int:
    pskip(p)
    if not pname(p):
     pfail(p, "VLE2001", "expected variant name")
-   var vn = p.lex.tv[p.lex.pos]
+   var vn = lexText(p.lex, p.lex.pos)
    var vl = p.lex.tl[p.lex.pos]
    var vcol = p.lex.tc[p.lex.pos]
    padv(p)
@@ -407,7 +407,7 @@ dfn ptopInner(p: Parse) -> Int:
   padv(p)
   if p.cur != T_ID:
    pfail(p, "VLE2001", "expected function name")
-  var name = p.lex.tv[p.lex.pos]
+  var name = lexText(p.lex, p.lex.pos)
   padv(p)
   pexpect(p, T_LPAREN, "expected ( after function name")
   var h = 0
@@ -416,7 +416,7 @@ dfn ptopInner(p: Parse) -> Int:
    while true:
     if p.cur != T_ID:
      pfail(p, "VLE2001", "expected parameter name")
-    var pn = p.lex.tv[p.lex.pos]
+    var pn = lexText(p.lex, p.lex.pos)
     padv(p)
     pexpect(p, T_COLON, "expected : after parameter name")
     var pt = ptype(p)
@@ -656,15 +656,15 @@ dfn pimport(p: Parse) -> Unit:
  padv(p)
  if p.cur != T_STR:
   pfailLine(p, "VLE2001", "expected a module path string after import", line)
- var spec = p.lex.tv[p.lex.pos]
+ var spec = lexText(p.lex, p.lex.pos)
  padv(p)
  var alias = ""
  if p.cur == T_ID:
-  if p.lex.tv[p.lex.pos] == "as":
+  if lexText(p.lex, p.lex.pos) == "as":
    padv(p)
    if p.cur != T_ID:
     pfailLine(p, "VLE2001", "expected a module alias after as", line)
-   alias = p.lex.tv[p.lex.pos]
+   alias = lexText(p.lex, p.lex.pos)
    padv(p)
  pexpect(p, T_NL, "expected newline after import")
  if astcSkipImp():

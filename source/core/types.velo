@@ -15,6 +15,89 @@ dfn isArr(t: Str) -> Bool:
 dfn elemOf(t: Str) -> Str:
     return slice(t, 1, len(t) - 1)
 
+// ---- type interning (compile velocity batch 8) ------------------------------
+// Type spellings are constructed over and over by the checker, the
+// SpaceLaw scan, and emission ("[" + et + "]" per array literal and
+// make_array, slice per index/pop, fnTyBuild per closure), and every
+// downstream classification then re-hashes and re-compares the fresh
+// string. Interning canonicalizes construction: one direct-mapped
+// slot per spelling hash holds the shared instance, so repeat
+// construction returns the identical object and the runtime's
+// pointer-equality fast path settles type compares in one compare.
+// A slot collision only evicts: identity is an optimization, never a
+// semantic input, and content equality decides every verdict exactly
+// as before. The tables are pure functions of the spelling, so they
+// never need invalidation across programs in one process (LSP).
+var _tyInName: [Str] = make_array(0, "")
+var _tyArrKey: [Str] = make_array(0, "")
+var _tyArrVal: [Str] = make_array(0, "")
+var _tyElemKey: [Str] = make_array(0, "")
+var _tyElemVal: [Str] = make_array(0, "")
+
+dfn tyHash(t: Str) -> Int:
+    var n = len(t)
+    var h = n * 131
+    if n > 0:
+        h = h + t[0] * 17 + t[n - 1] * 65599
+    if n > 1:
+        h = h + t[1] * 257 + t[n / 2] * 4099
+    if n > 2:
+        h = h + t[2] * 104729
+    if h < 0:
+        h = 0 - h
+    return h & 8191
+
+dfn tyIntern(t: Str) -> Str:
+    if len(t) == 0:
+        return t
+    if len(_tyInName) == 0:
+        _tyInName = make_array(8192, "")
+    var slot = tyHash(t)
+    if _tyInName[slot] == t:
+        return _tyInName[slot]
+    _tyInName[slot] = t
+    return t
+
+// tyArrOf is the interned array spelling of an element type: the
+// concatenation runs once per distinct element type per slot
+// residency instead of once per construction site.
+dfn tyArrOf(et: Str) -> Str:
+    if len(_tyArrKey) == 0:
+        _tyArrKey = make_array(4096, "")
+        _tyArrVal = make_array(4096, "")
+    var slot = tyHash(et) & 4095
+    if _tyArrVal[slot] != "" and _tyArrKey[slot] == et:
+        return _tyArrVal[slot]
+    var at = tyIntern("[" + et + "]")
+    _tyArrKey[slot] = et
+    _tyArrVal[slot] = at
+    return at
+
+// tyElemOf is elemOf with the slice interned and cached by the array
+// spelling, so index/pop classification hands back a shared instance.
+dfn tyElemOf(t: Str) -> Str:
+    if len(_tyElemKey) == 0:
+        _tyElemKey = make_array(4096, "")
+        _tyElemVal = make_array(4096, "")
+    var slot = tyHash(t) & 4095
+    if _tyElemKey[slot] == t and len(t) > 1:
+        return _tyElemVal[slot]
+    var et = tyIntern(slice(t, 1, len(t) - 1))
+    _tyElemKey[slot] = t
+    _tyElemVal[slot] = et
+    return et
+
+// nameKey packs length and edge bytes into one Int dispatch key for
+// builtin/intrinsic name chains: a caller computes it once and each
+// branch first compares Ints, running the string compare only for
+// the (at most a few) spellings sharing length and edge bytes. The
+// string compare still decides, so semantics are unchanged.
+dfn nameKey(s: Str) -> Int:
+    var n = len(s)
+    if n == 0:
+        return 0
+    return n * 65536 + s[0] * 256 + s[n - 1]
+
 // ---- function type strings ------------------------------------------------
 // A function/closure type is carried as the canonical spelling
 // "dfn(T1, T2)->R". The parser, checker and x64 backend share these helpers
@@ -104,7 +187,7 @@ dfn fnTyBuild(ps: [Str], ret: Str) -> Str:
             s = s + ", "
         s = s + ps[i]
         i = i + 1
-    return s + ")->" + ret
+    return tyIntern(s + ")->" + ret)
 
 // ---- scalar type extensions ------------------------------------------------
 // Fixed-width, unsigned, byte/char and f32 spellings accepted by the parser
@@ -124,30 +207,6 @@ dfn scalarAlias(t: Str) -> Str:
 
 // scalarWidth reports the intended bit width of an extended scalar name.
 // Canonical names keep their existing width (Int/Float = 64).
-dfn scalarWidth(t: Str) -> Int:
-    if t == "Int8" or t == "UInt8" or t == "Byte":
-        return 8
-    if t == "Int16" or t == "UInt16":
-        return 16
-    if t == "Int32" or t == "UInt32" or t == "Float32" or t == "f32":
-        return 32
-    if t == "Char":
-        return 32
-    return 64
-
-// scalarSigned reports whether an extended scalar name is signed.
-dfn scalarSigned(t: Str) -> Bool:
-    if t == "UInt" or t == "UInt8" or t == "UInt16" or t == "UInt32" or t == "UInt64":
-        return false
-    return true
-
-// scalarIsFloat reports whether an extended scalar name is floating point.
-dfn scalarIsFloat(t: Str) -> Bool:
-    if t == "Float32" or t == "f32":
-        return true
-    return false
-
-// scalarExtended reports whether a name is one of the extension spellings.
 dfn scalarExtended(t: Str) -> Bool:
     // Called for every identifier primary; gate on length and first byte
     // before the alias compare chain (spellings are 3-6 chars starting

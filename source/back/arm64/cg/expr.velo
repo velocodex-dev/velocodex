@@ -346,6 +346,9 @@ dfn agCondFalse(g: AGCg, f: AGFn, id: Int, lab: Int) -> Unit:
         if g.fail != 0:
             return
         agCondFalse(g, f, g.ast.nc[id - 1], lab)
+        // Short-circuit RHS: guard marks from it may not have run
+        // on the path that reaches what follows.
+        agSlGuardMustClear()
         return
     if tag == N_UNARY:
         var inner = g.ast.na[id - 1]
@@ -399,6 +402,7 @@ dfn agBin(g: AGCg, f: AGFn, id: Int) -> Str:
         aCmpImm(g.code, 0, 0)
         aCset(g.code, 0, 1)
         agSet(g, le)
+        agSlGuardMustClear()
         return "Bool"
     if op == T_OR:
         var lr2 = agLab(g)
@@ -416,6 +420,7 @@ dfn agBin(g: AGCg, f: AGFn, id: Int) -> Str:
         agSet(g, lr2)
         aMovImm(g.code, 0, 1)
         agSet(g, le2)
+        agSlGuardMustClear()
         return "Bool"
     if op == T_PCT:
         var pd = agPow2Divisor(g, f, rid)
@@ -520,7 +525,7 @@ dfn agFloatMod(g: AGCg) -> Unit:
 // does not leak the temporary. Immortal literals release as a
 // no-op. Default codegen is untouched (memLaw == 0).
 dfn agBinApply(g: AGCg, f: AGFn, id: Int, op: Int, lt: Str, rt: Str) -> Str:
-    if g.memLaw == 0 or lt != rt or (lt != "Str" and not agSlIsFatEnum(g, lt)):
+    if lt != rt or (lt != "Str" and not agSlIsFatEnum(g, lt)):
         return agBinApplyInner(g, f, id, op, lt, rt)
     var lKind = agSlOwnedKind(g, f, g.ast.nb[id - 1], lt)
     var rKind = agSlOwnedKind(g, f, g.ast.nc[id - 1], rt)
@@ -752,6 +757,7 @@ dfn agBinStep(g: AGCg, f: AGFn, id: Int, lt: Str, owned: Int) -> Str:
         aCmpImm(g.code, 0, 0)
         aCset(g.code, 0, 1)
         agSet(g, le)
+        agSlGuardMustClear()
         return "Bool"
     if op == T_OR:
         var lr2 = agLab(g)
@@ -766,6 +772,7 @@ dfn agBinStep(g: AGCg, f: AGFn, id: Int, lt: Str, owned: Int) -> Str:
         agSet(g, lr2)
         aMovImm(g.code, 0, 1)
         agSet(g, le2)
+        agSlGuardMustClear()
         return "Bool"
     if op == T_PCT:
         var pd = agPow2Divisor(g, f, rid)
@@ -1030,7 +1037,7 @@ dfn agExpr(g: AGCg, f: AGFn, id: Int) -> Str:
             // slot after the store.
             agSlRetainReg(g, ety2, 0)
             agSlStoreConvert(g, f, g.ast.na[en - 1], ety2)
-            if g.memLaw != 0 and agSlManaged(g, ety2) and agSlTransferExpr(g, f, g.ast.na[en - 1]):
+            if agSlManaged(g, ety2) and agSlTransferExpr(g, f, g.ast.na[en - 1]):
                 aPush16(g.code, 0)
                 agSlCallRelease(g, ety2, 0)
                 aPop16(g.code, 0)
@@ -1095,7 +1102,7 @@ dfn agLamLit(g: AGCg, f: AGFn, id: Int) -> Str:
         var cslot = agLocalFind(f, cname)
         if cslot > 0:
             agLdSlot(g, 2, cslot)
-            if g.memLaw != 0 and agSlManaged(g, g.ast.capTy[capIdx]):
+            if agSlManaged(g, g.ast.capTy[capIdx]):
                 // The capture slot is a counted container slot:
                 // retain, and an owner source local guard-retains
                 // once so the graph cannot die under it when the
@@ -1114,7 +1121,7 @@ dfn agLamLit(g: AGCg, f: AGFn, id: Int) -> Str:
             if gi >= 0:
                 agAddrGlob(g, 2, gi)
                 aLdrImm(g.code, 2, 2, 0)
-                if g.memLaw != 0 and agSlManaged(g, g.ast.capTy[capIdx]):
+                if agSlManaged(g, g.ast.capTy[capIdx]):
                     aPush16(g.code, 2)
                     aMovReg(g.code, 0, 2)
                     agSlRetainReg(g, g.ast.capTy[capIdx], 0)
@@ -1126,6 +1133,10 @@ dfn agLamLit(g: AGCg, f: AGFn, id: Int) -> Str:
         ci = ci + 1
         capE = g.ast.capNext[capIdx]
     aPop16(g.code, 0)
+    // Descriptor index in the cap word: an escaping closure
+    // releases through its fn type, which carries no layout.
+    aMovImm(g.code, 9, agSlRelIdx(g, agSlClosureTyOfNode(g, id)))
+    aStrImm(g.code, 9, 0, 8)
     return agFnNodeType(g, id)
 
 dfn agStructLit(g: AGCg, f: AGFn, sx: Int, argv: [Int], line: Int) -> Str:
@@ -1145,7 +1156,7 @@ dfn agStructLit(g: AGCg, f: AGFn, sx: Int, argv: [Int], line: Int) -> Str:
         // array-literal element rule).
         agSlRetainReg(g, at, 0)
         agSlStoreConvert(g, f, argv[i], at)
-        if g.memLaw != 0 and agSlManaged(g, at) and agSlTransferExpr(g, f, argv[i]):
+        if agSlManaged(g, at) and agSlTransferExpr(g, f, argv[i]):
             aPush16(g.code, 0)
             agSlCallRelease(g, at, 0)
             aPop16(g.code, 0)
@@ -1207,7 +1218,7 @@ dfn agEnumCtor(g: AGCg, f: AGFn, ei: Int, vname: Str, argv: [Int], line: Int) ->
     agRawStoreTop(g, 8)
     aPop16(g.code, 0)
     aPop16(g.code, 9)
-    if g.memLaw != 0 and agSlManaged(g, aty) and agSlTransferExpr(g, f, argv[0]):
+    if agSlManaged(g, aty) and agSlTransferExpr(g, f, argv[0]):
         aPush16(g.code, 0)
         aMovReg(g.code, 0, 9)
         agSlCallRelease(g, aty, 0)
@@ -1308,7 +1319,7 @@ dfn agTupleLitExpr(g: AGCg, f: AGFn, id: Int) -> Str:
         // array-literal element rule).
         agSlRetainReg(g, et, 0)
         agSlStoreConvert(g, f, g.ast.na[e - 1], et)
-        if g.memLaw != 0 and agSlManaged(g, et) and agSlTransferExpr(g, f, g.ast.na[e - 1]):
+        if agSlManaged(g, et) and agSlTransferExpr(g, f, g.ast.na[e - 1]):
             aPush16(g.code, 0)
             agSlCallRelease(g, et, 0)
             aPop16(g.code, 0)
@@ -1349,7 +1360,7 @@ dfn agTupleBind(g: AGCg, f: AGFn, id: Int) -> Unit:
         // the tuple slot; container release at scope exit).
         agSlRetainReg(g, tupleTyParts(tt)[i], 0)
         var slot = agDeclare(g, f, names[i], tupleTyParts(tt)[i])
-        if g.memLaw != 0 and agSlManaged(g, tupleTyParts(tt)[i]):
+        if agSlManaged(g, tupleTyParts(tt)[i]):
             f.vown[len(f.vown) - 1] = 2
         agStSlot(g, 0, slot)
         i = i + 1

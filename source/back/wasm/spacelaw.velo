@@ -15,12 +15,18 @@
 // first retain; dead Str blocks hole by exact footprint words (the
 // header high word) or a power-of-two bucket above that. Cycles
 // leak instead of corrupting; the -1 death sentinel guards dangling
-// locals; there is no generation word yet. Checkpoint rollback is
-// off under the flag, and eligibility is the fail-closed subset
-// scan below (VLE4903), mirroring the x64 scan rule for rule with
+// locals; there is no generation word yet. Eligibility is the
+// fail-closed subset scan below (VLE4903), mirroring the x64 scan
+// rule for rule with
 // reachability from the entry body instead of the native DFE set.
 //
-// Release is one generic walker (#sl_release) reading a rodata type
+// Retain and borrow are shared helpers per lease class
+// (#sl_retain_str/#sl_retain_rec, #sl_borrow_str/#sl_borrow_rec,
+// plus retain-count forms), the wasm padanan of the x64 per-class
+// entries: neither depends on the type beyond the Str marker rule,
+// so no per-type body or descriptor is emitted for them. Release
+// (container/unique, the modes that can die) is one generic walker
+// (#sl_release) reading a rodata type
 // descriptor per managed type instead of one typed helper per type:
 // wasm function indices are fixed before emission (DFE fixups), while
 // descriptors can be appended to the literal pool on demand and
@@ -30,6 +36,7 @@
 // codegen is byte-identical (the push-result and Str-ordering fixes
 // in agg/expr/rt are backend parity fixes, not SpaceLaw hooks).
 
+import "../../core/intr.velo"
 import "state.velo"
 import "bytes.velo"
 import "isa.velo"
@@ -136,7 +143,10 @@ dfn wslFnRetTy(ty: Str) -> Str:
 // beside its signature type (locLayout), exactly like x64 Fn.vslTy:
 // the wasm record is [fnval, env] with the captures in the env block,
 // and the signature type alone does not name the capture layout, so
-// only non-escaping closures are inside the subset.
+// Escaping closures carry their capture-layout descriptor address
+// in the record header high word (lease in the low word), so the
+// signature type is a managed leaf like Str (x64 descriptor index
+// parity, wasm descriptor-address form).
 dfn wslIsClosureTy(ty: Str) -> Bool:
     return len(ty) >= 8 and slice(ty, 0, 8) == "<closure"
 
@@ -268,14 +278,60 @@ dfn wslParseDigits(s: Str) -> Int:
 // WSL_STRUCT_MAX fields) of subset field types, and closure encodings
 // whose captures are subset types. Function signature types and Unit
 // are outside.
+var _wslCacheHead: [Int] = make_array(0, 0)
+var _wslCacheName: [Str] = make_array(0, "")
+var _wslCacheVal: [Int] = make_array(0, 0)
+var _wslCacheNext: [Int] = make_array(0, 0)
+
+dfn wslCacheHash(ty: Str) -> Int:
+    var h = 5381
+    var i = 0
+    while i < len(ty):
+        h = h * 33 + ty[i]
+        i = i + 1
+    if h < 0:
+        h = 0 - h
+    return h % 1024
+
+dfn wslCacheGet(ty: Str) -> Int:
+    if len(_wslCacheHead) == 0:
+        return 0 - 1
+    var i = _wslCacheHead[wslCacheHash(ty)]
+    while i >= 0:
+        if _wslCacheName[i] == ty:
+            return _wslCacheVal[i]
+        i = _wslCacheNext[i]
+    return 0 - 1
+
+dfn wslCachePut(ty: Str, val: Int) -> Unit:
+    if len(_wslCacheHead) == 0:
+        _wslCacheHead = make_array(1024, 0 - 1)
+    var h = wslCacheHash(ty)
+    push(_wslCacheName, ty)
+    push(_wslCacheVal, val)
+    push(_wslCacheNext, _wslCacheHead[h])
+    _wslCacheHead[h] = len(_wslCacheName) - 1
+
 dfn wslTyOk(g: WG, ty: Str, seen: [Str]) -> Bool:
     if ty == "Int" or ty == "Bool" or ty == "Float" or ty == "Str" or ty == "Ptr":
         return true
+    if wslIsFnTy(ty):
+        // Escaping closure: the record header high word holds the
+        // capture-layout descriptor address, so the signature type
+        // is a managed leaf like Str.
+        var fps = wslFnParams(ty)
+        var fpi = 0
+        while fpi < len(fps):
+            if fps[fpi] == "Unit" or not wslTyOk(g, fps[fpi], seen):
+                return false
+            fpi = fpi + 1
+        var frt = wslFnRetTy(ty)
+        return frt == "Unit" or wslTyOk(g, frt, seen)
     if wslIsClosureTy(ty):
         var caps = wslClosureCaps(ty)
         var ci = 0
         while ci < len(caps):
-            if wslIsFnTy(caps[ci]) or not wslTyOk(g, caps[ci], seen):
+            if not wslTyOk(g, caps[ci], seen):
                 return false
             ci = ci + 1
         return true
@@ -283,11 +339,11 @@ dfn wslTyOk(g: WG, ty: Str, seen: [Str]) -> Bool:
         return wslTyOk(g, wslElem(ty), seen)
     if wslIsTupleTy(ty):
         var parts = wslTupleParts(ty)
-        if len(parts) < 2 or len(parts) > WSL_STRUCT_MAX:
+        if len(parts) < 2:
             return false
         var pi = 0
         while pi < len(parts):
-            if wslIsFnTy(parts[pi]) or not wslTyOk(g, parts[pi], seen):
+            if not wslTyOk(g, parts[pi], seen):
                 return false
             pi = pi + 1
         return true
@@ -302,14 +358,12 @@ dfn wslTyOk(g: WG, ty: Str, seen: [Str]) -> Bool:
         var vi = 0
         while vi < wslVariantCount(g, ei):
             var pty = wslVariantPayload(g, ei, vi)
-            if pty != "" and (wslIsFnTy(pty) or not wslTyOk(g, pty, seen)):
+            if pty != "" and not wslTyOk(g, pty, seen):
                 return false
             vi = vi + 1
         return true
     var sx = wgStFind(g, ty)
     if sx < 0:
-        return false
-    if wslFieldCount(g, sx) > WSL_STRUCT_MAX:
         return false
     var i = 0
     while i < len(seen):
@@ -324,16 +378,48 @@ dfn wslTyOk(g: WG, ty: Str, seen: [Str]) -> Bool:
         fi = fi + 1
     return true
 
+dfn wslTyOkCached(g: WG, ty: Str) -> Bool:
+    var v = wslCacheGet(ty)
+    if v >= 0:
+        return v != 0
+    var ok = wslTyOk(g, ty, make_array(0, ""))
+    if ok:
+        wslCachePut(ty, 1)
+    else:
+        wslCachePut(ty, 0)
+    return ok
+
+// Dynamic record bins: payload words <=56 keep the exact classes
+// 0..56; larger struct/tuple records bucket by words rounded up to a
+// power of two (bucket i holds <=64<<i words). Allocation rounds the
+// bump size up to the bucket words so a claimed block is never
+// smaller than the request and death names the same bucket.
+dfn wslBigWords(words: Int) -> Int:
+    var cap = 64
+    while words > cap:
+        cap = cap * 2
+    return cap
+
+dfn wslRecClass(words: Int) -> Int:
+    if words <= 56:
+        return words
+    var bin = WSL_BIG_BASE
+    var cap = 64
+    while words > cap:
+        cap = cap * 2
+        bin = bin + 1
+    return bin
+
 // wslManaged mirrors x64 slManaged, with the wasm difference that
 // every enum is a fat [tag, payload] record: Str, subset arrays
 // (including [Str]), subset structs, tuples, enums and closure
 // encodings carry a lease. Int/Bool/Float/Ptr never retain/release.
 dfn wslManaged(g: WG, ty: Str) -> Bool:
-    if ty == "Str" or wslIsClosureTy(ty):
-        return true
+    if ty == "Str" or wslIsClosureTy(ty) or wslIsFnTy(ty):
+        return wslTyOkCached(g, ty)
     if not wslIsArr(ty) and not wslIsTupleTy(ty) and wgStFind(g, ty) < 0 and wgEnFind(g, ty) < 0:
         return false
-    return wslTyOk(g, ty, make_array(0, ""))
+    return wslTyOkCached(g, ty)
 
 dfn wslIsInl(name: Str) -> Bool:
     return len(name) > 5 and slice(name, 0, 5) == "__inl"
@@ -379,6 +465,17 @@ dfn wslDescAddr(g: WG, ty: Str) -> Int:
             child = wslDescAddr(g, et)
         wslRoWord(g, off, 1)
         wslRoWord(g, off + 4, child)
+        return addr
+    if wslIsFnTy(ty):
+        // [6, 0]: escaping closure. The walker reads the capture-
+        // layout descriptor address from the record header high
+        // word and continues with that layout descriptor.
+        var z6 = 0
+        while z6 < 8:
+            push(g.ro, 0)
+            z6 = z6 + 1
+        wslRoWord(g, off, 6)
+        wslRoWord(g, off + 4, 0)
         return addr
     if wslIsClosureTy(ty):
         // [5, ncap, capDesc...]: the walker releases each managed
@@ -501,34 +598,72 @@ dfn wslCapWords(g: WG, hdr: Int) -> Unit:
     wrI64(g, 3)
     push(g.code, 136)
 
-// wslRetainSlot emits lease += 1 for the managed value in slot
-// (null-safe; the slot itself is preserved). A Str accumulator block
-// still carrying the grow marker converts to lease 1 with its
-// footprint words in the header high word (the marker meant a unique
-// owner, so this retain is the first counted slot); immortal (-2)
-// and dead (-1) values never retain, on any managed type.
-dfn wslRetainSlot(g: WG, ty: Str, slot: Int) -> Unit:
-    if g.memLaw == 0 or not wslManaged(g, ty):
+// Shared retain/borrow helpers, one body per lease class (the
+// wasm padanan of the x64 per-class retain/borrow entries): the
+// lease sits at ptr-8 for every managed type, so the only class
+// split is Str (grow marker / immortal rules, footprint words in
+// the header high word) versus record (array handle, struct/tuple/
+// enum/closure record: plain signed lease in the low word, a
+// closure layout descriptor address in the high word). Retain used
+// to inline at every site and borrow used to ride the generic
+// #sl_release walker, registering a type descriptor (and pulling
+// the walker's death kinds) for borrow-only types; both now call
+// one shared function per class, exactly like x64. Container and
+// unique release still walk descriptors, because only they die
+// and recurse into children.
+
+// wslSlHelperName names the shared helper for one lease class.
+dfn wslSlHelperName(base: Str, ty: Str) -> Str:
+    if ty == "Str":
+        return base + "_str"
+    return base + "_rec"
+
+// wslCallSlHelper calls a shared retain/borrow helper on the value
+// in slot (plus the count slot when countSlot >= 0) and drops the
+// dummy result; the slot itself is preserved.
+dfn wslCallSlHelper(g: WG, name: Str, slot: Int, countSlot: Int) -> Unit:
+    var fi = wgFnFind(g, name)
+    if fi < 0:
+        wgErr(g, "wasm: spacelaw helper missing: " + name, 1)
         return
-    var hdr = wgTmp(g)
     wrLGet(g, slot)
+    if countSlot >= 0:
+        wrLGet(g, countSlot)
+    wgCallDef(g, fi)
+    push(g.code, 26)
+
+// wslRetainBody is the #sl_retain_* / #sl_retain_count_* helper
+// body: lease += 1, or lease += count when countSlot >= 0
+// (make_array and arr_extend fill: one retain per filled slot).
+// Null-safe. A Str accumulator block still carrying the grow
+// marker converts to lease = delta with its footprint words in
+// the header high word (the marker meant a unique owner, so this
+// retain is the first counted slot; a zero count converts to a
+// plain lease-0 block the caller can release unique); immortal
+// (-2) and dead (-1) values never retain, on any managed type.
+dfn wslRetainBody(g: WG, isStr: Int, ptr: Int, countSlot: Int) -> Unit:
+    var hdr = wgTmp(g)
+    wrLGet(g, ptr)
     wrI64(g, 0)
     push(g.code, 82)
     wslIf(g)
-    wslHdrLoad(g, slot)
+    wslHdrLoad(g, ptr)
     wrLSet(g, hdr)
-    if ty == "Str":
+    if isStr != 0:
         wrLGet(g, hdr)
         wrI64(g, 4294967295)
         push(g.code, 131)
         wrI64(g, RT_STR_GROW_MAGIC)
         push(g.code, 81)
         wslIf(g)
-        wslHdrAddr(g, slot)
+        wslHdrAddr(g, ptr)
         wslCapWords(g, hdr)
         wrI64(g, 32)
         push(g.code, 134)
-        wrI64(g, 1)
+        if countSlot >= 0:
+            wrLGet(g, countSlot)
+        else:
+            wrI64(g, 1)
         push(g.code, 132)
         wrStore64(g, 0)
         wslElse(g)
@@ -540,9 +675,12 @@ dfn wslRetainSlot(g: WG, ty: Str, slot: Int) -> Unit:
         push(g.code, 82)
         push(g.code, 113)
         wslIf(g)
-        wslHdrAddr(g, slot)
+        wslHdrAddr(g, ptr)
         wrLGet(g, hdr)
-        wrI64(g, 1)
+        if countSlot >= 0:
+            wrLGet(g, countSlot)
+        else:
+            wrI64(g, 1)
         push(g.code, 124)
         wrStore64(g, 0)
         wslEnd(g)
@@ -551,83 +689,112 @@ dfn wslRetainSlot(g: WG, ty: Str, slot: Int) -> Unit:
         wrLGet(g, hdr)
         wrI64(g, 0)
         push(g.code, 89)
+        if countSlot >= 0:
+            wrLGet(g, countSlot)
+            wrI64(g, 0)
+            push(g.code, 85)
+            push(g.code, 113)
         wslIf(g)
-        wslHdrAddr(g, slot)
+        wslHdrAddr(g, ptr)
         wrLGet(g, hdr)
-        wrI64(g, 1)
+        if countSlot >= 0:
+            wrLGet(g, countSlot)
+        else:
+            wrI64(g, 1)
         push(g.code, 124)
         wrStore64(g, 0)
         wslEnd(g)
     wslEnd(g)
+    wrI64(g, 0)
 
-// wslRetainCountSlot emits lease += countSlot (make_array and
-// arr_extend fill: one retain per filled slot). A Str grow marker
-// converts to lease = countSlot, including zero, so a zero-count
-// dummy is a plain lease-0 block the caller can release unique.
-dfn wslRetainCountSlot(g: WG, ty: Str, slot: Int, countSlot: Int) -> Unit:
-    if g.memLaw == 0 or not wslManaged(g, ty):
-        return
+// wslBorrowBody is the #sl_borrow_* helper body: decrement a
+// positive lease, never die. The slot was a borrow guard
+// (parameter alias) or a pop transfer, so an uncounted owner may
+// still hold the graph at lease 0. Str marker/immortal/dead
+// values never decrement; a record lease is the sign-extended
+// low word (a closure record packs its layout descriptor address
+// above it, preserved by the whole-header decrement).
+dfn wslBorrowBody(g: WG, isStr: Int, ptr: Int) -> Unit:
     var hdr = wgTmp(g)
-    wrLGet(g, slot)
+    var lease = wgTmp(g)
+    wrLGet(g, ptr)
     wrI64(g, 0)
     push(g.code, 82)
     wslIf(g)
-    wslHdrLoad(g, slot)
+    wslHdrLoad(g, ptr)
     wrLSet(g, hdr)
-    if ty == "Str":
+    if isStr != 0:
         wrLGet(g, hdr)
         wrI64(g, 4294967295)
         push(g.code, 131)
+        wrLSet(g, lease)
+        wrLGet(g, lease)
         wrI64(g, RT_STR_GROW_MAGIC)
-        push(g.code, 81)
-        wslIf(g)
-        wslHdrAddr(g, slot)
-        wslCapWords(g, hdr)
-        wrI64(g, 32)
-        push(g.code, 134)
-        wrLGet(g, countSlot)
-        push(g.code, 132)
-        wrStore64(g, 0)
-        wslElse(g)
+        push(g.code, 82)
         wrLGet(g, hdr)
         wrI64(g, 0 - 1)
         push(g.code, 82)
+        push(g.code, 113)
         wrLGet(g, hdr)
         wrI64(g, 0 - 2)
         push(g.code, 82)
         push(g.code, 113)
-        wslIf(g)
-        wslHdrAddr(g, slot)
-        wrLGet(g, hdr)
-        wrLGet(g, countSlot)
-        push(g.code, 124)
-        wrStore64(g, 0)
-        wslEnd(g)
-        wslEnd(g)
-    else:
-        wrLGet(g, hdr)
-        wrI64(g, 0)
-        push(g.code, 89)
-        wrLGet(g, countSlot)
+        wrLGet(g, lease)
         wrI64(g, 0)
         push(g.code, 85)
         push(g.code, 113)
         wslIf(g)
-        wslHdrAddr(g, slot)
+        wslHdrAddr(g, ptr)
         wrLGet(g, hdr)
-        wrLGet(g, countSlot)
-        push(g.code, 124)
+        wrI64(g, 1)
+        push(g.code, 125)
+        wrStore64(g, 0)
+        wslEnd(g)
+    else:
+        wrLGet(g, hdr)
+        wrI64(g, 32)
+        push(g.code, 134)
+        wrI64(g, 32)
+        push(g.code, 135)
+        wrI64(g, 0)
+        push(g.code, 85)
+        wslIf(g)
+        wslHdrAddr(g, ptr)
+        wrLGet(g, hdr)
+        wrI64(g, 1)
+        push(g.code, 125)
         wrStore64(g, 0)
         wslEnd(g)
     wslEnd(g)
+    wrI64(g, 0)
 
-// wslReleaseSlot calls the generic walker for the managed value in
-// slot: kind 0 container release (decrement, die at zero), kind 1
-// unique release (die only at lease 0), kind 2 borrow release
-// (decrement, never die; also the pop ownership transfer).
-dfn wslReleaseSlot(g: WG, ty: Str, slot: Int, kind: Int) -> Unit:
-    if g.memLaw == 0 or not wslManaged(g, ty):
+// wslRetainSlot calls the shared retain helper for the managed
+// value in slot.
+dfn wslRetainSlot(g: WG, ty: Str, slot: Int) -> Unit:
+    if not wslManaged(g, ty):
         return
+    wslCallSlHelper(g, wslSlHelperName("#sl_retain", ty), slot, 0 - 1)
+
+// wslRetainCountSlot calls the shared retain-count helper for
+// the managed value in slot.
+dfn wslRetainCountSlot(g: WG, ty: Str, slot: Int, countSlot: Int) -> Unit:
+    if not wslManaged(g, ty):
+        return
+    wslCallSlHelper(g, wslSlHelperName("#sl_retain_count", ty), slot, countSlot)
+
+// wslReleaseSlot releases the managed value in slot: kind 2
+// borrow (decrement, never die; also the pop ownership transfer)
+// calls the shared per-class borrow helper and registers no type
+// descriptor, kind 0 container (decrement, die at zero) and kind
+// 1 unique (die only at lease 0) call the generic descriptor
+// walker #sl_release.
+dfn wslReleaseSlot(g: WG, ty: Str, slot: Int, kind: Int) -> Unit:
+    if not wslManaged(g, ty):
+        return
+    if kind == 2:
+        wslCallSlHelper(g, wslSlHelperName("#sl_borrow", ty), slot, 0 - 1)
+        return
+    g.slModeMask = g.slModeMask | (1 << kind)
     var fi = wgFnFind(g, "#sl_release")
     if fi < 0:
         wgErr(g, "wasm: spacelaw release helper missing", 1)
@@ -665,8 +832,6 @@ dfn wslLocalTy(g: WG, i: Int) -> Str:
 // accepts mode 0 or 1 for that comparison because emission tracks
 // the post-assign mode, which is path-dependent.
 dfn wslScopeRelease(g: WG, fromIdx: Int, exceptSlot: Int, forRel: Int) -> Unit:
-    if g.memLaw == 0:
-        return
     var n = len(g.locName)
     var i = n - 1
     while i >= fromIdx:
@@ -711,49 +876,48 @@ dfn wslScopeRelease(g: WG, fromIdx: Int, exceptSlot: Int, forRel: Int) -> Unit:
                     wslReleaseSlot(g, ty, i, 0)
         i = i - 1
 
-// wslReleaseBody is the #sl_release helper body: (ptr, desc, mode)
-// i64 slots in, dummy i64 out. Container mode decrements a positive
-// lease and dies at zero; unique mode dies only at lease 0 (or a Str
-// grow marker); borrow mode decrements a positive lease and never
-// dies, because an uncounted owner may still hold the graph. A
-// lease at or below zero in container/borrow mode (or nonzero in
-// unique mode) leaks rather than corrupting; immortal Str (-2)
-// never dies. Death marks the lease -1 first (cycle/dangling
-// guard), releases children container-style, then holes the element
-// buffer and the handle/struct/Str block.
-dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
-    var hdr = wgTmp(g)
-    var lease = wgTmp(g)
-    var kind = wgTmp(g)
-    var lenS = wgTmp(g)
-    var capS = wgTmp(g)
-    var dataS = wgTmp(g)
-    var childDesc = wgTmp(g)
-    var idx = wgTmp(g)
-    var child = wgTmp(g)
-    var words = wgTmp(g)
-    var ob = g.ctl
-    push(g.code, 2)
-    push(g.code, 64)
-    g.ctl = g.ctl + 1
-    // if ptr == 0: exit
-    wrLGet(g, ptr)
-    push(g.code, 80)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslHdrLoad(g, ptr)
-    wrLSet(g, hdr)
-    wrLGet(g, desc)
-    wrWrap(g)
-    wrLoad32(g, 0)
-    wrExtend(g)
-    wrLSet(g, kind)
-    // Str leaf: lease in the header low word, footprint words high.
-    wrLGet(g, kind)
-    wrI64(g, 3)
-    push(g.code, 81)
-    wslIf(g)
+// wslDescKind is the descriptor kind wslDescAddr registers for ty:
+// 1 array, 2 struct/tuple, 3 Str, 4 enum, 5 closure layout,
+// 6 escaping closure (signature type).
+dfn wslDescKind(g: WG, ty: Str) -> Int:
+    if ty == "Str":
+        return 3
+    if wslIsArr(ty):
+        return 1
+    if wslIsFnTy(ty):
+        return 6
+    if wslIsClosureTy(ty):
+        return 5
+    if wgEnFind(g, ty) >= 0:
+        return 4
+    return 2
+
+// wslUsedKindMask is the set of descriptor kinds (bit kind) the
+// walker can meet at runtime. Every descriptor it can reach was
+// registered in slDescTy before the helper compiles (module.velo
+// defers #sl_release until all other bodies emitted): container/
+// unique release sites register their type and, recursively, every
+// child descriptor the walker follows, and closure creation
+// registers its layout. Borrow sites register nothing (the shared
+// borrow helpers never walk), so a borrow-only type pulls neither
+// a descriptor nor its death kind into the walker. An
+// escaping closure (kind 6) redirects to its layout (kind 5), so 5
+// is forced on whenever 6 is present.
+dfn wslUsedKindMask(g: WG) -> Int:
+    var mask = 0
+    var i = 0
+    while i < len(g.slDescTy):
+        mask = mask | (1 << wslDescKind(g, g.slDescTy[i]))
+        i = i + 1
+    if (mask & 64) != 0:
+        mask = mask | 32
+    return mask
+
+// wslReleaseStr emits the Str leaf branch: lease in the header low
+// word, footprint words high. It always leaves through the outer
+// block (br to ob), dying or not. Only the release modes in
+// modeMask are emitted.
+dfn wslReleaseStr(g: WG, ptr: Int, hdr: Int, mode: Int, words: Int, lease: Int, ob: Int, modeMask: Int) -> Unit:
     wrLGet(g, hdr)
     wrI64(g, 32)
     push(g.code, 135)
@@ -765,12 +929,15 @@ dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
     push(g.code, 81)
     wslIf(g)
     // Grow marker: only a unique release may kill it.
-    wrLGet(g, mode)
-    wrI64(g, 1)
-    push(g.code, 82)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
+    if (modeMask & 2) == 0:
+        wslBrExit(g, ob)
+    elif modeMask != 2:
+        wrLGet(g, mode)
+        wrI64(g, 1)
+        push(g.code, 82)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
     wslCapWords(g, hdr)
     wrLSet(g, words)
     wslElse(g)
@@ -788,54 +955,41 @@ dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
     wrI64(g, 4294967295)
     push(g.code, 131)
     wrLSet(g, lease)
-    wrLGet(g, mode)
-    wrI64(g, 0)
-    push(g.code, 81)
-    wslIf(g)
-    // Container: decrement, die at zero, leak at lease 0.
-    wrLGet(g, lease)
-    push(g.code, 80)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslHdrAddr(g, ptr)
-    wrLGet(g, hdr)
-    wrI64(g, 1)
-    push(g.code, 125)
-    wrStore64(g, 0)
-    wrLGet(g, lease)
-    wrI64(g, 1)
-    push(g.code, 85)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslElse(g)
-    wrLGet(g, mode)
-    wrI64(g, 1)
-    push(g.code, 81)
-    wslIf(g)
-    // Unique: die only at lease 0.
-    wrLGet(g, lease)
-    wrI64(g, 0)
-    push(g.code, 82)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslElse(g)
-    // Borrow: decrement a positive lease, never die.
-    wrLGet(g, lease)
-    wrI64(g, 0)
-    push(g.code, 85)
-    wslIf(g)
-    wslHdrAddr(g, ptr)
-    wrLGet(g, hdr)
-    wrI64(g, 1)
-    push(g.code, 125)
-    wrStore64(g, 0)
-    wslEnd(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslEnd(g)
+    if (modeMask & 1) != 0:
+        // Container: decrement, die at zero, leak at lease 0.
+        wrLGet(g, mode)
+        push(g.code, 80)
+        wslIf(g)
+        wrLGet(g, lease)
+        push(g.code, 80)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wslHdrAddr(g, ptr)
+        wrLGet(g, hdr)
+        wrI64(g, 1)
+        push(g.code, 125)
+        wrStore64(g, 0)
+        wrLGet(g, lease)
+        wrI64(g, 1)
+        push(g.code, 85)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wslEnd(g)
+    if (modeMask & 2) != 0:
+        // Unique: die only at lease 0.
+        wrLGet(g, mode)
+        wrI64(g, 1)
+        push(g.code, 81)
+        wslIf(g)
+        wrLGet(g, lease)
+        wrI64(g, 0)
+        push(g.code, 82)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wslEnd(g)
     wslEnd(g)
     // Str death: footprint from the header, else from the length.
     wrLGet(g, words)
@@ -855,66 +1009,58 @@ dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
     wrStore64(g, 0)
     wrSlStrPushWords(g, words, ptr)
     wslBrExit(g, ob)
-    wslEnd(g)
-    // Array/struct lease is the whole header word.
-    wrLGet(g, hdr)
-    wrLSet(g, lease)
-    wrLGet(g, mode)
-    wrI64(g, 0)
-    push(g.code, 81)
-    wslIf(g)
-    wrLGet(g, lease)
-    wrI64(g, 0)
-    push(g.code, 87)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wrLGet(g, lease)
-    wrI64(g, 1)
-    push(g.code, 125)
-    wrLSet(g, lease)
-    wslHdrAddr(g, ptr)
-    wrLGet(g, lease)
-    wrStore64(g, 0)
-    wrLGet(g, lease)
-    wrI64(g, 0)
-    push(g.code, 82)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslElse(g)
-    wrLGet(g, mode)
-    wrI64(g, 1)
-    push(g.code, 81)
-    wslIf(g)
-    wrLGet(g, lease)
-    wrI64(g, 0)
-    push(g.code, 82)
-    wslIf(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslElse(g)
-    wrLGet(g, lease)
-    wrI64(g, 0)
-    push(g.code, 85)
-    wslIf(g)
-    wslHdrAddr(g, ptr)
-    wrLGet(g, lease)
-    wrI64(g, 1)
-    push(g.code, 125)
-    wrStore64(g, 0)
-    wslEnd(g)
-    wslBrExit(g, ob)
-    wslEnd(g)
-    wslEnd(g)
-    // Death: lease = -1 before releasing children.
-    wslHdrAddr(g, ptr)
-    wrI64(g, 0 - 1)
-    wrStore64(g, 0)
-    wrLGet(g, kind)
-    wrI64(g, 1)
-    push(g.code, 81)
-    wslIf(g)
+
+// wslReleaseLease emits the generic (non-Str) lease dispatch: it
+// leaves through ob unless this release kills the block, in which
+// case it falls through to the death branch. Only the release modes
+// in modeMask are emitted; a mode outside the mask never arrives
+// (call sites and the walker's own container recursion are the only
+// sources, and both are counted in the mask).
+dfn wslReleaseLease(g: WG, ptr: Int, hdr: Int, mode: Int, lease: Int, ob: Int, modeMask: Int) -> Unit:
+    if (modeMask & 1) != 0:
+        wrLGet(g, mode)
+        push(g.code, 80)
+        wslIf(g)
+        wrLGet(g, lease)
+        wrI64(g, 0)
+        push(g.code, 87)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wrLGet(g, lease)
+        wrI64(g, 1)
+        push(g.code, 125)
+        wrLSet(g, lease)
+        wslHdrAddr(g, ptr)
+        wrLGet(g, hdr)
+        wrI64(g, 1)
+        push(g.code, 125)
+        wrStore64(g, 0)
+        wrLGet(g, lease)
+        wrI64(g, 0)
+        push(g.code, 82)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wslEnd(g)
+    if (modeMask & 2) != 0:
+        wrLGet(g, mode)
+        wrI64(g, 1)
+        push(g.code, 81)
+        wslIf(g)
+        wrLGet(g, lease)
+        wrI64(g, 0)
+        push(g.code, 82)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wslEnd(g)
+
+// Death branches, one per descriptor kind, emitted only when the
+// kind is in the used mask. Each releases children container-style
+// (mode 0) through the walker itself, then holes its blocks.
+
+dfn wslDeathArr(g: WG, selfFi: Int, ptr: Int, desc: Int, lenS: Int, capS: Int, dataS: Int, childDesc: Int, idx: Int, child: Int) -> Unit:
     // Array: len/cap/data from the handle, elem descriptor at desc+4.
     wrLGet(g, ptr)
     wrWrap(g)
@@ -979,11 +1125,8 @@ dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
     // Hole the element buffer by capacity, then the handle.
     wrSlWordPush(g, capS, dataS)
     wrSlHolePushImm(g, WSL_HANDLE_CLASS, ptr, 12)
-    wslElse(g)
-    wrLGet(g, kind)
-    wrI64(g, 4)
-    push(g.code, 81)
-    wslIf(g)
+
+dfn wslDeathEnum(g: WG, selfFi: Int, ptr: Int, desc: Int, lenS: Int, childDesc: Int, idx: Int, child: Int) -> Unit:
     // Enum: tag at ptr+0, nvariants at desc+4, payload descriptors
     // at desc+8+tag*4; the payload slot is at ptr+8. An out-of-range
     // tag releases no payload. Hole the 2-word record, link in the
@@ -1028,11 +1171,8 @@ dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
     wslEnd(g)
     wslEnd(g)
     wrSlHolePushImm(g, 2, ptr, 0)
-    wslElse(g)
-    wrLGet(g, kind)
-    wrI64(g, 5)
-    push(g.code, 81)
-    wslIf(g)
+
+dfn wslDeathClosure(g: WG, selfFi: Int, ptr: Int, desc: Int, lenS: Int, dataS: Int, childDesc: Int, idx: Int, child: Int) -> Unit:
     // Closure: ncap at desc+4, capture descriptors at desc+8+i*4,
     // env block pointer at ptr+8. Release each managed capture out
     // of the env block, hole the env block by word class ncap (link
@@ -1104,7 +1244,8 @@ dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
     wrSlWordPush(g, lenS, dataS)
     wslEnd(g)
     wrSlHolePushImm(g, 2, ptr, 0)
-    wslElse(g)
+
+dfn wslDeathStruct(g: WG, selfFi: Int, ptr: Int, desc: Int, lenS: Int, childDesc: Int, idx: Int, child: Int) -> Unit:
     // Struct/tuple: nfields at desc+4, field descriptors at desc+8+i*4.
     wrLGet(g, desc)
     wrWrap(g)
@@ -1162,12 +1303,221 @@ dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
     uleb(0, g.code)
     wslEnd(g)
     wslEnd(g)
-    // Hole the struct/tuple block by field count; link in field 0.
-    var addr = wrSlHoleAddrSlot(g, lenS)
+    // Hole the struct/tuple block by field count (exact classes
+    // 0..56, dynamic power-of-two buckets above); link in field 0.
+    var classS = wgTmp(g)
+    wrLGet(g, lenS)
+    wrLSet(g, classS)
+    wrLGet(g, lenS)
+    wrI64(g, 56)
+    push(g.code, 85)
+    wslIf(g)
+    var capS2 = wgTmp(g)
+    wrI64(g, WSL_BIG_BASE)
+    wrLSet(g, classS)
+    wrI64(g, 64)
+    wrLSet(g, capS2)
+    var bb = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    push(g.code, 3)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    wrLGet(g, lenS)
+    wrLGet(g, capS2)
+    push(g.code, 87)
+    push(g.code, 13)
+    uleb(g.ctl - bb - 1, g.code)
+    wrLGet(g, capS2)
+    wrI64(g, 2)
+    push(g.code, 126)
+    wrLSet(g, capS2)
+    wrLGet(g, classS)
+    wrI64(g, 1)
+    push(g.code, 124)
+    wrLSet(g, classS)
+    push(g.code, 12)
+    uleb(0, g.code)
+    wslEnd(g)
+    wslEnd(g)
+    wslEnd(g)
+    var addr = wrSlHoleAddrSlot(g, classS)
     wrSlHolePushAt(g, addr, ptr, 0)
+
+// wslReleaseBody is the #sl_release helper body: (ptr, desc, mode)
+// i64 slots in, dummy i64 out. Container mode decrements a positive
+// lease and dies at zero; unique mode dies only at lease 0 (or a Str
+// grow marker). Borrow release is not a walker mode: it calls the
+// shared per-class borrow helper (wslBorrowBody) and never dies. A
+// lease at or below zero in container mode (or nonzero in
+// unique mode) leaks rather than corrupting; immortal Str (-2)
+// never dies. Death marks the lease -1 first (cycle/dangling
+// guard), releases children container-style, then holes the element
+// buffer and the handle/struct/Str block. Only the descriptor kinds
+// and release modes the program uses are emitted (wslUsedKindMask /
+// WG.slModeMask, complete because module.velo compiles this helper
+// last): a Str-only program gets the Str leaf alone, with no
+// array/struct/enum/closure walker at all.
+dfn wslReleaseBody(g: WG, selfFi: Int, ptr: Int, desc: Int, mode: Int) -> Unit:
+    var hdr = wgTmp(g)
+    var lease = wgTmp(g)
+    var kind = wgTmp(g)
+    var lenS = wgTmp(g)
+    var capS = wgTmp(g)
+    var dataS = wgTmp(g)
+    var childDesc = wgTmp(g)
+    var idx = wgTmp(g)
+    var child = wgTmp(g)
+    var words = wgTmp(g)
+    var kindMask = wslUsedKindMask(g)
+    var modeMask = g.slModeMask
+    if (kindMask & 54) != 0:
+        // A container kind's death branch recurses container-style.
+        modeMask = modeMask | 1
+    var multi = 0
+    if (kindMask & (kindMask - 1)) != 0:
+        multi = 1
+    var ob = g.ctl
+    push(g.code, 2)
+    push(g.code, 64)
+    g.ctl = g.ctl + 1
+    // if ptr == 0: exit
+    wrLGet(g, ptr)
+    push(g.code, 80)
+    wslIf(g)
+    wslBrExit(g, ob)
     wslEnd(g)
-    wslEnd(g)
-    wslEnd(g)
+    wslHdrLoad(g, ptr)
+    wrLSet(g, hdr)
+    if multi != 0:
+        wrLGet(g, desc)
+        wrWrap(g)
+        wrLoad32(g, 0)
+        wrExtend(g)
+        wrLSet(g, kind)
+    if (kindMask & 64) != 0:
+        // Escaping closure descriptor (kind 6): the real capture-
+        // layout descriptor address lives in the record header high
+        // word.
+        wrLGet(g, kind)
+        wrI64(g, 6)
+        push(g.code, 81)
+        wslIf(g)
+        // Death/immortal sentinel: the descriptor address is gone.
+        wrLGet(g, hdr)
+        wrI64(g, 0 - 1)
+        push(g.code, 81)
+        wrLGet(g, hdr)
+        wrI64(g, 0 - 2)
+        push(g.code, 81)
+        push(g.code, 114)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wrLGet(g, hdr)
+        wrI64(g, 32)
+        push(g.code, 136)
+        wrLSet(g, desc)
+        wrLGet(g, desc)
+        push(g.code, 80)
+        wslIf(g)
+        wslBrExit(g, ob)
+        wslEnd(g)
+        wrLGet(g, desc)
+        wrWrap(g)
+        wrLoad32(g, 0)
+        wrExtend(g)
+        wrLSet(g, kind)
+        wslEnd(g)
+    if (kindMask & 8) != 0:
+        if multi != 0:
+            wrLGet(g, kind)
+            wrI64(g, 3)
+            push(g.code, 81)
+            wslIf(g)
+            wslReleaseStr(g, ptr, hdr, mode, words, lease, ob, modeMask)
+            wslEnd(g)
+        else:
+            wslReleaseStr(g, ptr, hdr, mode, words, lease, ob, modeMask)
+    if (kindMask & 118) != 0:
+        // Array/struct lease is the whole header word; a closure
+        // record packs the layout descriptor address in the high
+        // word and the lease in the low word (sign-extended here,
+        // -1 stays -1).
+        wrLGet(g, hdr)
+        wrLSet(g, lease)
+        if (kindMask & 32) != 0:
+            if multi != 0:
+                wrLGet(g, kind)
+                wrI64(g, 5)
+                push(g.code, 81)
+                wslIf(g)
+            wrLGet(g, hdr)
+            wrI64(g, 32)
+            push(g.code, 134)
+            wrI64(g, 32)
+            push(g.code, 135)
+            wrLSet(g, lease)
+            if multi != 0:
+                wslEnd(g)
+        wslReleaseLease(g, ptr, hdr, mode, lease, ob, modeMask)
+        // Death: lease = -1 before releasing children.
+        wslHdrAddr(g, ptr)
+        wrI64(g, 0 - 1)
+        wrStore64(g, 0)
+        var deathMask = kindMask & 54
+        if (deathMask & (deathMask - 1)) == 0:
+            if (deathMask & 2) != 0:
+                wslDeathArr(g, selfFi, ptr, desc, lenS, capS, dataS, childDesc, idx, child)
+            elif (deathMask & 16) != 0:
+                wslDeathEnum(g, selfFi, ptr, desc, lenS, childDesc, idx, child)
+            elif (deathMask & 32) != 0:
+                wslDeathClosure(g, selfFi, ptr, desc, lenS, dataS, childDesc, idx, child)
+            else:
+                wslDeathStruct(g, selfFi, ptr, desc, lenS, childDesc, idx, child)
+        else:
+            var rest = deathMask
+            if (rest & 2) != 0:
+                wrLGet(g, kind)
+                wrI64(g, 1)
+                push(g.code, 81)
+                wslIf(g)
+                wslDeathArr(g, selfFi, ptr, desc, lenS, capS, dataS, childDesc, idx, child)
+                rest = rest & 125
+                if rest != 0:
+                    wslElse(g)
+            if (rest & 16) != 0:
+                wrLGet(g, kind)
+                wrI64(g, 4)
+                push(g.code, 81)
+                wslIf(g)
+                wslDeathEnum(g, selfFi, ptr, desc, lenS, childDesc, idx, child)
+                rest = rest & 111
+                if rest != 0:
+                    wslElse(g)
+            if (rest & 32) != 0:
+                wrLGet(g, kind)
+                wrI64(g, 5)
+                push(g.code, 81)
+                wslIf(g)
+                wslDeathClosure(g, selfFi, ptr, desc, lenS, dataS, childDesc, idx, child)
+                rest = rest & 95
+                if rest != 0:
+                    wslElse(g)
+            if (rest & 4) != 0:
+                wslDeathStruct(g, selfFi, ptr, desc, lenS, childDesc, idx, child)
+            var ends = 0
+            if (deathMask & 2) != 0:
+                ends = ends + 1
+            if (deathMask & 16) != 0:
+                ends = ends + 1
+            if (deathMask & 32) != 0:
+                ends = ends + 1
+            var ei = 0
+            while ei < ends:
+                wslEnd(g)
+                ei = ei + 1
     wslEnd(g)
     wrI64(g, 0)
 
@@ -1286,33 +1636,40 @@ dfn wslMarkRetAlias() -> Unit:
         _wslRetAlias[_wslCurFn] = 1
         _wslSummaryChanged = 1
 
+// wslMarkGuardNeeded records a "gn:fi:name" summary key: owner local
+// name in the current function may retain-guard into its hidden guard
+// slot (a container/global/element store, a counted alias bind or
+// assign, a closure capture, or a pass to a storing callee -- the
+// same sites the x64 scan records as gn:). The guard lease is a
+// counted slot the frame releases at scope exit, so returning that
+// owner local must become a counted transfer (see N_RETURN in
+// wslStmt): without the extra retain the guard release is the one
+// that reaches lease zero and kills the graph under the caller.
+dfn wslMarkGuardNeeded(name: Str) -> Unit:
+    var key = "gn:" + str(_wslCurFn) + ":" + name
+    var k = 0
+    while k < len(_wslParStore):
+        if _wslParStore[k] == key:
+            return
+        k = k + 1
+    push(_wslParStore, key)
+    _wslSummaryChanged = 1
+
+dfn wslGuardNeeded(name: Str) -> Bool:
+    var key = "gn:" + str(_wslCurFn) + ":" + name
+    var k = 0
+    while k < len(_wslParStore):
+        if _wslParStore[k] == key:
+            return true
+        k = k + 1
+    return false
+
 // wslMarkSpawnWrap records that the current function forwards its Ptr
 // parameter `name` as a task entry (directly to @task_spawn or to
 // another spawn wrapper). Every call site of such a wrapper then has
 // to supply a literal dfn entry, so the worker body is always known
 // and held to the task rules; a Ptr entry from anywhere else stays
 // rejected instead of guessed at.
-dfn wslMarkSpawnWrap(g: WG, name: Str, line: Int) -> Unit:
-    if _wslCurFn < 0 or _wslCurFn >= len(_wslSpawnWrap):
-        wslFail("task spawn entry forwarded outside a function is outside the subset", line)
-        return
-    var pr = g.fnPar[_wslCurFn]
-    var idx = 0
-    while pr != 0:
-        if g.ast.nx[pr - 1] == name:
-            if g.ast.nt[pr - 1] != "Ptr":
-                wslFail("task spawn entry parameter " + name + " must be Ptr in the subset", line)
-                return
-            if _wslSpawnWrap[_wslCurFn] != 0 and _wslSpawnWrap[_wslCurFn] != idx + 1:
-                wslFail("function forwarding two different task spawn entries is outside the subset", line)
-                return
-            if _wslSpawnWrap[_wslCurFn] == 0:
-                _wslSpawnWrap[_wslCurFn] = idx + 1
-                _wslSummaryChanged = 1
-            return
-        pr = g.ast.nn[pr - 1]
-        idx = idx + 1
-    wslFail("task spawn entry " + name + " is not a parameter of the wrapper in the subset", line)
 
 dfn wslPopScopeTo(n: Int) -> Unit:
     while len(_wslName) > n:
@@ -1370,37 +1727,6 @@ dfn wslMarkStored(g: WG, name: Str) -> Unit:
 // (or its alias source) without the stored flag: a borrow alias slot
 // protects the graph inside this frame, but the ultimate caller owner
 // still has to convert to counted at the call site.
-dfn wslMarkParStoreOnly(g: WG, name: Str) -> Unit:
-    var i = wslFindLocal(name)
-    if i < 0:
-        return
-    if _wslKind[i] == 1 and _wslCurFn >= 0:
-        var pr = g.fnPar[_wslCurFn]
-        var idx = 0
-        while pr != 0:
-            if g.ast.nx[pr - 1] == name:
-                var key = str(_wslCurFn) + ":" + str(idx)
-                var found = false
-                var k = 0
-                while k < len(_wslParStore):
-                    if _wslParStore[k] == key:
-                        found = true
-                    k = k + 1
-                if not found:
-                    push(_wslParStore, key)
-                    _wslSummaryChanged = 1
-            pr = g.ast.nn[pr - 1]
-            idx = idx + 1
-    if _wslAlias[i] != "" and _wslAlias[i] != name:
-        wslMarkParStoreOnly(g, _wslAlias[i])
-
-// wslStoreBorrowAlias accounts for storing a borrow alias (mode 1,
-// including an inline parameter binding of an owner local) into a
-// container or a storing callee: the ultimate owner local converts
-// to counted at the store, and an ultimate parameter is guarded and
-// summarized. The borrow slot alone only protects the graph inside
-// this frame; without conversion the container could die under the
-// owner local after the borrow scope exits.
 dfn wslStoreBorrowAlias(g: WG, name: Str, line: Int) -> Unit:
     var i = wslFindLocal(name)
     if i < 0 or _wslAlias[i] == "" or _wslAlias[i] == name:
@@ -1461,6 +1787,7 @@ dfn wslStoreLocal(g: WG, prov: Int, name: Str, subj: Int, line: Int) -> Unit:
         // The local's hidden guard slot takes the first-store
         // retain; the local stays owner and readable, exact inside
         // a branch or loop.
+        wslMarkGuardNeeded(name)
         return
     elif _wslMode[i] == 1:
         wslStoreBorrowAlias(g, name, line)
@@ -1495,6 +1822,8 @@ dfn wslDeathEvent(g: WG, line: Int, storedBefore: Int) -> Unit:
         wslFail("managed overwrite/discard while a stored managed local is in scope is outside the subset (no generation word yet; the stored local would dangle)", line)
 
 dfn wslParStored(fi: Int, idx: Int) -> Bool:
+    if fi == 0 - 2:
+        return true
     var key = str(fi) + ":" + str(idx)
     var k = 0
     while k < len(_wslParStore):
@@ -1507,7 +1836,7 @@ dfn wslDeclTyOk(g: WG, ty: Str) -> Bool:
     if ty == "Int" or ty == "Bool" or ty == "Float" or ty == "Unit" or ty == "Ptr":
         return true
     // Thin enums are scalar ordinals: declarable, but not managed.
-    return wslTyOk(g, ty, make_array(0, ""))
+    return wslTyOkCached(g, ty)
 
 // Allocations with no owning slot to reclaim them (args() builds a
 // fresh [Str] handle per call) leak per call or iteration inside a
@@ -1515,17 +1844,6 @@ dfn wslDeclTyOk(g: WG, ty: Str) -> Bool:
 // silently retained. Fresh Str temporaries in read-only contexts
 // (print/len/show/str/int/float/assert/equal, field/index base) are
 // admitted: emission releases the owned temporary after the read.
-dfn wslAllocCheck(what: Str, line: Int) -> Unit:
-    if _wslInFn != 0 or _wslLoop > 0:
-        wslFail(what + " allocates inside a function or loop with no owning slot to reclaim it; outside the subset there", line)
-
-// wslAliasMode determines the ownership mode a managed local/target
-// acquires from provenance prov (source name srcName, push subject
-// provenance subj), converting an owner source local to counted.
-// Returns the mode; the alias source name is left in _wslProvName for
-// the caller to record. Inline bindings are ordinary locals under the
-// law (their initializer is the call argument), so they alias and
-// convert exactly like any other local.
 dfn wslAliasMode(g: WG, prov: Int, srcName: Str, subj: Int, line: Int) -> Int:
     if prov == 1 or prov == 8 or prov == 0:
         _wslProvName = ""
@@ -1554,6 +1872,8 @@ dfn wslAliasMode(g: WG, prov: Int, srcName: Str, subj: Int, line: Int) -> Int:
             return 2
         // Owner source: its guard slot takes the extra retain at
         // emission; it stays owner, exact inside a branch or loop.
+        if _wslKind[si] == 0 and _wslMode[si] == 0:
+            wslMarkGuardNeeded(srcName)
         return 2
     _wslProvName = ""
     return 0
@@ -1714,8 +2034,6 @@ dfn wslExpr(g: WG, id: Int, depth: Int) -> Str:
         var e = g.ast.na[id - 1]
         while e != 0:
             var xt = wslExpr(g, g.ast.na[e - 1], depth + 1)
-            if wslIsFnTy(xt):
-                wslFail("storing a closure in an array is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
             if wslManaged(g, xt):
                 if _wslProv == 6:
                     wslFail("push result stored as an array element is outside the subset", line)
@@ -1739,8 +2057,6 @@ dfn wslExpr(g: WG, id: Int, depth: Int) -> Str:
         var te = g.ast.na[id - 1]
         while te != 0:
             var xt2 = wslExpr(g, g.ast.na[te - 1], depth + 1)
-            if wslIsFnTy(xt2):
-                wslFail("storing a closure in a tuple is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
             if wslManaged(g, xt2):
                 if _wslProv == 6:
                     wslFail("push result stored as a tuple element is outside the subset", line)
@@ -1768,32 +2084,40 @@ dfn wslExpr(g: WG, id: Int, depth: Int) -> Str:
         var prm = g.ast.na[id - 1]
         while prm != 0:
             var pty = g.ast.nt[prm - 1]
-            if wslIsFnTy(pty) or not wslDeclTyOk(g, pty) or pty == "Unit":
+            if not wslDeclTyOk(g, pty) or pty == "Unit":
                 wslFail("closure parameter type " + pty + " is outside the subset", line)
             push(ps, pty)
             prm = g.ast.nn[prm - 1]
         var lrt = g.ast.nt[id - 1]
-        if wslIsFnTy(lrt) or not wslDeclTyOk(g, lrt):
-            wslFail("closure return type " + lrt + " is outside the subset (escaping closures are not allowed)", line)
+        if not wslDeclTyOk(g, lrt):
+            wslFail("closure return type " + lrt + " is outside the subset", line)
         var capE = g.ast.nd[id - 1]
         while capE != 0:
             var cname = g.ast.capName[capE - 1]
             var cty = g.ast.capTy[capE - 1]
-            if wslIsFnTy(cty) or not wslTyOk(g, cty, make_array(0, "")):
-                wslFail("capturing " + cname + " of type " + cty + " is outside the subset (closure captures of closures/enums/tuples are not allowed)", line)
+            if not wslTyOkCached(g, cty):
+                wslFail("capturing " + cname + " of type " + cty + " is outside the subset", line)
             elif wslManaged(g, cty):
                 var si = wslFindLocal(cname)
-                if si < 0:
-                    wslFail("capturing managed " + cname + ", which is not a local, is outside the subset", line)
-                else:
+                if si < 0 and wgGlobFind(g, cname) < 0:
+                    wslFail("capturing managed " + cname + ", which is not a local or global, is outside the subset", line)
+                elif si >= 0:
                     if _wslStored[si] == 1:
                         wslFail("capturing managed local " + cname + " after it was stored into a container is outside the subset (no generation word yet)", line)
-                    if _wslKind[si] == 2 or _wslMode[si] == 3:
-                        wslFail("capturing for-in element " + cname + " is outside the subset (its slot is recycled per iteration)", line)
+                    if _wslKind[si] == 1:
+                        // Capture slot is a counted container slot.
+                        // A bare parameter has no counted slot in
+                        // this frame, so summarize it as stored:
+                        // the caller guard/converts its owner slot,
+                        // otherwise the last capture release would
+                        // kill the graph under the ultimate owner.
+                        wslMarkStored(g, cname)
+                    elif _wslMode[si] == 1:
+                        wslStoreBorrowAlias(g, cname, line)
                     elif _wslMode[si] == 0:
                         // Guard slot takes the extra retain; the
                         // source stays owner.
-                        si = si
+                        wslMarkGuardNeeded(cname)
             capE = g.ast.capNext[capE - 1]
         _wslProv = 1
         _wslProvName = ""
@@ -2011,7 +2335,7 @@ dfn wslMatch(g: WG, id: Int, depth: Int, isExpr: Bool) -> Str:
         var snap = len(_wslName)
         _wslBranch = _wslBranch + 1
         if bindName != "":
-            if wslIsFnTy(bindTy) or not wslDeclTyOk(g, bindTy):
+            if not wslDeclTyOk(g, bindTy):
                 wslFail("match binder " + bindName + " of type " + bindTy + " is outside the subset", g.ast.nl[pat - 1])
             var bmode = 0
             if wslManaged(g, bindTy):
@@ -2047,7 +2371,7 @@ dfn wslMatch(g: WG, id: Int, depth: Int, isExpr: Bool) -> Str:
         _wslProvSubj = 0
         return "Unit"
     var rt = g.ast.nt[id - 1]
-    if wslIsFnTy(rt) or not wslDeclTyOk(g, rt):
+    if not wslDeclTyOk(g, rt):
         wslFail("match expression result of type " + rt + " is outside the subset", line)
         _wslProv = 0
         return "Int"
@@ -2060,89 +2384,82 @@ dfn wslMatch(g: WG, id: Int, depth: Int, isExpr: Bool) -> Str:
     _wslProvSubj = 0
     return rt
 
-// wslIntrinsic admits the flat-cell primitives (Ptr/Int words on the
-// manual heap, no lease graph) and pure scalar intrinsics. Cooperative
-// task/chan and OS threads stay rejected on wasm32: the backend has
-// no stack switching, so @chan_*/@task_* panic at runtime in the
-// default tier too, and admitting them here would only move the
-// failure. Anything that can forge a pointer to a managed graph
-// (@addr of a managed local/global) is rejected instead of guessed.
+// wslIntrinsic admits every intrinsic in the shared intrSpec table
+// (x64 parity). Manual intrinsics are the explicit-manual exception
+// to the law: the checker already confines raw accesses to unlock
+// blocks and the manual checker tracks the pointers, so a raw write
+// through @addr/@str_ptr is the programmer's stated responsibility,
+// exactly as under AutoTier. Lease exactness around the call is
+// emission's deferred owned-argument release (wslIntrArg): a fresh
+// or counted-transfer managed argument lives until the outermost
+// intrinsic completes. Cooperative task/chan and OS threads are
+// admitted to match the default wasm32 tier exactly: the backend
+// has no stack switching or thread lowering, so @chan_*/@task_*/
+// @thread_* panic at runtime (exit 70, "not supported on wasm32
+// (WASI)") in both tiers instead of rejecting at compile time.
 dfn wslIntrinsic(g: WG, id: Int, depth: Int) -> Str:
     var line = g.ast.nl[id - 1]
     var name = g.ast.nx[id - 1]
     var argv = wslIntrArgs(g, id)
-    if name == "thread_spawn" or name == "thread_join" or name == "thread_create":
-        wslFail("OS thread @" + name + " is outside the subset (lease counts and death-hole bins are not atomic, and wasm32 has no thread lowering here)", line)
-        _wslProv = 0
-        return "Ptr"
-    if len(name) >= 5 and slice(name, 0, 5) == "chan_":
-        wslFail("cooperative chan @" + name + " is outside the wasm32 subset (the wasm backend has no stack switching; @chan_* panics at runtime on wasm32/WASI)", line)
-        _wslProv = 0
-        return "Ptr"
-    if len(name) >= 5 and slice(name, 0, 5) == "task_":
-        wslFail("cooperative task @" + name + " is outside the wasm32 subset (the wasm backend has no stack switching; @task_* panics at runtime on wasm32/WASI)", line)
-        _wslProv = 0
-        return "Ptr"
-    var rt = ""
-    if name == "alloc" or name == "pfrombits" or name == "addr":
-        rt = "Ptr"
-    elif name == "sleep_ms" or name == "free" or name == "store_u64" or name == "fence":
-        rt = "Unit"
-    elif name == "time_ms" or name == "time_ns" or name == "wall_ns" or name == "rdtsc" or name == "load_u64" or name == "atomic_add" or name == "pbits":
-        rt = "Int"
-    elif name == "cas":
-        rt = "Bool"
-    elif name == "sqrt" or name == "floor" or name == "ceil" or name == "trunc" or name == "fabs" or name == "copysign" or name == "ffrombits":
-        // Pure scalar Float intrinsics (std:math): no graph, no lease.
-        rt = "Float"
-    elif name == "fbits":
-        rt = "Int"
-    elif name == "platform" or name == "exe_path":
-        rt = "Str"
-    if rt == "":
-        wslFail("intrinsic @" + name + " is outside the subset (only flat Ptr/Int cell primitives and pure scalar intrinsics are admitted on wasm32; no task/chan/thread/extern/manual)", line)
+    var spec = intrSpec(name)
+    if len(spec) == 0:
+        wslFail("intrinsic @" + name + " is outside the subset (not in the implemented intrinsic table)", line)
         _wslProv = 0
         return "Int"
+    var rt = intrSpecRet(spec)
     if name == "addr":
-        if len(argv) != 1 or g.ast.ntag[argv[0] - 1] != N_ID:
-            wslFail("@addr of a non-name is outside the subset", line)
+        if len(argv) != 1:
+            wslFail("@addr arity is outside the subset", line)
             _wslProv = 0
             return "Ptr"
-        var aname = g.ast.nx[argv[0] - 1]
-        var ali = wslFindLocal(aname)
-        if ali >= 0:
-            if wslScopeManaged(g, ali) and not wslFlatStruct(g, _wslTy[ali]):
-                wslFail("@addr of managed local " + aname + " is outside the subset (it would expose the lease graph to raw writes)", line)
-            _wslProv = 0
-            return "Ptr"
-        var agj = wgGlobFind(g, aname)
-        if agj >= 0:
-            if wslManaged(g, g.glType[agj]) and not wslFlatStruct(g, g.glType[agj]):
-                wslFail("@addr of managed global " + aname + " is outside the subset (it would expose the lease graph to raw writes)", line)
-            _wslProv = 0
-            return "Ptr"
-        var afi = wgFnFind(g, aname)
-        if afi < 0:
-            wslFail("@addr of unknown name " + aname + " is outside the subset", line)
-        else:
-            wslMarkReach(afi)
+        if g.ast.ntag[argv[0] - 1] == N_ID:
+            var aname = g.ast.nx[argv[0] - 1]
+            var afi = wgFnFind(g, aname)
+            if afi >= 0:
+                wslMarkReach(afi)
+            if wslFindLocal(aname) >= 0 or wgGlobFind(g, aname) >= 0 or afi >= 0:
+                _wslProv = 0
+                return "Ptr"
+        var aat = wslExpr(g, argv[0], depth + 1)
         _wslProv = 0
         return "Ptr"
     var ai = 0
     while ai < len(argv):
         var at = wslExpr(g, argv[ai], depth + 1)
-        if wslManaged(g, at) or wslIsFnTy(at):
-            wslFail("managed argument to @" + name + " is outside the subset (flat-cell values are Int/Ptr words)", line)
         ai = ai + 1
     _wslProv = 0
     if name == "platform" or name == "exe_path":
         // Both lower to immortal Str literals on wasm32 (@exe_path
         // has no WASI source and returns "").
         _wslProv = 8
+    elif wslManaged(g, rt):
+        // @pipe [Int], @args [Str] (cached, immortal elements; the
+        // array handle itself is a fresh owner the caller releases
+        // unique, which no-ops on the immortal lease).
+        _wslProv = 1
     _wslProvName = ""
     _wslProvLayout = ""
     _wslProvLam = 0
     return rt
+
+// wslNd0Builtin reports whether call id is one of the builtins the
+// checker and codegen dispatch only when the callee carries no
+// declaration node (nd == 0): arr_extend and the str_* family. The
+// declaration node is the visibility resolution, so nd == 0 means no
+// user function was visible at the call site even when a same-named
+// function exists elsewhere in the program -- std:bridge exports
+// str_from_bytes(ptr, len), and the std facade registers it in the
+// compiler's own function table, but a bare str_from_bytes([Int])
+// call is still the builtin. Classifying it through that function
+// summary (retAlias) made callers container-release the fresh Str.
+dfn wslNd0Builtin(g: WG, id: Int) -> Bool:
+    if id == 0 or g.ast.ntag[id - 1] != N_CALL:
+        return false
+    var callee = g.ast.na[id - 1]
+    if callee == 0 or g.ast.ntag[callee - 1] != N_ID or g.ast.nd[callee - 1] != 0:
+        return false
+    var name = g.ast.nx[callee - 1]
+    return name == "arr_extend" or name == "str_from_bytes" or name == "str_join" or name == "str_buf_append" or name == "str_buf_append_byte" or name == "str_buf_str" or name == "str_split" or name == "str_upper" or name == "str_lower"
 
 // wslScanCallFi returns the function index a call node invokes when it
 // is a direct user call or a closure call through a local/literal
@@ -2156,6 +2473,8 @@ dfn wslScanCallFi(g: WG, id: Int) -> Int:
     if g.ast.ntag[callee - 1] == N_FN:
         return wgFnFind(g, ("#lam" + str(callee)))
     if g.ast.ntag[callee - 1] != N_ID:
+        return 0 - 1
+    if wslNd0Builtin(g, id):
         return 0 - 1
     var name = g.ast.nx[callee - 1]
     var li = wslFindLocal(name)
@@ -2179,7 +2498,22 @@ dfn wslScanTransfer(g: WG, id: Int) -> Bool:
             if len(argv) == 1:
                 return wslScanTransfer(g, argv[0])
     var fi = wslScanCallFi(g, id)
-    return fi >= 0 and fi < len(_wslRetAlias) and _wslRetAlias[fi] != 0
+    if fi >= 0:
+        return fi < len(_wslRetAlias) and _wslRetAlias[fi] != 0
+    if callee != 0 and g.ast.ntag[callee - 1] == N_ID:
+        var cli = wslFindLocal(g.ast.nx[callee - 1])
+        if cli >= 0 and wslIsFnTy(_wslTy[cli]):
+            return true
+        var cgj = wgGlobFind(g, g.ast.nx[callee - 1])
+        if cgj >= 0 and wslIsFnTy(g.glType[cgj]):
+            return true
+    if callee != 0 and (g.ast.ntag[callee - 1] == N_INDEX or g.ast.ntag[callee - 1] == N_CALL):
+        return true
+    if callee != 0 and g.ast.ntag[callee - 1] == N_FIELD:
+        var fb = g.ast.na[callee - 1]
+        if fb == 0 or g.ast.ntag[fb - 1] != N_ID or wgEnFind(g, g.ast.nx[fb - 1]) < 0 or wslFindLocal(g.ast.nx[fb - 1]) >= 0:
+            return true
+    return false
 
 // wslScanCallArgs scans the arguments of a user/closure call to fi.
 // Field/index/global managed arguments are admitted under a caller
@@ -2195,8 +2529,6 @@ dfn wslScanCallArgs(g: WG, fi: Int, argv: [Int], depth: Int, line: Int, calleeNa
     while ai < len(argv):
         var storedBeforeArg = wslStoredInScope(g)
         var at = wslExpr(g, argv[ai], depth + 1)
-        if wslIsFnTy(at):
-            wslFail("passing a closure as an argument to " + calleeName + " is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
         if wslManaged(g, at):
             wslTaskManagedFail("managed argument to " + calleeName, line)
             if _wslProv == 6:
@@ -2206,7 +2538,7 @@ dfn wslScanCallArgs(g: WG, fi: Int, argv: [Int], depth: Int, line: Int, calleeNa
                 if si >= 0 and _wslKind[si] == 0 and _wslMode[si] == 0:
                     // Guard slot takes the retain; mode stays owner,
                     // exact inside a branch or loop.
-                    si = si
+                    wslMarkGuardNeeded(_wslProvName)
                 elif si >= 0 and _wslMode[si] == 1:
                     wslStoreBorrowAlias(g, _wslProvName, line)
             if _wslProv == 3 and wslParStored(fi, ai):
@@ -2218,7 +2550,7 @@ dfn wslScanCallArgs(g: WG, fi: Int, argv: [Int], depth: Int, line: Int, calleeNa
             if (_wslProv == 1 or _wslProv == 7) and wslStoredInScope(g) > storedBeforeArg:
                 wslFail("fresh argument to " + calleeName + " that stores a managed local is outside the subset (the argument graph may die inside the callee)", line)
         ai = ai + 1
-    if fi >= 0 and fi < len(_wslMayRel) and _wslMayRel[fi] != 0:
+    if fi == 0 - 2 or (fi >= 0 and fi < len(_wslMayRel) and _wslMayRel[fi] != 0):
         if storedBeforeCall > 0:
             wslFail("call to " + calleeName + ", which may release a managed graph, while a stored managed parameter is in scope is outside the subset (no generation word yet)", line)
         wslMarkMayRel(g)
@@ -2232,22 +2564,6 @@ dfn wslScanCallArgs(g: WG, fi: Int, argv: [Int], depth: Int, line: Int, calleeNa
 // a bare name, or the capture-free eta wrapper the checker builds for
 // a namespaced task.spawn(worker, arg) call (mirrors cgSpawnSafe).
 // Anything else (a real closure, a Ptr value) returns "".
-dfn wslSpawnEntryName(g: WG, id: Int) -> Str:
-    if id == 0:
-        return ""
-    if g.ast.ntag[id - 1] == N_ID:
-        return g.ast.nx[id - 1]
-    if g.ast.ntag[id - 1] == N_FN and g.ast.nx[id - 1] == "" and g.ast.nd[id - 1] == 0:
-        var wb = g.ast.nc[id - 1]
-        if wb >= 1:
-            var retn = g.ast.na[wb - 1]
-            if retn >= 1 and g.ast.ntag[retn - 1] == N_RETURN:
-                var cn = g.ast.na[retn - 1]
-                if cn >= 1 and g.ast.ntag[cn - 1] == N_CALL:
-                    var idn = g.ast.na[cn - 1]
-                    if idn >= 1 and g.ast.ntag[idn - 1] == N_ID:
-                        return g.ast.nx[idn - 1]
-    return ""
 
 dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
     var line = g.ast.nl[id - 1]
@@ -2264,21 +2580,25 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
     elif callee != 0 and g.ast.ntag[callee - 1] == N_ID:
         var cli = wslFindLocal(g.ast.nx[callee - 1])
         if cli >= 0 and wslIsFnTy(_wslTy[cli]):
-            if _wslLam[cli] <= 0:
-                wslFail("calling closure " + g.ast.nx[callee - 1] + " with no known capture layout is outside the subset", line)
             lamTy = _wslTy[cli]
-            lamFi = wgFnFind(g, ("#lam" + str(_wslLam[cli])))
-            if _wslStored[cli] == 1:
+            if _wslLam[cli] > 0:
+                lamFi = wgFnFind(g, ("#lam" + str(_wslLam[cli])))
+            else:
+                lamFi = 0 - 2
+            if _wslStored[cli] == 1 and lamFi >= 0:
                 wslFail("closure local " + g.ast.nx[callee - 1] + " is called after being stored into a container; subset forbids it", line)
+        elif cli < 0:
+            var cgj = wgGlobFind(g, g.ast.nx[callee - 1])
+            if cgj >= 0 and wslIsFnTy(g.glType[cgj]):
+                lamTy = g.glType[cgj]
+                lamFi = 0 - 2
     if lamTy != "":
         wslTaskManagedFail("closure call", line)
         wslScanCallArgs(g, lamFi, argv, depth, line, "closure")
         var lrt = wslFnRetTy(lamTy)
-        if wslIsFnTy(lrt):
-            wslFail("closure returning a closure is outside the subset (escaping closures are not allowed)", line)
         if wslManaged(g, lrt):
             wslTaskManagedFail("managed closure result", line)
-            _wslProv = 1
+            _wslProv = 7
         else:
             _wslProv = 0
         _wslProvName = ""
@@ -2299,8 +2619,6 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
                     return "Int"
                 wslTaskManagedFail("enum allocation", line)
                 var pat2 = wslExpr(g, argv[0], depth + 1)
-                if wslIsFnTy(pat2):
-                    wslFail("storing a closure as an enum payload is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
                 if wslManaged(g, pat2):
                     if _wslProv == 6:
                         wslFail("push result stored as an enum payload is outside the subset", line)
@@ -2311,15 +2629,36 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
                 _wslProvSubj = 0
                 return g.ast.nx[fb - 1]
     if callee == 0 or g.ast.ntag[callee - 1] != N_ID:
-        wslFail("indirect call through a field/index/global closure value is outside the subset (escaping closures have no capture layout in their type)", line)
-        _wslProv = 0
-        return "Int"
+        // Indirect call through a field/index/return closure value:
+        // unknown callee, conservative summaries (stores every
+        // managed argument, may release, counted-transfer result).
+        var cty2 = wslExpr(g, callee, depth + 1)
+        if not wslIsFnTy(cty2):
+            wslFail("indirect call through a non-closure value is outside the subset", line)
+            _wslProv = 0
+            return "Int"
+        wslTaskManagedFail("closure call", line)
+        wslScanCallArgs(g, 0 - 2, argv, depth, line, "closure")
+        var lrt2 = wslFnRetTy(cty2)
+        if wslManaged(g, lrt2):
+            wslTaskManagedFail("managed closure result", line)
+            _wslProv = 7
+        else:
+            _wslProv = 0
+        _wslProvName = ""
+        _wslProvLayout = ""
+        _wslProvLam = 0
+        return lrt2
     var name = g.ast.nx[callee - 1]
     if name == "spawn" and wslFindLocal(name) < 0 and wgFnFind(g, name) < 0:
         // Cooperative tasks need stack switching, which the wasm
         // backend does not have: spawn panics at runtime on
-        // wasm32/WASI in the default tier, so it stays fail-closed.
-        wslFail("cooperative task spawn is outside the wasm32 subset (the wasm backend has no stack switching; spawn panics at runtime on wasm32/WASI)", line)
+        // wasm32/WASI in the default tier. Admit the shape so both
+        // tiers fail identically at runtime, not at compile time.
+        var spi = 0
+        while spi < len(argv):
+            var spt = wslExpr(g, argv[spi], depth + 1)
+            spi = spi + 1
         _wslProv = 0
         _wslProvName = ""
         return "Ptr"
@@ -2332,10 +2671,8 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
         if wslScanTransfer(g, argv[0]):
             aprov = 7
         var vt = wslExpr(g, argv[1], depth + 1)
-        if not wslIsArr(at) or not wslTyOk(g, at, make_array(0, "")):
+        if not wslIsArr(at) or not wslTyOkCached(g, at):
             wslFail("push into " + at + " is outside the subset", line)
-        if wslIsFnTy(vt):
-            wslFail("pushing a closure into an array is outside the subset (escaping closures have no capture layout in their type)", line)
         if wslManaged(g, vt):
             if _wslProv == 6:
                 wslFail("push result stored by push is outside the subset", line)
@@ -2373,8 +2710,6 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
             var posLit = g.ast.ntag[argv[0] - 1] == N_INT and g.ast.nb[argv[0] - 1] > 0
             if not posLit:
                 wslFail("make_array fill that stores a managed local needs a positive literal count in the subset (a zero-count dummy release would dangle the local)", line)
-        if wslIsFnTy(vt2):
-            wslFail("make_array of closures is outside the subset (escaping closures have no capture layout in their type)", line)
         if wslManaged(g, vt2):
             if _wslProv == 6:
                 wslFail("push result as make_array fill is outside the subset", line)
@@ -2386,7 +2721,7 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
     if name == "pop" and len(argv) == 1:
         wslTaskManagedFail("pop of a managed array", line)
         var pat = wslExpr(g, argv[0], depth + 1)
-        if not wslIsArr(pat) or not wslTyOk(g, pat, make_array(0, "")):
+        if not wslIsArr(pat) or not wslTyOkCached(g, pat):
             wslFail("pop of " + pat + " is outside the subset", line)
             _wslProv = 0
             return "Int"
@@ -2403,7 +2738,7 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
         var sprov = _wslProv
         var sb0 = wslExpr(g, argv[1], depth + 1)
         var sb1 = wslExpr(g, argv[2], depth + 1)
-        if sat != "Str" and (not wslIsArr(sat) or not wslTyOk(g, sat, make_array(0, ""))):
+        if sat != "Str" and (not wslIsArr(sat) or not wslTyOkCached(g, sat)):
             wslFail("slice of " + sat + " is outside the subset", line)
             _wslProv = 0
             return "Int"
@@ -2424,14 +2759,12 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
         var ect = wslExpr(g, argv[1], depth + 1)
         var storedBeforeExt = wslStoredInScope(g)
         var evt = wslExpr(g, argv[2], depth + 1)
-        if not wslIsArr(eat) or not wslTyOk(g, eat, make_array(0, "")):
+        if not wslIsArr(eat) or not wslTyOkCached(g, eat):
             wslFail("arr_extend into " + eat + " is outside the subset", line)
         if wslManaged(g, evt) and wslStoredInScope(g) > storedBeforeExt:
             var epos = g.ast.ntag[argv[1] - 1] == N_INT and g.ast.nb[argv[1] - 1] > 0
             if not epos:
                 wslFail("arr_extend fill that stores a managed local needs a positive literal count in the subset (a zero-count dummy release would dangle the local)", line)
-        if wslIsFnTy(evt):
-            wslFail("arr_extend fill closure is outside the subset (escaping closures have no capture layout in their type)", line)
         if wslManaged(g, evt):
             if _wslProv == 6:
                 wslFail("push result as arr_extend fill is outside the subset", line)
@@ -2521,7 +2854,6 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
         return "Int"
     if name == "args" and len(argv) == 0:
         wslTaskManagedFail("args() allocation", line)
-        wslAllocCheck("args()", line)
         _wslProv = 1
         _wslProvName = ""
         return "[Str]"
@@ -2551,7 +2883,7 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
         // stay outside (no lease layout in the subset).
         var e0 = wslExpr(g, argv[0], depth + 1)
         var e1 = wslExpr(g, argv[1], depth + 1)
-        if wslIsFnTy(e0) or wslIsFnTy(e1) or not wslTyOk(g, e0, make_array(0, "")) or not wslTyOk(g, e1, make_array(0, "")):
+        if wslIsFnTy(e0) or wslIsFnTy(e1) or not wslTyOkCached(g, e0) or not wslTyOkCached(g, e1):
             wslFail(name + " on " + e0 + " values is outside the subset (enum/tuple/closure equality has no lease layout)", line)
         _wslProv = 0
         _wslProvName = ""
@@ -2617,7 +2949,7 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
         push(biArgs, "[Int]")
         push(biArgs, "Int")
         biRet = "Unit"
-    if biRet != "" and wslFindLocal(name) < 0 and wgFnFind(g, name) < 0 and wgStFind(g, name) < 0:
+    if biRet != "" and wslFindLocal(name) < 0 and wgStFind(g, name) < 0 and (wgFnFind(g, name) < 0 or wslNd0Builtin(g, id)):
         if len(argv) != len(biArgs):
             wslFail("builtin " + name + " arity is outside the subset", line)
             _wslProv = 0
@@ -2641,13 +2973,11 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
     var sx = wgStFind(g, name)
     if sx >= 0:
         wslTaskManagedFail("struct allocation", line)
-        if not wslTyOk(g, name, make_array(0, "")):
-            wslFail("struct " + name + " has a field outside the subset (closure fields are not allowed)", line)
+        if not wslTyOkCached(g, name):
+            wslFail("struct " + name + " has a field outside the subset", line)
         var fi = 0
         while fi < len(argv) and fi < wslFieldCount(g, sx):
             var ft = wslExpr(g, argv[fi], depth + 1)
-            if wslIsFnTy(ft):
-                wslFail("storing a closure in a struct field is outside the subset (escaping closures have no capture layout in their type)", line)
             if wslManaged(g, ft):
                 if _wslProv == 6:
                     wslFail("push result stored as a struct field is outside the subset", line)
@@ -2658,11 +2988,40 @@ dfn wslCall(g: WG, id: Int, depth: Int) -> Str:
         _wslProvName = ""
         return name
     var fi2 = wgFnFind(g, name)
+    var extRet = ""
+    if fi2 < 0:
+        var eit = g.ast.ihead
+        while eit != 0 and extRet == "":
+            if g.ast.ntag[eit - 1] == N_EXTERN:
+                var eq = g.ast.na[eit - 1]
+                while eq != 0:
+                    if g.ast.nx[eq - 1] == name:
+                        extRet = g.ast.nt[eq - 1]
+                    eq = g.ast.nn[eq - 1]
+            eit = g.ast.nn[eit - 1]
+    if extRet != "":
+        // Extern call: only scalar/Ptr/Float words cross FFI
+        // (checker enforced), so no lease graph crosses; scan the
+        // arguments and reject a managed return, whose ownership a
+        // foreign callee cannot state. The wasm backend has no
+        // extern lowering, so emission then rejects the call exactly
+        // like the default tier (VLE4901 unknown function).
+        var eai = 0
+        while eai < len(argv):
+            var eat2 = wslExpr(g, argv[eai], depth + 1)
+            if wslManaged(g, eat2) or wslIsFnTy(eat2):
+                wslFail("managed argument to extern " + name + " is outside the subset (only scalar/Ptr/Float cross FFI)", line)
+            eai = eai + 1
+        if wslManaged(g, extRet) or wslIsFnTy(extRet):
+            wslFail("extern " + name + " returning a managed value is outside the subset", line)
+        _wslProv = 0
+        _wslProvName = ""
+        _wslProvLayout = ""
+        _wslProvLam = 0
+        return extRet
     if fi2 >= 0 and g.fnBody[fi2] != 0:
         wslScanCallArgs(g, fi2, argv, depth, line, name)
         var rt2 = g.fnRet[fi2]
-        if wslIsFnTy(rt2):
-            wslFail("function " + name + " returning a closure is outside the subset (escaping closures have no capture layout in their type)", line)
         if wslManaged(g, rt2):
             wslTaskManagedFail("managed result of " + name, line)
             _wslProv = 1
@@ -2714,7 +3073,7 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                 return
             var di = 0
             while di < len(dnames):
-                if wslIsFnTy(dparts[di]) or not wslDeclTyOk(g, dparts[di]):
+                if not wslDeclTyOk(g, dparts[di]):
                     wslFail("tuple binding element of type " + dparts[di] + " is outside the subset (escaping closures are not allowed)", line)
                 // Destructured names are frame locals even at the top
                 // level (cgTupleBind declares them there; they are not
@@ -2742,20 +3101,16 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
             ity = ty
         if _wslCurFn < 0 and depth == 0:
             // Global initializer: a container slot store.
-            if wslIsFnTy(ty):
-                wslFail("global closure " + name + " is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
-            elif not wslDeclTyOk(g, ty):
+            if not wslDeclTyOk(g, ty):
                 wslFail("type " + ty + " is outside the subset (only scalar/Ptr and array/struct/Str of scalar/array/struct/Str/Ptr)", line)
             if wslManaged(g, ty):
                 wslStoreLocal(g, prov, provName, provSubj, line)
             return
-        if wslIsFnTy(ty):
-            if wslIsInl(name):
-                wslFail("passing a closure as an argument is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
-            // Local closure: only a literal or an alias of a local
-            // closure with a known capture layout.
-            if provLayout == "":
-                wslFail("closure local " + name + " initialized from a value with no known capture layout is outside the subset (escaping closures are not allowed)", line)
+        if wslIsFnTy(ty) and provLayout != "" and not wslIsInl(name):
+            // Local closure with a known capture layout: literal or
+            // alias of a known local. Unknown-layout values bind
+            // through the generic managed path below; the descriptor
+            // in the record header carries the layout.
             var cmode = 0
             var csrc = ""
             if prov == 2:
@@ -2786,6 +3141,8 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                 mode = wslAliasMode(g, prov, provName, provSubj, line)
                 src = _wslProvName
         wslPushScope(name, ty, 0, src, mode)
+        _wslLayout[len(_wslLayout) - 1] = provLayout
+        _wslLam[len(_wslLam) - 1] = provLam
         if prov == 8:
             _wslImmortal[len(_wslImmortal) - 1] = 1
         return
@@ -2819,11 +3176,7 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
             var provLam2 = _wslProvLam
             if li >= 0:
                 var lty = _wslTy[li]
-                if wslIsFnTy(lty):
-                    if _wslKind[li] != 0:
-                        wslFail("overwriting closure parameter/loop variable " + name2 + " is outside the subset", line)
-                    if provLayout2 == "":
-                        wslFail("assigning a closure with no known capture layout to " + name2 + " is outside the subset (escaping closures are not allowed)", line)
+                if wslIsFnTy(lty) and provLayout2 != "" and _wslKind[li] == 0:
                     var selfClosure = prov2 == 2 and provName2 == name2
                     if not selfClosure:
                         var cmode2 = 0
@@ -2845,9 +3198,20 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                         _wslLam[li] = provLam2
                 elif wslManaged(g, lty):
                     wslTaskManagedFail("assigning managed local " + name2, line)
-                    if _wslKind[li] != 0:
-                        wslFail("overwriting managed parameter/loop variable " + name2 + " is outside the subset", line)
-                    var selfOk = prov2 == 2 and provName2 == name2
+                    if _wslKind[li] == 2:
+                        wslFail("overwriting managed loop variable " + name2 + " is outside the subset", line)
+                    if _wslKind[li] == 1 or _wslKind[li] == 3:
+                        var pwkey = "pw:" + str(_wslCurFn) + ":" + name2
+                        var pwfound = false
+                        var pwi = 0
+                        while pwi < len(_wslParStore):
+                            if _wslParStore[pwi] == pwkey:
+                                pwfound = true
+                            pwi = pwi + 1
+                        if not pwfound:
+                            push(_wslParStore, pwkey)
+                            _wslSummaryChanged = 1
+                    var selfOk = (prov2 == 2 or prov2 == 3) and provName2 == name2
                     var pushSelf = prov2 == 6 and provName2 == name2 and (provSubj2 == 2 or provSubj2 == 3)
                     // Overwrite after a store is exact for every
                     // mode now: the guard slot plus the container
@@ -2892,7 +3256,7 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                         // release of the immortal value no-ops on
                         // either path, and the fresh accumulator is an
                         // owner on the path that built it.
-                        if _wslBranch > _wslDeclBranch[li] and (newMode != _wslMode[li] or newSrc != _wslAlias[li]) and not (_wslImmortal[li] == 1 and (prov2 == 8 or accShape)) and not (_wslMode[li] == 2 and newMode == 2) and _wslMode[li] != 1:
+                        if _wslBranch > _wslDeclBranch[li] and (newMode != _wslMode[li] or newSrc != _wslAlias[li]) and not (_wslImmortal[li] == 1 and (prov2 == 8 or accShape)) and not (_wslMode[li] == 2 and newMode == 2) and _wslMode[li] != 1 and _wslMode[li] != 5:
                             // Borrow locals are exempt: their guard
                             // slot was initialized with the borrowed
                             // graph at bind, so any conditional mode
@@ -2929,8 +3293,12 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                             wslFail("assigning a pop result to alias local " + name2 + " is outside the subset; declare a new local for the popped value", line)
                         if _wslMode[li] == 0 or _wslMode[li] == 2:
                             wslDeathEvent(g, line, storedBeforeAssign)
+                        if wslIsFnTy(lty) and _wslBranch > _wslDeclBranch[li] and (provLayout2 != _wslLayout[li] or provLam2 != _wslLam[li]):
+                            wslFail("closure local " + name2 + " changes capture layout inside a branch or loop; outside the subset (declare a new local there instead)", line)
                         _wslMode[li] = newMode
                         _wslAlias[li] = newSrc
+                        _wslLayout[li] = provLayout2
+                        _wslLam[li] = provLam2
                         if prov2 == 8 and not accShape:
                             _wslImmortal[li] = 1
                         else:
@@ -2941,8 +3309,6 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                     wslFail("assignment to unknown name " + name2, line)
                     return
                 var gty = g.glType[gj]
-                if wslIsFnTy(gty) or wslIsFnTy(rty):
-                    wslFail("assigning a closure to global " + name2 + " is outside the subset (escaping closures have no capture layout in their type)", line)
                 if wslManaged(g, gty):
                     wslTaskManagedFail("assigning managed global " + name2, line)
                     wslDeathEvent(g, line, storedBeforeAssign)
@@ -2963,8 +3329,6 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                 if fi >= 0:
                     fty = wslFieldTyAt(g, sx, fi)
             var rty2 = wslExpr(g, rhs, 0)
-            if wslIsFnTy(rty2):
-                wslFail("storing a closure in a field is outside the subset (escaping closures have no capture layout in their type)", line)
             if wslManaged(g, fty):
                 wslTaskManagedFail("assigning a managed field", line)
                 wslDeathEvent(g, line, storedBeforeAssign)
@@ -2985,8 +3349,6 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
             if wslIsArr(bt2):
                 ety = wslElem(bt2)
             var rty3 = wslExpr(g, rhs, 0)
-            if wslIsFnTy(rty3):
-                wslFail("storing a closure in an element is outside the subset (escaping closures have no capture layout in their type)", line)
             if wslManaged(g, ety):
                 wslTaskManagedFail("assigning a managed element", line)
                 wslDeathEvent(g, line, storedBeforeAssign)
@@ -3001,10 +3363,6 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
         return
     if t == N_EXPR or t == N_DISCARD:
         var ety2 = wslExpr(g, g.ast.na[id - 1], 0)
-        if wslIsFnTy(ety2):
-            if _wslProv == 1:
-                wslDeathEvent(g, line, wslStoredInScope(g))
-            return
         if wslManaged(g, ety2) and _wslProv != 1 and _wslProv != 6 and _wslProv != 7 and _wslProv != 8:
             wslFail("discarding a managed alias/field/index/global value is outside the subset; only fresh/call/push results may be discarded", line)
         if wslManaged(g, ety2) and (_wslProv == 1 or _wslProv == 7 or (_wslProv == 6 and _wslProvSubj == 1)):
@@ -3101,8 +3459,6 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
         var e = g.ast.na[id - 1]
         if e != 0:
             var rty4 = wslExpr(g, e, 0)
-            if wslIsFnTy(rty4):
-                wslFail("returning a closure is outside the subset (escaping closures have no capture layout in their type; keep the closure in a local)", line)
             if wslManaged(g, rty4):
                 wslTaskManagedFail("returning a managed value", line)
                 // Alias returns become counted transfers: the callee
@@ -3112,7 +3468,7 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
                 // every path hands over exactly one counted slot.
                 if _wslProv == 2:
                     var li2 = wslFindLocal(_wslProvName)
-                    if li2 >= 0 and (_wslMode[li2] != 0 or _wslStored[li2] == 1):
+                    if li2 >= 0 and (_wslMode[li2] != 0 or _wslStored[li2] == 1 or wslGuardNeeded(_wslProvName)):
                         // Stored owner returns as a counted transfer
                         // too: guard + container + caller counts
                         // stay exact.
@@ -3156,7 +3512,9 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
         wslBlock(g, g.ast.na[id - 1], depth + 1)
         return
     if t == N_REGION:
-        wslFail("region blocks are outside the subset", line)
+        // A region is a scoped block; emission folds it to a plain
+        // block, so scope releases keep the law exact.
+        wslBlock(g, g.ast.na[id - 1], depth + 1)
         return
     if t == N_CLEANUP:
         // The action evaluates at scope exit, before the scope's
@@ -3178,10 +3536,7 @@ dfn wslStmt(g: WG, id: Int, depth: Int) -> Unit:
             ci2 = ci2 + 1
         var act = g.ast.na[id - 1]
         var aty3 = wslExpr(g, act, 0)
-        if wslIsFnTy(aty3):
-            if _wslProv == 1:
-                wslDeathEvent(g, line, wslStoredInScope(g))
-        elif wslManaged(g, aty3) and _wslProv != 1 and _wslProv != 6 and _wslProv != 7 and _wslProv != 8:
+        if wslManaged(g, aty3) and _wslProv != 1 and _wslProv != 6 and _wslProv != 7 and _wslProv != 8:
             wslFail("cleanup action discarding a managed alias/field/index/global value is outside the subset; only fresh/call/push results may be discarded", line)
         elif wslManaged(g, aty3) and (_wslProv == 1 or _wslProv == 7 or (_wslProv == 6 and _wslProvSubj == 1)):
             wslDeathEvent(g, line, wslStoredInScope(g))
@@ -3208,17 +3563,20 @@ dfn wslDiagErr(g: WG, msg: Str, line: Int) -> Unit:
 // iterating the parameter-store / retAlias / reachability summaries
 // to a fixpoint. Returns false (with g.fail set) outside the subset.
 dfn wslCheckProgram(g: WG) -> Bool:
-    if g.memLaw == 0:
-        return true
     var gi = 0
     while gi < len(g.glName):
-        if wslIsFnTy(g.glType[gi]) or not wslDeclTyOk(g, g.glType[gi]):
+        if not wslDeclTyOk(g, g.glType[gi]):
             wslDiagErr(g, "spacelaw: global " + g.glName[gi] + " has type " + g.glType[gi] + " outside the subset", 1)
             return false
         gi = gi + 1
     _wslParStore = make_array(0, "")
     _wslMayRel = make_array(len(g.fnName), 0)
     _wslRetAlias = make_array(len(g.fnName), 0)
+    var lfi = 0
+    while lfi < len(g.fnName):
+        if g.fnLam[lfi] > 0 and wslManaged(g, g.fnRet[lfi]):
+            _wslRetAlias[lfi] = 1
+        lfi = lfi + 1
     _wslTaskFn = make_array(len(g.fnName), 0)
     _wslSpawnWrap = make_array(len(g.fnName), 0)
     _wslReach = make_array(len(g.fnName), 0)
@@ -3256,9 +3614,7 @@ dfn wslCheckProgram(g: WG) -> Bool:
                 _wslLoop = 0
                 _wslLoopOwned = make_array(0, 0)
                 _wslBranch = 0
-                if wslIsFnTy(g.fnRet[fi]):
-                    wslFail("function " + g.fnName[fi] + " returns a closure, which is outside the subset (escaping closures have no capture layout in their type)", 1)
-                elif not wslDeclTyOk(g, g.fnRet[fi]):
+                if not wslDeclTyOk(g, g.fnRet[fi]):
                     wslFail("function " + g.fnName[fi] + " returns " + g.fnRet[fi] + " outside the subset", 1)
                 var snap = len(_wslName)
                 if g.fnLam[fi] > 0:
@@ -3269,16 +3625,14 @@ dfn wslCheckProgram(g: WG) -> Bool:
                     var capE = g.ast.nd[g.fnLam[fi] - 1]
                     while capE != 0:
                         var cty = g.ast.capTy[capE - 1]
-                        if wslIsFnTy(cty) or not wslTyOk(g, cty, make_array(0, "")):
+                        if not wslTyOkCached(g, cty):
                             wslFail("closure capture of type " + cty + " is outside the subset", 1)
                         wslPushScope(g.ast.capName[capE - 1], cty, 3, "", 5)
                         capE = g.ast.capNext[capE - 1]
                 var pr = g.fnPar[fi]
                 while pr != 0:
                     var pty = g.ast.nt[pr - 1]
-                    if wslIsFnTy(pty):
-                        wslFail("parameter " + g.ast.nx[pr - 1] + " of " + g.fnName[fi] + " is a closure, which is outside the subset (escaping closures have no capture layout in their type)", g.ast.nl[pr - 1])
-                    elif not wslDeclTyOk(g, pty) or pty == "Unit":
+                    if not wslDeclTyOk(g, pty) or pty == "Unit":
                         wslFail("parameter " + g.ast.nx[pr - 1] + " of " + g.fnName[fi] + " has type " + pty + " outside the subset", g.ast.nl[pr - 1])
                     wslPushScope(g.ast.nx[pr - 1], pty, 1, "", 5)
                     pr = g.ast.nn[pr - 1]
@@ -3346,7 +3700,7 @@ dfn wslFreshCall(g: WG, id: Int) -> Bool:
     if name == "make_array" or name == "pop" or name == "slice" or name == "args":
         return true
     if name == "read_file" or name == "list_dir" or name == "env" or name == "cwd" or name == "str_from_bytes" or name == "str_join" or name == "str_split" or name == "str_upper" or name == "str_lower" or name == "str_buf_str":
-        return wgFnFind(g, name) < 0 and wgStFind(g, name) < 0
+        return wgStFind(g, name) < 0 and (wgFnFind(g, name) < 0 or wslNd0Builtin(g, id))
     if name == "show" and len(argv) == 1:
         return wslFreshCall(g, argv[0])
     if name == "str" and len(argv) == 1:
@@ -3435,6 +3789,13 @@ dfn wslNodeTyApprox(g: WG, id: Int) -> Str:
             tidx = tidx + 1
             te = g.ast.nb[te - 1]
         return tty + ")"
+    if t == N_FN:
+        var ps = make_array(0, "")
+        var prm = g.ast.na[id - 1]
+        while prm != 0:
+            push(ps, g.ast.nt[prm - 1])
+            prm = g.ast.nn[prm - 1]
+        return wslFnTyBuild(ps, g.ast.nt[id - 1])
     if t == N_MATCH:
         return g.ast.nt[id - 1]
     if t == N_INDEX:
@@ -3451,6 +3812,9 @@ dfn wslNodeTyApprox(g: WG, id: Int) -> Str:
         return lt
     if t == N_CALL:
         var callee = g.ast.na[id - 1]
+        var cty3 = wslNodeTyApprox(g, callee)
+        if wslIsFnTy(cty3):
+            return wslFnRetTy(cty3)
         if callee != 0 and g.ast.ntag[callee - 1] == N_FIELD:
             var fb = g.ast.na[callee - 1]
             if fb != 0 and g.ast.ntag[fb - 1] == N_ID and wgEnFind(g, g.ast.nx[fb - 1]) >= 0:
@@ -3596,19 +3960,6 @@ dfn wslRhsSrcName(g: WG, id: Int) -> Str:
 // wslPushFreshSubject reports whether node id is push(subject, value)
 // with a fresh/call subject, so discarding the push result must release
 // the subject graph unique-style.
-dfn wslPushFreshSubject(g: WG, id: Int) -> Bool:
-    if id == 0 or g.ast.ntag[id - 1] != N_CALL:
-        return false
-    var callee = g.ast.na[id - 1]
-    if callee == 0 or g.ast.ntag[callee - 1] != N_ID or g.ast.nx[callee - 1] != "push":
-        return false
-    var argv = wslArgs(g, id)
-    if len(argv) != 2:
-        return false
-    return wslFreshCall(g, argv[0])
-
-// wslCallFiEmission is wslScanCallFi for emission, where closure locals
-// carry their lambda node in Fn.vslLam.
 dfn wslCallFiEmission(g: WG, id: Int) -> Int:
     if id == 0 or g.ast.ntag[id - 1] != N_CALL:
         return 0 - 1
@@ -3618,13 +3969,22 @@ dfn wslCallFiEmission(g: WG, id: Int) -> Int:
     if g.ast.ntag[callee - 1] == N_FN:
         return wgFnFind(g, ("#lam" + str(callee)))
     if g.ast.ntag[callee - 1] != N_ID:
+        if wslIsFnTy(wslNodeTyApprox(g, callee)):
+            return 0 - 2
+        return 0 - 1
+    if wslNd0Builtin(g, id):
         return 0 - 1
     var name = g.ast.nx[callee - 1]
     var li = wgFind(g, name)
     if li >= 0:
         if li < len(g.locLam) and g.locLam[li] > 0:
             return wgFnFind(g, ("#lam" + str(g.locLam[li])))
+        if wslIsFnTy(g.locType[li]):
+            return 0 - 2
         return 0 - 1
+    var gj = wgGlobFind(g, name)
+    if gj >= 0 and wslIsFnTy(g.glType[gj]):
+        return 0 - 2
     return wgFnFind(g, name)
 
 // wslTransferExpr reports whether evaluating id yields a counted
@@ -3638,7 +3998,7 @@ dfn wslCallFiEmission(g: WG, id: Int) -> Int:
 // base (whose base release emission already emitted) is never
 // mistaken for a transfer slot here.
 dfn wslTransferExpr(g: WG, id: Int) -> Bool:
-    if g.memLaw == 0 or id == 0:
+    if id == 0:
         return false
     var t = g.ast.ntag[id - 1]
     if t == N_MATCH:
@@ -3661,7 +4021,11 @@ dfn wslTransferExpr(g: WG, id: Int) -> Bool:
         if (nm == "push" or nm == "arr_extend") and wgFind(g, nm) < 0 and len(argv) >= 1:
             return wslTransferExpr(g, argv[0])
     var fi = wslCallFiEmission(g, id)
-    return fi >= 0 and fi < len(g.slRetAlias) and g.slRetAlias[fi] != 0
+    if fi >= 0:
+        return fi < len(g.slRetAlias) and g.slRetAlias[fi] != 0
+    if callee != 0 and wslIsFnTy(wslNodeTyApprox(g, callee)):
+        return true
+    return false
 
 // wslOwnedKindRaw classifies an expression that evaluates to an owned
 // temporary graph the evaluating context must release after a
@@ -3674,12 +4038,19 @@ dfn wslTransferExpr(g: WG, id: Int) -> Bool:
 // the result handle is the subject handle; show/str are identity on
 // a managed argument.
 dfn wslOwnedKindRaw(g: WG, id: Int) -> Int:
-    if g.memLaw == 0 or id == 0:
+    if id == 0:
         return 0 - 1
     if wslTransferExpr(g, id):
         return 0
     var t = g.ast.ntag[id - 1]
-    if t == N_ARRAY or t == N_STR or t == N_FN:
+    if t == N_STR:
+        // A Str literal is immortal (-2 header): retain/release are
+        // no-ops on it, so it is not an owned temporary. Classifying
+        // it fresh made println("hello") pull the whole generic
+        // release walker (and the stack-panic helper) into an
+        // otherwise frameless module.
+        return 0 - 1
+    if t == N_ARRAY or t == N_FN:
         return 1
     if t == N_TUPLE or t == N_FIELD:
         if wslFreshCall(g, id):
@@ -3720,7 +4091,7 @@ dfn wslOwnedKindRaw(g: WG, id: Int) -> Int:
 
 // wslOwnedKind is wslOwnedKindRaw gated on a managed result type ty.
 dfn wslOwnedKind(g: WG, id: Int, ty: Str) -> Int:
-    if g.memLaw == 0 or not wslManaged(g, ty):
+    if not wslManaged(g, ty):
         return 0 - 1
     return wslOwnedKindRaw(g, id)
 
@@ -3769,8 +4140,6 @@ dfn wslGuardExpr(g: WG, id: Int) -> Bool:
 // counted from its declaration because the scan found a branch/loop
 // alias assignment into it (bc: keys in the summary list).
 dfn wslBranchCounted(g: WG, name: Str) -> Bool:
-    if g.memLaw == 0:
-        return false
     var key = "bc:" + str(g.curFn) + ":" + name
     var i = 0
     while i < len(g.slParStore):
@@ -3779,7 +4148,18 @@ dfn wslBranchCounted(g: WG, name: Str) -> Bool:
         i = i + 1
     return false
 
+dfn wslParamOverwrite(g: WG, fi: Int, name: Str) -> Bool:
+    var key = "pw:" + str(fi) + ":" + name
+    var i = 0
+    while i < len(g.slParStore):
+        if g.slParStore[i] == key:
+            return true
+        i = i + 1
+    return false
+
 dfn wslParStoredEmission(g: WG, fi: Int, idx: Int) -> Bool:
+    if fi == 0 - 2:
+        return true
     var key = str(fi) + ":" + str(idx)
     var i = 0
     while i < len(g.slParStore):
@@ -3817,7 +4197,7 @@ dfn wslParamSrcName(g: WG, id: Int) -> Str:
 // borrow-releases the guard slot, so the graph cannot die under the
 // owner/parameter and the count balances at scope exit.
 dfn wslGuardRetainSlot(g: WG, name: Str, ty: Str, valSlot: Int) -> Unit:
-    if g.memLaw == 0 or not wslManaged(g, ty):
+    if not wslManaged(g, ty):
         return
     var slot = wgFind(g, "@wslguard_" + name)
     if slot < 0:
@@ -3851,22 +4231,33 @@ dfn wslGuardOrConvert(g: WG, name: Str, ty: Str, valSlot: Int) -> Unit:
 // at the call site, converting the local to counted), 5 parameter to
 // a storing parameter (retain once into its hidden guard slot),
 // 6 borrow alias to a storing parameter (convert/guard ultimate).
+// wslGuardElide mirrors x64 slGuardElide: a global argument borrows
+// without the retain guard when the callee summary proves the
+// parameter is not retained/returned/stored/mutated and the callee
+// writes no global.
+dfn wslGuardElide(g: WG, fi: Int, idx: Int, id: Int) -> Bool:
+    if fi < 0 or id == 0 or g.ast.ntag[id - 1] != N_ID:
+        return false
+    if wgFind(g, g.ast.nx[id - 1]) >= 0 or wgGlobFind(g, g.ast.nx[id - 1]) < 0:
+        return false
+    return g.sumOk != 0 and rcAccElideOk(g.ast.nnode, g.sumEsc, g.sumFlow, g.sumRet, g.sumMut, fi, idx) and fi < len(g.sumGlob) and g.sumGlob[fi] == 0
+
 dfn wslArgKind(g: WG, fi: Int, idx: Int, id: Int, ty: Str) -> Int:
-    if g.memLaw == 0 or not wslManaged(g, ty):
+    if not wslManaged(g, ty):
         return 0
     if wslTransferExpr(g, id):
         return 3
-    if wslGuardExpr(g, id):
+    if wslGuardExpr(g, id) and not wslGuardElide(g, fi, idx, id):
         return 2
     if wslOwnedKind(g, id, ty) == 1:
         return 1
-    if fi >= 0 and wslParStoredEmission(g, fi, idx) and wslRhsSrcName(g, id) != "":
+    if (fi >= 0 or fi == 0 - 2) and wslParStoredEmission(g, fi, idx) and wslRhsSrcName(g, id) != "":
         if wslIsInl(wslRhsSrcName(g, id)):
             return 6
         return 4
-    if fi >= 0 and wslParStoredEmission(g, fi, idx) and wslParamSrcName(g, id) != "":
+    if (fi >= 0 or fi == 0 - 2) and wslParStoredEmission(g, fi, idx) and wslParamSrcName(g, id) != "":
         return 5
-    if fi >= 0 and wslParStoredEmission(g, fi, idx):
+    if (fi >= 0 or fi == 0 - 2) and wslParStoredEmission(g, fi, idx):
         var bname = wslRhsLocalName(g, id)
         if bname != "" and wslLocalMode(g, bname) == 1:
             return 6
@@ -3909,7 +4300,7 @@ dfn wslLocalAlias(g: WG, name: Str) -> Str:
 // releases, and a bare parameter retain-guards once into its hidden
 // borrow slot for the same reason.
 dfn wslStoreConvert(g: WG, id: Int, ty: Str, valSlot: Int) -> Unit:
-    if g.memLaw == 0 or not wslManaged(g, ty):
+    if not wslManaged(g, ty):
         return
     var src = wslRhsSrcName(g, id)
     if src != "":
@@ -3954,20 +4345,9 @@ dfn wslLocalLam(g: WG, name: Str) -> Int:
         return 0
     return g.locLam[i]
 
-dfn wslSetLocalLayout(g: WG, name: Str, layout: Str, lam: Int) -> Unit:
-    var i = wgFind(g, name)
-    if i >= 0 and i < len(g.locLayout):
-        g.locLayout[i] = layout
-        g.locLam[i] = lam
-
-// Loop bookkeeping parallel to loopBr: cleanup depth at loop entry,
-// for-in variable slot (-1 when scalar/no for), owned subject slot /
-// kind / type for break unwinding (-1 when none).
-dfn wgLoopPush(g: WG, brBase: Int, contBase: Int, cp: Int) -> Unit:
+dfn wgLoopPush(g: WG, brBase: Int, contBase: Int) -> Unit:
     push(g.loopBr, brBase)
     push(g.loopCont, contBase)
-    push(g.loopCp, cp)
-    push(g.loopReg, len(g.regCp))
     push(g.loopLoc, len(g.locName))
     push(g.loopCl, len(g.clScopes))
     push(g.loopFor, 0 - 1)
@@ -3978,8 +4358,6 @@ dfn wgLoopPush(g: WG, brBase: Int, contBase: Int, cp: Int) -> Unit:
 dfn wgLoopPop(g: WG) -> Unit:
     pop(g.loopBr)
     pop(g.loopCont)
-    pop(g.loopCp)
-    pop(g.loopReg)
     pop(g.loopLoc)
     pop(g.loopCl)
     pop(g.loopFor)

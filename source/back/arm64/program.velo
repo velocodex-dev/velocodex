@@ -11,44 +11,17 @@ import "reclaim.velo"
 import "../../front/parse/cursor.velo"
 import "../../front/load/mod.velo"
 
-// agAstUsesArrays conservatively answers whether the program can create an
-// array handle anywhere (literal, make_array, args, slice). Only such
-// programs pay for checkpoint buffer-list save/restore and buffer tracking.
-dfn agAstUsesArrays(a: Ast) -> Int:
-    var i = 1
-    while i <= a.nnode:
-        var t = a.ntag[i - 1]
-        if t == N_ARRAY:
-            return 1
-        if t == N_CALL or t == N_INTRINSIC:
-            var nm = ""
-            if t == N_INTRINSIC:
-                nm = a.nx[i - 1]
-            else:
-                var c = a.na[i - 1]
-                if c != 0 and a.ntag[c - 1] == N_ID:
-                    nm = a.nx[c - 1]
-            if nm == "make_array" or nm == "args" or nm == "slice":
-                return 1
-        i = i + 1
-    return 0
-
-dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int, memLaw: Int) -> AGCg:
+dfn agProgram(p: Parse, out: Str, interp: Str, memBase: Int) -> AGCg:
     var g = agBegin(p)
-    g.checkMem = checkMem
     g.interp = interp
-    g.memLaw = memLaw
     agCollect(g)
-    // Threaded programs never checkpoint (x64 cgProgram parity): the
-    // bump itself is exclusive-safe, but a checkpoint save/restore pair
-    // in one thread would rewind the shared cursor over blocks another
-    // thread allocated in between. Any @thread_spawn/@thread_create
-    // anywhere disables frame and loop checkpoints for the program.
-    // Cooperative @task_spawn is different: each task owns its own 64 MiB
-    // arena and swaps the heap/buffer slots on every switch, so task
-    // programs keep checkpoints and array-buffer tracking. Closure records
-    // are handled per function/loop by the reclaim proofs (fresh closure
-    // values and indirect calls stay fail-closed).
+    // Any reachable @thread_spawn/@thread_create marks the program
+    // threaded: SpaceLaw death-hole bins take their spinlock, Str
+    // accumulator appends stay off the in-place path, and the
+    // reclaim summaries are skipped (accumulator/guard elision is
+    // single-threaded only). Cooperative @task_spawn does not set
+    // it: each task owns its own arena and swaps the heap/buffer
+    // slots on every switch.
     var dfeSeen = agDFEReach(g)
     var tnode = 1
     while tnode <= g.ast.nnode:
@@ -57,11 +30,10 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int, memL
             if tnm == "thread_spawn" or tnm == "thread_create":
                 g.threaded = 1
         tnode = tnode + 1
-    if g.threaded == 0 and g.memLaw == 0 and agAstUsesArrays(g.ast) != 0:
-        g.hasArr = 1
-    // SpaceLaw: no checkpoint rollback, so no buffer tracking, and the
-    // eligibility scan runs before any emission (fail-closed).
-    if g.memLaw != 0 and not agSlCheck(g, dfeSeen):
+    g.slBinBase = g.heapIdx + H_SLOT_BIN_BASE + H_SLOT_BIN_COUNT + agExtCount(g) + agAstUsesDyn(g.ast) * 2
+    // The SpaceLaw eligibility scan runs before any emission
+    // (fail-closed).
+    if not agSlCheck(g, dfeSeen):
         return g
     // The entry builds the args() array only when some node can call
     // args()/@args (whole-AST scan, dead code included: conservative).
@@ -75,13 +47,14 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int, memL
             if acallee != 0 and g.ast.ntag[acallee - 1] == N_ID and g.ast.nx[acallee - 1] == "args":
                 g.usesArgs = 1
         anode = anode + 1
-    // Reclaim summaries (back/arm64/reclaim.velo): zeroed per function,
-    // then the least fixpoint. Threaded programs never checkpoint.
+    // Reclaim summaries (back/arm64/reclaim.velo): zeroed per
+    // function, then the least fixpoint. They serve SpaceLaw
+    // accumulator/guard elision; threaded programs skip them.
     g.fnEsc = make_array(len(g.fnName), 0)
     g.fnFlow = make_array(len(g.fnName), 0)
     g.fnRetAlias = make_array(len(g.fnName), 0)
     g.fnFlowMut = make_array(len(g.fnName), 0)
-    if g.threaded == 0 and g.memLaw == 0 and g.ast.nnode <= RC_SUM_CAP:
+    if g.threaded == 0 and g.ast.nnode <= RC_SUM_CAP:
         agSumLiteCompute(g)
     var i = 0
     while i < len(g.fnName):
@@ -114,16 +87,15 @@ dfn agProgram(p: Parse, out: Str, checkMem: Int, interp: Str, memBase: Int, memL
         var blob = pnSerialize(g.pn, g.labPos[g.rtPanicRt - 1])
         var bfi = 0
         while bfi < len(blob):
-            g.ro.b[g.pn.blobOff + bfi] = blob[bfi]
+            bset(g.ro, g.pn.blobOff + bfi, blob[bfi])
             bfi = bfi + 1
     if memBase != 0:
         // In-memory AOT: link at the loader reservation, no file and
         // no embedded-std trailer (the compiler already carries std).
         agResolve(g, memBase)
-        g.memImage = agBuildElfImage(g, memBase)
+        g.memImage = btoBytes(agBuildElfImage(g, memBase, ""))
         return g
     agResolve(g, 4194304)
-    write_bytes(out, agBuildElfImage(g, 4194304))
-    stdEmbAppend(out, p.mod)
+    bWriteFile(out, agBuildElfImage(g, 4194304, stdEmbTrailer(p.mod)))
     return g
 

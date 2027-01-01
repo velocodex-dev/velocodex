@@ -11,56 +11,11 @@ dfn tyIsArr(t: Str) -> Bool:
     return isArr(t)
 
 dfn tyElem(t: Str) -> Str:
-    return elemOf(t)
+    return tyElemOf(t)
 
-dfn tyManaged(t: Str, st: Structs) -> Bool:
-    if t == "Str":
-        return true
-    if isTuple(t):
-        return true
-    if isArr(t):
-        return true
-    if isFnTy(t):
-        return true
-    if tyIsClo(t):
-        return true
-    if stIsStruct(st, t):
-        return true
-    return false
-
-// A live-out closure candidate carries a pseudo-type "#clo(CapTy;CapTy)"
-// instead of its dfn(...) type: the dfn spelling does not record capture
-// types, and typed compaction/relocate needs the exact capture layout
-// (record word 0 is the code pointer, captures follow). The separator is
-// ";" because capture types may themselves contain commas (tuples, dfn).
-// Only the loop live-out proof mints this spelling, only for a whole
-// assignment of a lambda literal whose captures are all compactable, and
-// only the backends' compaction/relocate walks consume it.
 dfn tyIsClo(t: Str) -> Bool:
     return len(t) >= 6 and slice(t, 0, 5) == "#clo(" and t[len(t) - 1] == 41
 
-dfn tyCloCaps(t: Str) -> [Str]:
-    var out = make_array(0, "")
-    if not tyIsClo(t):
-        return out
-    var inner = slice(t, 5, len(t) - 1)
-    if len(inner) == 0:
-        return out
-    var start = 0
-    var i = 0
-    var depth = 0
-    while i < len(inner):
-        var c = inner[i]
-        if c == 40 or c == 91:
-            depth = depth + 1
-        elif c == 41 or c == 93:
-            depth = depth - 1
-        elif c == 59 and depth == 0:
-            push(out, slice(inner, start, i))
-            start = i + 1
-        i = i + 1
-    push(out, slice(inner, start, len(inner)))
-    return out
 
 dfn tyCloBuild(caps: [Str]) -> Str:
     var s = "#clo("

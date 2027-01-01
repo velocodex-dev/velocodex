@@ -109,9 +109,7 @@ dfn emitArenaAllocElf(g: Cg) -> Unit:
     // The bump is a CAS loop so concurrent worker threads can allocate
     // without handing out the same block twice: load the cursor, check
     // the limit against the would-be top, then publish the top only if
-    // the cursor still holds the loaded value, else retry. The checkpoint
-    // saves/restores are not part of this protocol and stay
-    // single-threaded by contract.
+    // the cursor still holds the loaded value, else retry.
     cgSet(g, retry)
     push(g.dtAt, iRipLoadRdx(g.code))
     push(g.dtSlot, ARENA_OFF)
@@ -142,9 +140,7 @@ dfn emitArenaAllocElf(g: Cg) -> Unit:
 // plus one committed-limit compare; on a miss (rare: first allocation and
 // each 64 KiB crossing) the allocator calls .arena_ensure (fixup kind 30,
 // emitArenaEnsurePE below) to commit up to the would-be top, then retries
-// the bump. Checkpoint compaction calls the same helper before copying
-// to base + cursor, because that copy does not go through the bump (see
-// cgArenaEnsureTo in cg/stmt.velo). The request size rides the stack
+// the bump. The request size rides the stack
 // across the ensure call (rcx is a VirtualAlloc argument register inside
 // it), which also realigns rsp for the calls inside it. VirtualAlloc is
 // resolved through
@@ -195,12 +191,9 @@ dfn emitArenaAllocPE(g: Cg) -> Unit:
 // until at least r8 bytes from the base are committed. Input r8 = needed
 // top. Clobbers rax, rcx, rdx, r8, r9, r11; preserves rbx (saved on the
 // slow path) and every other register, so callers only save the clobbered
-// set they hold live (compaction saves rcx/rdx/r10 around the call). Two
-// callers: the allocator fast path above, and checkpoint compaction
-// (cgArenaEnsureTo in cg/stmt.velo), whose copies target base + cursor
-// directly and can step past the committed frontier that the CAS bump
-// alone maintains. The commit target is the 64 KiB aligned need plus one
-// spare chunk, so a copy landing exactly on the frontier still fits. The
+// set they hold live. The only caller is the allocator fast path
+// above. The commit target is the 64 KiB aligned need plus one
+// spare chunk, so a bump landing exactly on the frontier still fits. The
 // grow serialises on a spinlock: reserve the arena once (VirtualAlloc
 // resolved through LoadLibraryA/GetProcAddress and cached, the fixed
 // .idata table has no free slot), then commit up to the target.

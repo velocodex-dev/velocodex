@@ -27,13 +27,11 @@ dfn cgBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t
         eprintln("velocodex: internal layout error: " + le)
         exit(1)
     var g = newCg(p)
-    g.checkMem = bo.checkMem
-    g.memLaw = bo.memLaw
     g.trace = bo.trace
     g.elf = targetSpec(bo.tgt).elf
     g.gui = bo.gui
     g.lirOn = bo.statsTime
-    if sidecarWanted(bo.map) == 0 and sidecarWanted(bo.src) == 0 and sidecarWanted(bo.bytes) == 0 and sidecarWanted(bo.asm) == 0 and bo.needExplain == 0 and bo.memRegion == 0 and bo.needCensus == 0 and bo.unitMap == 0 and len(bo.unitObjsDir) == 0:
+    if sidecarWanted(bo.map) == 0 and sidecarWanted(bo.src) == 0 and sidecarWanted(bo.bytes) == 0 and sidecarWanted(bo.asm) == 0 and bo.needExplain == 0 and bo.needCensus == 0 and bo.unitMap == 0 and len(bo.unitObjsDir) == 0:
         g.srcOn = 0
     if bo.trace != 0:
         eprintln("velocodex: trace: codegen")
@@ -59,17 +57,17 @@ dfn cgBuildBackend(p: Parse, bo: BuildOut, t0: Int, t1: Int, t2: Int, t3: Int, t
     if bo.runMem != 0 and targetSpec(bo.tgt).elf != 0:
         // Linux in-memory AOT: link at the loader reservation and hand
         // the image back; main maps it and jumps to the entry.
-        bo.runMemImage = buildElfImage(g, bo.interp, bo.runMemBase)
+        bo.runMemImage = btoBytes(buildElfImage(g, bo.interp, bo.runMemBase, ""))
         if g.fail != 0:
             die(g.diag)
         bo.report = cgBuildReport(g, bo.needExplain)
         return
     if bo.runMem != 0:
-        let img = buildExeImage(g)
+        let img = buildExeImage(g, "")
         if g.fail != 0:
             die(g.diag)
-        if len(img) > 0:
-            runExeImage(img)
+        if bcur(img) > 0:
+            runExeImage(btoBytes(img))
         var trm = @time_ns()
         bo.report = cgBuildReport(g, bo.needExplain)
         if bo.statsTime != 0:

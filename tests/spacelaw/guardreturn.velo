@@ -1,0 +1,70 @@
+// SpaceLaw guard-return fixture: an owner local that retain-guards
+// into its hidden guard slot (container store, counted alias bind,
+// closure capture, or a pass to a storing callee) and is then
+// returned. The guard lease is a counted slot the frame releases at
+// scope exit, so the return must be a counted transfer; without the
+// extra retain the guard release reaches lease zero and kills the
+// graph under the caller (the ARM64 compiler segfaulted on
+// --explain-memory because agProgram returns its AGCg this way).
+//   velocodex build tests/spacelaw/guardreturn.velo -o guardreturn
+//   velocodex build tests/spacelaw/guardreturn.velo -t linux_arm64 -o guardreturn-arm
+// Checksums must match on every target and memory must stay flat.
+
+struct Big:
+    names: [Str]
+    n: Int
+
+dfn viaBox(n: Int) -> Big:
+    var g = Big(make_array(0, ""), n)
+    push(g.names, "main")
+    push(g.names, "helper")
+    var box: [Big] = make_array(0, g)
+    push(box, g)
+    return g
+
+dfn viaAlias(n: Int) -> [Str]:
+    var g: [Str] = make_array(0, "")
+    push(g, "alias")
+    push(g, str(n))
+    var alias = g
+    if len(alias) != 2:
+        println("alias broken")
+    return g
+
+dfn storeInto(box: [Big], g: Big) -> Unit:
+    push(box, g)
+
+dfn viaCallee(n: Int) -> Big:
+    var g = Big(make_array(0, ""), n)
+    push(g.names, "callee")
+    var box: [Big] = make_array(0, g)
+    storeInto(box, g)
+    return g
+
+dfn viaCapture(n: Int) -> Big:
+    var g = Big(make_array(0, ""), n)
+    push(g.names, "capture")
+    push(g.names, "guard")
+    var f = dfn() -> Int = len(g.names)
+    if f() != 2:
+        println("capture broken")
+    return g
+
+var frames = 2000
+var a = args()
+if len(a) > 0:
+    frames = int(a[0])
+var sum = 0
+var i = 0
+while i < frames:
+    var b1 = viaBox(i)
+    var s2 = viaAlias(i)
+    var b3 = viaCallee(i)
+    var b4 = viaCapture(i)
+    var churn = Big(make_array(0, ""), i)
+    push(churn.names, "churn")
+    var bx: [Big] = make_array(0, churn)
+    push(bx, churn)
+    sum = sum + b1.n + len(b1.names) + len(b1.names[0]) + len(s2) + len(s2[0]) + b3.n + len(b3.names[0]) + b4.n + len(b4.names) + len(b4.names[1]) + len(bx)
+    i = i + 1
+println("mode=guardreturn frames=" + str(frames) + " sum=" + str(sum))
