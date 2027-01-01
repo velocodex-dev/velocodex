@@ -872,8 +872,8 @@ dfn pkgWorkspaceMemberDir(fromDir: Str, name: Str) -> Str:
 dfn pkgCompilerVersion() -> [Int]:
     var v = make_array(0, 0)
     push(v, 0)
-    push(v, 3)
-    push(v, 2)
+    push(v, 4)
+    push(v, 0)
     return v
 
 dfn pkgParseVersion(text: Str) -> [Int]:
@@ -957,7 +957,7 @@ dfn pkgCompilerReqError(st: PkgState) -> Str:
                 var who = st.name
                 if len(who) == 0:
                     who = "this package"
-                return st.mpath + ": error[VLE6002]: " + who + " requires velocodex \"" + req + "\" but this compiler is 0.3.2; upgrade velocodex"
+                return st.mpath + ": error[VLE6002]: " + who + " requires velocodex \"" + req + "\" but this compiler is 0.4.0; upgrade velocodex"
         i = i + 1
     return ""
 

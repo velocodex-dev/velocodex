@@ -1386,7 +1386,7 @@ dfn lspHandle(st: LspState, body: Str) -> Int:
     var hasId = ljFindKey(body, "id", 0) >= 0
     if method == "initialize":
         if hasId:
-            var cap = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"enumMember\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"macro\",\"keyword\",\"modifier\",\"comment\",\"string\",\"number\",\"regexp\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}},\"serverInfo\":{\"name\":\"velocodex-lsp\",\"version\":\"0.3.2\"}}"
+            var cap = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"enumMember\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"macro\",\"keyword\",\"modifier\",\"comment\",\"string\",\"number\",\"regexp\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}},\"serverInfo\":{\"name\":\"velocodex-lsp\",\"version\":\"0.4.0\"}}"
             lspReply(st, idRaw, cap)
         return 0
     if method == "initialized":
