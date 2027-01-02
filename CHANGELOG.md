@@ -3,6 +3,13 @@
 All notable changes to Velocodex are documented here. Velocodex is in alpha:
 APIs, diagnostics, and file formats may change between releases.
 
+## 0.4.2 Alpha — 2027-01-02
+
+- Package installs no longer fail when GitHub's API rate limit is
+  reached. `velocodex add` now looks up the newest package version
+  the same way git does, so adding a package keeps working even on a
+  busy shared connection. No code changes needed.
+
 ## 0.4.1 Alpha — 2027-01-02
 
 - Correctness fix: a helper that looks inside a value through a raw

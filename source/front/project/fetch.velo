@@ -2,7 +2,9 @@
 //
 // A github: dependency is declared as "github:<owner>/<repo>[@<ref>]"
 // in velo.toml. Installing resolves the ref to a full commit SHA via
-// the GitHub API, downloads https://codeload.github.com/<owner>/<repo>
+// the git smart-HTTP info/refs advertisement on github.com (no
+// api.github.com call, so no unauthenticated API rate limit), then
+// downloads https://codeload.github.com/<owner>/<repo>
 // /tar.gz/<sha>, and extracts it into the shared per-user download
 // cache (~/.velo/cache/<sha>/, see pkgGlobalCacheBase) so every
 // project on the machine reuses one download. The dependency itself
@@ -131,30 +133,54 @@ dfn ghUrlEnc(s: Str) -> Str:
         i = i + 1
     return out
 
-// ghShaFromJson crudely extracts the commit SHA from a GitHub API
-// commit response: the first "sha" key holds the commit's own SHA.
-dfn ghShaFromJson(text: Str) -> Str:
-    var at = pkgFindSub(text, "\"sha\"")
-    if at < 0:
-        return ""
-    var i = at + 5
-    while i < len(text) and text[i] != 58:
+// ghIsSha reports whether s is a full 40-hex commit SHA.
+dfn ghIsSha(s: Str) -> Bool:
+    if len(s) != 40:
+        return false
+    var i = 0
+    while i < 40:
+        if ghHexVal(s[i]) < 0:
+            return false
         i = i + 1
-    if i >= len(text):
-        return ""
-    i = i + 1
-    while i < len(text) and (text[i] == 32 or text[i] == 34 or text[i] == 9 or text[i] == 10 or text[i] == 13):
-        i = i + 1
-    var sha = ""
-    while i < len(text) and len(sha) < 40:
-        var c = text[i]
-        if ghHexVal(c) < 0:
-            break
-        sha = sha + slice(text, i, i + 1)
-        i = i + 1
-    if len(sha) != 40:
-        return ""
-    return sha
+    return true
+
+// ghShaFromRefs extracts a commit SHA from a git smart-HTTP
+// info/refs advertisement: pkt-lines of "<len4><sha> <refname>",
+// with capabilities after a NUL on the HEAD line and a flush pkt
+// ("0000", no newline) before it, so the SHA is located by the
+// " <refname>" suffix it precedes rather than by line offset. An
+// empty ref or "HEAD" resolves the default branch head; a bare
+// name resolves a branch first, then a tag (preferring the peeled
+// commit of an annotated tag); a full refs/... name is exact.
+dfn ghShaFromRefs(text: Str, ref: Str) -> Str:
+    var targets = make_array(0, "")
+    if len(ref) == 0 or ref == "HEAD":
+        push(targets, "HEAD")
+    elif len(ref) >= 5 and slice(ref, 0, 5) == "refs/":
+        push(targets, ref + "^{}")
+        push(targets, ref)
+    else:
+        push(targets, "refs/heads/" + ref)
+        push(targets, "refs/tags/" + ref + "^{}")
+        push(targets, "refs/tags/" + ref)
+    var t = 0
+    while t < len(targets):
+        var needle = " " + targets[t]
+        var from = 0
+        while from < len(text):
+            var at = pkgFindSub(slice(text, from, len(text)), needle)
+            if at < 0:
+                break
+            at = at + from
+            var after = at + len(needle)
+            var bounded = after >= len(text) or text[after] == 0 or text[after] == 10 or text[after] == 13
+            if bounded and at >= 40:
+                var sha = slice(text, at - 40, at)
+                if ghIsSha(sha):
+                    return sha
+            from = at + 1
+        t = t + 1
+    return ""
 
 // ---------------------------------------------------------------------------
 // content integrity: SHA-256 (FIPS 180-4) of the extracted package tree.
@@ -415,7 +441,7 @@ dfn pkgCopyTree(src: Str, dst: Str) -> Unit:
 
 // ---------------------------------------------------------------------------
 // GitHub authentication: a token from the environment unlocks private
-// repositories and the authenticated API rate limit. The token is only
+// repositories. The token is only
 // ever sent as an Authorization header to GitHub hosts, never logged
 // and never written to disk. Tokens with characters outside the
 // GitHub token alphabet are ignored rather than interpolated into a
@@ -602,18 +628,21 @@ dfn fetchToFile(host: Str, path: Str, dest: Str) -> Bool:
         return true
     return false
 
-// ghResolveSha resolves owner/repo@ref to a full commit SHA through the
-// GitHub API, using tmpFile as scratch. Returns "" on failure.
+// ghResolveSha resolves owner/repo@ref to a full commit SHA through
+// the git smart-HTTP info/refs advertisement on github.com -- the
+// same endpoint `git ls-remote` uses -- so installs never touch
+// api.github.com or its unauthenticated rate limit. A ref that is
+// already a full SHA resolves locally with no network at all.
+// tmpFile is scratch. Returns "" on failure.
 dfn ghResolveSha(owner: Str, repo: Str, ref: Str, tmpFile: Str) -> Str:
-    var wantRef = ref
-    if len(wantRef) == 0:
-        wantRef = "HEAD"
-    var path = "/repos/" + owner + "/" + repo + "/commits/" + ghUrlEnc(wantRef)
-    if not fetchToFile("api.github.com", path, tmpFile):
+    if ghIsSha(ref):
+        return ref
+    var path = "/" + owner + "/" + repo + ".git/info/refs?service=git-upload-pack"
+    if not fetchToFile("github.com", path, tmpFile):
         return ""
-    var js = read_file(tmpFile)
+    var refs = read_file(tmpFile)
     remove_file(tmpFile)
-    return ghShaFromJson(js)
+    return ghShaFromRefs(refs, ref)
 
 // pkgEnsureNestedDeps walks the dependencies declared by a downloaded
 // package (sst, rooted inside archiveRoot). Nested github: dependencies
@@ -748,7 +777,7 @@ dfn fetchGhEnsure(st: PkgState) -> Str:
                     return "--offline: " + st.depNames[i] + " (" + spec + ") is not pinned in velo.lock, so it cannot be resolved without the network; run `velocodex install` online once"
                 eprintln("  resolving " + spec + " ...")
                 tarMkdirP(cacheBase)
-                var tmp = modJoin(cacheBase, ".api.json")
+                var tmp = modJoin(cacheBase, ".refs")
                 sha = ghResolveSha(parts[0], parts[1], parts[2], tmp)
                 if len(sha) == 0:
                     return "cannot resolve " + spec + " to a commit SHA (network access to github.com is required on first install; private repositories need VELOCODEX_GITHUB_TOKEN or GITHUB_TOKEN set)"
@@ -998,7 +1027,7 @@ dfn regCacheFresh() -> Bool:
 dfn regRefresh() -> Str:
     var base = regBase()
     tarMkdirP(base)
-    var tmp = modJoin(base, ".api.json")
+    var tmp = modJoin(base, ".refs")
     var sha = ghResolveSha("velocodex-dev", "velo-registry", "master", tmp)
     if len(sha) != 40:
         return ""
