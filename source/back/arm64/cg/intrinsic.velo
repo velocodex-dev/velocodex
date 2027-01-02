@@ -396,14 +396,43 @@ dfn agIntrinsicInner(g: AGCg, f: AGFn, id: Int) -> Str:
         if len(argv) != 2:
             agErr(g, "codegen: @" + name + " expects 2 arguments", line)
             return "<error>"
+        var slotFt = ""
+        if name == "store_u64":
+            slotFt = agSlSlotViewFieldTy(g, f, argv[0])
         var tv = agIntrArg(g, f, argv[1])
         if tv == "<error>":
             return "<error>"
+        if slotFt != "":
+            _agSlSlotViewTarget = argv[0]
         var tsp = agSlIntrArg(g, f, argv[0])
+        if slotFt != "":
+            _agSlSlotViewTarget = 0
         if tsp == "<error>":
             return "<error>"
         aPop16(g.code, 1)
         agUnlockPtrCheck(g, f, id)
+        if slotFt != "":
+            // Slot-view store: run store-law for the first field
+            // (retain viewed graph, release overwritten blank). A
+            // struct-typed viewed value arrives as its field block;
+            // translate it back to the box via the data-8
+            // backpointer before retaining.
+            if stFind(g.st, slotFt) >= 0:
+                var lnonnull = agLab(g)
+                agEmitCbz(g, g.code, 1, lnonnull)
+                aLdUn(g.code, 1, 1, 0 - 8)
+                agSet(g, lnonnull)
+            aLdrImm(g.code, 2, 0, 0)
+            aCmpReg(g.code, 2, 1)
+            var ldone = agLab(g)
+            agEmitBcond(g, g.code, 0, ldone)
+            agSlRetainReg(g, slotFt, 1)
+            aStrImm(g.code, 1, 0, 0)
+            aMovReg(g.code, 0, 2)
+            agSlCallRelease(g, slotFt, 0)
+            agSet(g, ldone)
+            aMovImm(g.code, 0, 0)
+            return "Unit"
         if name == "store_u8" or name == "store_i8":
             aStrbImm(g.code, 1, 0, 0)
         else if name == "store_u16" or name == "store_i16":
@@ -530,6 +559,15 @@ dfn agIntrinsicInner(g: AGCg, f: AGFn, id: Int) -> Str:
         var taddr = agSlIntrArg(g, f, an)
         if taddr == "<error>":
             return "<error>"
+        if id != _agSlSlotViewTarget and g.ast.ntag[an - 1] == N_ID and agLocalIdx(f, g.ast.nx[an - 1]) >= 0 and agSlManaged(g, taddr):
+            // @addr of a managed local: guard-convert the owner (or
+            // retain-guard a parameter/borrow) before the handle
+            // escapes to raw code; see the scan twin.
+            var amode = agSlLocalMode(f, g.ast.nx[an - 1])
+            if amode == 0:
+                agSlGuardOrConvert(g, f, g.ast.nx[an - 1], taddr)
+            elif amode == 1 or amode == 5:
+                agSlGuardRetain(g, f, g.ast.nx[an - 1], taddr)
         // ARM64 struct boxes are array boxes ([len][?][data]); @addr
         // of a struct must yield the field block (data at box+16) so
         // the x64 contract (@addr(job)+0 == first field, used by

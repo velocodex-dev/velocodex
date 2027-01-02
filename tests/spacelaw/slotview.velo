@@ -1,0 +1,78 @@
+// SpaceLaw slot-view fixture: a Ptr handle viewed as a managed
+// struct by raw-storing its bits into a one-field slot struct and
+// reading the field back (the web package CtxSlot pattern). The raw
+// store must follow store-law for the slot's first field: retain the
+// viewed graph for the slot and release the blank it overwrites.
+// Without that, the slot scope release and the caller's counted
+// release decrement the live graph twice, its death hole is reused
+// by churn allocations, and the response body/array read back
+// corrupted (web handler body overwritten by the status line).
+//   velocodex build tests/spacelaw/slotview.velo -o slotview
+//   velocodex build tests/spacelaw/slotview.velo -t linux_arm64 -o slotview-arm
+//   velocodex build tests/spacelaw/slotview.velo -t wasm32 -o slotview.wasm
+// Checksums must match on every target and memory must stay flat.
+
+struct Resp:
+    status: Int
+    body: Str
+    xs: [Int]
+struct Ctx:
+    resp: Resp
+    handled: Int
+struct CtxSlot:
+    c: Ctx
+
+dfn blank() -> Ctx:
+    var xs: [Int] = make_array(0, 0)
+    return Ctx(Resp(200, "", xs), 0)
+
+dfn ctx_of(p: Ptr) -> Ctx:
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    var t = CtxSlot(blank())
+    [unlock-memory-partial]:
+        @store_u64(@addr(t), bits)
+    return t.c
+
+dfn set_body(p: Ptr, s: Str) -> Unit:
+    var c = ctx_of(p)
+    c.resp.body = s
+    c.handled = 1
+    return
+
+dfn make(n: Int) -> Resp:
+    var xs: [Int] = make_array(0, 0)
+    push(xs, n)
+    var ctx = Ctx(Resp(200, "", xs), 0)
+    var p = @str_ptr("")
+    [unlock-memory-partial]:
+        p = @addr(ctx)
+    set_body(p, "<h1>Hello " + "world</h1>")
+    set_body(p, "<h1>Hello " + "world</h1>")
+    return ctx.resp
+
+var frames = 2000
+var a = args()
+if len(a) > 0:
+    frames = int(a[0])
+var bad = 0
+var sum = 0
+var i = 0
+while i < frames:
+    var r = make(i)
+    var j = 0
+    while j < 20:
+        var head = "HTTP/1.1 200 OK\r\nX: y\r\n"
+        var junk: [Int] = make_array(0, 0)
+        push(junk, 1)
+        if len(head) == 0:
+            println(head)
+        j = j + 1
+    if r.status != 200 or r.body != "<h1>Hello world</h1>" or len(r.xs) != 1 or r.xs[0] != i:
+        bad = bad + 1
+        if bad < 5:
+            println("bad " + str(i) + " body=[" + r.body + "]")
+    sum = sum + r.status + len(r.body) + r.xs[0]
+    i = i + 1
+println("mode=slotview frames=" + str(frames) + " bad=" + str(bad) + " sum=" + str(sum))

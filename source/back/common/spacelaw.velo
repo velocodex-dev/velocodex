@@ -363,6 +363,11 @@ var _slcImmortal: [Int] = make_array(0, 0)
 var _slcProv: Int = 0
 var _slcProvName: Str = ""
 var _slcProvSubj: Int = 0
+// Node id of a slot-view store target @addr(name) currently being
+// scanned: that @addr names the slot itself, whose first field
+// store-law accounts for, so it must not guard-convert the slot
+// local like an escaping @addr does.
+var _slcSlotViewTarget: Int = 0
 var _slcErr: Str = ""
 var _slcErrLine: Int = 1
 var _slcInFn: Int = 0
@@ -1241,6 +1246,35 @@ dfn slcMatch(cx: SlCtx, id: Int, depth: Int, isExpr: Bool) -> Str:
     _slcProvSubj = 0
     return rt
 
+// slcScanSlotViewFieldTy reports the managed first-field type when
+// a raw store target is @addr(name) for a struct local/global: the
+// handle word is the struct block, so a full-word store at offset
+// 0 writes the first field slot (the slot-view pattern). Emission
+// runs store-law for that field; see the x64 twin.
+dfn slcScanSlotViewFieldTy(cx: SlCtx, argId: Int) -> Str:
+    if argId == 0 or cx.ast.ntag[argId - 1] != N_INTRINSIC or cx.ast.nx[argId - 1] != "addr":
+        return ""
+    var argv = slcIntrArgs(cx, argId)
+    if len(argv) != 1 or cx.ast.ntag[argv[0] - 1] != N_ID:
+        return ""
+    var name = cx.ast.nx[argv[0] - 1]
+    var ty = ""
+    var li = slcFindLocal(name)
+    if li >= 0:
+        ty = _slcTy[li]
+    else:
+        var gi = slcGlobFind(cx, name)
+        if gi < 0:
+            return ""
+        ty = cx.glType[gi]
+    var sx = stFind(cx.st, ty)
+    if sx < 0 or cx.st.sc[sx] < 1:
+        return ""
+    var ft = stFieldTy(cx.st, sx, 0)
+    if not slcManaged(cx, ft):
+        return ""
+    return ft
+
 // slcIntrinsic admits every intrinsic in the shared intrSpec table
 // at level 7. OS threads are admitted: lease retain/release is
 // atomic (LL/SC decrement and death claim) and every death-hole bin
@@ -1273,6 +1307,12 @@ dfn slcIntrinsic(cx: SlCtx, id: Int, depth: Int) -> Str:
         _slcProv = 0
         return "Int"
     var rt = intrSpecRet(spec)
+    if name == "store_u64" and len(argv) >= 1 and slcScanSlotViewFieldTy(cx, argv[0]) != "":
+        // Slot-view store: emission runs store-law for the first
+        // field, and the viewed graph may escape through a return
+        // of that field, so this function returns counted transfers.
+        slcMarkRetAlias()
+        _slcSlotViewTarget = argv[0]
     if _slcLevel < 7:
         var known = name == "chan_new" or name == "task_spawn" or name == "alloc" or name == "pfrombits" or name == "addr" or name == "chan_send" or name == "chan_close" or name == "chan_free" or name == "task_join" or name == "task_yield" or name == "task_free" or name == "sleep_ms" or name == "free" or name == "store_u64" or name == "fence" or name == "chan_recv" or name == "chan_select2" or name == "chan_select3" or name == "time_ms" or name == "time_ns" or name == "wall_ns" or name == "rdtsc" or name == "load_u64" or name == "atomic_add" or name == "pbits" or name == "chan_try_send" or name == "chan_try_recv" or name == "chan_is_closed" or name == "task_cancel" or name == "cas" or name == "sqrt" or name == "floor" or name == "ceil" or name == "trunc" or name == "fabs" or name == "copysign" or name == "ffrombits" or name == "fbits" or name == "platform" or name == "exe_path"
         if not known:
@@ -1289,7 +1329,15 @@ dfn slcIntrinsic(cx: SlCtx, id: Int, depth: Int) -> Str:
             return "Ptr"
         if cx.ast.ntag[argv[0] - 1] == N_ID:
             var aname = cx.ast.nx[argv[0] - 1]
-            if slcFindLocal(aname) >= 0 or slcGlobFind(cx, aname) >= 0 or slcFnFind(cx, aname) >= 0:
+            var ali = slcFindLocal(aname)
+            if ali >= 0 and id != _slcSlotViewTarget and slcManaged(cx, _slcTy[ali]):
+                // The handle escapes to raw code, which may view or
+                // store the graph through counted slots (slot-view):
+                // account it like a container store so an owner
+                // local guard-converts and a parameter is summarized
+                // for its caller.
+                slcStoreLocal(cx, 2, aname, 0, line)
+            if ali >= 0 or slcGlobFind(cx, aname) >= 0 or slcFnFind(cx, aname) >= 0:
                 _slcProv = 0
                 return "Ptr"
         var aat = slcExpr(cx, argv[0], depth + 1)
@@ -1322,6 +1370,8 @@ dfn slcIntrinsic(cx: SlCtx, id: Int, depth: Int) -> Str:
         if _slcLevel < 7 and (slcManaged(cx, at) or isFnTy(at)):
             slcFail("managed argument to @" + name + " is outside the subset (task/chan values are Int/Ptr words; managed graphs do not cross tasks)", line)
         ai = ai + 1
+    if len(argv) >= 1 and _slcSlotViewTarget == argv[0]:
+        _slcSlotViewTarget = 0
     _slcProv = 0
     if name == "platform":
         _slcProv = 8

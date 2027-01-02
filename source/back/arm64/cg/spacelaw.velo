@@ -87,6 +87,44 @@ dfn agSlCtxLite(g: AGCg) -> SlCtx:
 dfn agSlManaged(g: AGCg, ty: Str) -> Bool:
     return slcManaged(agSlCtxLite(g), ty)
 
+// Node id of a slot-view store target @addr(name) currently being
+// emitted: that @addr names the slot itself, whose first field
+// store-law accounts for, so it must not guard-convert the slot
+// local like an escaping @addr does.
+var _agSlSlotViewTarget: Int = 0
+
+// agSlSlotViewFieldTy reports the managed first-field type when a
+// raw store target is @addr(name) for a struct local/global: the
+// @addr word is the field block, so a full-word store at offset 0
+// writes the first field slot (the slot-view pattern). Emission
+// runs store-law for that field; see the x64 twin. A struct-typed
+// field value arrives as its field block too, so emission
+// translates it back to the box through the backpointer word at
+// data-8 that rtMakeRec stores.
+dfn agSlSlotViewFieldTy(g: AGCg, f: AGFn, argId: Int) -> Str:
+    if argId == 0 or g.ast.ntag[argId - 1] != N_INTRINSIC or g.ast.nx[argId - 1] != "addr":
+        return ""
+    var inner = g.ast.na[argId - 1]
+    if inner == 0 or g.ast.nn[inner - 1] != 0 or g.ast.ntag[inner - 1] != N_ID:
+        return ""
+    var name = g.ast.nx[inner - 1]
+    var ty = ""
+    var li = agLocalIdx(f, name)
+    if li >= 0:
+        ty = f.vt[li]
+    else:
+        var gi = agGlobFind(g, name)
+        if gi < 0:
+            return ""
+        ty = g.gType[gi]
+    var sx = stFind(g.st, ty)
+    if sx < 0 or g.st.sc[sx] < 1:
+        return ""
+    var ft = stFieldTy(g.st, sx, 0)
+    if not agSlManaged(g, ft):
+        return ""
+    return ft
+
 dfn agSlIsFatEnum(g: AGCg, ty: Str) -> Bool:
     return slcIsFatEnum(agSlCtxLite(g), ty)
 
@@ -1482,8 +1520,12 @@ dfn agSlBoxAlloc(g: AGCg, dest: Int) -> Unit:
 // agSlDataAlloc emits the struct-data allocation in rtMakeRec: pop a
 // dead data block from the word count's bin (exact to 192 words,
 // power-of-two capacity bucket above), else bump-allocate the bin
-// capacity. Count in x19, result in x21; clobbers x0, x9-x12 and
-// (threaded lock) x13-x15.
+// capacity. One extra word precedes the field block and holds the
+// box backpointer rtMakeRec stores at data-8, so a slot-view store
+// can translate a viewed struct's field block back to its box; the
+// death hole links through that word and the bin key stays the
+// field word count. Count in x19, result (field block) in x21;
+// clobbers x0, x9-x12 and (threaded lock) x13-x15.
 dfn agSlDataAlloc(g: AGCg) -> Unit:
     var x = g.code
     var lbump = agLab(g)
@@ -1520,12 +1562,14 @@ dfn agSlDataAlloc(g: AGCg) -> Unit:
     aLdrImm(x, 10, 21, 0)
     aStrImm(x, 10, 9, 0)
     agSlBinUnlock(g)
+    aAddImm(x, 21, 21, 8)
     agEmitB(g, x, lhave)
     agSet(g, lbump)
     agSlBinUnlock(g)
+    aAddImm(x, 12, 12, 1)
     aLslImm(x, 0, 12, 3)
     agEmitBl(g, x, g.rtBump)
-    aMovReg(x, 21, 0)
+    aAddImm(x, 21, 0, 8)
     agSet(g, lhave)
 
 // agSlEmitStrAlloc emits the Str bucket-hole allocator the Str
@@ -2371,6 +2415,7 @@ dfn agSlEmitRelease(g: AGCg, ti: Int) -> Unit:
         if words > 0:
             aLdrImm(x, 9, 31, 0)
             aLdrImm(x, 10, 9, 16)
+            aSubImm(x, 10, 10, 8)
             agAddrGlob(g, 11, g.slBinBase + agSlWordsBin(words))
             aLdrImm(x, 12, 11, 0)
             aStrImm(x, 12, 10, 0)

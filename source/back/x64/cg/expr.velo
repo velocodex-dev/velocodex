@@ -1018,10 +1018,26 @@ dfn cgIntrinsicInner(g: Cg, f: Fn, id: Int) -> Str:
         f.tmpd = base
         return "Int"
     if name == "store_u64" or name == "store_u8" or name == "store_i8":
+        var slotFt = ""
+        if name == "store_u64":
+            slotFt = slSlotViewFieldTy(g, f, argv[0])
         slIntrArg(g, f, argv[1])
         iStoreRax(g.code, cgTmp(g, f, base))
+        if slotFt != "":
+            _slSlotViewTarget = argv[0]
         slIntrArg(g, f, argv[0])
+        if slotFt != "":
+            _slSlotViewTarget = 0
         cgUnlockPtrCheck(g, f, id)
+        if slotFt != "":
+            // Slot-view store: run store-law for the first field
+            // (retain viewed graph, release overwritten blank).
+            iMovRcxRax(g.code)
+            iLoadRax(g.code, cgTmp(g, f, base))
+            slCallStore(g, slotFt, 3)
+            iXorEaxEax(g.code)
+            f.tmpd = base
+            return "Unit"
         iLoadRbpRcx(g.code, cgTmp(g, f, base))
         if name == "store_u64":
             iStoreRaxRcx0(g.code)
@@ -1200,6 +1216,17 @@ dfn cgIntrinsicInner(g: Cg, f: Fn, id: Int) -> Str:
             cgCallFix(g, iRipLeaRax(g.code), fnIdx)
         else:
             slIntrArg(g, f, argv[0])
+            if id != _slSlotViewTarget and g.ast.ntag[an - 1] == N_ID and cgFind(f, g.ast.nx[an - 1]) != 0:
+                // @addr of a managed local: guard-convert the owner
+                // (or retain-guard a parameter/borrow) before the
+                // handle escapes to raw code; see the scan twin.
+                var aty = cgType(f, g.ast.nx[an - 1])
+                if slManaged(g, aty):
+                    var amode = slLocalMode(f, g.ast.nx[an - 1])
+                    if amode == 0:
+                        slGuardOrConvert(g, f, g.ast.nx[an - 1], aty)
+                    elif amode == 1 or amode == 5:
+                        slGuardRetainRax(g, f, g.ast.nx[an - 1], aty)
         f.tmpd = base
         return "Ptr"
     if name == "str_ptr":

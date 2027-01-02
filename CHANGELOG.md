@@ -3,6 +3,15 @@
 All notable changes to Velocodex are documented here. Velocodex is in alpha:
 APIs, diagnostics, and file formats may change between releases.
 
+## 0.4.1 Alpha — 2027-01-02
+
+- Correctness fix: a helper that looks inside a value through a raw
+  slot view could free memory that was still in use, corrupting the
+  data or crashing on a later use. This affected long-running
+  programs such as web servers, where a handler response could come
+  back wrong or the next request could fail. Fixed on Windows, Linux,
+  ARM64, and WebAssembly; no code changes needed.
+
 ## 0.4.0 Alpha — 2027-01-02
 
 - Memory, handled for you — now the only way Velocodex works. There is

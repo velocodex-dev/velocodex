@@ -94,6 +94,37 @@ dfn wslFieldTyAt(g: WG, si: Int, idx: Int) -> Str:
         f = g.ast.nn[f - 1]
     return "Int"
 
+// Node id of a slot-view store target @addr(name) currently being
+// scanned/emitted: that @addr names the slot itself, whose first
+// field store-law accounts for, so it must not guard-convert the
+// slot local like an escaping @addr does.
+var _wslSlotViewTarget: Int = 0
+
+// wslSlotViewFieldTy reports the managed first-field type when a
+// raw store target is @addr(name) for a struct of type ty (resolved
+// by the caller from its scan/emission tables): on wasm32 @addr
+// hands out a shadow cell holding the slot handle, and the viewed
+// value bits name the viewed local's shadow cell, so emission
+// translates both cells to handles and runs store-law for the
+// first field (the slot-view pattern; see the x64 twin).
+dfn wslSlotViewFieldTy(g: WG, argId: Int, ty: Str) -> Str:
+    if argId == 0 or g.ast.ntag[argId - 1] != N_INTRINSIC or g.ast.nx[argId - 1] != "addr":
+        return ""
+    var inner = g.ast.na[argId - 1]
+    if inner == 0 or g.ast.nn[inner - 1] != 0 or g.ast.ntag[inner - 1] != N_ID:
+        return ""
+    var si = 0
+    while si < len(g.stName):
+        if g.stName[si] == ty:
+            if wslFieldCount(g, si) < 1:
+                return ""
+            var ft = wslFieldTyAt(g, si, 0)
+            if not wslManaged(g, ft):
+                return ""
+            return ft
+        si = si + 1
+    return ""
+
 // wslIsFnTy / wslFnRetTy duplicate agg.velo's wgIsFnTy/wgFnRetTy
 // (agg imports this file, so the helpers cannot be shared).
 dfn wslIsFnTy(ty: Str) -> Bool:
@@ -2407,6 +2438,24 @@ dfn wslIntrinsic(g: WG, id: Int, depth: Int) -> Str:
         _wslProv = 0
         return "Int"
     var rt = intrSpecRet(spec)
+    if name == "store_u64" and len(argv) >= 1:
+        var sty = ""
+        var sinner = g.ast.na[argv[0] - 1]
+        if sinner != 0 and g.ast.ntag[sinner - 1] == N_ID:
+            var sli = wslFindLocal(g.ast.nx[sinner - 1])
+            if sli >= 0:
+                sty = _wslTy[sli]
+            else:
+                var sgi = wgGlobFind(g, g.ast.nx[sinner - 1])
+                if sgi >= 0:
+                    sty = g.glType[sgi]
+        if sty != "" and wslSlotViewFieldTy(g, argv[0], sty) != "":
+            // Slot-view store: emission runs store-law for the
+            // first field, and the viewed graph may escape through
+            // a return of that field, so this function returns
+            // counted transfers.
+            wslMarkRetAlias()
+            _wslSlotViewTarget = argv[0]
     if name == "addr":
         if len(argv) != 1:
             wslFail("@addr arity is outside the subset", line)
@@ -2417,7 +2466,15 @@ dfn wslIntrinsic(g: WG, id: Int, depth: Int) -> Str:
             var afi = wgFnFind(g, aname)
             if afi >= 0:
                 wslMarkReach(afi)
-            if wslFindLocal(aname) >= 0 or wgGlobFind(g, aname) >= 0 or afi >= 0:
+            var ali = wslFindLocal(aname)
+            if ali >= 0 and id != _wslSlotViewTarget and wslManaged(g, _wslTy[ali]):
+                // The handle escapes to raw code, which may view or
+                // store the graph through counted slots (slot-view):
+                // account it like a container store so an owner
+                // local guard-converts and a parameter is summarized
+                // for its caller.
+                wslStoreLocal(g, 2, aname, 0, line)
+            if ali >= 0 or wgGlobFind(g, aname) >= 0 or afi >= 0:
                 _wslProv = 0
                 return "Ptr"
         var aat = wslExpr(g, argv[0], depth + 1)
@@ -2427,6 +2484,8 @@ dfn wslIntrinsic(g: WG, id: Int, depth: Int) -> Str:
     while ai < len(argv):
         var at = wslExpr(g, argv[ai], depth + 1)
         ai = ai + 1
+    if len(argv) >= 1 and _wslSlotViewTarget == argv[0]:
+        _wslSlotViewTarget = 0
     _wslProv = 0
     if name == "platform" or name == "exe_path":
         // Both lower to immortal Str literals on wasm32 (@exe_path

@@ -13,7 +13,7 @@
 
 <p>
   <a href="https://velocodex.runs-on.dev/"><img src="https://img.shields.io/badge/Try_in_browser-4f5dff?style=for-the-badge" alt="Try in browser"></a>
-  <a href="https://github.com/velocodex-dev/velocodex/releases"><img src="https://img.shields.io/badge/Release-0.4.0_Alpha-d97706?style=for-the-badge" alt="Latest release: 0.4.0 Alpha"></a>
+  <a href="https://github.com/velocodex-dev/velocodex/releases"><img src="https://img.shields.io/badge/Release-0.4.1_Alpha-d97706?style=for-the-badge" alt="Latest release: 0.4.1 Alpha"></a>
   <a href="https://github.com/velocodex-dev/velocodex"><img src="https://img.shields.io/badge/Repository-0ea98f?style=for-the-badge&logo=github&logoColor=white" alt="Velocodex repository"></a>
 </p>
 
@@ -23,7 +23,7 @@
 
 > **Velocity Coding Experience** - the goal is not just light syntax, but velocity across the whole write-compile-run-edit-compile-run loop: fast to write, fast to compile, fast to run.
 
-Currently in **Alpha** (`0.4.0`) - the compiler source is public in this repository.
+Currently in **Alpha** (`0.4.1`) - the compiler source is public in this repository.
 
 **100% self-hosting - no C, no LLVM, no other toolchain.** The Velocodex compiler is written in Velocodex and builds itself.
 
@@ -33,7 +33,7 @@ Currently in **Alpha** (`0.4.0`) - the compiler source is public in this reposit
 - **Fast to compile** - edits turn into native executables in milliseconds.
 - **Fast to run** - small native binaries with no runtime install and no framework overhead. Hello world is 4,096 bytes.
 - **Memory handled for you** - SpaceLaw is the one automatic memory system on every target. You write no memory-management code, and long-running or per-frame programs stay flat instead of growing frame after frame. Explicit manual control is there only when you deliberately opt in.
-- **Proven velocity** - ranked first across 11 benchmark programs (1.27x geomean; measured on a shared VM), and the 0.4.0 compiler itself is about 4% smaller than the previous release.
+- **Proven velocity** - ranked first across 11 benchmark programs (1.27x geomean; measured on a shared VM), and the compiler itself is about 4% smaller than 0.3.2.
 - **Native everywhere** - build for Windows x64, Linux x64, and Linux ARM64.
 - **Batteries included** - formatter, documentation generator, language server, package manager, and a complete standard library in one executable.
 
@@ -217,10 +217,10 @@ Click a category to see its packages. Add one with `velocodex add <name>`, add f
 | `velocodex bridge` | Native library manifests, generated wrappers, and export checks |
 | `velocodex add` / `install` / `lock` / `remove` | Package management |
 
-A bundled **VS Code extension** adds syntax highlighting, smart indentation, snippets, diagnostics, hover, completion, semantic tokens, references, rename, and formatting. Download [`velocodex-vscode-0.4.0.vsix`](https://github.com/velocodex-dev/velocodex/releases/download/v0.4.0-alpha/velocodex-vscode-0.4.0.vsix) from the 0.4.0 release, then install it:
+A bundled **VS Code extension** adds syntax highlighting, smart indentation, snippets, diagnostics, hover, completion, semantic tokens, references, rename, and formatting. Download [`velocodex-vscode-0.4.1.vsix`](https://github.com/velocodex-dev/velocodex/releases/download/v0.4.1-alpha/velocodex-vscode-0.4.1.vsix) from the 0.4.1 release, then install it:
 
 ```sh
-code --install-extension velocodex-vscode-0.4.0.vsix
+code --install-extension velocodex-vscode-0.4.1.vsix
 ```
 
 <img src="assets/divider.svg" width="100%" alt="">
@@ -258,7 +258,7 @@ a different (still working) binary that will not match the fixpoint record.
 Repository layout: `source/` is the compiler source, `std/` the standard
 library, `tests/` the test suite, `tools/` bootstrap and maintenance scripts,
 and `assets/` the single copy of the bootstrap binaries. See
-[CHANGELOG.md](CHANGELOG.md) for what changed in 0.4.0.
+[CHANGELOG.md](CHANGELOG.md) for what changed in 0.4.1.
 
 ## License
 

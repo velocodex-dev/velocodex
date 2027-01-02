@@ -3101,10 +3101,25 @@ dfn wrIntrinsicInner(g: WG, id: Int) -> Unit:
     if nm == "store_u64" or nm == "store_f64":
         var p6 = wgTmp(g)
         var v6 = wgTmp(g)
+        var slotFt = ""
+        if nm == "store_u64" and len(args) > 0:
+            var sinner = g.ast.na[args[0] - 1]
+            if sinner != 0 and g.ast.ntag[sinner - 1] == N_ID:
+                var sty = wgLocalType(g, g.ast.nx[sinner - 1])
+                if sty == "":
+                    var sgi = wgGlobFind(g, g.ast.nx[sinner - 1])
+                    if sgi >= 0:
+                        sty = g.glType[sgi]
+                if sty != "":
+                    slotFt = wslSlotViewFieldTy(g, args[0], sty)
+        if slotFt != "":
+            _wslSlotViewTarget = args[0]
         if len(args) > 0:
             wslIntrArg(g, args[0])
         else:
             wrI64(g, 0)
+        if slotFt != "":
+            _wslSlotViewTarget = 0
         wrLSet(g, p6)
         wrNullCheck(g, p6)
         if len(args) > 1:
@@ -3112,6 +3127,50 @@ dfn wrIntrinsicInner(g: WG, id: Int) -> Unit:
         else:
             wrI64(g, 0)
         wrLSet(g, v6)
+        if slotFt != "":
+            // Slot-view store: p6 names the slot local's shadow
+            // cell (holding the slot handle) and v6 the viewed
+            // local's shadow cell (holding the viewed handle).
+            // Translate both to handles and run store-law for the
+            // first field (retain viewed graph, release the
+            // overwritten blank), leaving the slot local itself
+            // intact for its scope release.
+            var th = wgTmp(g)
+            var nh = wgTmp(g)
+            var oh = wgTmp(g)
+            wrLGet(g, p6)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, th)
+            wrLGet(g, v6)
+            push(g.code, 80)
+            wslIf(g)
+            wrI64(g, 0)
+            wrLSet(g, nh)
+            wslElse(g)
+            wrLGet(g, v6)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, nh)
+            wslEnd(g)
+            wrLGet(g, th)
+            wrWrap(g)
+            wgLoad64(g, 0)
+            wrLSet(g, oh)
+            wrLGet(g, oh)
+            wrLGet(g, nh)
+            push(g.code, 81)
+            push(g.code, 69)
+            wslIf(g)
+            wslRetainSlot(g, slotFt, nh)
+            wrLGet(g, th)
+            wrWrap(g)
+            wrLGet(g, nh)
+            wgStore64(g, 0)
+            wslReleaseSlot(g, slotFt, oh, 0)
+            wslEnd(g)
+            wrI64(g, 0)
+            return
         wrLGet(g, p6)
         wrWrap(g)
         wrLGet(g, v6)
@@ -3251,6 +3310,16 @@ dfn wrIntrinsicInner(g: WG, id: Int) -> Unit:
                     if afi >= 0:
                         wrClosureMakeFn(g, afi)
                         return
+                if id != _wslSlotViewTarget and wgFind(g, anm) >= 0 and wslManaged(g, wgLocalType(g, anm)):
+                    // @addr of a managed local: guard-convert the
+                    // owner (or retain-guard a parameter/borrow)
+                    // before the handle escapes to raw code; see
+                    // the scan twin.
+                    var amode = wslLocalMode(g, anm)
+                    if amode == 0:
+                        wslGuardOrConvert(g, anm, wgLocalType(g, anm), wgFind(g, anm))
+                    elif amode == 1 or amode == 5:
+                        wslGuardRetainSlot(g, anm, wgLocalType(g, anm), wgFind(g, anm))
                 var acs = wrShadowEnsure(g, anm)
                 wrLGet(g, acs)
                 return

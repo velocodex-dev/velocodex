@@ -332,6 +332,7 @@ dfn agEmitRtArr(g: AGCg) -> Unit:
     // widened to 32 bytes with the lease word at +24.
     agSlDataAlloc(g)
     agSlBoxAlloc(g, 22)
+    aStUn(x, 22, 21, 0 - 8)
     aStrImm(x, 19, 22, 0)
     aStrImm(x, 19, 22, 8)
     aStrImm(x, 21, 22, 16)

@@ -945,6 +945,37 @@ dfn slCallStore(g: Cg, ty: Str, flags: Int) -> Unit:
     push(g.slFixAt, at)
     push(g.slFixPack, (slRelIdx(g, ty) << 10) | (flags << 4) | 8)
 
+// slSlotViewFieldTy reports the managed first-field type when a raw
+// store target is @addr(name) for a struct local/global: the handle
+// word is the struct block, so a full-word store at offset 0 writes
+// the first field slot. That is the slot-view pattern (a Ptr handle
+// viewed as a managed struct through a one-field slot); emission
+// must run store-law for that field (retain the viewed graph for
+// the slot, release the overwritten blank) or the slot scope
+// release plus the caller's counted release decrement the live
+// graph twice and its death hole is reused under the caller.
+// Returns "" for every other target shape.
+dfn slSlotViewFieldTy(g: Cg, f: Fn, argId: Int) -> Str:
+    if argId == 0 or g.ast.ntag[argId - 1] != N_INTRINSIC or g.ast.nx[argId - 1] != "addr":
+        return ""
+    var inner = slIntrOnlyArg(g, argId)
+    if inner == 0 or g.ast.ntag[inner - 1] != N_ID:
+        return ""
+    var name = g.ast.nx[inner - 1]
+    var ty = cgType(f, name)
+    if ty == "<error>":
+        var gi = cgGlobFind(g, name)
+        if gi < 0:
+            return ""
+        ty = g.glType[gi]
+    var sx = stFind(g.st, ty)
+    if sx < 0 or g.st.sc[sx] < 1:
+        return ""
+    var ft = stFieldTy(g.st, sx, 0)
+    if not slManaged(g, ft):
+        return ""
+    return ft
+
 // slLeaRcxSlot emits lea rcx, [rbp + cgSlot(slot)] (frame slot
 // address for slCallStore).
 dfn slLeaRcxSlot(g: Cg, slot: Int) -> Unit:
@@ -2416,6 +2447,11 @@ var _slStoredCount: Int = 0
 var _slProv: Int = 0
 var _slProvName: Str = ""
 var _slProvSubj: Int = 0
+// Node id of a slot-view store target @addr(name) currently being
+// scanned/emitted: that @addr names the slot itself, whose first
+// field store-law accounts for, so it must not guard-convert the
+// slot local like an escaping @addr does.
+var _slSlotViewTarget: Int = 0
 var _slErr: Str = ""
 var _slErrLine: Int = 1
 var _slInFn: Int = 0
@@ -3864,6 +3900,33 @@ dfn slMatch(g: Cg, id: Int, depth: Int, isExpr: Bool) -> Str:
     _slProvSubj = 0
     return rt
 
+// slScanSlotViewFieldTy is the scan twin of slSlotViewFieldTy:
+// the managed first-field type for a raw store target @addr(name)
+// on a struct local/global, else "".
+dfn slScanSlotViewFieldTy(g: Cg, argId: Int) -> Str:
+    if argId == 0 or g.ast.ntag[argId - 1] != N_INTRINSIC or g.ast.nx[argId - 1] != "addr":
+        return ""
+    var inner = slIntrOnlyArg(g, argId)
+    if inner == 0 or g.ast.ntag[inner - 1] != N_ID:
+        return ""
+    var name = g.ast.nx[inner - 1]
+    var ty = ""
+    var li = slFindLocal(name)
+    if li >= 0:
+        ty = _slTy[li]
+    else:
+        var gi = cgGlobFind(g, name)
+        if gi < 0:
+            return ""
+        ty = g.glType[gi]
+    var sx = stFind(g.st, ty)
+    if sx < 0 or g.st.sc[sx] < 1:
+        return ""
+    var ft = stFieldTy(g.st, sx, 0)
+    if not slManaged(g, ft):
+        return ""
+    return ft
+
 // slIntrinsic admits every intrinsic in the shared intrSpec table.
 // OS threads are admitted on x64: lease retain/release is atomic
 // (lock inc/add, CAS decrement and death claim) and every death-hole
@@ -3897,6 +3960,12 @@ dfn slIntrinsic(g: Cg, id: Int, depth: Int) -> Str:
         slFail("intrinsic @" + name + " is outside the subset (not in the implemented intrinsic table)", line)
         _slProv = 0
         return "Int"
+    if name == "store_u64" and slScanSlotViewFieldTy(g, a0) != "":
+        // Slot-view store: emission runs store-law for the first
+        // field, and the viewed graph may escape through a return
+        // of that field, so this function returns counted transfers.
+        slMarkRetAlias()
+        _slSlotViewTarget = a0
     var rt = intrSpecRet(spec)
     if name == "addr":
         // Explicit manual: @addr of a managed local/global hands the
@@ -3909,7 +3978,16 @@ dfn slIntrinsic(g: Cg, id: Int, depth: Int) -> Str:
             return "Ptr"
         if g.ast.ntag[a0 - 1] == N_ID:
             var aname = g.ast.nx[a0 - 1]
-            if slFindLocal(aname) >= 0 or cgGlobFind(g, aname) >= 0 or cgFnFind(g, aname) >= 0:
+            var ali = slFindLocal(aname)
+            if ali >= 0 and id != _slSlotViewTarget and slManaged(g, _slTy[ali]):
+                // The handle escapes to raw code, which may view or
+                // store the graph through counted slots (slot-view):
+                // account it like a container store so an owner
+                // local guard-converts and a parameter is summarized
+                // for its caller, instead of the counted releases
+                // killing the graph under the unique owner slot.
+                slStoreLocal(g, 2, aname, 0, line)
+            if ali >= 0 or cgGlobFind(g, aname) >= 0 or cgFnFind(g, aname) >= 0:
                 _slProv = 0
                 return "Ptr"
         var aat = slExpr(g, a0, depth + 1)
@@ -3940,6 +4018,8 @@ dfn slIntrinsic(g: Cg, id: Int, depth: Int) -> Str:
     while ah != 0:
         var at = slExpr(g, ah, depth + 1)
         ah = g.ast.nn[ah - 1]
+    if _slSlotViewTarget == a0:
+        _slSlotViewTarget = 0
     _slProv = 0
     if name == "platform":
         _slProv = 8

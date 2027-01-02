@@ -517,7 +517,7 @@ dfn cmdNew(av: [Str]) -> Unit:
     var entry = "src/main.velo"
     if pkgType != "app":
         entry = "src/" + name + ".velo"
-    var manifest = "[package]\nname = \"" + name + "\"\ntype = \"" + pkgType + "\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"MIT OR Apache-2.0\"\nentry = \"" + entry + "\"\nvelocodex = \">=0.4.0\"\n"
+    var manifest = "[package]\nname = \"" + name + "\"\ntype = \"" + pkgType + "\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"MIT OR Apache-2.0\"\nentry = \"" + entry + "\"\nvelocodex = \">=0.4.1\"\n"
     if pkgType == "extension":
         manifest = manifest + "\n[extension]\ncommand = \"" + name + "\"\nexecution = \"native\"\n"
     manifest = manifest + "\n[dependencies]\n\n[dev-dependencies]\n\n[features]\ndefault = []\n"
@@ -2092,7 +2092,7 @@ if av[0] == "--help" or av[0] == "-h" or av[0] == "help":
     printUsage(0)
     exit(0)
 if av[0] == "--version" or av[0] == "-version" or av[0] == "version":
-    println("velocodex 0.4.0 (Alpha)")
+    println("velocodex 0.4.1 (Alpha)")
     exit(0)
 if av[0] == "--emit-stub":
     if len(av) < 2:
