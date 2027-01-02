@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <img src="assets/hero-light.svg" width="100%" alt="Velocodex - a native systems language with the feel of a script">
-</picture>
+<img src="assets/velocodex-header.svg" width="100%" alt="Velocodex - Velocity Coding Experience">
 
 <p>
   <a href="#why-velocodex">Why Velocodex</a> |
